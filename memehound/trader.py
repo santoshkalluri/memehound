@@ -152,6 +152,8 @@ class Trader:
         self.last_price_at = {m: now for m in self.positions}
 
     def save(self):
+        """Atomic: write tmp + rename, so a crash mid-write can never leave a
+        half-JSON book behind."""
         os.makedirs(self.data_dir, exist_ok=True)
         st = {"positions": {m: p.as_dict() for m, p in self.positions.items()},
               "closed": [p.as_dict() for p in self.closed[-200:]],
@@ -162,13 +164,22 @@ class Trader:
               "day_realized_usd": self.day_realized_usd,
               "consec_losses": self.consec_losses,
               "cooldown_until": self.cooldown_until}
-        with open(os.path.join(self.data_dir, STATE), "w", encoding="utf-8") as f:
+        path = os.path.join(self.data_dir, STATE)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(st, f, indent=1)
+        os.replace(tmp, path)
 
     def journal(self, kind: str, **fields):
         os.makedirs(self.data_dir, exist_ok=True)
+        path = os.path.join(self.data_dir, LEDGER)
+        try:                                   # rotate a huge audit trail
+            if os.path.getsize(path) > 20 * 2**20:
+                os.replace(path, path + "." + time.strftime("%Y%m%d%H%M"))
+        except OSError:
+            pass
         row = {"t": round(time.time(), 1), "kind": kind, **fields}
-        with open(os.path.join(self.data_dir, LEDGER), "a", encoding="utf-8") as f:
+        with open(path, "a", encoding="utf-8") as f:
             f.write(json.dumps(row) + "\n")
 
     # ------------------------------------------------------------ breakers

@@ -129,10 +129,15 @@ class Store:
 
     def save(self):
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
-        with open(self.path, "w", encoding="utf-8") as f:
-            json.dump(self.wallets, f, indent=1)
-        with open(self.graded_path, "w", encoding="utf-8") as f:
-            json.dump(self.graded, f)
+        if len(self.graded) > 2000:            # keep the freshest verdicts
+            self.graded = dict(sorted(self.graded.items(),
+                                      key=lambda kv: kv[1].get("at", 0))[-2000:])
+        for path, payload in ((self.path, self.wallets),
+                              (self.graded_path, self.graded)):
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=1)
+            os.replace(tmp, path)
 
     def graded_recently(self, wallet: str, ttl_h: float) -> bool:
         row = self.graded.get(wallet)

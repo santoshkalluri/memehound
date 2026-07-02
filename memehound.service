@@ -1,0 +1,18 @@
+[Unit]
+Description=memehound — Solana memecoin radar, scout, and paper trader
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/user/f2/memehound
+ExecStart=/home/user/f2/memehound/.venv/bin/python run.py watch --headless
+Restart=on-failure
+RestartSec=15
+# state is flushed on SIGTERM (default stop signal) — clean shutdowns
+TimeoutStopSec=20
+StandardOutput=append:/home/user/f2/memehound/data/watch.log
+StandardError=append:/home/user/f2/memehound/data/watch.log
+
+[Install]
+WantedBy=default.target

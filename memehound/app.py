@@ -69,6 +69,27 @@ def load_radar(path: str) -> tuple[list[Token], dict]:
     return toks, blob
 
 
+def daemon_pid(data_dir: str) -> int | None:
+    """The running watch daemon's pid — via pid file (start.sh) or process
+    table (systemd service), whichever answers."""
+    try:
+        with open(os.path.join(data_dir, "watch.pid"), encoding="utf-8") as f:
+            pid = int(f.read().split()[0])
+        os.kill(pid, 0)
+        return pid
+    except (OSError, ValueError):
+        pass
+    import subprocess
+    try:
+        out = subprocess.run(["pgrep", "-f", "run.py watch"],
+                             capture_output=True, text=True, timeout=5)
+        pids = [int(p) for p in out.stdout.split() if p.strip()]
+        pids = [p for p in pids if p != os.getpid()]
+        return pids[0] if pids else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
 # ------------------------------------------------------------------ rendering
 
 def grade_line(meta: dict) -> str:
@@ -118,8 +139,11 @@ class App:
         self.log(msg)
         try:
             os.makedirs(self.cfg.data_dir, exist_ok=True)
-            with open(os.path.join(self.cfg.data_dir, "alerts.jsonl"),
-                      "a", encoding="utf-8") as f:
+            apath = os.path.join(self.cfg.data_dir, "alerts.jsonl")
+            if (os.path.exists(apath)
+                    and os.path.getsize(apath) > 5 * 2**20):
+                os.replace(apath, apath + ".old")
+            with open(apath, "a", encoding="utf-8") as f:
                 f.write(json.dumps({"t": round(time.time(), 1),
                                     "msg": msg}) + "\n")
         except OSError:
@@ -222,6 +246,14 @@ class App:
 
     async def watch(self, minutes: float | None = None):
         stop = asyncio.Event()
+        # graceful SIGTERM (./stop.sh, systemd): flush state instead of dying
+        try:
+            import signal
+            loop = asyncio.get_running_loop()
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                loop.add_signal_handler(sig, stop.set)
+        except (NotImplementedError, RuntimeError):
+            pass
         if self.cfg.tracker.websocket:
             self.ws = WsFeed(self.cfg.rpc_url, self.tracker.enqueue_sig,
                              self.log, self.cfg.tracker.ws_max_subs)
@@ -272,7 +304,16 @@ class App:
                                  f"{len(self.ranked)} on radar, {g} green, "
                                  f"{self.scanner.last_scan_s:.0f}s")
                 except Exception as e:
+                    import traceback
                     self.log(f"scan error: {e!r}")
+                    try:
+                        with open(os.path.join(self.cfg.data_dir,
+                                               "errors.log"), "a",
+                                  encoding="utf-8") as f:
+                            f.write(f"--- {time.strftime('%F %T')}\n")
+                            f.write(traceback.format_exc())
+                    except OSError:
+                        pass
                 wait = max(5.0, self.cfg.scan_interval_s - (time.time() - t0))
                 try:
                     await asyncio.wait_for(stop.wait(), timeout=wait)
@@ -295,7 +336,7 @@ class App:
                 from rich.live import Live
                 with Live(self.render(), console=console, screen=True,
                           refresh_per_second=2) as live:
-                    while True:
+                    while not stop.is_set():
                         if deadline and time.time() >= deadline:
                             break
                         live.update(self.render())
@@ -335,18 +376,11 @@ async def cmd_top(app: App):
     from .trader import Trader as _Trader
     data = app.cfg.data_dir
     logpath = os.path.join(data, "watch.log")
-    pidpath = os.path.join(data, "watch.pid")
     prices: dict[str, float] = {}
     solp = 0.0
 
     def daemon_alive() -> bool:
-        try:
-            with open(pidpath, encoding="utf-8") as f:
-                pid = int(f.read().split()[0])
-            os.kill(pid, 0)                    # signal 0 = existence check
-            return True
-        except (OSError, ValueError):
-            return False
+        return daemon_pid(data) is not None
 
     def render():
         t = _Trader(app.cfg, data)             # fresh read of state files
@@ -459,6 +493,51 @@ async def cmd_scout(app: App):
         console.print(f"  {w}  [dim]{grade_line(meta)}[/]")
 
 
+async def cmd_status(app: App) -> int:
+    """Health check for humans and cron. Exit 0 = healthy, 1 = attention."""
+    data = app.cfg.data_dir
+    problems = []
+    pid = daemon_pid(data)
+    if pid:
+        daemon = f"✓ running (pid {pid})"
+    else:
+        daemon = "✗ not running"
+        problems.append("daemon down")
+    scan_line = "✗ no radar.json yet"
+    try:
+        with open(os.path.join(data, RADAR_FILE), encoding="utf-8") as f:
+            meta = json.load(f)
+        age = time.time() - meta.get("t", 0)
+        stale = age > 3 * float(app.cfg.scan_interval_s) + 30
+        scan_line = (f"{'✗' if stale else '✓'} scan #{meta.get('scans')} "
+                     f"({age:.0f}s ago)")
+        if stale:
+            problems.append("radar stale")
+    except (OSError, ValueError):
+        problems.append("no radar")
+    s = app.trader.pnl_summary({})
+    rate, n = app.trader.shadow.recent_hit_rate()
+    du = sum(os.path.getsize(os.path.join(data, f))
+             for f in os.listdir(data)
+             if os.path.isfile(os.path.join(data, f))) if os.path.isdir(data) else 0
+    console.print(Panel("\n".join([
+        f"daemon     {daemon}",
+        f"radar      {scan_line}",
+        f"wallets    {len(app.tracker.wallets)} tracked · "
+        f"{len(app.store.graded)} graded all-time · "
+        f"{len(app.store.wallets)} smart",
+        f"book       open {s['open']} · closed {s['closed']} · "
+        f"realized ${s['realized_usd']:+.2f}",
+        f"regime     {rate:.0%} hit over last {n} signals"
+        + ("" if n >= 6 else " (warming up)"),
+        f"data dir   {du / 2**20:.1f} MB in {data}/",
+        f"mode       {'LIVE ⚠️' if app.trader.executor else 'paper'}",
+    ]), title=f"memehound v{__version__} status "
+              f"{'🟢' if not problems else '🔴 ' + ', '.join(problems)}",
+        border_style="green" if not problems else "red"))
+    return 1 if problems else 0
+
+
 async def cmd_report(app: App):
     mints = list(app.trader.positions) + list(app.trader.shadow.pending_mints())
     if mints:
@@ -505,6 +584,7 @@ def main(argv=None):
     p.add_argument("--headless", action="store_true",
                    help="log lines instead of the dashboard")
     sub.add_parser("report", help="PnL + shadow-ledger signal quality")
+    sub.add_parser("status", help="health check (exit 0 healthy, 1 attention)")
     sub.add_parser("top", help="live dashboard attached to the watch daemon "
                                "(read-only, Ctrl-C to detach)")
 
@@ -529,6 +609,8 @@ def main(argv=None):
                 await app.watch(args.minutes)
             elif args.cmd == "report":
                 await cmd_report(app)
+            elif args.cmd == "status":
+                raise SystemExit(await cmd_status(app))
             elif args.cmd == "top":
                 await cmd_top(app)
         finally:

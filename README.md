@@ -128,6 +128,23 @@ run you'll do today will likely reject 10/10 wallets — that is the tool
 working correctly, not failing. Paper-trade until `report` proves an edge
 over a meaningful sample. If it never does, it just saved you money.
 
+## Running in production
+
+```bash
+./install-service.sh        # systemd user service: auto-start, restart on crash
+sudo loginctl enable-linger $USER   # once — keeps it alive across reboots
+memehound status            # health check (exit 0 healthy / 1 attention — cron it)
+.venv/bin/python -m pytest  # 34-test suite; run after any change
+```
+
+Ops facts: state writes are atomic (crash-safe), SIGTERM flushes state before
+exit, `watch.log` rotates at 10 MB, the trade ledger archives at 20 MB, every
+cache is bounded for multi-week runs, and per-scan errors land with full
+tracebacks in `data/errors.log` without killing the daemon. Back up the
+`data/` directory — it is the entire memory of the system (positions, graded
+wallets, clusters, shadow ledger, audit trail). `config.yaml` holds your RPC
+key and is gitignored; `config.example.yaml` is the shareable template.
+
 ## Layout
 
 ```

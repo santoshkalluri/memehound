@@ -1,0 +1,118 @@
+"""Trader lifecycle: money math, breakers, state durability."""
+import asyncio
+import json
+import os
+import time
+
+from memehound.models import Token
+from memehound.trader import Trader
+
+
+def make_tok(mint="MINT1", price=1.0, score=80.0):
+    return Token(mint=mint, symbol="T", price_usd=price, liquidity_usd=50_000,
+                 vol_m5=10_000, score=score, safety=80, momentum=70,
+                 verdict="🟢", roundtrip_pct=98.0, decimals=6)
+
+
+def run(coro):
+    return asyncio.get_event_loop_policy().new_event_loop().run_until_complete(coro)
+
+
+def test_open_close_roundtrip_math(cfg):
+    t = Trader(cfg, cfg.data_dir)
+    run(t.open(make_tok(), 0.1, "test", "", 80.0))
+    pos = t.positions["MINT1"]
+    assert abs(pos.usd_in - 8.0) < 1e-9
+    assert pos.entry_liq == 50_000 and pos.entry_score == 80.0
+    # close at +100%: fill haircut applies both sides
+    run(t.close("MINT1", 2.0, "test-exit", 80.0))
+    assert not t.positions
+    closed = t.closed[-1]
+    assert closed.realized_usd > 6.0            # ~ doubled minus haircuts
+    assert t.recently_closed.get("MINT1")
+
+
+def test_partial_then_full_close_accounting(cfg):
+    t = Trader(cfg, cfg.data_dir)
+    run(t.open(make_tok(), 0.1, "test", "", 80.0))
+    qty0 = t.positions["MINT1"].qty
+    run(t.close("MINT1", 2.0, "half", 80.0, fraction=0.5))
+    assert "MINT1" in t.positions
+    assert abs(t.positions["MINT1"].qty - qty0 / 2) < 1e-9
+    banked = t.positions["MINT1"].realized_usd
+    assert banked > 0
+    assert t.pnl_summary({})["realized_usd"] >= round(banked, 2) - 0.01
+    run(t.close("MINT1", 2.0, "rest", 80.0))
+    assert not t.positions
+    assert abs(t.closed[-1].realized_usd - 2 * banked) < 0.5
+
+
+def test_close_unknown_price_books_at_entry_not_peak(cfg):
+    t = Trader(cfg, cfg.data_dir)
+    run(t.open(make_tok(), 0.1, "test", "", 80.0))
+    t.positions["MINT1"].peak_price = 99.0
+    run(t.close("MINT1", None, "leader-sold", 80.0))
+    assert t.closed[-1].exit_price < 1.1        # entry-ish, never 99
+
+
+def test_breaker_status_is_pure_and_units_are_sol(cfg):
+    t = Trader(cfg, cfg.data_dir)
+    t.day_realized_usd = -1.0                   # -$1 at SOL=$80 is NOT -1 SOL
+    assert t.breaker_status(80.0) is None
+    t.consec_losses = 99
+    assert t.breaker_status(80.0) == "consecutive losses"
+    assert t.cooldown_until == 0.0              # pure read: nothing armed
+    why = t.breaker(80.0)
+    assert "cooldown" in why and t.cooldown_until > time.time()
+
+
+def test_state_roundtrip_and_junk_tolerance(cfg):
+    t = Trader(cfg, cfg.data_dir)
+    run(t.open(make_tok(), 0.1, "test", "", 80.0))
+    t.save()
+    # corrupt one row; add an old-format row missing new fields
+    path = os.path.join(cfg.data_dir, "trader_state.json")
+    st = json.load(open(path))
+    st["positions"]["JUNK"] = {"mint": "JUNK", "what": 1}
+    st["positions"]["OLD"] = {"mint": "OLD", "symbol": "O", "entry_price": 1.0,
+                              "qty": 1.0, "sol_in": 0.1, "usd_in": 8.0,
+                              "opened": time.time(), "reason": "r"}
+    json.dump(st, open(path, "w"))
+    t2 = Trader(cfg, cfg.data_dir)
+    assert "MINT1" in t2.positions and "OLD" in t2.positions
+    assert "JUNK" not in t2.positions
+    assert os.path.exists(path + ".bak")
+    assert t2.last_price_at["MINT1"] > time.time() - 5   # reaper grace seeded
+
+
+def test_dead_token_reaper_books_real_loss(cfg):
+    t = Trader(cfg, cfg.data_dir)
+    run(t.open(make_tok(), 0.1, "test", "", 80.0))
+    t.last_price_at["MINT1"] = time.time() - 3600
+    run(t.refresh({}, {}, 80.0))                # no price anywhere
+    assert not t.positions
+    assert t.closed[-1].exit_reason == "dead-token"
+    assert t.closed[-1].realized_usd < -7.5     # full usd_in written off
+
+
+def test_fresh_green_regime_gate_and_reentry_cooldown(cfg):
+    t = Trader(cfg, cfg.data_dir)
+    tok = make_tok("FRESH", score=80.0)
+    tok.pair_created_ms = int((time.time() - 300) * 1000)   # 5 min old
+    # bad regime: 8 scored signals, 1 winner
+    now = time.time()
+    for i in range(8):
+        t.shadow.marks.append({"mint": f"m{i}", "symbol": "s", "kind": "green",
+                               "t0": now - i, "p0": 1.0, "p15": 1.0,
+                               "p60": 1.5 if i == 0 else 0.5, "p240": 1.0})
+    run(t.maybe_fresh_green(tok, 80.0))
+    assert "FRESH" not in t.positions           # parked by regime gate
+    # good regime -> trades
+    for m in t.shadow.marks:
+        m["p60"] = 1.5
+    run(t.maybe_fresh_green(tok, 80.0))
+    assert "FRESH" in t.positions
+    # re-entry cooldown after a close
+    run(t.close("FRESH", 0.5, "stop-loss", 80.0))
+    run(t.maybe_fresh_green(tok, 80.0))
+    assert "FRESH" not in t.positions

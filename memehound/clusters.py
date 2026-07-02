@@ -97,10 +97,19 @@ class Clusters:
         if not force and now - self._last_save < SAVE_EVERY_S:
             return
         self._last_save = now
+        if len(self.pair_mints) > 8000:
+            # keep every established link; single co-buy pairs are re-learnable
+            linked = {k: v for k, v in self.pair_mints.items()
+                      if len(v) >= CLUSTER_AFTER_MINTS}
+            singles = {k: v for k, v in self.pair_mints.items()
+                       if len(v) < CLUSTER_AFTER_MINTS}
+            self.pair_mints = {**dict(list(singles.items())[-4000:]), **linked}
         try:
             os.makedirs(os.path.dirname(self.path), exist_ok=True)
-            with open(self.path, "w", encoding="utf-8") as f:
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(self.pair_mints, f)
+            os.replace(tmp, self.path)
         except OSError:
             pass
 
