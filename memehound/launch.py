@@ -215,6 +215,7 @@ class LaunchLane:
         self.launches: dict[str, Launch] = {}
         self.book = CreatorBook(cfg.data_dir)
         self._lane_ok = True
+        self._lane_flip_at = 0.0
         self.createq: asyncio.Queue = asyncio.Queue(maxsize=50)
         self.seen_creates = 0
         self.dropped = 0
@@ -415,10 +416,15 @@ class LaunchLane:
                 kinds=("launch",), lookback=lcfg.regime_lookback)
             bar = lcfg.regime_min_hit + (0.0 if self._lane_ok else 0.05)
             lane_ok = n < 10 or rate >= bar    # hysteresis: no flapping at 15%
-            if lane_ok != self._lane_ok:
+            # dwell: with ~20 scored samples one p60 fill moves the rate more
+            # than the hysteresis gap — state changes lock for 30 minutes so
+            # sampling noise can't toggle spending every few marks
+            if lane_ok != self._lane_ok and                     time.time() - self._lane_flip_at >= 1800:
                 self._lane_ok = lane_ok
+                self._lane_flip_at = time.time()
                 self.log(f"🚀 {'☀ launch lane re-armed' if lane_ok else '🌧 launch lane parked'}: "
                          f"{rate:.0%} hit over last {n} scored")
+            lane_ok = self._lane_ok
             open_launch = sum(1 for p in self.trader.positions.values()
                               if p.reason == "launch")
             if (lcfg.enabled and lane_ok and open_launch < lcfg.max_positions
