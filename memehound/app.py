@@ -8,13 +8,12 @@ import os
 import time
 from collections import deque
 
-from rich.console import Console, Group
-from rich.columns import Columns
+from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from . import __version__, config, scout as scout_mod, sources as S
+from . import __version__, config, scout as scout_mod, sources as S, ui
 from .clusters import Clusters
 from .http import HTTP
 from .live import LiveExecutor
@@ -35,13 +34,6 @@ RADAR_KEYS = ("mint", "symbol", "score", "trend", "spark", "safety", "momentum",
               "liquidity_usd", "vol_m5", "pair_created_ms", "roundtrip_pct",
               "mint_renounced", "freeze_renounced", "rug_score", "verdict",
               "boosts")
-FEED_STYLES = (("🟩", "bold green"), ("🟥", "bold red"), ("🟢", "green"),
-               ("👁", "cyan"), ("⛔", "yellow"), ("🕸", "yellow"),
-               ("💀", "red"), ("🧠", "magenta"), ("🛡", "blue"),
-               ("🔭", "magenta"), ("📡", "bright_black"),
-               ("⚡", "bright_black"))
-
-
 def dump_radar(path: str, ranked: list[Token], scans: int, scan_s: float):
     """Publish the board so `top` can render it without running an engine."""
     rows = []
@@ -75,68 +67,7 @@ def load_radar(path: str) -> tuple[list[Token], dict]:
     return toks, blob
 
 
-def feed_text(lines: list[str]) -> Text:
-    txt = Text()
-    for ln in lines:
-        style = next((s for emoji, s in FEED_STYLES if emoji in ln[:24]), "white")
-        txt.append(ln.rstrip() + "\n", style=style)
-    if not lines:
-        txt.append("…waiting for events…", style="dim")
-    return txt
-
-
 # ------------------------------------------------------------------ rendering
-
-def radar_table(tokens: list[Token], limit: int = 12) -> Table:
-    t = Table(title=None, expand=True, pad_edge=False, border_style="dim")
-    for col, justify in (("", "left"), ("sym", "left"), ("score", "right"),
-                         ("trend", "left"), ("safe", "right"), ("mom", "right"),
-                         ("liq $", "right"), ("vol5m $", "right"),
-                         ("age", "right"), ("trip%", "right"),
-                         ("auth", "center"), ("rug", "right"), ("src", "left")):
-        t.add_column(col, justify=justify, no_wrap=True)
-    for tok in tokens[:limit]:
-        age = f"{tok.age_min:.0f}m" if tok.age_min is not None else "?"
-        trip = f"{tok.roundtrip_pct:.0f}" if tok.roundtrip_pct is not None else "·"
-        auth = ("".join({True: "✓", False: "✗", None: "·"}[x]
-                        for x in (tok.mint_renounced, tok.freeze_renounced)))
-        rug = f"{tok.rug_score:.0f}" if tok.rug_score is not None else "·"
-        smart = f" +{len(tok.smart_buyers)}🧠" if tok.smart_buyers else ""
-        trend = (Text(f"{tok.spark}{tok.trend:+.0f}",
-                      style="green" if tok.trend > 0 else
-                            "red" if tok.trend < 0 else "dim")
-                 if tok.spark else Text("·", style="dim"))
-        t.add_row(tok.verdict, f"{tok.symbol[:10]}{smart}", f"{tok.score:.0f}",
-                  trend, f"{tok.safety:.0f}", f"{tok.momentum:.0f}",
-                  f"{tok.liquidity_usd:,.0f}", f"{tok.vol_m5:,.0f}", age, trip,
-                  auth, rug, ",".join(sorted(tok.sources))[:22])
-    return t
-
-
-def positions_table(trader: Trader, prices: dict[str, float]) -> Table:
-    t = Table(expand=True, pad_edge=False, border_style="dim")
-    for col in ("sym", "reason", "in SOL", "entry $", "now $", "pnl %",
-                "pnl $", "held"):
-        t.add_column(col, justify="right" if col != "sym" else "left",
-                     no_wrap=True)
-    for pos in trader.positions.values():
-        now = prices.get(pos.mint, pos.entry_price)
-        pnl = pos.pnl_pct(now)
-        style = "green" if pnl >= 0 else "red"
-        t.add_row(pos.symbol[:10], pos.reason[:14], f"{pos.sol_in:.3f}",
-                  f"{pos.entry_price:.8f}", f"{now:.8f}",
-                  Text(f"{pnl:+.0f}%", style=style),
-                  Text(f"{pos.unrealized_usd(now):+.2f}", style=style),
-                  f"{(time.time() - pos.opened) / 60:.0f}m")
-    for pos in trader.closed[-3:]:
-        style = "green" if pos.realized_usd > 0 else "red"
-        t.add_row(Text(f"{pos.symbol[:10]}", style="dim"),
-                  Text(pos.exit_reason[:14], style="dim"), f"{pos.sol_in:.3f}",
-                  f"{pos.entry_price:.8f}", f"{pos.exit_price:.8f}", "closed",
-                  Text(f"{pos.realized_usd:+.2f}", style=style),
-                  Text("done", style="dim"))
-    return t
-
 
 def grade_line(meta: dict) -> str:
     return meta.get("label", "manual")
@@ -158,9 +89,10 @@ class App:
         self.trader = Trader(cfg, cfg.data_dir, executor,
                              self.resolve_token, self.alert,
                              clusters=self.clusters)
-        self.loglines: deque[str] = deque(maxlen=12)
+        self.loglines: deque[str] = deque(maxlen=30)
         self.ranked: list[Token] = []
         self.prices: dict[str, float] = {}
+        self.sol: float = 0.0
         self.ws: WsFeed | None = None
         self._alerted: set[str] = set()
         for w in cfg.tracked_wallets or []:
@@ -216,6 +148,7 @@ class App:
     async def scan_cycle(self):
         self.ranked = await self.scanner.scan()
         solp = await S.sol_price()
+        self.sol = solp
         for tok in self.ranked:
             if tok.verdict == "🟢":
                 self.trader.shadow.mark("green", tok)
@@ -248,40 +181,23 @@ class App:
     # ---- dashboard
 
     def render(self):
-        mode = "[red bold]LIVE[/]" if self.trader.executor else "[cyan]PAPER[/]"
-        why = self.trader.breaker(1.0) or "ok"
-        s = self.trader.pnl_summary(self.prices)
-        feed = ("[green]⚡ realtime[/]" if self.ws and self.ws.connected
-                else "[yellow]○ polling[/]")
-        pushes = self.ws.notifications if self.ws else 0
-        head = (f"[b]memehound[/] v{__version__} · {mode} · {feed} ({pushes}) · "
-                f"scan #{self.scanner.scans} ({self.scanner.last_scan_s:.0f}s) · "
-                f"radar {len(self.ranked)} · wallets {len(self.tracker.wallets)} "
-                f"(polls {self.tracker.polls}) · day {s['day_spent_sol']} SOL · "
-                f"realized ${s['realized_usd']:+.2f} · breaker {why}")
-        wl = Table(expand=True, pad_edge=False, border_style="dim", show_header=False)
-        wl.add_column("w", no_wrap=True)
-        for addr, label in list(self.tracker.wallets.items())[:8]:
-            wl.add_row(f"{addr[:6]}…{addr[-4:]}  [dim]{label[:34]}[/]")
-        feed = Text("\n".join(self.loglines) or "…waiting for events…")
-        sh = s["shadow"]
-        shadow_line = " · ".join(
-            f"{k}: n={v.get('n', 0)}"
-            + (f" hit60m={v['hit_rate_60m']:.0%} med={v['median_60m_pct']:+.1f}%"
-               if v.get("n") else "")
-            for k, v in sh.items())
-        return Group(
-            Panel(head, border_style="dim"),
-            Panel(radar_table(self.ranked), title="radar", border_style="dim"),
-            Columns([Panel(wl, title="smart wallets", border_style="dim"),
-                     Panel(feed, title="feed", border_style="dim")],
-                    expand=True),
-            Panel(positions_table(self.trader, self.prices),
-                  title=f"positions · closed {s['closed']} "
-                        f"(win {s['win_rate'] if s['win_rate'] is not None else '—'}) "
-                        f"· unrealized ${s['unrealized_usd']:+.2f} · "
-                        f"shadow {shadow_line}",
-                  border_style="dim"),
+        return ui.build(
+            console,
+            mode="LIVE" if self.trader.executor else "PAPER",
+            daemon=None,
+            ws_live=(self.ws.connected if self.ws else None),
+            pushes=(self.ws.notifications if self.ws else 0),
+            sol=self.sol,
+            scan_n=self.scanner.scans,
+            scan_s=self.scanner.last_scan_s,
+            scan_age=None,
+            tokens=self.ranked,
+            trader=self.trader,
+            prices=self.prices,
+            feed=list(self.loglines),
+            n_wallets=len(self.tracker.wallets),
+            breaker=self.trader.breaker(1.0),
+            attach_mode=False,
         )
 
     async def watch(self, minutes: float | None = None):
@@ -357,8 +273,8 @@ class App:
                     await asyncio.sleep(1)
             else:
                 from rich.live import Live
-                with Live(self.render(), console=console,
-                          refresh_per_second=1) as live:
+                with Live(self.render(), console=console, screen=True,
+                          refresh_per_second=2) as live:
                     while True:
                         if deadline and time.time() >= deadline:
                             break
@@ -379,7 +295,8 @@ class App:
 
 async def cmd_scan(app: App):
     await app.scan_cycle()
-    console.print(radar_table(app.ranked, 15))
+    console.print(ui.radar_table(app.ranked, wide=console.width >= ui.WIDE_AT,
+                                 max_rows=15))
     console.print(f"[dim]{len(app.scanner.tokens)} tokens tracked · "
                   f"scan {app.scanner.last_scan_s:.1f}s · "
                   f"api errors {HTTP.errors or 'none'}[/]")
@@ -401,53 +318,47 @@ async def cmd_top(app: App):
     prices: dict[str, float] = {}
     solp = 0.0
 
-    def daemon_state() -> str:
+    def daemon_alive() -> bool:
         try:
             with open(pidpath, encoding="utf-8") as f:
                 pid = int(f.read().split()[0])
             os.kill(pid, 0)                    # signal 0 = existence check
-            return f"[bold green]● live[/] [dim]pid {pid}[/]"
+            return True
         except (OSError, ValueError):
-            return "[bold red]○ daemon down[/] [dim]run: memehound start[/]"
+            return False
 
     def render():
         t = _Trader(app.cfg, data)             # fresh read of state files
-        s = t.pnl_summary(prices)
         ranked, meta = load_radar(os.path.join(data, RADAR_FILE))
-        radar_age = time.time() - meta.get("t", 0) if meta else 0
         try:
             with open(logpath, encoding="utf-8") as f:
-                tail = f.readlines()[-12:]
+                tail = [ln.rstrip() for ln in f.readlines()[-40:]]
         except OSError:
             tail = []
-        sh = " · ".join(
-            f"{k} n={v.get('n', 0)}"
-            + (f" hit {v['hit_rate_60m']:.0%} med {v['median_60m_pct']:+.1f}%"
-               if v.get("n") else "")
-            for k, v in s["shadow"].items())
-        pnl_style = "green" if s["realized_usd"] + s["unrealized_usd"] >= 0 else "red"
-        head = (f"[b cyan]memehound[/] {daemon_state()} · "
-                f"SOL ${solp:,.0f} · scan #{meta.get('scans', '—')} "
-                f"[dim]({radar_age:.0f}s ago)[/] · "
-                f"open {s['open']} · closed {s['closed']} "
-                f"(win {s['win_rate'] if s['win_rate'] is not None else '—'}) · "
-                f"[{pnl_style}]realized ${s['realized_usd']:+.2f} · "
-                f"unrealized ${s['unrealized_usd']:+.2f}[/] · "
-                f"day {s['day_spent_sol']} SOL · [dim]{time.strftime('%H:%M:%S')}[/]")
-        return Group(
-            Panel(head, border_style="cyan"),
-            Panel(radar_table(ranked, 10),
-                  title=f"[b]radar[/] · top {min(10, len(ranked))}",
-                  border_style="dim"),
-            Panel(feed_text(tail), title="[b]feed[/]", border_style="dim"),
-            Panel(positions_table(t, prices),
-                  title=f"[b]positions[/] · shadow: {sh}", border_style="dim"),
+        return ui.build(
+            console,
+            mode=None,
+            daemon=daemon_alive(),
+            ws_live=None,
+            pushes=0,
+            sol=solp,
+            scan_n=meta.get("scans", 0),
+            scan_s=meta.get("scan_s", 0.0),
+            scan_age=(time.time() - meta["t"]) if meta.get("t") else None,
+            tokens=ranked,
+            trader=t,
+            prices=prices,
+            feed=tail,
+            n_wallets=len(app.tracker.wallets),
+            breaker=t.breaker(1.0),
+            attach_mode=True,
         )
 
     solp = await S.sol_price()
     last_px = time.time()
     try:
-        with Live(render(), console=console, refresh_per_second=1) as live:
+        with Live(render(), console=console, screen=True,
+                  refresh_per_second=2) as live:
             while True:
                 if time.time() - last_px > 10:
                     solp = await S.sol_price()
@@ -463,7 +374,8 @@ async def cmd_top(app: App):
 
 async def cmd_check(app: App, mint: str):
     tok = await app.scanner.deep_check(mint)
-    console.print(radar_table([tok], 1))
+    console.print(ui.radar_table([tok], wide=console.width >= ui.WIDE_AT,
+                                 max_rows=1))
     lines = [
         f"mint       {tok.mint}",
         f"name       {tok.name}  ·  dex {tok.dex}  ·  pair {tok.pair_address[:12]}…",
