@@ -29,7 +29,7 @@ DEFAULTS = {
         "websocket": True,
         "ws_max_subs": 25,
         "poll_interval_s": 15,      # cadence when websocket is down
-        "fallback_poll_s": 60,      # relaxed cadence when websocket is live
+        "fallback_poll_s": 180,     # relaxed cadence when websocket is live
         "max_tx_per_poll": 6,
         "min_sol_amount": 0.1,
     },

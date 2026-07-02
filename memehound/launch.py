@@ -33,6 +33,77 @@ PUMP_PROGRAM = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
 CURVE_LAYOUT = "<QQQQQ?"          # after the 8-byte discriminator
 SETTLE_S = 90                     # velocity means nothing in the first moments
 CREATE_FETCH_MIN_GAP = 1.2        # pacing for create-tx fetches (mania bursts)
+# anchor event discriminators pump.fun emits as "Program data:" log lines —
+# the create notification carries everything we used to fetch the tx for
+CREATE_EVENT_DISC = bytes.fromhex("1b72a94ddeeb6376")
+TRADE_EVENT_DISC = bytes.fromhex("bddb7fd34ee661ee")
+
+
+def _pk(raw: bytes) -> str:
+    from solders.pubkey import Pubkey
+    return str(Pubkey(raw))
+
+
+def parse_create_event(raw: bytes) -> dict | None:
+    """CreateEvent: name, symbol, uri strings then mint/curve/creator pubkeys."""
+    if raw[:8] != CREATE_EVENT_DISC:
+        return None
+    try:
+        off = 8
+        out = {}
+        for field_name in ("name", "symbol", "uri"):
+            n = int.from_bytes(raw[off:off + 4], "little")
+            off += 4
+            if n > 512:
+                return None
+            out[field_name] = raw[off:off + n].decode("utf-8", "replace")
+            off += n
+        out["mint"] = _pk(raw[off:off + 32])
+        out["curve"] = _pk(raw[off + 32:off + 64])
+        out["creator"] = _pk(raw[off + 64:off + 96])
+        return out
+    except Exception:
+        return None
+
+
+def parse_trade_event(raw: bytes) -> dict | None:
+    """TradeEvent: mint, solAmount, tokenAmount, isBuy, user (tail ignored)."""
+    if raw[:8] != TRADE_EVENT_DISC or len(raw) < 89:
+        return None
+    try:
+        return {"mint": _pk(raw[8:40]),
+                "sol": int.from_bytes(raw[40:48], "little") / 1e9,
+                "is_buy": raw[56] == 1,
+                "user": _pk(raw[57:89])}
+    except Exception:
+        return None
+
+
+def decode_create_logs(logs: list[str]) -> dict | None:
+    """Everything a launch needs, straight from the notification we already
+    stream — the 16k/day create-tx fetches this replaces cost ~500k Helius
+    credits a month."""
+    import base64
+    create, dev_buy = None, 0.0
+    for ln in logs:
+        if not ln.startswith("Program data: "):
+            continue
+        try:
+            raw = base64.b64decode(ln[14:])
+        except Exception:
+            continue
+        ev = parse_create_event(raw)
+        if ev:
+            create = ev
+            continue
+        tr = parse_trade_event(raw)
+        if (tr and create and tr["is_buy"] and tr["mint"] == create["mint"]
+                and tr["user"] == create["creator"]):
+            dev_buy += tr["sol"]
+    if not create:
+        return None
+    create["dev_buy_sol"] = dev_buy
+    return create
 
 
 def curve_address(mint: str) -> str:
@@ -65,6 +136,7 @@ class Launch:
     creator: str
     curve: str
     t0: float
+    symbol: str = ""
     dev_buy_sol: float = 0.0
     sol_raised: float = 0.0
     price_sol: float = 0.0
@@ -115,10 +187,23 @@ class LaunchLane:
     # ------------------------------------------------------------ intake
 
     def on_program_log(self, _addr: str, sig: str, logs: list[str]):
-        """Firehose filter: only Create instructions cost anything further."""
+        """Firehose filter: Create notifications carry their own anchor events,
+        so a launch normally costs ZERO extra RPC. Fetch only on decode failure."""
         if not any("Instruction: Create" in ln for ln in logs):
             return
         self.seen_creates += 1
+        ev = decode_create_logs(logs)
+        if ev and ev["mint"] not in self.launches:
+            self.launches[ev["mint"]] = Launch(
+                mint=ev["mint"], creator=ev["creator"], curve=ev["curve"],
+                t0=time.time(), symbol=(ev.get("symbol") or "")[:12],
+                dev_buy_sol=ev["dev_buy_sol"])
+            self.log(f"🚀 launch: {ev.get('symbol') or ev['mint'][:8]}… "
+                     f"dev buy {ev['dev_buy_sol']:.2f} SOL "
+                     f"(watching {len(self.launches)})")
+            return
+        if ev:
+            return                       # duplicate create notification
         try:
             self.createq.put_nowait(sig)
         except asyncio.QueueFull:
@@ -224,7 +309,8 @@ class LaunchLane:
                 pass
             taint = self.book.taint(launch.creator, launch.funder)
             veto = self.book.blocked(launch.creator, launch.funder)
-            tok = Token(mint=launch.mint, symbol=f"pump:{launch.mint[:4]}",
+            tok = Token(mint=launch.mint,
+                        symbol=launch.symbol or f"pump:{launch.mint[:4]}",
                         price_usd=price_usd,
                         liquidity_usd=launch.sol_raised * (solp or 0) * 2,
                         pair_created_ms=int(launch.t0 * 1000),
@@ -250,7 +336,8 @@ class LaunchLane:
             # a 4%-hit signal parks itself and re-arms only on evidence
             rate, n = self.trader.shadow.recent_hit_rate(
                 kinds=("launch",), lookback=lcfg.regime_lookback)
-            lane_ok = n < 10 or rate >= lcfg.regime_min_hit
+            bar = lcfg.regime_min_hit + (0.0 if self._lane_ok else 0.05)
+            lane_ok = n < 10 or rate >= bar    # hysteresis: no flapping at 15%
             if lane_ok != self._lane_ok:
                 self._lane_ok = lane_ok
                 self.log(f"🚀 {'☀ launch lane re-armed' if lane_ok else '🌧 launch lane parked'}: "
