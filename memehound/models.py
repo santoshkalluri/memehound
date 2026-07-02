@@ -49,6 +49,9 @@ class Token:
     rug_risks: list = field(default_factory=list)
     roundtrip_pct: float | None = None  # honeypot probe: % of SOL retained buy+sell
     tape_organic: float | None = None   # tape forensics: 0 manufactured .. 100 organic
+    token2022: bool | None = None
+    t22_traps: list = field(default_factory=list)  # seizure/hook/soulbound extensions
+    xfer_fee_bps: int = 0               # Token-2022 on-chain transfer tax
     smart_buyers: set = field(default_factory=set)
 
     # scoring output

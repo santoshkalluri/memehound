@@ -56,6 +56,9 @@ class Enricher:
                 tok.freeze_renounced = info["freeze_renounced"]
                 tok.decimals = info["decimals"]
                 tok.supply = info["supply"]
+                tok.token2022 = info.get("token2022")
+                tok.t22_traps = info.get("t22_traps") or []
+                tok.xfer_fee_bps = info.get("xfer_fee_bps") or 0
 
             at, rug = self._rug.get(tok.mint, (0.0, None))
             if now - at > RUG_TTL:
@@ -118,6 +121,8 @@ def score(tok: Token, cfg) -> None:
                [(95, 15), (85, 10), (trip_min, 6), (0, 0)], unknown=7)
     s += _pick(tok.liquidity_usd, [(100_000, 10), (25_000, 7),
                                    (cfg.radar.min_liquidity_usd, 4), (0, 0)], 2)
+    if tok.xfer_fee_bps:
+        s -= min(20.0, tok.xfer_fee_bps / 25)   # on-chain tax: -1 pt per 0.25%
 
     # ---------- MOMENTUM (0-100)
     m = 0.0
@@ -144,12 +149,14 @@ def score(tok: Token, cfg) -> None:
     if tok.socials >= 2:
         m += 2.0
 
-    tok.safety = round(min(100.0, s), 1)
+    tok.safety = round(max(0.0, min(100.0, s)), 1)
     tok.momentum = round(min(100.0, m), 1)
     combine(tok)
 
     # hard vetoes trump points
-    if tok.freeze_renounced is False:
+    if tok.t22_traps:
+        tok.verdict = "🔴"      # seizure/hook/soulbound: honeypot on a timer
+    elif tok.freeze_renounced is False:
         tok.verdict = "🔴"      # they can freeze your tokens. never.
     elif tok.mint_renounced is False:
         tok.verdict = "🔴"      # they can print infinite supply. never.

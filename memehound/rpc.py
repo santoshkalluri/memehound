@@ -57,17 +57,7 @@ class Rpc:
 
     async def mint_info(self, mint: str) -> dict | None:
         res = await self.call("getAccountInfo", [mint, {"encoding": "jsonParsed"}])
-        try:
-            info = res["value"]["data"]["parsed"]["info"]
-            dec = int(info["decimals"])
-            return {
-                "mint_renounced": info.get("mintAuthority") is None,
-                "freeze_renounced": info.get("freezeAuthority") is None,
-                "decimals": dec,
-                "supply": int(info["supply"]) / 10 ** dec,
-            }
-        except (TypeError, KeyError, ValueError):
-            return None
+        return parse_mint_account(res)
 
     async def top10_pct(self, mint: str, supply: float) -> float | None:
         """Supply share of the 10 largest holders, excluding the single biggest
@@ -132,6 +122,51 @@ class Rpc:
             return res["value"][0]
         except (TypeError, KeyError, IndexError):
             return None
+
+
+TOKEN_2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+
+# Token-2022 extensions that are time-bomb honeypots: an instant buy+sell
+# probe passes today, then the creator seizes / blocks / freezes tomorrow.
+# jsonParsed extension name -> flag we raise
+T22_TRAPS = {
+    "permanentDelegate": "t22:permanent-delegate",   # creator can seize tokens
+    "transferHook": "t22:transfer-hook",             # arbitrary code per transfer
+    "nonTransferable": "t22:non-transferable",       # soulbound = can't ever sell
+}
+
+
+def parse_mint_account(res: dict | None) -> dict | None:
+    """Authorities + Token-2022 extension traps from one getAccountInfo."""
+    try:
+        info = res["value"]["data"]["parsed"]["info"]
+        dec = int(info["decimals"])
+    except (TypeError, KeyError, ValueError):
+        return None
+    traps: list[str] = []
+    fee_bps = 0
+    for ext in info.get("extensions") or []:
+        name = ext.get("extension") if isinstance(ext, dict) else None
+        state = (ext.get("state") or {}) if isinstance(ext, dict) else {}
+        if name in T22_TRAPS:
+            traps.append(T22_TRAPS[name])
+        elif name == "defaultAccountState" and state.get("accountState") == "frozen":
+            traps.append("t22:frozen-by-default")
+        elif name == "transferFeeConfig":
+            newer = state.get("newerTransferFee") or {}
+            try:
+                fee_bps = int(newer.get("transferFeeBasisPoints") or 0)
+            except (TypeError, ValueError):
+                fee_bps = 0
+    return {
+        "mint_renounced": info.get("mintAuthority") is None,
+        "freeze_renounced": info.get("freezeAuthority") is None,
+        "decimals": dec,
+        "supply": int(info["supply"]) / 10 ** dec,
+        "token2022": (res["value"].get("owner") == TOKEN_2022),
+        "t22_traps": traps,
+        "xfer_fee_bps": fee_bps,
+    }
 
 
 def parse_swaps(tx: dict, wallet: str, sol_price_usd: float | None = None) -> list[dict]:
