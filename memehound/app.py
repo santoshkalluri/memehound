@@ -301,6 +301,7 @@ class App:
             feed=list(self.loglines),
             n_wallets=len(self.tracker.wallets),
             db=self.traderdb.counts(),
+            roster=self.store.wallets,
             breaker=self.trader.breaker_status(self.sol),
             attach_mode=False,
             charts={"token": (
@@ -530,6 +531,7 @@ async def cmd_top(app: App):
             feed=tail,
             n_wallets=len(app.tracker.wallets),
             db=app.traderdb.counts(),
+            roster=scout_mod.Store(app.cfg.data_dir).wallets,
             breaker=t.breaker_status(solp),
             attach_mode=True,
             charts={"token": tuple(meta["top_series"])

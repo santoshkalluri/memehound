@@ -213,6 +213,24 @@ def positions_panel(trader, prices: dict) -> Table:
     return t
 
 
+def wallets_panel(wallets: dict, max_rows: int = 8) -> Table:
+    """The earned roster — the product's core state, on the board."""
+    t = Table(box=None, expand=True, pad_edge=False, padding=(0, 1),
+              show_header=False)
+    t.add_column("w", no_wrap=True)
+    for addr, meta in list(wallets.items())[:max_rows]:
+        strikes = int(meta.get("strikes") or 0)
+        row = Text()
+        row.append(f"{addr[:4]}…{addr[-4:]} ", style="bold")
+        row.append(meta.get("label", "")[:34], style="magenta")
+        if strikes:
+            row.append(f"  ⚠{strikes}", style="yellow")
+        t.add_row(row)
+    if not wallets:
+        t.add_row(Text("none earned yet — the bar stays up", style="dim"))
+    return t
+
+
 def feed_panel(lines: list[str], max_rows: int, width: int = 100) -> Text:
     # collapse runs of the same message: bot storms read as one line ×N
     rows: list[tuple[str, str, int]] = []
@@ -300,7 +318,7 @@ def footer_bar(shadow: dict, attach_mode: bool) -> Text:
 
 def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
           scan_age, tokens, trader, prices, feed, n_wallets, breaker,
-          attach_mode, charts=None, db=None) -> Layout:
+          attach_mode, charts=None, db=None, roster=None) -> Layout:
     wide = console.width >= WIDE_AT
     height = console.height
     s = trader.pnl_summary(prices)
@@ -342,17 +360,33 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
                            value=f"${last_eq:+.2f}"),
                 title="[b]EQUITY[/]", title_align="left",
                 box=box.ROUNDED, border_style="bright_black"))
-            sym, series = token_series or ("—", [])
-            body["charts"]["tokchart"].update(Panel(
-                chart_text(series or [0, 0], w, 5,
-                           sym if series else "waiting for scans…",
-                           value=fmt_price(series[-1]) if series else ""),
-                title="[b]TOP TOKEN[/]", title_align="left",
-                box=box.ROUNDED, border_style="bright_black"))
+            if roster is not None:
+                body["charts"]["tokchart"].update(Panel(
+                    wallets_panel(roster, 6),
+                    title=f"[b]SMART WALLETS[/] [bright_black]{len(roster)} "
+                          f"earned[/]", title_align="left",
+                    box=box.ROUNDED, border_style="bright_black"))
+            else:
+                sym, series = token_series or ("—", [])
+                body["charts"]["tokchart"].update(Panel(
+                    chart_text(series or [0, 0], w, 5,
+                               sym if series else "waiting for scans…",
+                               value=fmt_price(series[-1]) if series else ""),
+                    title="[b]TOP TOKEN[/]", title_align="left",
+                    box=box.ROUNDED, border_style="bright_black"))
     else:
-        body.split_column(Layout(name="radar", ratio=3),
-                          Layout(name="pos", ratio=2),
-                          Layout(name="feed", ratio=2))
+        rows = [Layout(name="radar", ratio=3), Layout(name="pos", ratio=2)]
+        if roster:
+            rows.append(Layout(name="wallets",
+                               size=min(len(roster), 6) + 2))
+        rows.append(Layout(name="feed", ratio=2))
+        body.split_column(*rows)
+        if roster:
+            body["wallets"].update(Panel(
+                wallets_panel(roster, 6),
+                title=f"[b]SMART WALLETS[/] [bright_black]{len(roster)} "
+                      f"earned[/]", title_align="left",
+                box=box.ROUNDED, border_style="bright_black"))
         radar_rows = max(4, height // 3)
         feed_rows = max(3, height // 4)
 
