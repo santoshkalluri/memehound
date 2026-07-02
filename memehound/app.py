@@ -329,6 +329,69 @@ async def cmd_scan(app: App):
                   f"api errors {HTTP.errors or 'none'}[/]")
 
 
+async def cmd_top(app: App):
+    """Read-only live dashboard attached to the running watch daemon.
+
+    Renders from the daemon's state files + log — no engine, no writes, safe
+    to run alongside it (and to close whenever; the daemon doesn't care).
+    """
+    from rich.live import Live
+
+    from .trader import Trader as _Trader
+    data = app.cfg.data_dir
+    logpath = os.path.join(data, "watch.log")
+    pidpath = os.path.join(data, "watch.pid")
+    prices: dict[str, float] = {}
+
+    def daemon_state() -> str:
+        try:
+            with open(pidpath, encoding="utf-8") as f:
+                pid = int(f.read().split()[0])
+            os.kill(pid, 0)                    # signal 0 = existence check
+            return f"[green]● daemon pid {pid}[/]"
+        except (OSError, ValueError):
+            return "[red]○ daemon not running[/] — ./start.sh"
+
+    def render():
+        t = _Trader(app.cfg, data)             # fresh read of state files
+        s = t.pnl_summary(prices)
+        try:
+            with open(logpath, encoding="utf-8") as f:
+                tail = "".join(f.readlines()[-14:]).rstrip()
+        except OSError:
+            tail = "(no watch.log yet)"
+        sh = " · ".join(
+            f"{k} n={v.get('n', 0)}"
+            + (f" hit={v['hit_rate_60m']:.0%}" if v.get("n") else "")
+            for k, v in s["shadow"].items())
+        head = (f"[b]memehound top[/] · {daemon_state()} · "
+                f"open {s['open']} · closed {s['closed']} "
+                f"(win {s['win_rate'] if s['win_rate'] is not None else '—'}) · "
+                f"realized ${s['realized_usd']:+.2f} · "
+                f"unrealized ${s['unrealized_usd']:+.2f} · "
+                f"day {s['day_spent_sol']} SOL")
+        return Group(
+            Panel(head, border_style="dim"),
+            Panel(Text(tail), title="live feed (watch.log)", border_style="dim"),
+            Panel(positions_table(t, prices),
+                  title=f"positions · shadow {sh}", border_style="dim"),
+        )
+
+    last_px = 0.0
+    try:
+        with Live(render(), console=console, refresh_per_second=1) as live:
+            while True:
+                if time.time() - last_px > 10:
+                    mints = list(_Trader(app.cfg, data).positions)
+                    if mints:
+                        prices.update(await S.jup_prices(mints))
+                    last_px = time.time()
+                live.update(render())
+                await asyncio.sleep(1)
+    except KeyboardInterrupt:
+        pass
+
+
 async def cmd_check(app: App, mint: str):
     tok = await app.scanner.deep_check(mint)
     console.print(radar_table([tok], 1))
@@ -438,6 +501,8 @@ def main(argv=None):
     p.add_argument("--headless", action="store_true",
                    help="log lines instead of the dashboard")
     sub.add_parser("report", help="PnL + shadow-ledger signal quality")
+    sub.add_parser("top", help="live dashboard attached to the watch daemon "
+                               "(read-only, Ctrl-C to detach)")
 
     args = ap.parse_args(argv)
     cfg = config.load(args.config)
@@ -460,6 +525,8 @@ def main(argv=None):
                 await app.watch(args.minutes)
             elif args.cmd == "report":
                 await cmd_report(app)
+            elif args.cmd == "top":
+                await cmd_top(app)
         finally:
             await HTTP.close()
 
