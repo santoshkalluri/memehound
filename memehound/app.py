@@ -89,6 +89,8 @@ class App:
         self.trader = Trader(cfg, cfg.data_dir, executor,
                              self.resolve_token, self.alert,
                              clusters=self.clusters)
+        # tiny sells of mints we HOLD must never be dust-filtered
+        self.tracker.hold_check = lambda mint: mint in self.trader.positions
         self.loglines: deque[str] = deque(maxlen=30)
         self.ranked: list[Token] = []
         self.prices: dict[str, float] = {}
@@ -159,16 +161,22 @@ class App:
                                f"liq ${tok.liquidity_usd:,.0f} "
                                f"age {tok.age_min:.0f}m  {tok.mint}")
                 await self.trader.maybe_fresh_green(tok, solp)
-        prices = {t.mint: t.price_usd for t in self.ranked if t.price_usd}
+        # ranked tokens count as priced only if a feed refreshed them THIS
+        # scan — a token that left the feeds keeps a frozen price_usd, and
+        # exiting on frozen prices is how stops silently stop working
+        now = time.time()
+        prices = {t.mint: t.price_usd for t in self.ranked
+                  if t.price_usd and now - t.seen_at < 120}
         need = ((set(self.trader.positions) | self.trader.shadow.pending_mints())
                 - set(prices))
         if need:
             for m, p in (await S.jup_prices(list(need))).items():
                 known = self.scanner.tokens.get(m)
-                # a quote 99.9% below last-known on a token with live liquidity
-                # is index lag / pool migration, not a fill price — treat it as
-                # missing and let the dead-token reaper's grace period decide
+                # a quote 99.9% below last-known on a FRESHLY-SEEN token with
+                # live liquidity is index lag / pool migration, not a fill
+                # price — treat as missing; the reaper's grace period decides
                 if (known and known.price_usd and known.liquidity_usd > 1000
+                        and now - known.seen_at < 120
                         and p < known.price_usd * 0.001):
                     continue
                 prices[m] = p
@@ -196,7 +204,7 @@ class App:
             prices=self.prices,
             feed=list(self.loglines),
             n_wallets=len(self.tracker.wallets),
-            breaker=self.trader.breaker(1.0),
+            breaker=self.trader.breaker_status(self.sol),
             attach_mode=False,
         )
 
@@ -288,6 +296,7 @@ class App:
                 t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             self.trader.save()
+            self.clusters.save(force=True)
             self.log("state saved. bye.")
 
 
@@ -350,7 +359,7 @@ async def cmd_top(app: App):
             prices=prices,
             feed=tail,
             n_wallets=len(app.tracker.wallets),
-            breaker=t.breaker(1.0),
+            breaker=t.breaker_status(solp),
             attach_mode=True,
         )
 

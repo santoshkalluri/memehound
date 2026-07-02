@@ -66,7 +66,9 @@ DEFAULTS = {
         "stop_loss_pct": -35,
         "max_hold_min": 360,
         "momentum_fade_exit": True,
-        "follow_leader_sell": True,
+        "conviction": True,            # graduated conviction-engine exits
+        "follow_leader_sell": "soft",  # soft: feeds conviction · hard: instant
+                                       # full exit · off: ignore the leader
         "dead_after_min": 10,       # no price/route this long -> write it off as a loss
     },
     "alerts": {

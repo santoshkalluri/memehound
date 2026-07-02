@@ -100,11 +100,14 @@ class LiveExecutor:
         return True, detail, qty
 
     async def sell(self, pos: Position, fraction: float) -> tuple[bool, str]:
-        # decimals via a fresh quote round; qty tracked from the buy
-        raw = int(pos.qty * fraction * 10 ** 6)  # default 6; refined below
+        # decimals were captured on the Position at buy time; a live RPC read
+        # only ever CONFIRMS them — guessing 10^6 on an RPC miss once sold
+        # 0.1% of a 9-decimals stack while booking a full exit
+        decimals = pos.decimals
         info = await self.rpc.mint_info(pos.mint)
         if info:
-            raw = int(pos.qty * fraction * 10 ** info["decimals"])
+            decimals = info["decimals"]
+        raw = int(pos.qty * fraction * 10 ** decimals)
         if raw <= 0:
             return False, "nothing to sell"
         quote = await S.jup_quote(pos.mint, SOL_MINT, raw,

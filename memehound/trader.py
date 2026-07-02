@@ -12,11 +12,13 @@ import os
 import time
 from datetime import date
 
+from .conviction import ConvictionEngine
 from .models import Position, Token, WalletEvent
 
 LEDGER = "ledger.jsonl"
 STATE = "trader_state.json"
 SHADOW_MAX = 120
+REENTRY_COOLDOWN_S = 3600      # never rebuy a mint within an hour of closing it
 
 
 class Shadow:
@@ -78,8 +80,10 @@ class Trader:
         self.positions: dict[str, Position] = {}
         self.closed: list[Position] = []
         self.shadow = Shadow()
+        self.conviction = ConvictionEngine(cfg)
         self.recent_buys: dict[str, dict[str, float]] = {}   # mint -> wallet -> ts
         self.last_price_at: dict[str, float] = {}            # mint -> ts (reaper)
+        self.recently_closed: dict[str, float] = {}          # mint -> closed ts
         self.day = str(date.today())
         self.day_spent_sol = 0.0
         self.day_realized_usd = 0.0
@@ -96,17 +100,38 @@ class Trader:
         try:
             with open(path, encoding="utf-8") as f:
                 st = json.load(f)
-            self.positions = {m: Position.from_dict(p)
-                              for m, p in st.get("positions", {}).items()}
-            self.closed = [Position.from_dict(p) for p in st.get("closed", [])][-200:]
-            self.shadow.marks = st.get("shadow", [])
-            if st.get("day") == str(date.today()):
-                self.day_spent_sol = st.get("day_spent_sol", 0.0)
-                self.day_realized_usd = st.get("day_realized_usd", 0.0)
-            self.consec_losses = st.get("consec_losses", 0)
-            self.cooldown_until = st.get("cooldown_until", 0.0)
-        except (OSError, ValueError, TypeError):
-            pass
+        except (OSError, ValueError):
+            return
+        bad = 0
+        for m, p in (st.get("positions") or {}).items():
+            try:
+                self.positions[m] = Position.from_dict(p)
+            except (TypeError, ValueError):
+                bad += 1
+        for p in (st.get("closed") or [])[-200:]:
+            try:
+                self.closed.append(Position.from_dict(p))
+            except (TypeError, ValueError):
+                bad += 1
+        if bad:
+            # keep evidence before any save() overwrites the file
+            try:
+                import shutil
+                shutil.copyfile(path, path + ".bak")
+            except OSError:
+                pass
+            self.log(f"⚠️ {bad} unreadable row(s) in trader state — backed up "
+                     f"to {STATE}.bak")
+        self.shadow.marks = st.get("shadow", []) or []
+        if st.get("day") == str(date.today()):
+            self.day_spent_sol = st.get("day_spent_sol", 0.0)
+            self.day_realized_usd = st.get("day_realized_usd", 0.0)
+        self.consec_losses = st.get("consec_losses", 0)
+        self.cooldown_until = st.get("cooldown_until", 0.0)
+        # restored positions get fresh reaper grace: one transient price miss
+        # right after a restart must not write a healthy position off at -100%
+        now = time.time()
+        self.last_price_at = {m: now for m in self.positions}
 
     def save(self):
         os.makedirs(self.data_dir, exist_ok=True)
@@ -135,8 +160,10 @@ class Trader:
             self.day_spent_sol = 0.0
             self.day_realized_usd = 0.0
 
-    def breaker(self, sol_price: float) -> str | None:
-        """Returns the reason trading is halted, or None if clear."""
+    def breaker_status(self, sol_price: float) -> str | None:
+        """Pure read: why trading is halted, or None. Safe for render paths —
+        pass a REAL SOL price (a $ amount divided by 1.0 reads as SOL and
+        false-trips the daily limit)."""
         self._rollover()
         b = self.cfg.breakers
         if time.time() < self.cooldown_until:
@@ -144,10 +171,18 @@ class Trader:
         if sol_price and self.day_realized_usd / sol_price <= -b.max_daily_loss_sol:
             return "daily loss limit hit"
         if self.consec_losses >= b.max_consecutive_losses:
-            self.cooldown_until = time.time() + b.cooldown_min * 60
-            self.consec_losses = 0
-            return "consecutive losses -> cooldown"
+            return "consecutive losses"
         return None
+
+    def breaker(self, sol_price: float) -> str | None:
+        """Trade-path check: also arms the cooldown when a loss streak trips.
+        Never call from a renderer — it mutates risk state."""
+        why = self.breaker_status(sol_price)
+        if why == "consecutive losses":
+            self.cooldown_until = time.time() + self.cfg.breakers.cooldown_min * 60
+            self.consec_losses = 0
+            why = "consecutive losses -> cooldown"
+        return why
 
     # ------------------------------------------------------------ sizing
 
@@ -167,11 +202,23 @@ class Trader:
 
     async def on_wallet_event(self, ev: WalletEvent, sol_price: float):
         c = self.cfg.copy
+        if ev.mint in self.positions:
+            # every tracked wallet's move in a held mint feeds conviction —
+            # not just the leader's
+            self.conviction.note_event(ev.mint, ev.wallet, ev.side,
+                                       ev.sol_amount, ev.ts)
         if ev.side == "SELL":
             pos = self.positions.get(ev.mint)
-            if (pos and self.cfg.exits.follow_leader_sell
-                    and pos.leader == ev.wallet):
-                await self.close(ev.mint, None, "leader-sold", sol_price)
+            mode = str(self.cfg.exits.follow_leader_sell).lower()
+            if pos and mode in ("hard", "true") and pos.leader == ev.wallet:
+                price = None                     # book at market, never at peak
+                if self.resolve_token:
+                    t = await self.resolve_token(ev.mint)
+                    if t is not None and t.price_usd:
+                        price = t.price_usd
+                await self.close(ev.mint, price, "leader-sold", sol_price)
+            # soft mode: the flow note above is enough — the conviction ladder
+            # reacts on the next refresh with full context, not a knee jerk
             return
 
         # BUY: convergence bookkeeping (cluster-aware — N wallets run by one
@@ -230,6 +277,11 @@ class Trader:
 
     async def open(self, tok: Token, sol: float, reason: str,
                    leader: str, sol_price: float):
+        # re-check the gate here: an await ran between the caller's check and
+        # now, and two workers can race the same mint
+        if (tok.mint in self.positions
+                or len(self.positions) >= self.cfg.copy.max_open_positions):
+            return
         price = tok.price_usd
         qty = None
         if self.executor is not None:
@@ -237,6 +289,9 @@ class Trader:
             if not ok:
                 self.log(f"❌ live buy failed {tok.symbol}: {detail}")
                 self.journal("live_buy_failed", mint=tok.mint, error=str(detail))
+                return
+            if tok.mint in self.positions:      # lost the race during the buy
+                self.log(f"⚠️ duplicate {tok.symbol} entry race — keeping first")
                 return
         haircut = self.cfg.copy.sim_haircut_pct / 100.0
         entry = price * (1 + haircut)
@@ -247,7 +302,9 @@ class Trader:
             return
         pos = Position(mint=tok.mint, symbol=tok.symbol, entry_price=entry,
                        qty=qty, sol_in=sol, usd_in=usd_in, opened=time.time(),
-                       reason=reason, leader=leader, peak_price=entry)
+                       reason=reason, leader=leader, peak_price=entry,
+                       decimals=tok.decimals, entry_liq=tok.liquidity_usd,
+                       entry_score=tok.score)
         self.positions[tok.mint] = pos
         self.day_spent_sol += sol
         mode = "LIVE" if self.executor else "PAPER"
@@ -260,17 +317,19 @@ class Trader:
 
     async def close(self, mint: str, price: float | None, why: str,
                     sol_price: float, fraction: float = 1.0,
-                    force: bool = False):
+                    force: bool = False) -> bool:
         pos = self.positions.get(mint)
         if not pos:
-            return
-        price = pos.peak_price if price is None else price
+            return False
+        # unknown price books at ENTRY — never at peak, which would flatter
+        # every leader-sold exit with its best-case number
+        price = pos.entry_price if price is None else price
         if self.executor is not None:
             ok, detail = await self.executor.sell(pos, fraction)
             if not ok and not force:
                 self.log(f"❌ live sell failed {pos.symbol}: {detail}")
                 self.journal("live_sell_failed", mint=mint, error=str(detail))
-                return
+                return False
             if not ok and force:      # dead token: book the loss, stop pretending
                 self.log(f"💀 {pos.symbol} unsellable — written off")
         haircut = self.cfg.copy.sim_haircut_pct / 100.0
@@ -280,12 +339,18 @@ class Trader:
         pos.realized_usd += realized
         pos.qty -= sell_qty
         self.day_realized_usd += realized
-        if pos.qty <= pos.qty * 1e-9 or fraction >= 1.0 or pos.qty < 1e-12:
+        if fraction >= 1.0 or pos.qty < 1e-12:
             pos.closed = time.time()
             pos.exit_price = fill
             pos.exit_reason = why
             self.closed.append(self.positions.pop(mint))
             self.consec_losses = 0 if pos.realized_usd > 0 else self.consec_losses + 1
+            self.conviction.forget(mint)
+            self.last_price_at.pop(mint, None)
+            self.recently_closed[mint] = time.time()
+            if len(self.recently_closed) > 100:
+                oldest = min(self.recently_closed, key=self.recently_closed.get)
+                del self.recently_closed[oldest]
         mode = "LIVE" if self.executor else "PAPER"
         pct = (fill / pos.entry_price - 1) * 100 if pos.entry_price else 0
         self.log(f"🟥 {mode} SELL {pos.symbol} {fraction:.0%} @ ${fill:.8f} "
@@ -293,6 +358,7 @@ class Trader:
         self.journal("close", mint=mint, symbol=pos.symbol, fraction=fraction,
                      price=fill, pnl_usd=round(realized, 2), reason=why, mode=mode)
         self.save()
+        return True
 
     async def refresh(self, prices: dict[str, float],
                       tokens: dict[str, Token], sol_price: float):
@@ -319,22 +385,51 @@ class Trader:
                 pos.be_armed = True
                 self.log(f"🛡 {pos.symbol} +{pnl:.0f}% — stop moved to break-even")
 
+            v = (self.conviction.evaluate(pos, tok, price, now)
+                 if getattr(self.cfg.exits, "conviction", True) else None)
+            if v is not None and v.action != "hold":
+                self.log(f"🛰 {pos.symbol} conviction {v.score:.0f} — {v.why}")
+
             if pnl <= e.stop_loss_pct:
                 await self.close(mint, price, "stop-loss", sol_price)
+            elif v is not None and v.action == "rug-exit":
+                await self.close(mint, price, "liquidity-rug", sol_price)
             elif not pos.took_profit and pnl >= e.take_profit_pct:
-                pos.took_profit = True
-                await self.close(mint, price, "take-profit-half", sol_price, 0.5)
+                if await self.close(mint, price, "take-profit-half",
+                                    sol_price, 0.5):
+                    pos.took_profit = True       # only after a booked fill
             elif (pos.took_profit
                   and price <= pos.peak_price * (1 - e.trail_pct / 100)):
                 await self.close(mint, price, "trailing-stop", sol_price)
             elif pos.be_armed and not pos.took_profit and pnl <= 2:
                 await self.close(mint, price, "break-even-stop", sol_price)
+            elif v is not None and v.action == "exit":
+                await self.close(mint, price, "conviction-collapse", sol_price)
+            elif v is not None and v.action == "half":
+                if await self.close(mint, price, "conviction-fade",
+                                    sol_price, 0.5):
+                    if mint in self.positions:
+                        self.positions[mint].conv_half = True
+            elif v is not None and v.action == "trim":
+                if await self.close(mint, price, "conviction-trim",
+                                    sol_price, 0.25):
+                    if mint in self.positions:
+                        self.positions[mint].conv_trim = True
             elif held_min >= e.max_hold_min:
                 await self.close(mint, price, "max-hold", sol_price)
             elif (e.momentum_fade_exit and tok and pnl < 0
                   and tok.sells_m5 > tok.buys_m5 * 1.5
                   and tok.buys_m5 + tok.sells_m5 >= 10):
                 await self.close(mint, price, "momentum-fade", sol_price)
+
+        # GC the convergence window so multi-day runs don't accrete mints
+        cutoff = now - self.cfg.copy.convergence_window_min * 60
+        for m in list(self.recent_buys):
+            live = {w: t for w, t in self.recent_buys[m].items() if t >= cutoff}
+            if live:
+                self.recent_buys[m] = live
+            else:
+                del self.recent_buys[m]
         self.shadow.fill(prices)
 
     async def maybe_fresh_green(self, tok: Token, sol_price: float):
@@ -344,6 +439,8 @@ class Trader:
         if (self.executor is not None or not c.fresh_green_paper
                 or tok.verdict != "🟢" or tok.mint in self.positions):
             return
+        if time.time() - self.recently_closed.get(tok.mint, 0) < REENTRY_COOLDOWN_S:
+            return                    # no martingale re-buys of a fresh loser
         age = tok.age_min
         if age is None or age > c.fresh_green_max_age_min:
             return
@@ -359,7 +456,9 @@ class Trader:
     def pnl_summary(self, prices: dict[str, float]) -> dict:
         open_unreal = sum(p.unrealized_usd(prices.get(m, p.entry_price))
                           for m, p in self.positions.items())
-        realized = sum(p.realized_usd for p in self.closed)
+        # banked profit on still-open positions (post take-profit-half) counts
+        realized = (sum(p.realized_usd for p in self.closed)
+                    + sum(p.realized_usd for p in self.positions.values()))
         wins = sum(1 for p in self.closed if p.realized_usd > 0)
         return {"open": len(self.positions),
                 "closed": len(self.closed),

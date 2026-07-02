@@ -56,11 +56,17 @@ class WsFeed:
                 msg = json.loads(raw)
             except ValueError:
                 continue
-            if "id" in msg and "result" in msg:          # subscription confirmed
-                w = self.req_wallet.pop(msg["id"], None)
-                if w is not None and isinstance(msg["result"], int):
+            if "id" in msg and ("result" in msg or "error" in msg):
+                w = self.req_wallet.pop(msg["id"], None)   # pop even on error:
+                if w is not None and isinstance(msg.get("result"), int):
                     self.sub_wallet[msg["result"]] = w
                     self.subscribed.add(w)
+                    self._backoff = 1.0        # confirmed sub = healthy session
+                elif w is not None and "error" in msg:
+                    # a leaked pending entry would block this wallet's slot
+                    # forever; popped above, _topup retries it later
+                    self.say(f"⚡ sub rejected for {w[:6]}… "
+                             f"({(msg.get('error') or {}).get('message', '?')})")
                 continue
             if msg.get("method") != "logsNotification":
                 continue
@@ -78,7 +84,7 @@ class WsFeed:
         except ImportError:
             self.say("⚡ websockets not installed — falling back to polling")
             return
-        backoff = 1.0
+        self._backoff = 1.0
         while not stop.is_set():
             try:
                 async with websockets.connect(
@@ -88,7 +94,8 @@ class WsFeed:
                     self.subscribed.clear()
                     self.sub_wallet.clear()
                     self.req_wallet.clear()
-                    backoff = 1.0
+                    # backoff resets on first CONFIRMED subscription, not on
+                    # connect — accept-then-drop servers must not cause a storm
                     self.say(f"⚡ realtime feed up ({len(self.wanted)} wallets)")
                     recv = asyncio.create_task(self._recv(ws, stop))
                     top = asyncio.create_task(self._topup(ws, stop))
@@ -101,12 +108,12 @@ class WsFeed:
             except Exception as e:
                 if not stop.is_set():
                     self.say(f"⚡ feed dropped ({type(e).__name__}), "
-                             f"retry in {backoff:.0f}s — polling covers the gap")
+                             f"retry in {self._backoff:.0f}s — polling covers the gap")
             self.connected = False
             if stop.is_set():
                 return
             try:
-                await asyncio.wait_for(stop.wait(), timeout=backoff)
+                await asyncio.wait_for(stop.wait(), timeout=self._backoff)
                 return
             except asyncio.TimeoutError:
-                backoff = min(backoff * 2, 60.0)
+                self._backoff = min(self._backoff * 2, 60.0)

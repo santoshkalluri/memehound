@@ -37,6 +37,7 @@ class Token:
     websites: int = 0
     boosts: int = 0
     first_seen: float = field(default_factory=time.time)
+    seen_at: float = 0.0      # last time market fields were refreshed from a feed
 
     # on-chain / third-party enrichment (None = not checked yet)
     mint_renounced: bool | None = None
@@ -122,6 +123,11 @@ class Position:
     peak_price: float = 0.0
     took_profit: bool = False    # sold half at TP, trailing the rest
     be_armed: bool = False       # hit +breakeven_at_pct once; never let it go red
+    decimals: int = 6            # token decimals captured at entry (live sells)
+    entry_liq: float = 0.0       # pool depth at entry (conviction: rug watch)
+    entry_score: float = 0.0     # token score at entry (conviction: thesis decay)
+    conv_trim: bool = False      # conviction ladder stages, each fires once
+    conv_half: bool = False
     closed: float = 0.0
     exit_price: float = 0.0
     exit_reason: str = ""
@@ -144,4 +150,6 @@ class Position:
 
     @classmethod
     def from_dict(cls, d):
-        return cls(**d)
+        from dataclasses import fields
+        known = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in d.items() if k in known})

@@ -67,21 +67,27 @@ def grade(events: list[WalletEvent], wallet: str) -> WalletGrade:
     for d in per.values():
         if d["bq"] <= 0 or d["bs"] <= 0:
             continue
-        frac = min(1.0, d["sq"] / d["bq"])
+        # only MATCHED quantity counts: proceeds from tokens the wallet never
+        # bought (airdrops, plain transfers) are excluded, or a wallet could
+        # manufacture a perfect record by dumping transferred stacks — the
+        # exact fake-track-record attack the scout exists to catch
+        matched = min(d["sq"], d["bq"])
+        frac = matched / d["bq"]
         cost = d["bs"] * frac
+        proceeds = d["ss"] * (matched / d["sq"]) if d["sq"] > 0 else 0.0
         if frac >= 0.9:
-            pnl = d["ss"] - cost
+            pnl = proceeds - cost
             g.closed_trades += 1
             g.wins += pnl > 0
             g.net_sol += pnl
             if cost > 0:
-                g.best_multiple = max(g.best_multiple, d["ss"] / cost)
+                g.best_multiple = max(g.best_multiple, proceeds / cost)
             if d["t_sell"] and d["t_buy"] and d["t_sell"] > d["t_buy"]:
                 holds.append((d["t_sell"] - d["t_buy"]) / 60)
         elif frac <= 0.1:
             g.open_positions += 1
         else:
-            g.net_sol += d["ss"] - cost     # partial exit: count the realized part
+            g.net_sol += proceeds - cost    # partial exit: count the realized part
     g.net_sol = round(g.net_sol, 3)
     g.best_multiple = round(g.best_multiple, 2)
     g.median_hold_min = round(statistics.median(holds), 1) if holds else 0.0

@@ -79,15 +79,24 @@ exactly one opinion to memehound.
 (0.5–1.5× base), capped by max-per-trade, daily budget, and ≤2% of the pool's
 5-minute volume so the exit is real. **Convergence** (≥2 *independent* smart
 clusters buying the same mint within 30 min) boosts size — the strongest
-signal this tool produces. Exits: leader-sell mirroring, +100% → sell half &
-trail a moonbag, **break-even stop** (once +50%, a winner is never allowed to
-go red), hard stop-loss, max-hold, momentum-fade, and the **dead-token
-reaper** — if a held token loses its price/route for 10 minutes, the loss is
-booked for real so the breakers see the truth instead of a position rotting
-in limbo. Circuit breakers stop all entries after a daily loss cap or
-consecutive-loss streak. A paper-only **fresh-green** strategy takes
+signal this tool produces. A paper-only **fresh-green** strategy takes
 half-size entries on brand-new 🟢 tokens so the book gathers evidence even
-while tracked wallets sleep (never runs in live mode).
+while tracked wallets sleep (never in live mode, never re-buying a mint
+within an hour of closing it).
+
+**Conviction Engine (how it decides to sell).** No single trigger owns the
+exit. Every open position carries a live conviction score (0–100) fused from
+five signals: net SOL flow of ALL tracked wallets in the mint (any smart
+seller hurts, the copied leader most), live tape pressure, pool liquidity vs
+entry (the rug precursor), token score vs entry (thesis decay), and drawdown
+from peak. As conviction degrades the exit is *graduated*: trim 25% → sell
+half → full exit, each stage once. Reflexes still override judgment: hard
+stop-loss, liquidity-rug (pool lost half its depth → out now), break-even
+lock (once +50%, never red), take-profit-half + trailing moonbag, max-hold,
+and the **dead-token reaper** — no price/route for 10 minutes books the loss
+for real so the breakers see the truth. `follow_leader_sell: soft|hard|off`
+sets whether the leader's exit is one input (default) or a hard trigger.
+Circuit breakers stop all entries after a daily loss cap or loss streak.
 
 **Auto-scout.** Inside `watch`, the scout re-runs every 20 min against the
 current hottest pairs, skipping every wallet graded in the last 24h

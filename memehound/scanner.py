@@ -74,12 +74,14 @@ class Scanner:
 
         # DexScreener pair data for everything discovered this round
         fields_by_mint = await S.dex_token_pairs(list(found))
+        now = time.time()
         for mint, srcs in found.items():
             tok = self.tokens.get(mint) or Token(mint=mint)
             tok.sources |= srcs
             for k, v in (fields_by_mint.get(mint) or {}).items():
                 if v or k in ("chg_m5", "chg_h1", "chg_h24"):
                     setattr(tok, k, v)
+            tok.seen_at = now       # market fields are fresh as of this scan
             self.tokens[mint] = tok
 
         # rank on what we have, then deep-check the most interesting
@@ -105,10 +107,15 @@ class Scanner:
             tok.spark = sparkline(hist)
         candidates.sort(key=lambda t: t.score, reverse=True)
 
-        # forget stale tokens so a long-running watch doesn't grow forever
+        # forget stale tokens so a long-running watch doesn't grow forever —
+        # and every cache keyed by mint prunes WITH the token registry
         cutoff = time.time() - PRUNE_AFTER_S
         for mint in [m for m, t in self.tokens.items() if t.first_seen < cutoff]:
             del self.tokens[mint]
+        alive = set(self.tokens)
+        for mint in [m for m in self.history if m not in alive]:
+            del self.history[mint]
+        self.enricher.prune(alive)
 
         self.scans += 1
         self.last_scan_s = time.time() - t0

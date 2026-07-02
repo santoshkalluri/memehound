@@ -33,6 +33,7 @@ class Tracker:
         self.listeners: list = []              # async or sync callbacks(event)
         self.polls = 0
         self.ws = None                         # WsFeed, set by the app when enabled
+        self.hold_check = lambda mint: False   # app wires: "do we hold this?"
         self.seen: OrderedDict[str, None] = OrderedDict()
         self.sigq: asyncio.Queue = asyncio.Queue(maxsize=500)
         self._burst: dict[str, deque] = {}     # wallet -> recent enqueue times
@@ -94,10 +95,21 @@ class Tracker:
         if tx is None:                             # confirmed-commitment lag
             await asyncio.sleep(1.2)
             tx = await self.rpc.transaction(sig)
+        if tx is None:
+            # transient fetch failure: release the claim so polling retries,
+            # otherwise the event is lost forever
+            self.seen.pop(sig, None)
+            return []
         solp = await S.sol_price()
-        events = [WalletEvent(wallet=wallet, sig=sig, **e)
-                  for e in parse_swaps(tx, wallet, solp)
-                  if e["sol_amount"] >= self.cfg.tracker.min_sol_amount]
+        min_sol = self.cfg.tracker.min_sol_amount
+        events = []
+        for e in parse_swaps(tx, wallet, solp):
+            # exits are often sliced small, and exits of mints we HOLD matter
+            # at any size — the dust bar is asymmetric on purpose
+            bar = min_sol * (0.4 if e["side"] == "SELL" else 1.0)
+            if (e["sol_amount"] >= bar
+                    or (e["side"] == "SELL" and self.hold_check(e["mint"]))):
+                events.append(WalletEvent(wallet=wallet, sig=sig, **e))
         for ev in events:
             await self._emit(ev)
         return events
@@ -130,7 +142,9 @@ class Tracker:
             if row.get("err") is None and row["signature"] not in self.seen:
                 fresh.append(row["signature"])
         events: list[WalletEvent] = []
-        for sig in reversed(fresh[: self.cfg.tracker.max_tx_per_poll]):
+        # keep the OLDEST of a burst: the leader's first entry is the copy
+        # signal that matters; the tail of the pump is noise
+        for sig in reversed(fresh[-self.cfg.tracker.max_tx_per_poll:]):
             events += await self.process_sig(addr, sig)
         return events
 

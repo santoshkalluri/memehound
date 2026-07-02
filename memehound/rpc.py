@@ -165,8 +165,10 @@ def parse_swaps(tx: dict, wallet: str, sol_price_usd: float | None = None) -> li
     money = sol_delta + deltas.pop(SOL_MINT, 0.0)  # WSOL is just SOL
     for stable in STABLES:
         amt = deltas.pop(stable, 0.0)
-        if amt and sol_price_usd:
-            money += amt / sol_price_usd
+        if amt:
+            # if SOL price is unknown (cold start), any positive rate keeps the
+            # SIGN of the money leg right — classification over precision
+            money += amt / (sol_price_usd or 150.0)
 
     memes = {m: d for m, d in deltas.items() if abs(d) > 1e-9}
     if not memes:
@@ -176,6 +178,17 @@ def parse_swaps(tx: dict, wallet: str, sol_price_usd: float | None = None) -> li
     bought = {m: d for m, d in memes.items() if d > 0}
     sold = {m: -d for m, d in memes.items() if d < 0}
     events = []
+    if bought and sold and abs(money) <= 1e-4:
+        # token→token rotation: no money leg. Emit both sides (value unknown,
+        # 0.0) so leader-exit logic sees the SELL — otherwise a leader rotates
+        # meme A → meme B and we hold A forever, blind.
+        for m, qty in sold.items():
+            events.append({"side": "SELL", "mint": m, "token_amount": qty,
+                           "sol_amount": 0.0, "ts": ts})
+        for m, qty in bought.items():
+            events.append({"side": "BUY", "mint": m, "token_amount": qty,
+                           "sol_amount": 0.0, "ts": ts})
+        return events
     # money must move opposite to the token leg, else it's a transfer/airdrop
     if bought and money < -1e-4:
         per = -money / len(bought)

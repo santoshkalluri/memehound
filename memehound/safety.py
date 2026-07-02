@@ -33,6 +33,12 @@ class Enricher:
         self._top10: dict[str, tuple[float, float | None]] = {}
         self._sem = asyncio.Semaphore(4)
 
+    def prune(self, alive: set):
+        """Drop cache rows for mints the scanner no longer tracks."""
+        for cache in (self._mint, self._rug, self._trip, self._top10):
+            for mint in [m for m in cache if m not in alive]:
+                del cache[mint]
+
     async def enrich(self, tok: Token):
         async with self._sem:
             now = time.time()
@@ -135,6 +141,8 @@ def score(tok: Token, cfg) -> None:
     # hard vetoes trump points
     if tok.freeze_renounced is False:
         tok.verdict = "🔴"      # they can freeze your tokens. never.
+    elif tok.mint_renounced is False:
+        tok.verdict = "🔴"      # they can print infinite supply. never.
     elif tok.roundtrip_pct is not None and tok.roundtrip_pct < trip_min:
         tok.verdict = "🔴"      # you can buy but not leave
     elif tok.rug_score is not None and tok.rug_score >= 70:

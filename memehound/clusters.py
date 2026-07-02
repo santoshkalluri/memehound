@@ -70,6 +70,11 @@ class Clusters:
                     self._union(w, wallet)
                     newly_linked = w
         rows.append((wallet, ts))
+        if len(self.recent) > 300:      # GC dead mints on multi-day runs
+            for m in [m for m, r in self.recent.items()
+                      if not r or ts - r[-1][1] > CO_BUY_WINDOW_S]:
+                if m != mint:
+                    del self.recent[m]
         self._maybe_save()
         return newly_linked
 
@@ -87,9 +92,9 @@ class Clusters:
         return [w for w in set(self.parent) | {wallet}
                 if self._find(w) == root]
 
-    def _maybe_save(self):
+    def save(self, force: bool = False):
         now = time.time()
-        if now - self._last_save < SAVE_EVERY_S:
+        if not force and now - self._last_save < SAVE_EVERY_S:
             return
         self._last_save = now
         try:
@@ -98,3 +103,5 @@ class Clusters:
                 json.dump(self.pair_mints, f)
         except OSError:
             pass
+
+    _maybe_save = save        # internal call sites use the throttled default
