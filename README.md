@@ -51,6 +51,20 @@ holder concentration excluding the pool vault, RugCheck risk report, and a
 entering — if a round-trip wouldn't return ≥70%, you were never getting out.
 Hard vetoes: freeze authority live → 🔴 always; can't sell → 🔴 always.
 
+**Tape forensics.** Wash operators fake exactly the signals buyers screen
+for — renounced authorities, spread holders, sellability, volume. What they
+can't cheaply fake is the statistical fingerprint of a real crowd: buyer
+breadth (recycled wallets), size diversity (bots repeat exact SOL amounts),
+arrival timing (metronomes vs Poisson-messy humans), and ping-pong churn
+(buy volume from wallets that also sell in-window). One GeckoTerminal trades
+call per token feeds an organic score 0–100; below the floor (default 40) a
+token can NEVER go 🟢 no matter how good the rest looks — a manufactured
+crowd means you're volunteering to be the operator's exit liquidity. Unknown
+tape is never treated as guilty. The score rides along in every shadow-ledger
+snapshot, so `report` accumulates the evidence of whether authenticity
+predicts outcomes. Wash "winners" are also excluded from scout discovery —
+their profit-takers are the operators' own wallets.
+
 **Momentum scoring (0–100).** Volume acceleration (5m vs 1h), buy/sell
 pressure weighted by tape depth, healthy-vs-chasing price action, freshness,
 source overlap, smart-money inflow. 🟢 requires BOTH axes to clear the bar.

@@ -144,6 +144,21 @@ async def gecko_pools(kind: str = "new_pools") -> dict[str, dict]:
     return out
 
 
+async def gecko_trades(pool: str) -> list[dict]:
+    """Last ~300 trades for a pool: wallet, side, USD size, SOL-in leg, ts.
+    One call feeds the whole tape-forensics fingerprint — no RPC needed."""
+    res = await HTTP.get_json(f"{GECKO}/networks/solana/pools/{pool}/trades")
+    out = []
+    for row in (res or {}).get("data") or []:
+        a = row.get("attributes") or {}
+        out.append({"wallet": a.get("tx_from_address") or "",
+                    "side": a.get("kind") or "",
+                    "usd": _f(a.get("volume_in_usd")),
+                    "amt": _f(a.get("from_token_amount")),
+                    "ts": _iso_ms(a.get("block_timestamp")) / 1000.0})
+    return out
+
+
 # ------------------------------------------------------------------- Pump.fun
 
 async def pump_recent() -> list[str]:

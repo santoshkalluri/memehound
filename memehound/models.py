@@ -48,6 +48,7 @@ class Token:
     rug_score: float | None = None      # RugCheck normalised risk, 0 good .. 100 bad
     rug_risks: list = field(default_factory=list)
     roundtrip_pct: float | None = None  # honeypot probe: % of SOL retained buy+sell
+    tape_organic: float | None = None   # tape forensics: 0 manufactured .. 100 organic
     smart_buyers: set = field(default_factory=set)
 
     # scoring output

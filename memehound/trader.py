@@ -45,6 +45,7 @@ class Shadow:
                                      "age": round(tok.age_min or -1, 1),
                                      "br": round(tok.buy_ratio_m5, 3),
                                      "trip": tok.roundtrip_pct,
+                                     "tape": tok.tape_organic,
                                      "rug": tok.rug_score,
                                      "src": len(tok.sources),
                                      "trend": tok.trend}})

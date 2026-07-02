@@ -9,13 +9,14 @@ from __future__ import annotations
 import asyncio
 import time
 
-from . import sources as S
+from . import sources as S, tape
 from .models import Token
 from .rpc import Rpc
 
 RUG_TTL = 600
 TRIP_TTL = 300
 HOLDER_TTL = 600
+TAPE_TTL = 240
 W_SAFETY, W_MOMENTUM = 0.55, 0.45
 
 
@@ -31,11 +32,13 @@ class Enricher:
         self._rug: dict[str, tuple[float, dict | None]] = {}
         self._trip: dict[str, tuple[float, float | None]] = {}
         self._top10: dict[str, tuple[float, float | None]] = {}
+        self._tape: dict[str, tuple[float, float | None]] = {}
         self._sem = asyncio.Semaphore(4)
 
     def prune(self, alive: set):
         """Drop cache rows for mints the scanner no longer tracks."""
-        for cache in (self._mint, self._rug, self._trip, self._top10):
+        for cache in (self._mint, self._rug, self._trip, self._top10,
+                      self._tape):
             for mint in [m for m in cache if m not in alive]:
                 del cache[mint]
 
@@ -74,6 +77,13 @@ class Enricher:
                 trip = await S.roundtrip_pct(tok.mint, self.cfg.honeypot.probe_sol)
                 self._trip[tok.mint] = (now, trip)
             tok.roundtrip_pct = trip
+
+            at, organic = self._tape.get(tok.mint, (0.0, None))
+            if tok.pair_address and now - at > TAPE_TTL:
+                fp = tape.analyze(await S.gecko_trades(tok.pair_address))
+                organic = fp["organic"] if fp else None
+                self._tape[tok.mint] = (now, organic)
+            tok.tape_organic = organic
 
 
 def _pick(value, table, unknown):
@@ -150,7 +160,11 @@ def score(tok: Token, cfg) -> None:
     elif (tok.safety >= cfg.score.green_safety
           and tok.momentum >= cfg.score.green_momentum
           and tok.mint_renounced is not False
-          and (tok.rug_score is None or tok.rug_score < 50)):
+          and (tok.rug_score is None or tok.rug_score < 50)
+          # a manufactured tape means the "crowd" is the operator: entering
+          # is volunteering to be their exit liquidity. Unknown stays allowed.
+          and (tok.tape_organic is None
+               or tok.tape_organic >= cfg.score.min_organic_green)):
         tok.verdict = "🟢"
     elif tok.safety >= cfg.score.yellow_safety:
         tok.verdict = "🟡"

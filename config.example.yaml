@@ -15,6 +15,7 @@ score:
   green_safety: 60         # 🟢 needs safety ≥ this ...
   green_momentum: 45       # ... and momentum ≥ this
   yellow_safety: 40
+  min_organic_green: 40    # tape-forensics floor: manufactured tape can't go 🟢
 
 honeypot:
   probe_sol: 0.05          # size of the Jupiter round-trip probe (quotes only, no trade)

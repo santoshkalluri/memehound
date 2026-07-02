@@ -131,14 +131,15 @@ def radar_table(tokens, wide: bool, max_rows: int = 12) -> Table:
               padding=(0, 1), header_style="bold bright_black")
     cols = [("", 2), ("token", None), ("score", 5), ("trend", 12),
             ("liq", 7), ("vol5m", 7), ("age", 6), ("exit%", 5),
-            ("auth", 4), ("rug", 4)]
+            ("tape", 4), ("auth", 4), ("rug", 4)]
     if wide:
         cols[3:3] = [("safe", 4), ("mom", 4)]
         cols.append(("sources", None))
     for name, w in cols:
         t.add_column(name, width=w, no_wrap=True,
                      justify="right" if name in ("score", "safe", "mom", "liq",
-                                                 "vol5m", "age", "exit%", "rug")
+                                                 "vol5m", "age", "exit%",
+                                                 "tape", "rug")
                      else "left")
     for tok in tokens[:max_rows]:
         trip = (f"{tok.roundtrip_pct:.0f}" if tok.roundtrip_pct is not None
@@ -149,9 +150,13 @@ def radar_table(tokens, wide: bool, max_rows: int = 12) -> Table:
         sym = Text(tok.symbol[:12] or "?", style="bold")
         if tok.smart_buyers:
             sym.append(f" 🧠{len(tok.smart_buyers)}", style="magenta")
+        org = (Text(f"{tok.tape_organic:.0f}",
+                    style="red" if tok.tape_organic < 40 else
+                          "green" if tok.tape_organic >= 70 else "dim")
+               if tok.tape_organic is not None else Text("·", style="dim"))
         row = [tok.verdict, sym, score_cell(tok.score), trend_cell(tok),
                fmt_usd(tok.liquidity_usd), fmt_usd(tok.vol_m5),
-               fmt_age(tok.age_min), trip,
+               fmt_age(tok.age_min), trip, org,
                Text(auth, style="green" if auth == "✓✓" else "yellow"),
                Text(rug, style="red" if (tok.rug_score or 0) >= 50 else "dim")]
         if wide:

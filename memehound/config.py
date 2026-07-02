@@ -19,6 +19,7 @@ DEFAULTS = {
         "green_safety": 60,
         "green_momentum": 45,
         "yellow_safety": 40,
+        "min_organic_green": 40,    # tape below this can't go green (None = unknown, allowed)
     },
     "honeypot": {
         "probe_sol": 0.05,
