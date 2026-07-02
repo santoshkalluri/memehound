@@ -3,6 +3,13 @@ realized PnL from raw chain data, keep only provable winners.
 
 No lists, no APIs, no trust — a wallet earns "smart" status by showing
 profitable round-trips in its own transaction history.
+
+Two discovery channels, strongest prior first:
+  winner-sellers — wallets taking profit *right now* on tokens that already
+                   pumped. Selling into strength proves both entry timing and
+                   the discipline to realize; random hot-pair signers prove
+                   neither (measured: 25/26 graded had zero closed trades).
+  hot-pair       — the old channel, kept as padding when winners are scarce.
 """
 from __future__ import annotations
 
@@ -12,13 +19,24 @@ import os
 import statistics
 import time
 
-from .models import WalletEvent, WalletGrade
-from .rpc import Rpc
+from . import sources as S
+from .models import Token, WalletEvent, WalletGrade
+from .rpc import Rpc, parse_swaps
 from .tracker import wallet_history
 
 TRACKED_FILE = "tracked.json"
 GRADED_FILE = "graded.json"
 GRADE_PARALLEL = 4
+MIN_TAKE_SOL = 0.05          # smaller sells are dust/bot noise, not profit-taking
+
+
+def _tx_signer(tx) -> str | None:
+    try:
+        keys = tx["transaction"]["message"]["accountKeys"]
+    except (TypeError, KeyError):
+        return None
+    return next((k["pubkey"] for k in keys
+                 if isinstance(k, dict) and k.get("signer")), None)
 
 
 async def discover(rpc: Rpc, pair_addrs: list[str], per_pair: int = 12,
@@ -32,15 +50,66 @@ async def discover(rpc: Rpc, pair_addrs: list[str], per_pair: int = 12,
             progress(f"pair {pair[:8]}…: sampling {len(good)} txs")
         for sig in good:
             tx = await rpc.transaction(sig)
-            try:
-                keys = tx["transaction"]["message"]["accountKeys"]
-            except (TypeError, KeyError):
-                continue
-            signer = next((k["pubkey"] for k in keys
-                           if isinstance(k, dict) and k.get("signer")), None)
+            signer = _tx_signer(tx)
             if signer:
                 seen[signer] = seen.get(signer, 0) + 1
     return [w for w, _ in sorted(seen.items(), key=lambda kv: -kv[1])]
+
+
+def pick_winners(tokens: dict[str, Token], scfg) -> list[Token]:
+    """Tokens that already pumped and still have real liquidity + a live tape —
+    proof, not promise. Their sellers are the wallets worth grading."""
+    ws = [t for t in tokens.values()
+          if t.pair_address
+          and t.liquidity_usd >= scfg.winner_min_liq_usd
+          and t.vol_h1 >= 1000
+          and (t.chg_h1 >= scfg.winner_min_chg_pct / 2
+               or t.chg_h24 >= scfg.winner_min_chg_pct)]
+    # fresher pumps first: whoever is selling a +40% h1 move is sharper signal
+    # than a late exiter on a pump that ended hours ago
+    ws.sort(key=lambda t: (t.chg_h1 >= scfg.winner_min_chg_pct / 2,
+                           max(t.chg_h1 * 2, t.chg_h24)), reverse=True)
+    return ws[: scfg.winners_to_sample]
+
+
+async def discover_sellers(rpc: Rpc, winners: list[Token],
+                           txs_per_winner: int = 15,
+                           progress=None) -> list[str]:
+    """Wallets realizing profit on already-pumped tokens, biggest takers first.
+
+    Pure sells only: a tx that also buys is an arb/MEV bot, and sells below
+    MIN_TAKE_SOL are dust. A wallet cashing out on two different winners ranks
+    above one lucky exit.
+    """
+    say = progress or (lambda *_: None)
+    solp = await S.sol_price()
+    taken: dict[str, float] = {}                    # wallet -> SOL realized
+    sem = asyncio.Semaphore(GRADE_PARALLEL)
+
+    async def fetch(sig: str):
+        async with sem:
+            return await rpc.transaction(sig)
+
+    for tok in winners:
+        sigs = await rpc.signatures(tok.pair_address, limit=50)
+        good = [r["signature"] for r in sigs
+                if r.get("err") is None][:txs_per_winner]
+        found = 0
+        for tx in await asyncio.gather(*(fetch(s) for s in good)):
+            signer = _tx_signer(tx)
+            if not signer:
+                continue
+            events = parse_swaps(tx, signer, solp)
+            if any(e["side"] == "BUY" for e in events):
+                continue
+            sold = sum(e["sol_amount"] for e in events
+                       if e["side"] == "SELL" and e["mint"] == tok.mint)
+            if sold >= MIN_TAKE_SOL:
+                taken[signer] = taken.get(signer, 0.0) + sold
+                found += 1
+        say(f"{tok.symbol} +{max(tok.chg_h1, tok.chg_h24):.0f}%: "
+            f"{found} profit-taker(s) in {len(good)} recent txs")
+    return [w for w, _ in sorted(taken.items(), key=lambda kv: -kv[1])]
 
 
 def grade(events: list[WalletEvent], wallet: str) -> WalletGrade:
@@ -100,10 +169,20 @@ def passes(g: WalletGrade, scfg) -> bool:
             and g.net_sol >= scfg.min_net_sol)
 
 
-def label_for(g: WalletGrade) -> str:
+def near_miss(g: WalletGrade, scfg) -> bool:
+    """2 of 3 thresholds met: an active trader on the cusp. Worth re-checking
+    at a fraction of the TTL instead of freezing with the zero-trade bots."""
+    met = ((g.closed_trades >= scfg.min_closed_trades)
+           + (g.win_rate >= scfg.min_win_rate)
+           + (g.net_sol >= scfg.min_net_sol))
+    return met == 2
+
+
+def label_for(g: WalletGrade, via: str = "") -> str:
     tier = ("S" if g.net_sol >= 10 and g.win_rate >= 0.7 else
             "A" if g.net_sol >= 3 and g.win_rate >= 0.6 else "B")
-    return (f"scout:{tier} {g.win_rate:.0%} wr, {g.net_sol:+.1f} SOL, "
+    tag = "💰" if via == "winner" else ""      # found cashing out on a winner
+    return (f"scout:{tier}{tag} {g.win_rate:.0%} wr, {g.net_sol:+.1f} SOL, "
             f"{g.closed_trades} trades")
 
 
@@ -141,14 +220,20 @@ class Store:
 
     def graded_recently(self, wallet: str, ttl_h: float) -> bool:
         row = self.graded.get(wallet)
-        return bool(row) and time.time() - row.get("at", 0) < ttl_h * 3600
+        if not row:
+            return False
+        if row.get("near"):
+            ttl_h /= 4                  # cusp wallets get re-checked sooner
+        return time.time() - row.get("at", 0) < ttl_h * 3600
 
-    def record(self, g: WalletGrade, passed: bool):
+    def record(self, g: WalletGrade, passed: bool, via: str = "",
+               near: bool = False):
         self.graded[g.wallet] = {"at": time.time(), "passed": passed,
-                                 **g.as_dict()}
+                                 "via": via, "near": near, **g.as_dict()}
 
-    def add(self, g: WalletGrade, max_wallets: int):
-        self.wallets[g.wallet] = {**g.as_dict(), "label": label_for(g)}
+    def add(self, g: WalletGrade, max_wallets: int, via: str = ""):
+        self.wallets[g.wallet] = {**g.as_dict(), "via": via,
+                                  "label": label_for(g, via)}
         if len(self.wallets) > max_wallets:      # keep the best, drop the rest
             ranked = sorted(self.wallets.items(),
                             key=lambda kv: kv[1].get("net_sol", 0), reverse=True)
@@ -157,13 +242,29 @@ class Store:
 
 
 async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
-                    progress=None) -> list[WalletGrade]:
-    """Discover -> grade (parallel) -> persist. Known wallets inside the
-    regrade TTL are skipped, so every run spends its budget on new blood."""
+                    progress=None,
+                    winners: list[Token] | None = None) -> list[WalletGrade]:
+    """Discover (winner-sellers first, hot-pair signers as padding) -> grade
+    (parallel) -> persist. Known wallets inside the regrade TTL are skipped,
+    so every run spends its budget on new blood."""
     scfg = cfg.scout
     say = progress or (lambda *_: None)
-    say(f"discovering traders on {len(pair_addrs)} hot pairs…")
-    cands = await discover(rpc, pair_addrs, scfg.traders_per_pair, progress)
+    via: dict[str, str] = {}
+    cands: list[str] = []
+    if winners:
+        say(f"hunting profit-takers on {len(winners)} recent winner(s): "
+            + ", ".join(t.symbol for t in winners))
+        for w in await discover_sellers(rpc, winners, scfg.txs_per_winner,
+                                        progress):
+            via[w] = "winner"
+            cands.append(w)
+    if pair_addrs and len(cands) < scfg.grade_per_run:
+        say(f"padding with traders on {len(pair_addrs)} hot pairs…")
+        for w in await discover(rpc, pair_addrs, scfg.traders_per_pair,
+                                progress):
+            if w not in via:
+                via[w] = "hot-pair"
+                cands.append(w)
     skipped = sum(1 for w in cands if w in store.wallets
                   or store.graded_recently(w, scfg.regrade_after_h))
     cands = [w for w in cands
@@ -178,16 +279,19 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
 
     async def grade_one(w: str) -> WalletGrade:
         nonlocal done
+        # a winner-seller earned a deeper read: same bar, enough sample to
+        # actually judge a selective trader (2 closed in 20 swaps ≠ evidence)
+        depth = scfg.swaps_per_wallet * (2 if via.get(w) == "winner" else 1)
         async with sem:
-            events = await wallet_history(rpc, w, scfg.swaps_per_wallet,
-                                          max_tx=scfg.swaps_per_wallet + 10)
+            events = await wallet_history(rpc, w, depth, max_tx=depth + 10)
         g = grade(events, w)
         ok = passes(g, scfg)
-        store.record(g, ok)
+        store.record(g, ok, via.get(w, ""), near=near_miss(g, scfg))
         if ok:
-            store.add(g, scfg.max_wallets)
+            store.add(g, scfg.max_wallets, via.get(w, ""))
         done += 1
-        say(f"[{done}/{len(cands)}] {w[:6]}… {g.closed_trades} closed, "
+        say(f"[{done}/{len(cands)}] {w[:6]}… ({via.get(w, '?')}) "
+            f"{g.closed_trades} closed, "
             f"{g.win_rate:.0%} wr, {g.net_sol:+.2f} SOL "
             f"{'→ TRACKING 🧠' if ok else ''}")
         return g

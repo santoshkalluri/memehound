@@ -66,3 +66,107 @@ def test_clusters_persist_and_rebuild(tmp_path):
     c.save(force=True)
     c2 = Clusters(path)
     assert c2.same("a", "b")
+
+
+# ---------------------------------------------------- winner-seller discovery
+
+def tok(mint, symbol, liq=50000, vol_h1=9000, chg_h1=0.0, chg_h24=0.0,
+        pair="P"):
+    from memehound.models import Token
+    return Token(mint=mint, symbol=symbol, pair_address=pair,
+                 liquidity_usd=liq, vol_h1=vol_h1,
+                 chg_h1=chg_h1, chg_h24=chg_h24)
+
+
+def test_pick_winners_filters_and_ranks_fresh_pumps_first(cfg):
+    tokens = {
+        "fresh": tok("fresh", "FRESH", chg_h1=60, chg_h24=10),
+        "stale": tok("stale", "STALE", chg_h1=2, chg_h24=150),
+        "thin": tok("thin", "THIN", liq=2000, chg_h1=300, chg_h24=900),
+        "flat": tok("flat", "FLAT", chg_h1=5, chg_h24=20),
+        "nopair": tok("nopair", "NOPAIR", chg_h1=90, chg_h24=90, pair=""),
+        "quiet": tok("quiet", "QUIET", vol_h1=100, chg_h1=90, chg_h24=90),
+    }
+    w = scout.pick_winners(tokens, cfg.scout)
+    # fresh h1 pump outranks a bigger pump that ended hours ago;
+    # thin liquidity / dead tape / no pair never qualify
+    assert [t.symbol for t in w] == ["FRESH", "STALE"]
+
+
+def test_near_miss_is_two_of_three(cfg):
+    from memehound.models import WalletGrade
+    on_cusp = WalletGrade(wallet="W", closed_trades=7, wins=4, net_sol=0.1)
+    assert not scout.passes(on_cusp, cfg.scout)
+    assert scout.near_miss(on_cusp, cfg.scout)          # closed ✓ wr ✓ net ✗
+    bot = WalletGrade(wallet="B", closed_trades=0, wins=0, net_sol=0.0)
+    assert not scout.near_miss(bot, cfg.scout)
+    passer = WalletGrade(wallet="P", closed_trades=5, wins=4, net_sol=2.0)
+    assert scout.passes(passer, cfg.scout)
+    assert not scout.near_miss(passer, cfg.scout)       # passing ≠ near
+
+
+def test_store_near_miss_quarter_ttl(cfg, tmp_path):
+    import time
+    from memehound.models import WalletGrade
+    store = scout.Store(str(tmp_path))
+    g = WalletGrade(wallet="W", closed_trades=7, wins=4, net_sol=0.1)
+    store.record(g, passed=False, via="winner", near=True)
+    assert store.graded_recently("W", 24)               # inside 6h window
+    store.graded["W"]["at"] = time.time() - 7 * 3600
+    assert not store.graded_recently("W", 24)           # near: free after 6h
+    store.record(g, passed=False, via="hot-pair", near=False)
+    store.graded["W"]["at"] = time.time() - 7 * 3600
+    assert store.graded_recently("W", 24)               # full TTL still holds
+
+
+def test_label_marks_winner_channel():
+    from memehound.models import WalletGrade
+    g = WalletGrade(wallet="W", closed_trades=5, wins=4, net_sol=4.0)
+    assert "💰" in scout.label_for(g, "winner")
+    assert "💰" not in scout.label_for(g, "")
+
+
+def test_discover_sellers_keeps_pure_profit_takers_only(cfg):
+    """Sellers of the winner mint count; buyers and same-tx arb bots don't."""
+    import asyncio
+    import time
+
+    from memehound import sources
+    sources._sol_price_cache = (150.0, time.time())     # no network in tests
+
+    def fake_tx(signer, lamport_delta, mints_delta):
+        pre_tok = [{"owner": signer, "mint": m,
+                    "uiTokenAmount": {"uiAmount": 1000.0}}
+                   for m in mints_delta]
+        post_tok = [{"owner": signer, "mint": m,
+                     "uiTokenAmount": {"uiAmount": 1000.0 + d}}
+                    for m, d in mints_delta.items()]
+        return {"blockTime": 1_700_000_000,
+                "transaction": {"message": {"accountKeys": [
+                    {"pubkey": signer, "signer": True}]}},
+                "meta": {"err": None, "fee": 5000,
+                         "preBalances": [10_000_000_000],
+                         "postBalances": [10_000_000_000 + lamport_delta - 5000],
+                         "preTokenBalances": pre_tok,
+                         "postTokenBalances": post_tok}}
+
+    txs = {
+        "s1": fake_tx("SELLER", +2_000_000_000, {"WIN": -500}),
+        "s2": fake_tx("BUYER", -1_000_000_000, {"WIN": +300}),
+        "s3": fake_tx("ARB", +50_000_000, {"WIN": -100, "OTHER": +100}),
+        "s4": fake_tx("DUST", +10_000_000, {"WIN": -1}),     # 0.01 SOL < floor
+    }
+
+    class FakeRpc:
+        async def signatures(self, addr, limit=50, before=None):
+            return [{"signature": s, "err": None} for s in txs]
+
+        async def transaction(self, sig):
+            return txs[sig]
+
+    async def run():
+        return await scout.discover_sellers(FakeRpc(),
+                                            [tok("WIN", "WIN", chg_h1=90)])
+
+    sellers = asyncio.run(run())
+    assert sellers == ["SELLER"]

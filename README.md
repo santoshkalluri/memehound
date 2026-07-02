@@ -55,12 +55,22 @@ Hard vetoes: freeze authority live → 🔴 always; can't sell → 🔴 always.
 pressure weighted by tape depth, healthy-vs-chasing price action, freshness,
 source overlap, smart-money inflow. 🟢 requires BOTH axes to clear the bar.
 
-**Scout.** Samples signers on the hottest pairs, rebuilds each wallet's last
-~20 swaps from raw pre/post balance diffs (works across every DEX, no program
-decoding), computes realized PnL / win rate / hold times, and only wallets
-with a provable record (default: ≥4 closed, ≥55% wins, ≥0.5 SOL net) earn a
-spot in `data/tracked.json`. Expect most candidates to fail — that's the
-point. Rerun it; the bar stays up so the list stays honest.
+**Scout.** Hunts where smart money is *provably standing*: tokens that
+already pumped (+40% h1 / +80% h24 with real liquidity), reading their recent
+tape for wallets doing pure sells — profit-takers cashing out into strength.
+That prior beats sampling random signers on hot pairs (measured: 25/26
+hot-pair candidates had zero closed round-trips — bots and snipers), which is
+kept only as padding. Each candidate's last swaps are rebuilt from raw
+pre/post balance diffs (works across every DEX, no program decoding), scored
+for realized PnL / win rate / hold times, and only wallets with a provable
+record (default: ≥4 closed, ≥55% wins, ≥0.5 SOL net) earn a spot in
+`data/tracked.json` — 💰 in the label marks the winner-seller channel, and
+`report` shows which channel actually produces passers. Winner-sellers get
+graded at 2× history depth (they earned the deeper read — it both rescues
+selective traders and exposes lucky ones), and near-misses (2 of 3
+thresholds) are re-checked at ¼ the regrade TTL instead of freezing with the
+zero-trade bots. Expect most candidates to fail — that's the point. Rerun
+it; the bar stays up so the list stays honest.
 
 **Tracker.** Realtime: one WebSocket subscription per tracked wallet — the
 node pushes every confirmed transaction the moment it lands (~1s copy

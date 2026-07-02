@@ -29,7 +29,11 @@ tracker:
   min_sol_amount: 0.1      # ignore trades smaller than this (dust/noise)
 
 scout:                     # smart-wallet auto-discovery
-  pairs_to_sample: 4       # hot pairs to pull recent traders from
+  winners_to_sample: 4     # already-pumped tokens to pull profit-takers from
+  winner_min_chg_pct: 80   # "winner" = +80% h24 (or +40% h1), with…
+  winner_min_liq_usd: 15000  # …enough liquidity that the sells are real
+  txs_per_winner: 15       # recent txs to read per winner hunting sellers
+  pairs_to_sample: 4       # hot pairs to pull recent traders from (padding)
   traders_per_pair: 20
   grade_per_run: 24        # wallets to grade per scout run (parallel, helius-speed)
   swaps_per_wallet: 20     # history depth when grading a wallet

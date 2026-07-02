@@ -33,6 +33,10 @@ DEFAULTS = {
         "min_sol_amount": 0.1,
     },
     "scout": {
+        "winners_to_sample": 4,     # already-pumped tokens to pull sellers from
+        "winner_min_chg_pct": 80,   # winner = +this% h24 (or half of it h1)
+        "winner_min_liq_usd": 15000,
+        "txs_per_winner": 15,
         "pairs_to_sample": 3,
         "traders_per_pair": 12,
         "grade_per_run": 16,

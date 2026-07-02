@@ -337,17 +337,20 @@ class App:
                     return
                 except asyncio.TimeoutError:
                     pass
+                winners = scout_mod.pick_winners(self.scanner.tokens,
+                                                 self.cfg.scout)
                 seasoned = [t for t in self.ranked
                             if t.pair_address and (t.age_min or 0) > 60]
                 hot = [t.pair_address for t in
                        (seasoned or [t for t in self.ranked if t.pair_address])
                        ][: self.cfg.scout.pairs_to_sample]
-                if not hot:
+                if not hot and not winners:
                     continue
                 try:
                     before = set(self.store.wallets)
                     self.log("🔭 auto-scout sweep…")
-                    await scout_mod.run_scout(self.cfg, self.rpc, hot, self.store)
+                    await scout_mod.run_scout(self.cfg, self.rpc, hot,
+                                              self.store, winners=winners)
                     new = set(self.store.wallets) - before
                     for w in new:
                         self.tracker.track(w, grade_line(self.store.wallets[w]))
@@ -550,14 +553,17 @@ async def cmd_scout(app: App):
     await app.scan_cycle()
     # pairs need some age: traders on 2-minute-old pairs have no closed
     # round-trips to grade yet
+    winners = scout_mod.pick_winners(app.scanner.tokens, app.cfg.scout)
     seasoned = [t for t in app.ranked
                 if t.pair_address and (t.age_min or 0) > 60]
     hot = (seasoned or [t for t in app.ranked if t.pair_address]
            )[: app.cfg.scout.pairs_to_sample]
-    console.print(f"scouting pairs: {', '.join(t.symbol for t in hot)}")
+    console.print(f"winners: {', '.join(t.symbol for t in winners) or 'none'} · "
+                  f"hot pairs: {', '.join(t.symbol for t in hot) or 'none'}")
     grades = await scout_mod.run_scout(app.cfg, app.rpc,
                                        [t.pair_address for t in hot],
-                                       app.store, progress=console.print)
+                                       app.store, progress=console.print,
+                                       winners=winners)
     kept = [g for g in grades if scout_mod.passes(g, app.cfg.scout)]
     console.print(f"\n[b]{len(kept)}[/] wallet(s) earned tracking "
                   f"({len(app.store.wallets)} total in data/tracked.json)")
@@ -616,6 +622,13 @@ async def cmd_report(app: App):
         app.prices = await S.jup_prices(mints)
         app.trader.shadow.fill(app.prices)
     s = app.trader.pnl_summary(app.prices)
+    chans: dict[str, list[int]] = {}
+    for row in app.store.graded.values():
+        c = chans.setdefault(row.get("via") or "hot-pair", [0, 0])
+        c[0] += 1
+        c[1] += bool(row.get("passed"))
+    scout_line = " · ".join(f"{via}: {p}/{n} passed"
+                            for via, (n, p) in sorted(chans.items())) or "—"
     for pos in app.trader.positions.values():
         now = app.prices.get(pos.mint, 0.0)
         if now:
@@ -629,7 +642,8 @@ async def cmd_report(app: App):
         f"realized ${s['realized_usd']:+.2f} · "
         f"unrealized ${s['unrealized_usd']:+.2f} · "
         f"deployed today {s['day_spent_sol']} SOL\n"
-        f"shadow ledger: {s['shadow']}",
+        f"shadow ledger: {s['shadow']}\n"
+        f"scout channels: {scout_line}",
         title="performance", border_style="dim"))
 
 
