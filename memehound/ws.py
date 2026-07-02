@@ -12,10 +12,12 @@ import json
 
 
 class WsFeed:
-    def __init__(self, rpc_url: str, enqueue, say, max_subs: int = 25):
+    def __init__(self, rpc_url: str, enqueue, say, max_subs: int = 25,
+                 logs_cb=None):
         self.url = (rpc_url.replace("https://", "wss://")
                     .replace("http://", "ws://"))
         self.enqueue = enqueue          # (wallet, signature) -> None, non-blocking
+        self.logs_cb = logs_cb          # optional (addr, sig, logs) -> None
         self.say = say
         self.max_subs = max_subs
         self.wanted: set[str] = set()
@@ -89,7 +91,10 @@ class WsFeed:
             sig = val.get("signature")
             if wallet and sig and val.get("err") is None:
                 self.notifications += 1
-                self.enqueue(wallet, sig)
+                if self.logs_cb is not None:
+                    self.logs_cb(wallet, sig, val.get("logs") or [])
+                else:
+                    self.enqueue(wallet, sig)
 
     async def run(self, stop: asyncio.Event):
         try:

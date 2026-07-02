@@ -78,7 +78,7 @@ class Shadow:
 
     def stats(self) -> dict:
         out = {}
-        for kind in ("green", "fresh-green", "convergence"):
+        for kind in ("green", "fresh-green", "convergence", "launch"):
             rows = [m for m in self.marks if m["kind"] == kind and m["p60"]]
             if not rows:
                 out[kind] = {"n": 0}

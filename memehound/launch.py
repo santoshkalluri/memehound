@@ -1,0 +1,248 @@
+"""The launch lane: pump.fun tokens at second zero, straight off the chain.
+
+No pump.fun API (it blocks datacenters anyway) — we subscribe to the pump
+program itself. `Create` instructions are filtered from the log stream
+without fetching transactions; only actual launches cost an RPC read. Each
+launch's bonding-curve account is derived mathematically from the mint, and
+price/velocity are decoded from raw curve bytes — also the only way to price
+pre-graduation tokens, which Jupiter cannot route.
+
+Entry gates (v1): dev's initial buy in the sweet spot (skin in the game but
+not a dump-sized stack) + SOL velocity into the curve after a settling
+window. Creator forensics are RECORDED into every shadow mark for the future
+learned scorer, but don't gate yet — burner creators are the norm here.
+
+PAPER ONLY by construction: the lane refuses to run with a live executor.
+This is the most casino-grade lane in the system; it earns trust through the
+shadow ledger or it stays a phantom.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import struct
+import time
+from dataclasses import dataclass, field
+
+from . import sources as S
+from .models import Token
+from .rpc import Rpc, parse_swaps
+
+PUMP_PROGRAM = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+CURVE_LAYOUT = "<QQQQQ?"          # after the 8-byte discriminator
+SETTLE_S = 90                     # velocity means nothing in the first moments
+CREATE_FETCH_MIN_GAP = 1.2        # pacing for create-tx fetches (mania bursts)
+
+
+def curve_address(mint: str) -> str:
+    from solders.pubkey import Pubkey
+    pda, _bump = Pubkey.find_program_address(
+        [b"bonding-curve", bytes(Pubkey.from_string(mint))],
+        Pubkey.from_string(PUMP_PROGRAM))
+    return str(pda)
+
+
+def parse_curve(b64_data: str) -> dict | None:
+    """Decode a bonding-curve account: reserves -> price + progress."""
+    try:
+        raw = base64.b64decode(b64_data)
+        (v_tok, v_sol, r_tok, r_sol, supply, complete) = struct.unpack_from(
+            CURVE_LAYOUT, raw, 8)
+    except (ValueError, struct.error):
+        return None
+    if not v_tok:
+        return None
+    price_sol = (v_sol / 1e9) / (v_tok / 1e6)     # SOL per token
+    return {"price_sol": price_sol,
+            "sol_raised": r_sol / 1e9,
+            "complete": bool(complete)}
+
+
+@dataclass
+class Launch:
+    mint: str
+    creator: str
+    curve: str
+    t0: float
+    dev_buy_sol: float = 0.0
+    sol_raised: float = 0.0
+    price_sol: float = 0.0
+    complete: bool = False
+    creator_age_days: float | None = None
+    creator_txs: int | None = None
+    marked: bool = False
+    checked: float = 0.0
+    history: list = field(default_factory=list)   # (age_s, sol_raised)
+
+    @property
+    def age_s(self) -> float:
+        return time.time() - self.t0
+
+    @property
+    def velocity(self) -> float:
+        """SOL flowing into the curve per minute, over the watch window."""
+        if self.age_s <= 0:
+            return 0.0
+        return self.sol_raised / (self.age_s / 60.0)
+
+
+def qualifies(launch: Launch, lcfg) -> bool:
+    return (SETTLE_S <= launch.age_s <= lcfg.watch_min * 60
+            and not launch.complete
+            and lcfg.min_dev_buy_sol <= launch.dev_buy_sol <= lcfg.max_dev_buy_sol
+            and launch.sol_raised >= lcfg.min_sol_raised
+            and launch.velocity >= lcfg.min_sol_velocity)
+
+
+class LaunchLane:
+    def __init__(self, cfg, rpc: Rpc, trader, log):
+        self.cfg = cfg
+        self.rpc = rpc
+        self.trader = trader
+        self.log = log
+        self.launches: dict[str, Launch] = {}
+        self.createq: asyncio.Queue = asyncio.Queue(maxsize=50)
+        self.seen_creates = 0
+        self.dropped = 0
+        self._last_fetch = 0.0
+
+    # ------------------------------------------------------------ intake
+
+    def on_program_log(self, _addr: str, sig: str, logs: list[str]):
+        """Firehose filter: only Create instructions cost anything further."""
+        if not any("Instruction: Create" in ln for ln in logs):
+            return
+        self.seen_creates += 1
+        try:
+            self.createq.put_nowait(sig)
+        except asyncio.QueueFull:
+            self.dropped += 1
+
+    async def _handle_create(self, sig: str):
+        tx = await self.rpc.transaction(sig)
+        if not tx or (tx.get("meta") or {}).get("err") is not None:
+            return
+        msg = (tx.get("transaction") or {}).get("message") or {}
+        keys = msg.get("accountKeys") or []
+        creator = next((k["pubkey"] for k in keys
+                        if isinstance(k, dict) and k.get("signer")), None)
+        mints = {row.get("mint") for row in
+                 ((tx.get("meta") or {}).get("postTokenBalances") or [])}
+        mints = {m for m in mints if m and m.endswith("pump")} or mints
+        if not creator or not mints:
+            return
+        mint = sorted(mints)[0]
+        if mint in self.launches:
+            return
+        dev_buy = sum(e["sol_amount"] for e in
+                      parse_swaps(tx, creator, await S.sol_price())
+                      if e["side"] == "BUY" and e["mint"] == mint)
+        try:
+            curve = curve_address(mint)
+        except Exception:
+            return
+        self.launches[mint] = Launch(
+            mint=mint, creator=creator, curve=curve,
+            t0=float(tx.get("blockTime") or time.time()), dev_buy_sol=dev_buy)
+        self.log(f"🚀 launch: {mint[:8]}… dev buy {dev_buy:.2f} SOL "
+                 f"(watching {len(self.launches)})")
+
+    async def _creator_snapshot(self, launch: Launch):
+        """Cheap forensics for the dataset: wallet age + activity count."""
+        sigs = await self.rpc.signatures(launch.creator, limit=25)
+        launch.creator_txs = len(sigs)
+        times = [s.get("blockTime") for s in sigs if s.get("blockTime")]
+        if times:
+            launch.creator_age_days = round(
+                (time.time() - min(times)) / 86400, 2)
+
+    # ------------------------------------------------------------ the loop
+
+    async def _sweep(self):
+        """Read every watched curve in one RPC call; decide on qualifiers."""
+        lcfg = self.cfg.launch
+        now = time.time()
+        # prune: too old, graduated, or dead
+        horizon = lcfg.watch_min * 60 + 300
+        for m in [m for m, l in self.launches.items()
+                  if l.age_s > horizon and m not in self.trader.positions]:
+            del self.launches[m]
+        watch = [l for l in self.launches.values()
+                 if l.age_s <= horizon or l.mint in self.trader.positions]
+        if not watch:
+            return
+        accounts = await self.rpc.get_accounts_b64([l.curve for l in watch])
+        solp = await S.sol_price()
+        for launch, acct in zip(watch, accounts):
+            if not acct or not acct.get("data"):
+                continue
+            state = parse_curve(acct["data"][0])
+            if not state:
+                continue
+            launch.sol_raised = state["sol_raised"]
+            launch.price_sol = state["price_sol"]
+            launch.complete = state["complete"]
+            launch.history.append((round(launch.age_s), launch.sol_raised))
+            price_usd = launch.price_sol * solp if solp else 0.0
+
+            # feed held launch positions through the normal exit ladder
+            if launch.mint in self.trader.positions and price_usd:
+                await self.trader.tick(launch.mint, price_usd, None, solp)
+                continue
+
+            if launch.marked or not qualifies(launch, lcfg):
+                continue
+            launch.marked = True
+            await self._creator_snapshot(launch)
+            tok = Token(mint=launch.mint, symbol=f"pump:{launch.mint[:4]}",
+                        price_usd=price_usd,
+                        liquidity_usd=launch.sol_raised * (solp or 0) * 2,
+                        pair_created_ms=int(launch.t0 * 1000),
+                        score=55.0, safety=50.0, momentum=60.0, verdict="🟡")
+            tok.sources.add("pump-launch")
+            self.trader.shadow.mark("launch", tok)
+            m = self.trader.shadow.marks[-1]
+            if m.get("mint") == launch.mint:      # extend the training row
+                m["f"].update({"dev_buy": round(launch.dev_buy_sol, 3),
+                               "velocity": round(launch.velocity, 2),
+                               "sol_raised": round(launch.sol_raised, 2),
+                               "creator_age_d": launch.creator_age_days,
+                               "creator_txs": launch.creator_txs})
+            self.log(f"🚀 qualifier: {launch.mint[:8]}… "
+                     f"{launch.velocity:.1f} SOL/min, "
+                     f"{launch.sol_raised:.1f} raised, "
+                     f"dev {launch.dev_buy_sol:.2f}")
+            open_launch = sum(1 for p in self.trader.positions.values()
+                              if p.reason == "launch")
+            if (lcfg.enabled and open_launch < lcfg.max_positions
+                    and not self.trader.breaker(solp) and price_usd):
+                await self.trader.open(tok, lcfg.base_sol, "launch", "", solp)
+
+    async def run(self, stop: asyncio.Event):
+        if self.trader.executor is not None:
+            self.log("🚀 launch lane is paper-only — refusing to arm in live mode")
+            return
+        while not stop.is_set():
+            # drain create queue with pacing
+            try:
+                sig = self.createq.get_nowait()
+                gap = CREATE_FETCH_MIN_GAP - (time.monotonic() - self._last_fetch)
+                if gap > 0:
+                    await asyncio.sleep(gap)
+                self._last_fetch = time.monotonic()
+                try:
+                    await self._handle_create(sig)
+                except Exception:
+                    pass
+                continue
+            except asyncio.QueueEmpty:
+                pass
+            try:
+                await self._sweep()
+            except Exception as e:
+                self.log(f"🚀 sweep error: {e!r}")
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=20)
+                return
+            except asyncio.TimeoutError:
+                pass

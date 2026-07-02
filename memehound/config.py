@@ -76,6 +76,16 @@ DEFAULTS = {
     "alerts": {
         "webhook_url": "",          # optional: Discord webhook or any JSON endpoint
     },
+    "launch": {                     # pump.fun second-zero lane (PAPER ONLY)
+        "enabled": True,
+        "base_sol": 0.03,           # tiny probes; this lane earns trust first
+        "max_positions": 2,
+        "watch_min": 10,            # how long a launch stays on the bench
+        "min_dev_buy_sol": 0.2,     # dev skin-in-the-game sweet spot
+        "max_dev_buy_sol": 5.0,     # above this the dev IS the exit liquidity
+        "min_sol_raised": 3.0,      # real interest, not just the dev
+        "min_sol_velocity": 1.0,    # SOL/min into the curve
+    },
     "breakers": {
         "max_daily_loss_sol": 0.75,
         "max_consecutive_losses": 4,

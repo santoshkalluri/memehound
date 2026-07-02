@@ -298,6 +298,16 @@ class App:
                                    lambda *_: None, max_subs=12)
             self._sync_pool_subs()              # restored positions subscribe now
 
+        launchlane = programfeed = None
+        if self.cfg.launch.enabled and self.trader.executor is None:
+            from .launch import PUMP_PROGRAM, LaunchLane
+            launchlane = LaunchLane(self.cfg, self.rpc, self.trader, self.log)
+            programfeed = WsFeed(self.cfg.rpc_url, lambda *_: None,
+                                 lambda *_: None, max_subs=2,
+                                 logs_cb=launchlane.on_program_log)
+            programfeed.want(PUMP_PROGRAM)
+            self.log("🚀 launch lane armed (paper): watching pump.fun creates")
+
         async def tick_loop():
             """Consume pool-activity triggers: fresh price + exit check in ~2s."""
             while not stop.is_set():
@@ -384,6 +394,9 @@ class App:
             tasks.append(asyncio.create_task(self.ws.run(stop)))
         if self.poolfeed is not None:
             tasks.append(asyncio.create_task(self.poolfeed.run(stop)))
+        if launchlane is not None:
+            tasks.append(asyncio.create_task(launchlane.run(stop)))
+            tasks.append(asyncio.create_task(programfeed.run(stop)))
         deadline = time.time() + minutes * 60 if minutes else None
         try:
             if self.headless:

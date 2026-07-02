@@ -94,6 +94,14 @@ class Rpc:
             return None
         return 100.0 * sum(vals[1:11]) / supply
 
+    async def get_accounts_b64(self, pubkeys: list[str]) -> list:
+        """getMultipleAccounts, base64 — one round-trip for many accounts."""
+        if not pubkeys:
+            return []
+        res = await self.call("getMultipleAccounts", [
+            pubkeys, {"encoding": "base64", "commitment": "confirmed"}])
+        return (res or {}).get("value") or [None] * len(pubkeys)
+
     # ---- wallet activity reads
 
     async def signatures(self, addr: str, limit: int = 20,
