@@ -56,6 +56,9 @@ class Token:
     inflow_proven: dict = field(default_factory=dict)  # proven wallet -> USD bought (tape window)
     inflow_promising: int = 0
     inflow_dumb: int = 0      # proven losers buying = exit liquidity arriving
+    whale_buy: float = 0.0    # largest single buy (USD) in the tape window
+    shakeout: str = "unknown" # pre | dipping | reclaiming — first-dip state
+    meta_heat: int = 0        # name matches the running winner narrative
 
     # scoring output
     safety: float = 0.0

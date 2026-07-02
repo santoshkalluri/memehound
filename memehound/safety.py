@@ -87,10 +87,15 @@ class Enricher:
                 trades = await S.gecko_trades(tok.pair_address)
                 fp = tape.analyze(trades)
                 flow = self.traderdb.inflow(trades) if self.traderdb else None
-                cached = (fp["organic"] if fp else None, flow)
-                self._tape[tok.mint] = (now, cached)
-            organic, flow = cached if cached else (None, None)
+                whale = max((t.get("usd") or 0.0 for t in trades
+                             if t.get("side") == "buy"), default=0.0)
+                cached = (fp["organic"] if fp else None, flow, whale)
+            organic, flow, whale = (cached if cached and len(cached) == 3
+                                    else (None, None, 0.0))
+            if tok.pair_address and now - at > TAPE_TTL:
+                self._tape[tok.mint] = (now, (organic, flow, whale))
             tok.tape_organic = organic
+            tok.whale_buy = round(whale, 2)
             if flow:
                 tok.inflow_proven = flow["proven"]
                 tok.inflow_promising = flow["promising"]

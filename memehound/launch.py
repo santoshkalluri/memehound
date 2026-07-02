@@ -191,7 +191,10 @@ def launch_intel(l: Launch) -> dict:
     return {"snipers": len(snipers),
             "sniper_held_pct": round(100.0 * held / TOTAL_SUPPLY, 1),
             "bundle_wallets": max(buckets.values()) if buckets else 0,
-            "buyers": len(l.buyers), "dev_sold": l.dev_sold}
+            "buyers": len(l.buyers), "dev_sold": l.dev_sold,
+            # pump.fun bonds at ~85 SOL raised: late-curve momentum is a
+            # documented window; either way the model needs the coordinate
+            "progress": round(min(1.0, l.sol_raised / 85.0), 3)}
 
 
 def intel_veto(intel: dict) -> str | None:

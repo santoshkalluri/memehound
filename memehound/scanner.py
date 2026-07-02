@@ -11,6 +11,63 @@ from .rpc import Rpc
 
 PRUNE_AFTER_S = 24 * 3600
 BARS = "▁▂▃▄▅▆▇█"
+META_STOP = {"the", "coin", "token", "official", "solana", "sol", "pump",
+             "fun", "and", "for", "with", "inu", "meme"}
+
+
+def shakeout_state(prices: list) -> str:
+    """New tokens spike, retrace 30-50% as snipers exit, and the durable move
+    starts on the reclaim — the most consistent entry doctrine on record.
+    pre = still first-leg | dipping = inside the retrace | reclaiming = entry."""
+    vals = [p for p in prices if p > 0]
+    if len(vals) < 4:
+        return "unknown"
+    peak = max(vals)
+    pi = vals.index(peak)
+    after = vals[pi:]
+    trough = min(after)
+    retrace = (peak - trough) / peak
+    if retrace < 0.30:
+        return "pre"
+    return "reclaiming" if vals[-1] >= trough * 1.15 else "dipping"
+
+
+class MetaRadar:
+    """Which narrative is paying TODAY: word frequencies from actual winners'
+    names, decayed hourly. A new token matching the hot meta gets a tag."""
+
+    def __init__(self):
+        self.words: dict[str, list] = {}     # word -> [weight, last_ts]
+
+    @staticmethod
+    def _tokenize(*names) -> set:
+        import re
+        out = set()
+        for n in names:
+            for w in re.findall(r"[a-z]{3,12}", (n or "").lower()):
+                if w not in META_STOP:
+                    out.add(w)
+        return out
+
+    def note_winner(self, tok: Token):
+        now = time.time()
+        for w in self._tokenize(tok.symbol, tok.name):
+            row = self.words.setdefault(w, [0.0, now])
+            age_h = (now - row[1]) / 3600
+            row[0] = row[0] * (0.9 ** age_h) + 1.0     # decay then count
+            row[1] = now
+        if len(self.words) > 500:
+            for w in sorted(self.words, key=lambda w: self.words[w][0])[:100]:
+                del self.words[w]
+
+    def heat(self, tok: Token) -> int:
+        now = time.time()
+        n = 0
+        for w in self._tokenize(tok.symbol, tok.name):
+            row = self.words.get(w)
+            if row and row[0] * (0.9 ** ((now - row[1]) / 3600)) >= 3.0:
+                n += 1
+        return n
 
 
 def sparkline(values, width: int = 10) -> str:
@@ -49,6 +106,8 @@ class Scanner:
         self.enricher = safety.Enricher(rpc, cfg)
         self.tokens: dict[str, Token] = {}
         self.history: dict[str, deque] = {}     # mint -> recent scores
+        self.price_hist: dict[str, deque] = {}  # mint -> recent prices
+        self.meta = MetaRadar()
         self.price_hist: dict[str, deque] = {}  # mint -> recent prices (charts)
         self.scans = 0
         self.last_scan_s = 0.0
@@ -112,6 +171,18 @@ class Scanner:
             for tok in top:
                 safety.score(tok, self.cfg)
 
+        # winner narratives feed the meta radar; candidates get tagged
+        for tok in self.tokens.values():
+            if (tok.liquidity_usd >= 15_000
+                    and (tok.chg_h1 >= 40 or tok.chg_h24 >= 80)):
+                self.meta.note_winner(tok)
+        for tok in candidates:
+            ph = self.price_hist.setdefault(tok.mint, deque(maxlen=30))
+            if tok.price_usd:
+                ph.append(tok.price_usd)
+            tok.shakeout = shakeout_state(list(ph))
+            tok.meta_heat = self.meta.heat(tok)
+
         # score velocity: reward tokens whose composite is climbing scan-over-scan
         for tok in candidates:
             if tok.price_usd:
@@ -132,6 +203,7 @@ class Scanner:
         cutoff = time.time() - PRUNE_AFTER_S
         for mint in [m for m, t in self.tokens.items() if t.first_seen < cutoff]:
             del self.tokens[mint]
+            self.price_hist.pop(mint, None)
         alive = set(self.tokens)
         for mint in [m for m in self.history if m not in alive]:
             del self.history[mint]

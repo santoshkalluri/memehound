@@ -49,6 +49,10 @@ class Shadow:
                                      "tape": tok.tape_organic,
                                      "rug": tok.rug_score,
                                      "src": len(tok.sources),
+                                     "shake": tok.shakeout,
+                                     "whale": tok.whale_buy,
+                                     "meta": tok.meta_heat,
+                                     "utc_h": time.gmtime(now).tm_hour,
                                      "trend": tok.trend}})
             if len(self.marks) > SHADOW_MAX:
                 # evict fully-scored oldest first — an unscored mark is the
@@ -666,6 +670,12 @@ class Trader:
             return
         age = tok.age_min
         if age is None or age > c.fresh_green_max_age_min:
+            return
+        if tok.shakeout == "dipping":
+            # first-leg snipers are actively exiting — the doctrine entry is
+            # the reclaim, never the falling knife. pre/reclaiming both pass.
+            self.journal("fresh_green_dip_skip", mint=tok.mint,
+                         symbol=tok.symbol)
             return
         if len(self.positions) >= c.max_open_positions or self.breaker(sol_price):
             return
