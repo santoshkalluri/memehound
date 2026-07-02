@@ -49,6 +49,8 @@ DEFAULTS = {
         "max_wallets": 40,
         "auto_every_min": 20,       # rerun scout inside `watch` this often (0 = off)
         "regrade_after_h": 24,      # don't re-grade a wallet sooner than this
+        "revalidate_after_h": 6,    # tracked wallets re-earn their spot this often
+        "demote_strikes": 2,        # failed revalidations before demotion
     },
     "copy": {
         "enabled": True,
@@ -62,6 +64,10 @@ DEFAULTS = {
         "require_safety": 45,
         "slippage_bps": 250,
         "sim_haircut_pct": 1.5,
+        "max_entry_slip_pct": 10,   # skip copies filling >10% over the leader
+        "max_chase_m5_pct": 30,     # don't copy a leader chasing a +30% 5-min candle
+        "mute_after_losses": 3,     # K straight losing copies mutes the leader…
+        "mute_hours": 12,           # …for this long (shadow keeps measuring)
         "breakeven_at_pct": 50,     # once up this much, stop-out at entry, not -35%
         "fresh_green_paper": True,  # paper-only strategy: buy brand-new greens
         "fresh_green_max_age_min": 30,

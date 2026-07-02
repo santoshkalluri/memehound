@@ -108,7 +108,8 @@ class Trader:
         self.conviction = ConvictionEngine(cfg)
         self.recent_buys: dict[str, dict[str, float]] = {}   # mint -> wallet -> ts
         self.last_price_at: dict[str, float] = {}            # mint -> ts (reaper)
-        self.recently_closed: dict[str, float] = {}          # mint -> closed ts
+        self.recently_closed: dict[str, float] = {}
+        self.leader_stats: dict[str, list] = {}   # leader -> [[ts, pnl_usd] x8]          # mint -> closed ts
         self._regime_ok = True                                # log transitions once
         self.conv_scores: dict[str, float] = {}              # mint -> live conviction
         self.equity: list = []                                # [(ts, total pnl usd)]
@@ -121,6 +122,19 @@ class Trader:
         self._load()
 
     # ------------------------------------------------------------ persistence
+
+    def _leader_muted(self, wallet: str) -> str:
+        """A leader whose last K copies ALL lost money is muted for a while:
+        their fills may be profitable for them, but copyability is measured
+        on OUR fills. Timed redemption; shadow marks keep collecting evidence."""
+        c = self.cfg.copy
+        k = int(c.mute_after_losses)
+        rows = (self.leader_stats.get(wallet) or [])[-k:]
+        if len(rows) < k or any(pnl >= 0 for _, pnl in rows):
+            return ""
+        if time.time() - rows[-1][0] >= c.mute_hours * 3600:
+            return ""
+        return f"{k} straight losing copies"
 
     def _load(self):
         path = os.path.join(self.data_dir, STATE)
@@ -159,6 +173,7 @@ class Trader:
             self.day_realized_usd = st.get("day_realized_usd", 0.0)
         self.consec_losses = st.get("consec_losses", 0)
         self.cooldown_until = st.get("cooldown_until", 0.0)
+        self.leader_stats = st.get("leader_stats", {}) or {}
         # restored positions get fresh reaper grace: one transient price miss
         # right after a restart must not write a healthy position off at -100%
         now = time.time()
@@ -176,7 +191,8 @@ class Trader:
               "day": self.day, "day_spent_sol": self.day_spent_sol,
               "day_realized_usd": self.day_realized_usd,
               "consec_losses": self.consec_losses,
-              "cooldown_until": self.cooldown_until}
+              "cooldown_until": self.cooldown_until,
+              "leader_stats": self.leader_stats}
         path = os.path.join(self.data_dir, STATE)
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -313,6 +329,36 @@ class Trader:
                          safety=tok.safety, wallet=ev.wallet)
             return
 
+        # ---- copyability guards: their PnL is not our PnL ----
+        # the leader's exact fill rides in the parsed event; if the price has
+        # already run past it, we would be buying the exit liquidity for the
+        # very move we are copying
+        lead_px = (ev.sol_amount / ev.token_amount * sol_price
+                   if ev.token_amount else 0.0)
+        if lead_px and tok.price_usd:
+            slip = (tok.price_usd / lead_px - 1) * 100
+            if slip > c.max_entry_slip_pct:
+                self.log(f"🐢 too late on {tok.symbol}: +{slip:.0f}% over "
+                         f"{ev.wallet[:6]}…'s fill — skipping")
+                self.journal("copy_slip_skip", mint=ev.mint, wallet=ev.wallet,
+                             slip_pct=round(slip, 1))
+                self.shadow.mark("copy-skipped", tok)
+                return
+        if not convergence and tok.chg_m5 > c.max_chase_m5_pct:
+            self.log(f"🐢 {ev.wallet[:6]}… is chasing {tok.symbol} "
+                     f"(+{tok.chg_m5:.0f}% m5) — not compounding lateness")
+            self.journal("copy_chase_skip", mint=ev.mint, wallet=ev.wallet,
+                         chg_m5=round(tok.chg_m5, 1))
+            self.shadow.mark("copy-skipped", tok)
+            return
+        if not convergence:
+            muted = self._leader_muted(ev.wallet)
+            if muted:
+                self.log(f"🔇 {ev.wallet[:6]}… muted ({muted}) — shadow only")
+                self.shadow.mark("copy-muted", tok)
+                return
+        self.shadow.mark("copy-taken", tok)   # same phantom basis as skips
+
         sol = self._size_sol(tok, convergence, sol_price)
         if sol < 0.01:
             return
@@ -393,6 +439,10 @@ class Trader:
             self.conv_scores.pop(mint, None)
             self.last_price_at.pop(mint, None)
             self.recently_closed[mint] = time.time()
+            if pos.leader:
+                hist = self.leader_stats.setdefault(pos.leader, [])
+                hist.append([round(time.time(), 1), round(pos.realized_usd, 2)])
+                del hist[:-8]
             if len(self.recently_closed) > 100:
                 oldest = min(self.recently_closed, key=self.recently_closed.get)
                 del self.recently_closed[oldest]

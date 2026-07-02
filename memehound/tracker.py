@@ -48,6 +48,8 @@ class Tracker:
     def untrack(self, addr: str):
         self.wallets.pop(addr, None)
         self.cursor.pop(addr, None)
+        if self.ws is not None:
+            self.ws.unwant(addr)      # topup loop unsubscribes on its next pass
 
     # ------------------------------------------------------------ pipeline
 

@@ -33,6 +33,7 @@ MAX_WINNER_CHG_PCT = 2000    # beyond ~20x the "gain" is a launch-tick artifact 
                              # tape is all snipers (measured: 3/3 tokens >2700% gave zero
                              # profit-takers; 3/3 in 110-470% gave 4-7)
 _last_birdeye = 0.0          # module-level cadence guard (CU budget is monthly)
+BLEED_SOL = -1.0             # re-grade this deep in the red = demoted on the spot
 
 
 def _tx_signer(tx) -> str | None:
@@ -246,6 +247,55 @@ class Store:
                             key=lambda kv: kv[1].get("net_sol", 0), reverse=True)
             self.wallets = dict(ranked[:max_wallets])
         self.save()
+
+
+def apply_revalidation(row: dict, g: WalletGrade, scfg) -> str:
+    """One re-grade against a tracked wallet's row (mutated in place).
+
+    kept    — passes the full bar again: stats refreshed, strikes wiped
+    strike  — below the bar but not bleeding: hysteresis, not execution
+    demoted — bleeding hard, or a second strike: the spot is un-earned
+    """
+    row.update(g.as_dict())
+    row["revalidated_at"] = time.time()
+    row["label"] = label_for(g, row.get("via", ""))
+    if passes(g, scfg):
+        row["strikes"] = 0
+        return "kept"
+    if g.net_sol <= BLEED_SOL:
+        return "demoted"
+    row["strikes"] = row.get("strikes", 0) + 1
+    return "demoted" if row["strikes"] >= scfg.demote_strikes else "strike"
+
+
+async def revalidate(cfg, rpc: Rpc, store: Store,
+                     progress=None) -> list[tuple[str, str, str]]:
+    """Tracked wallets must KEEP earning their spot: re-grade everyone past
+    the revalidation age at winner-channel depth. Wallet performance decays
+    in hours (measured: an A-tier pass went cold within 4h) and a stale list
+    feeds the copy engine losses. Returns [(wallet, action, label)]."""
+    scfg = cfg.scout
+    say = progress or (lambda *_: None)
+    now = time.time()
+    due = [w for w, row in store.wallets.items()
+           if now - row.get("revalidated_at", row.get("graded_at", 0))
+           > scfg.revalidate_after_h * 3600]
+    out: list[tuple[str, str, str]] = []
+    for w in due:
+        depth = scfg.swaps_per_wallet * 2
+        events = await wallet_history(rpc, w, depth, max_tx=depth + 10)
+        g = grade(events, w)
+        row = store.wallets[w]
+        action = apply_revalidation(row, g, scfg)
+        out.append((w, action, row["label"]))
+        say(f"revalidate {w[:6]}…: {g.closed_trades}cl {g.win_rate:.0%} "
+            f"{g.net_sol:+.2f} SOL → {action}")
+        if action == "demoted":
+            del store.wallets[w]
+            store.record(g, False, row.get("via", ""), near=near_miss(g, scfg))
+    if due:
+        store.save()
+    return out
 
 
 async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
