@@ -30,6 +30,60 @@ console = Console()
 # lines with these prefixes are pushed to the webhook (if configured)
 ALERT_PREFIXES = ("🟩", "🟥", "💀", "🕸", "🛡", "🧠", "🟢", "⚡", "⛔")
 
+RADAR_FILE = "radar.json"
+RADAR_KEYS = ("mint", "symbol", "score", "trend", "spark", "safety", "momentum",
+              "liquidity_usd", "vol_m5", "pair_created_ms", "roundtrip_pct",
+              "mint_renounced", "freeze_renounced", "rug_score", "verdict",
+              "boosts")
+FEED_STYLES = (("🟩", "bold green"), ("🟥", "bold red"), ("🟢", "green"),
+               ("👁", "cyan"), ("⛔", "yellow"), ("🕸", "yellow"),
+               ("💀", "red"), ("🧠", "magenta"), ("🛡", "blue"),
+               ("🔭", "magenta"), ("📡", "bright_black"),
+               ("⚡", "bright_black"))
+
+
+def dump_radar(path: str, ranked: list[Token], scans: int, scan_s: float):
+    """Publish the board so `top` can render it without running an engine."""
+    rows = []
+    for t in ranked[:15]:
+        row = {k: getattr(t, k) for k in RADAR_KEYS}
+        row["sources"] = sorted(t.sources)
+        row["smart"] = len(t.smart_buyers)
+        rows.append(row)
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"t": time.time(), "scans": scans,
+                       "scan_s": scan_s, "rows": rows}, f)
+    except OSError:
+        pass
+
+
+def load_radar(path: str) -> tuple[list[Token], dict]:
+    try:
+        with open(path, encoding="utf-8") as f:
+            blob = json.load(f)
+    except (OSError, ValueError):
+        return [], {}
+    toks = []
+    for row in blob.get("rows", []):
+        smart = row.pop("smart", 0)
+        srcs = row.pop("sources", [])
+        tok = Token(**{k: v for k, v in row.items() if k in RADAR_KEYS})
+        tok.sources = set(srcs)
+        tok.smart_buyers = set(range(smart))   # only the count is displayed
+        toks.append(tok)
+    return toks, blob
+
+
+def feed_text(lines: list[str]) -> Text:
+    txt = Text()
+    for ln in lines:
+        style = next((s for emoji, s in FEED_STYLES if emoji in ln[:24]), "white")
+        txt.append(ln.rstrip() + "\n", style=style)
+    if not lines:
+        txt.append("…waiting for events…", style="dim")
+    return txt
+
 
 # ------------------------------------------------------------------ rendering
 
@@ -188,6 +242,8 @@ class App:
         self.prices = prices
         await self.trader.refresh(prices, self.scanner.tokens, await S.sol_price())
         self.trader.save()
+        dump_radar(os.path.join(self.cfg.data_dir, RADAR_FILE), self.ranked,
+                   self.scanner.scans, self.scanner.last_scan_s)
 
     # ---- dashboard
 
@@ -332,8 +388,9 @@ async def cmd_scan(app: App):
 async def cmd_top(app: App):
     """Read-only live dashboard attached to the running watch daemon.
 
-    Renders from the daemon's state files + log — no engine, no writes, safe
-    to run alongside it (and to close whenever; the daemon doesn't care).
+    Renders from the daemon's published files (radar.json, watch.log, trader
+    state) — no engine, no writes, safe to run alongside it. Ctrl-C detaches;
+    the daemon doesn't notice.
     """
     from rich.live import Live
 
@@ -342,46 +399,58 @@ async def cmd_top(app: App):
     logpath = os.path.join(data, "watch.log")
     pidpath = os.path.join(data, "watch.pid")
     prices: dict[str, float] = {}
+    solp = 0.0
 
     def daemon_state() -> str:
         try:
             with open(pidpath, encoding="utf-8") as f:
                 pid = int(f.read().split()[0])
             os.kill(pid, 0)                    # signal 0 = existence check
-            return f"[green]● daemon pid {pid}[/]"
+            return f"[bold green]● live[/] [dim]pid {pid}[/]"
         except (OSError, ValueError):
-            return "[red]○ daemon not running[/] — ./start.sh"
+            return "[bold red]○ daemon down[/] [dim]run: memehound start[/]"
 
     def render():
         t = _Trader(app.cfg, data)             # fresh read of state files
         s = t.pnl_summary(prices)
+        ranked, meta = load_radar(os.path.join(data, RADAR_FILE))
+        radar_age = time.time() - meta.get("t", 0) if meta else 0
         try:
             with open(logpath, encoding="utf-8") as f:
-                tail = "".join(f.readlines()[-14:]).rstrip()
+                tail = f.readlines()[-12:]
         except OSError:
-            tail = "(no watch.log yet)"
+            tail = []
         sh = " · ".join(
             f"{k} n={v.get('n', 0)}"
-            + (f" hit={v['hit_rate_60m']:.0%}" if v.get("n") else "")
+            + (f" hit {v['hit_rate_60m']:.0%} med {v['median_60m_pct']:+.1f}%"
+               if v.get("n") else "")
             for k, v in s["shadow"].items())
-        head = (f"[b]memehound top[/] · {daemon_state()} · "
+        pnl_style = "green" if s["realized_usd"] + s["unrealized_usd"] >= 0 else "red"
+        head = (f"[b cyan]memehound[/] {daemon_state()} · "
+                f"SOL ${solp:,.0f} · scan #{meta.get('scans', '—')} "
+                f"[dim]({radar_age:.0f}s ago)[/] · "
                 f"open {s['open']} · closed {s['closed']} "
                 f"(win {s['win_rate'] if s['win_rate'] is not None else '—'}) · "
-                f"realized ${s['realized_usd']:+.2f} · "
-                f"unrealized ${s['unrealized_usd']:+.2f} · "
-                f"day {s['day_spent_sol']} SOL")
+                f"[{pnl_style}]realized ${s['realized_usd']:+.2f} · "
+                f"unrealized ${s['unrealized_usd']:+.2f}[/] · "
+                f"day {s['day_spent_sol']} SOL · [dim]{time.strftime('%H:%M:%S')}[/]")
         return Group(
-            Panel(head, border_style="dim"),
-            Panel(Text(tail), title="live feed (watch.log)", border_style="dim"),
+            Panel(head, border_style="cyan"),
+            Panel(radar_table(ranked, 10),
+                  title=f"[b]radar[/] · top {min(10, len(ranked))}",
+                  border_style="dim"),
+            Panel(feed_text(tail), title="[b]feed[/]", border_style="dim"),
             Panel(positions_table(t, prices),
-                  title=f"positions · shadow {sh}", border_style="dim"),
+                  title=f"[b]positions[/] · shadow: {sh}", border_style="dim"),
         )
 
-    last_px = 0.0
+    solp = await S.sol_price()
+    last_px = time.time()
     try:
         with Live(render(), console=console, refresh_per_second=1) as live:
             while True:
                 if time.time() - last_px > 10:
+                    solp = await S.sol_price()
                     mints = list(_Trader(app.cfg, data).positions)
                     if mints:
                         prices.update(await S.jup_prices(mints))
