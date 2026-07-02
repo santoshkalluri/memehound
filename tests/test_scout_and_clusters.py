@@ -34,9 +34,11 @@ def test_grade_sells_without_buys_ignored():
 
 
 def test_passes_bar(cfg):
+    # holds must look human — perfect wins on 10-second holds now trip the
+    # farm-guard by design, so this wallet holds ~30 minutes
     g = scout.grade([ev("BUY", m, 100, 0.5, i) for i, m in
                      enumerate("ABCD")] +
-                    [ev("SELL", m, 100, 1.0, 10 + i) for i, m in
+                    [ev("SELL", m, 100, 1.0, 1800 + i) for i, m in
                      enumerate("ABCD")], "W")
     assert g.closed_trades == 4 and g.win_rate == 1.0
     assert scout.passes(g, cfg.scout)
