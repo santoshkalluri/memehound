@@ -22,6 +22,23 @@ def sparkline(values, width: int = 10) -> str:
     return "".join(BARS[int((v - lo) / span * (len(BARS) - 1))] for v in vals)
 
 
+def merge_pair_fields(tok: Token, fields: dict) -> None:
+    """Merge feed fields onto a token, refusing a pair DOWNGRADE.
+
+    Hot mints attract parasite pools (observed: 10 pools on one mint, nine
+    holding <$250). A thin clone's fields would otherwise overwrite the real
+    pool's price with fantasy prints and reset pair age — which re-arms
+    fresh-green and books entries at prices that never existed."""
+    new_pair = fields.get("pair_address") or ""
+    if (tok.pair_address and new_pair and new_pair != tok.pair_address
+            and fields.get("liquidity_usd", 0.0)
+            < max(tok.liquidity_usd, 1.0) * 0.5):
+        return
+    for k, v in fields.items():
+        if v or k in ("chg_m5", "chg_h1", "chg_h24"):
+            setattr(tok, k, v)
+
+
 class Scanner:
     def __init__(self, cfg, rpc: Rpc):
         self.cfg = cfg
@@ -54,9 +71,7 @@ class Scanner:
         for m, fields in {**newp, **trend}.items():
             add(m, "gecko-new" if m in newp else "gecko-trend")
             tok = self.tokens.get(m) or Token(mint=m)
-            for k, v in fields.items():
-                if v:
-                    setattr(tok, k, v)
+            merge_pair_fields(tok, fields)
             self.tokens[m] = tok
         for m in pump:
             add(m, "pumpfun")
@@ -79,9 +94,7 @@ class Scanner:
         for mint, srcs in found.items():
             tok = self.tokens.get(mint) or Token(mint=mint)
             tok.sources |= srcs
-            for k, v in (fields_by_mint.get(mint) or {}).items():
-                if v or k in ("chg_m5", "chg_h1", "chg_h24"):
-                    setattr(tok, k, v)
+            merge_pair_fields(tok, fields_by_mint.get(mint) or {})
             tok.seen_at = now       # market fields are fresh as of this scan
             self.tokens[mint] = tok
 

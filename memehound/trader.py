@@ -12,6 +12,7 @@ import os
 import time
 from datetime import date
 
+from . import sources as S
 from .conviction import ConvictionEngine
 from .models import Position, Token, WalletEvent
 
@@ -373,6 +374,17 @@ class Trader:
                 or len(self.positions) >= self.cfg.copy.max_open_positions):
             return
         price = tok.price_usd
+        # confirm the print against Jupiter's routed price: a parasite pool's
+        # fantasy tick must never become an entry (observed: feed $1.43 vs
+        # real $0.0004 — a 3600x phantom that booked a guaranteed "loss")
+        if price:
+            jup = (await S.jup_prices([tok.mint])).get(tok.mint, 0.0)
+            if jup and abs(price / jup - 1) > 0.35:
+                self.log(f"⛔ price print rejected for {tok.symbol}: "
+                         f"feed ${price:.8f} vs jupiter ${jup:.8f}")
+                self.journal("entry_price_rejected", mint=tok.mint,
+                             feed=price, jup=jup, reason=reason)
+                return
         qty = None
         if self.executor is not None:
             ok, detail, qty = await self.executor.buy(tok, sol)

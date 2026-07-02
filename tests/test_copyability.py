@@ -102,3 +102,33 @@ def test_revalidation_bleeding_demotes_instantly(cfg):
     row = {"via": "winner"}
     assert scout.apply_revalidation(row, _grade(3, 2, -1.5),
                                     cfg.scout) == "demoted"
+
+
+def test_parasite_pool_cannot_downgrade_pair(cfg):
+    from memehound.scanner import merge_pair_fields
+    tok = make_tok(price=0.0003)
+    tok.pair_address, tok.liquidity_usd, tok.pair_created_ms = "REAL", 52_000, 111
+    # $139 clone pool: fantasy price, fresh age — must be ignored wholesale
+    merge_pair_fields(tok, {"pair_address": "CLONE", "liquidity_usd": 139.0,
+                            "price_usd": 1.43, "pair_created_ms": 999,
+                            "chg_h24": 112055.0})
+    assert (tok.pair_address, tok.price_usd, tok.pair_created_ms) == ("REAL", 0.0003, 111)
+    # a genuinely deeper pool (graduation/migration) upgrades normally
+    merge_pair_fields(tok, {"pair_address": "DEEPER", "liquidity_usd": 90_000.0,
+                            "price_usd": 0.00031})
+    assert tok.pair_address == "DEEPER" and tok.liquidity_usd == 90_000.0
+    # same-pair updates always land (a real collapse must be recorded)
+    merge_pair_fields(tok, {"pair_address": "DEEPER", "liquidity_usd": 5_000.0,
+                            "price_usd": 0.0001})
+    assert tok.liquidity_usd == 5_000.0 and tok.price_usd == 0.0001
+
+
+def test_entry_rejected_when_feed_disagrees_with_jupiter(cfg, monkeypatch):
+    async def jup(_mints):
+        return {"MINT1": 0.0004}
+    monkeypatch.setattr("memehound.sources.jup_prices", jup)
+    t = Trader(cfg, cfg.data_dir)
+    run(t.open(make_tok(price=1.43), 0.1, "fresh-green", "", 80.0))
+    assert not t.positions                        # 3600x phantom refused
+    run(t.open(make_tok(price=0.00042), 0.1, "fresh-green", "", 80.0))
+    assert "MINT1" in t.positions                 # ±5% of routed price is fine
