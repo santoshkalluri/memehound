@@ -26,6 +26,7 @@ class WsFeed:
         self.req_wallet: dict[int, str] = {}   # request id -> wallet
         self.connected = False
         self.notifications = 0
+        self.bytes_in = 0            # streamed volume is metered (20 cr/MB)
         self._req_id = 0
 
     def want(self, wallet: str):
@@ -67,6 +68,7 @@ class WsFeed:
         async for raw in ws:
             if stop.is_set():
                 return
+            self.bytes_in += len(raw)
             try:
                 msg = json.loads(raw)
             except ValueError:

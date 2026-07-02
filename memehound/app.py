@@ -36,7 +36,7 @@ RADAR_KEYS = ("mint", "symbol", "score", "trend", "spark", "safety", "momentum",
               "mint_renounced", "freeze_renounced", "rug_score", "verdict",
               "boosts", "tape_organic", "inflow_dumb")
 def dump_radar(path: str, ranked: list[Token], scans: int, scan_s: float,
-               top_series=None):
+               top_series=None, ws_mb: float = 0.0):
     """Publish the board so `top` can render it without running an engine."""
     rows = []
     for t in ranked[:15]:
@@ -47,7 +47,7 @@ def dump_radar(path: str, ranked: list[Token], scans: int, scan_s: float,
     try:
         with open(path, "w", encoding="utf-8") as f:
             json.dump({"t": time.time(), "scans": scans,
-                       "scan_s": scan_s, "rows": rows,
+                       "scan_s": scan_s, "rows": rows, "ws_mb": ws_mb,
                        "top_series": top_series}, f)
     except OSError:
         pass
@@ -262,8 +262,12 @@ class App:
             series = list(self.scanner.price_hist.get(lead.mint, []))
             if len(series) >= 2:
                 top_series = [lead.symbol, series]
+        ws_mb = sum(f.bytes_in for f in
+                    (self.ws, getattr(self, "poolfeed", None),
+                     getattr(self, "programfeed", None)) if f) / 1e6
         dump_radar(os.path.join(self.cfg.data_dir, RADAR_FILE), self.ranked,
-                   self.scanner.scans, self.scanner.last_scan_s, top_series)
+                   self.scanner.scans, self.scanner.last_scan_s, top_series,
+                   ws_mb=round(ws_mb, 1))
         self._sync_pool_subs()
 
     # ---- dashboard
@@ -622,6 +626,7 @@ async def cmd_status(app: App) -> int:
         daemon = "✗ not running"
         problems.append("daemon down")
     scan_line = "✗ no radar.json yet"
+    meta: dict = {}
     try:
         with open(os.path.join(data, RADAR_FILE), encoding="utf-8") as f:
             meta = json.load(f)
@@ -649,6 +654,8 @@ async def cmd_status(app: App) -> int:
         f"regime     {rate:.0%} hit over last {n} signals"
         + ("" if n >= 6 else " (warming up)"),
         f"data dir   {du / 2**20:.1f} MB in {data}/",
+        f"ws stream  {meta.get('ws_mb', 0):.0f} MB since daemon start "
+        f"(~{meta.get('ws_mb', 0) * 20:,.0f} credits)",
         f"mode       {'LIVE ⚠️' if app.trader.executor else 'paper'}",
     ]), title=f"memehound v{__version__} status "
               f"{'🟢' if not problems else '🔴 ' + ', '.join(problems)}",

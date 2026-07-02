@@ -575,9 +575,12 @@ class Trader:
         token inside the current tape window. The discovery flagship: the
         database's live opinion, traded at full size. Never runs live."""
         c = self.cfg.copy
-        if (self.executor is not None or not c.smart_inflow_paper
-                or len(tok.inflow_proven) < c.min_inflow_proven
-                or tok.mint in self.positions):
+        if self.executor is not None or not c.smart_inflow_paper                 or tok.mint in self.positions:
+            return
+        if (len(tok.inflow_proven) >= 1
+                and len(tok.inflow_proven) + tok.inflow_promising >= 3):
+            self.shadow.mark("inflow-lite", tok)   # looser quorum: measure only
+        if len(tok.inflow_proven) < c.min_inflow_proven:
             return
         self.shadow.mark("smart-inflow", tok)   # measure the signal regardless
         if tok.verdict == "🔴" or tok.safety < c.require_safety:
