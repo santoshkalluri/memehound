@@ -176,7 +176,15 @@ class App:
         need = ((set(self.trader.positions) | self.trader.shadow.pending_mints())
                 - set(prices))
         if need:
-            prices.update(await S.jup_prices(list(need)))
+            for m, p in (await S.jup_prices(list(need))).items():
+                known = self.scanner.tokens.get(m)
+                # a quote 99.9% below last-known on a token with live liquidity
+                # is index lag / pool migration, not a fill price — treat it as
+                # missing and let the dead-token reaper's grace period decide
+                if (known and known.price_usd and known.liquidity_usd > 1000
+                        and p < known.price_usd * 0.001):
+                    continue
+                prices[m] = p
         self.prices = prices
         await self.trader.refresh(prices, self.scanner.tokens, await S.sol_price())
         self.trader.save()
