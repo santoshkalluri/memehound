@@ -95,6 +95,21 @@ def test_dead_token_reaper_books_real_loss(cfg):
     assert t.closed[-1].realized_usd < -7.5     # full usd_in written off
 
 
+def test_tick_path_runs_full_exit_ladder(cfg):
+    t = Trader(cfg, cfg.data_dir)
+    run(t.open(make_tok(), 0.1, "test", "", 80.0))
+    run(t.tick("MINT1", 0.5, None, 80.0))      # -50% tick -> stop-loss, fast
+    assert not t.positions
+    assert t.closed[-1].exit_reason == "stop-loss"
+    # break-even arming works through ticks too
+    run(t.open(make_tok("MINT2"), 0.1, "test", "", 80.0))
+    run(t.tick("MINT2", 1.8, None, 80.0))      # +80% arms break-even
+    assert t.positions["MINT2"].be_armed
+    run(t.tick("MINT2", 1.01, None, 80.0))     # collapse back to +1%
+    assert "MINT2" not in t.positions
+    assert t.closed[-1].exit_reason == "break-even-stop"
+
+
 def test_fresh_green_regime_gate_and_reentry_cooldown(cfg):
     t = Trader(cfg, cfg.data_dir)
     tok = make_tok("FRESH", score=80.0)

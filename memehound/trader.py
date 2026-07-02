@@ -33,9 +33,21 @@ class Shadow:
             if m["mint"] == tok.mint and m["kind"] == kind and now - m["t0"] < 6 * 3600:
                 return
         if tok.price_usd:
+            # full feature snapshot rides along: this is the training data the
+            # future learned scorer will fit on — recorded from day one
             self.marks.append({"mint": tok.mint, "symbol": tok.symbol,
                                "kind": kind, "t0": now, "p0": tok.price_usd,
-                               "p15": None, "p60": None, "p240": None})
+                               "p15": None, "p60": None, "p240": None,
+                               "f": {"score": tok.score, "safety": tok.safety,
+                                     "mom": tok.momentum,
+                                     "liq": round(tok.liquidity_usd),
+                                     "vol5": round(tok.vol_m5),
+                                     "age": round(tok.age_min or -1, 1),
+                                     "br": round(tok.buy_ratio_m5, 3),
+                                     "trip": tok.roundtrip_pct,
+                                     "rug": tok.rug_score,
+                                     "src": len(tok.sources),
+                                     "trend": tok.trend}})
             del self.marks[:-SHADOW_MAX]
 
     def pending_mints(self) -> set[str]:
@@ -334,8 +346,8 @@ class Trader:
         pos = Position(mint=tok.mint, symbol=tok.symbol, entry_price=entry,
                        qty=qty, sol_in=sol, usd_in=usd_in, opened=time.time(),
                        reason=reason, leader=leader, peak_price=entry,
-                       decimals=tok.decimals, entry_liq=tok.liquidity_usd,
-                       entry_score=tok.score)
+                       decimals=tok.decimals, pair_address=tok.pair_address,
+                       entry_liq=tok.liquidity_usd, entry_score=tok.score)
         self.positions[tok.mint] = pos
         self.day_spent_sol += sol
         mode = "LIVE" if self.executor else "PAPER"
@@ -392,6 +404,68 @@ class Trader:
         self.save()
         return True
 
+    async def _exit_ladder(self, mint: str, pos: Position, tok: Token | None,
+                           price: float, sol_price: float, now: float):
+        """One position through the full exit decision — shared by the scan
+        sweep (45s) and the tick feed (~2s on pool activity)."""
+        e = self.cfg.exits
+        pos.peak_price = max(pos.peak_price, price)
+        pnl = pos.pnl_pct(price)
+        held_min = (now - pos.opened) / 60
+        if not pos.be_armed and pnl >= self.cfg.copy.breakeven_at_pct:
+            pos.be_armed = True
+            self.log(f"🛡 {pos.symbol} +{pnl:.0f}% — stop moved to break-even")
+
+        v = (self.conviction.evaluate(pos, tok, price, now)
+             if getattr(self.cfg.exits, "conviction", True) else None)
+        if v is not None:
+            self.conv_scores[mint] = v.score
+            if v.action != "hold":
+                self.log(f"🛰 {pos.symbol} conviction {v.score:.0f} — {v.why}")
+
+        if pnl <= e.stop_loss_pct:
+            await self.close(mint, price, "stop-loss", sol_price)
+        elif v is not None and v.action == "rug-exit":
+            await self.close(mint, price, "liquidity-rug", sol_price)
+        elif not pos.took_profit and pnl >= e.take_profit_pct:
+            if await self.close(mint, price, "take-profit-half",
+                                sol_price, 0.5):
+                pos.took_profit = True           # only after a booked fill
+        elif (pos.took_profit
+              and price <= pos.peak_price * (1 - e.trail_pct / 100)):
+            await self.close(mint, price, "trailing-stop", sol_price)
+        elif pos.be_armed and not pos.took_profit and pnl <= 2:
+            await self.close(mint, price, "break-even-stop", sol_price)
+        elif v is not None and v.action == "exit":
+            await self.close(mint, price, "conviction-collapse", sol_price)
+        elif v is not None and v.action == "half":
+            if await self.close(mint, price, "conviction-fade",
+                                sol_price, 0.5):
+                if mint in self.positions:
+                    self.positions[mint].conv_half = True
+        elif v is not None and v.action == "trim":
+            if await self.close(mint, price, "conviction-trim",
+                                sol_price, 0.25):
+                if mint in self.positions:
+                    self.positions[mint].conv_trim = True
+        elif held_min >= e.max_hold_min:
+            await self.close(mint, price, "max-hold", sol_price)
+        elif (e.momentum_fade_exit and tok and pnl < 0
+              and tok.sells_m5 > tok.buys_m5 * 1.5
+              and tok.buys_m5 + tok.sells_m5 >= 10):
+            await self.close(mint, price, "momentum-fade", sol_price)
+
+    async def tick(self, mint: str, price: float, tok: Token | None,
+                   sol_price: float):
+        """Tick-path exit check: fired by on-chain pool activity within
+        seconds, instead of waiting for the next scan."""
+        pos = self.positions.get(mint)
+        if not pos or not price:
+            return
+        now = time.time()
+        self.last_price_at[mint] = now
+        await self._exit_ladder(mint, pos, tok, price, sol_price, now)
+
     async def refresh(self, prices: dict[str, float],
                       tokens: dict[str, Token], sol_price: float):
         """Run the exit ladder over every open position."""
@@ -410,51 +484,7 @@ class Trader:
                                      force=True)
                 continue
             self.last_price_at[mint] = now
-            pos.peak_price = max(pos.peak_price, price)
-            pnl = pos.pnl_pct(price)
-            held_min = (now - pos.opened) / 60
-            if not pos.be_armed and pnl >= self.cfg.copy.breakeven_at_pct:
-                pos.be_armed = True
-                self.log(f"🛡 {pos.symbol} +{pnl:.0f}% — stop moved to break-even")
-
-            v = (self.conviction.evaluate(pos, tok, price, now)
-                 if getattr(self.cfg.exits, "conviction", True) else None)
-            if v is not None:
-                self.conv_scores[mint] = v.score
-                if v.action != "hold":
-                    self.log(f"🛰 {pos.symbol} conviction {v.score:.0f} — {v.why}")
-
-            if pnl <= e.stop_loss_pct:
-                await self.close(mint, price, "stop-loss", sol_price)
-            elif v is not None and v.action == "rug-exit":
-                await self.close(mint, price, "liquidity-rug", sol_price)
-            elif not pos.took_profit and pnl >= e.take_profit_pct:
-                if await self.close(mint, price, "take-profit-half",
-                                    sol_price, 0.5):
-                    pos.took_profit = True       # only after a booked fill
-            elif (pos.took_profit
-                  and price <= pos.peak_price * (1 - e.trail_pct / 100)):
-                await self.close(mint, price, "trailing-stop", sol_price)
-            elif pos.be_armed and not pos.took_profit and pnl <= 2:
-                await self.close(mint, price, "break-even-stop", sol_price)
-            elif v is not None and v.action == "exit":
-                await self.close(mint, price, "conviction-collapse", sol_price)
-            elif v is not None and v.action == "half":
-                if await self.close(mint, price, "conviction-fade",
-                                    sol_price, 0.5):
-                    if mint in self.positions:
-                        self.positions[mint].conv_half = True
-            elif v is not None and v.action == "trim":
-                if await self.close(mint, price, "conviction-trim",
-                                    sol_price, 0.25):
-                    if mint in self.positions:
-                        self.positions[mint].conv_trim = True
-            elif held_min >= e.max_hold_min:
-                await self.close(mint, price, "max-hold", sol_price)
-            elif (e.momentum_fade_exit and tok and pnl < 0
-                  and tok.sells_m5 > tok.buys_m5 * 1.5
-                  and tok.buys_m5 + tok.sells_m5 >= 10):
-                await self.close(mint, price, "momentum-fade", sol_price)
+            await self._exit_ladder(mint, pos, tok, price, sol_price, now)
 
         # GC the convergence window so multi-day runs don't accrete mints
         cutoff = now - self.cfg.copy.convergence_window_min * 60

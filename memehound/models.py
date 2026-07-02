@@ -124,6 +124,7 @@ class Position:
     took_profit: bool = False    # sold half at TP, trailing the rest
     be_armed: bool = False       # hit +breakeven_at_pct once; never let it go red
     decimals: int = 6            # token decimals captured at entry (live sells)
+    pair_address: str = ""       # pool address (tick-level exit subscription)
     entry_liq: float = 0.0       # pool depth at entry (conviction: rug watch)
     entry_score: float = 0.0     # token score at entry (conviction: thesis decay)
     conv_trim: bool = False      # conviction ladder stages, each fires once

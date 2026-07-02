@@ -119,6 +119,10 @@ class App:
         self.prices: dict[str, float] = {}
         self.sol: float = 0.0
         self.ws: WsFeed | None = None
+        self.poolfeed: WsFeed | None = None     # tick-level exit subscriptions
+        self.pair_to_mint: dict[str, str] = {}
+        self.poolq: asyncio.Queue = asyncio.Queue(maxsize=200)
+        self._pool_last: dict[str, float] = {}
         self._alerted: set[str] = set()
         for w in cfg.tracked_wallets or []:
             self.tracker.track(w, "config")
@@ -165,6 +169,34 @@ class App:
         except Exception:
             return None
 
+    def _on_pool_activity(self, pair: str, _sig: str):
+        """A swap just happened in a pool we hold — schedule a fast re-price
+        (throttled per mint so a busy pool doesn't melt the price API)."""
+        mint = self.pair_to_mint.get(pair)
+        if not mint or mint not in self.trader.positions:
+            return
+        now = time.monotonic()
+        if now - self._pool_last.get(mint, 0.0) < 2.5:
+            return
+        self._pool_last[mint] = now
+        try:
+            self.poolq.put_nowait(mint)
+        except asyncio.QueueFull:
+            pass
+
+    def _sync_pool_subs(self):
+        """Keep the pool feed subscribed to exactly the held positions."""
+        if self.poolfeed is None:
+            return
+        want = {p.pair_address: m for m, p in self.trader.positions.items()
+                if p.pair_address}
+        self.pair_to_mint = want
+        for pair in want:
+            self.poolfeed.want(pair)
+        for pair in list(self.poolfeed.wanted):
+            if pair not in want:
+                self.poolfeed.unwant(pair)
+
     async def on_event(self, ev):
         tok = self.scanner.tokens.get(ev.mint)
         sym = tok.symbol if tok else ev.mint[:6] + "…"
@@ -172,6 +204,7 @@ class App:
         self.log(f"👁 [{label}] {ev.wallet[:6]}… {ev.side} {sym} "
                  f"{ev.sol_amount:.2f} SOL")
         await self.trader.on_wallet_event(ev, await S.sol_price())
+        self._sync_pool_subs()
 
     async def scan_cycle(self):
         self.ranked = await self.scanner.scan()
@@ -217,6 +250,7 @@ class App:
                 top_series = [lead.symbol, series]
         dump_radar(os.path.join(self.cfg.data_dir, RADAR_FILE), self.ranked,
                    self.scanner.scans, self.scanner.last_scan_s, top_series)
+        self._sync_pool_subs()
 
     # ---- dashboard
 
@@ -260,6 +294,28 @@ class App:
             self.tracker.ws = self.ws
             for w in self.tracker.wallets:
                 self.ws.want(w)
+            self.poolfeed = WsFeed(self.cfg.rpc_url, self._on_pool_activity,
+                                   lambda *_: None, max_subs=12)
+            self._sync_pool_subs()              # restored positions subscribe now
+
+        async def tick_loop():
+            """Consume pool-activity triggers: fresh price + exit check in ~2s."""
+            while not stop.is_set():
+                try:
+                    mint = await asyncio.wait_for(self.poolq.get(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    continue
+                if mint not in self.trader.positions:
+                    continue
+                try:
+                    px = (await S.jup_prices([mint])).get(mint)
+                    if px:
+                        self.prices[mint] = px
+                        await self.trader.tick(mint, px,
+                                               self.scanner.tokens.get(mint),
+                                               await S.sol_price())
+                except Exception:
+                    pass
 
         async def scout_loop():
             every = float(self.cfg.scout.auto_every_min or 0) * 60
@@ -322,9 +378,12 @@ class App:
 
         tasks = [asyncio.create_task(scan_loop()),
                  asyncio.create_task(self.tracker.run(stop)),
-                 asyncio.create_task(scout_loop())]
+                 asyncio.create_task(scout_loop()),
+                 asyncio.create_task(tick_loop())]
         if self.ws is not None:
             tasks.append(asyncio.create_task(self.ws.run(stop)))
+        if self.poolfeed is not None:
+            tasks.append(asyncio.create_task(self.poolfeed.run(stop)))
         deadline = time.time() + minutes * 60 if minutes else None
         try:
             if self.headless:

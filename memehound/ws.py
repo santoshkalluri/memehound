@@ -27,8 +27,12 @@ class WsFeed:
         self._req_id = 0
 
     def want(self, wallet: str):
-        """Register a wallet; the top-up loop subscribes it when connected."""
+        """Register an address; the top-up loop subscribes it when connected."""
         self.wanted.add(wallet)
+
+    def unwant(self, wallet: str):
+        """Deregister; the top-up loop unsubscribes it on its next pass."""
+        self.wanted.discard(wallet)
 
     async def _subscribe(self, ws, wallet: str):
         self._req_id += 1
@@ -41,6 +45,15 @@ class WsFeed:
 
     async def _topup(self, ws, stop: asyncio.Event):
         while not stop.is_set():
+            # drop subscriptions that are no longer wanted (closed positions)
+            for sub_id, w in list(self.sub_wallet.items()):
+                if w not in self.wanted:
+                    self._req_id += 1
+                    await ws.send(json.dumps({
+                        "jsonrpc": "2.0", "id": self._req_id,
+                        "method": "logsUnsubscribe", "params": [sub_id]}))
+                    del self.sub_wallet[sub_id]
+                    self.subscribed.discard(w)
             todo = (self.wanted - self.subscribed
                     - set(self.req_wallet.values()))
             room = self.max_subs - len(self.subscribed) - len(self.req_wallet)
