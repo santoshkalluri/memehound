@@ -18,7 +18,7 @@ from .models import Position, Token, WalletEvent
 
 LEDGER = "ledger.jsonl"
 STATE = "trader_state.json"
-SHADOW_MAX = 120
+SHADOW_MAX = 1000
 REENTRY_COOLDOWN_S = 3600      # never rebuy a mint within an hour of closing it
 
 
@@ -50,7 +50,15 @@ class Shadow:
                                      "rug": tok.rug_score,
                                      "src": len(tok.sources),
                                      "trend": tok.trend}})
-            del self.marks[:-SHADOW_MAX]
+            if len(self.marks) > SHADOW_MAX:
+                # evict fully-scored oldest first — an unscored mark is the
+                # ledger's future evidence and must reach +4h before dropping
+                done = [i for i, m in enumerate(self.marks)
+                        if m["p240"] is not None]
+                if done:
+                    del self.marks[done[0]]
+                else:
+                    del self.marks[0]
 
     def pending_mints(self) -> set[str]:
         return {m["mint"] for m in self.marks
@@ -60,11 +68,16 @@ class Shadow:
         now = time.time()
         for m in self.marks:
             p = prices.get(m["mint"])
-            if not p:
-                continue
             for delay, key in ((900, "p15"), (3600, "p60"), (14400, "p240")):
-                if m[key] is None and now >= m["t0"] + delay:
+                if m[key] is not None:
+                    continue
+                if p and now >= m["t0"] + delay:
                     m[key] = p
+                elif not p and now >= m["t0"] + delay * 1.5 + 900:
+                    # no route this long past the checkpoint = the token is
+                    # dead. Scoring it 0 instead of skipping kills the
+                    # survivor bias that inflated every hit-rate readout.
+                    m[key] = 0.0
 
     def recent_hit_rate(self, kinds=("green", "fresh-green"),
                         lookback: int = 12) -> tuple[float, int]:

@@ -131,3 +131,32 @@ def test_fresh_green_regime_gate_and_reentry_cooldown(cfg):
     run(t.close("FRESH", 0.5, "stop-loss", 80.0))
     run(t.maybe_fresh_green(tok, 80.0))
     assert "FRESH" not in t.positions
+
+
+def test_shadow_evicts_scored_before_pending(cfg):
+    import memehound.trader as T
+    sh = T.Shadow()
+    old_max = T.SHADOW_MAX
+    T.SHADOW_MAX = 3
+    try:
+        for i in range(3):
+            sh.mark("green", make_tok(mint=f"M{i}", price=1.0))
+        sh.marks[1]["p240"] = 2.0                 # only M1 fully scored
+        sh.mark("green", make_tok(mint="M3", price=1.0))
+        mints = [m["mint"] for m in sh.marks]
+        assert "M1" not in mints                  # scored one evicted…
+        assert {"M0", "M2", "M3"} <= set(mints)   # …pending evidence kept
+    finally:
+        T.SHADOW_MAX = old_max
+
+
+def test_shadow_scores_dead_tokens_as_zero(cfg):
+    import time as _t
+    import memehound.trader as T
+    sh = T.Shadow()
+    sh.mark("launch", make_tok(mint="DEAD", price=0.001))
+    sh.marks[0]["t0"] = _t.time() - 3 * 3600      # 3h old, never routable
+    sh.fill({})                                   # no price anywhere
+    m = sh.marks[0]
+    assert m["p15"] == 0.0 and m["p60"] == 0.0    # dead = miss, not missing
+    assert m["p240"] is None                      # 4h checkpoint not due yet
