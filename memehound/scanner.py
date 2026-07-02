@@ -34,9 +34,12 @@ def merge_pair_fields(tok: Token, fields: dict) -> None:
             and fields.get("liquidity_usd", 0.0)
             < max(tok.liquidity_usd, 1.0) * 0.5):
         return
+    same = bool(new_pair) and new_pair == tok.pair_address
     for k, v in fields.items():
-        if v or k in ("chg_m5", "chg_h1", "chg_h24"):
-            setattr(tok, k, v)
+        if (v or k in ("chg_m5", "chg_h1", "chg_h24")
+                or (same and k in ("liquidity_usd", "price_usd",
+                                   "vol_m5", "vol_h1"))):
+            setattr(tok, k, v)      # a same-pair zero IS the rug signal
 
 
 class Scanner:

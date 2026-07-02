@@ -160,3 +160,53 @@ def test_shadow_scores_dead_tokens_as_zero(cfg):
     m = sh.marks[0]
     assert m["p15"] == 0.0 and m["p60"] == 0.0    # dead = miss, not missing
     assert m["p240"] is None                      # 4h checkpoint not due yet
+
+
+def test_stale_scanner_price_cannot_freeze_the_reaper(cfg):
+    import time as _t
+    t = Trader(cfg, cfg.data_dir)
+    run(t.open(make_tok(), 0.1, "test", "", 80.0))
+    tok = make_tok()                       # stale: seen_at = 0 (never fresh)
+    tok.seen_at = _t.time() - 3600
+    t.last_price_at["MINT1"] = _t.time() - cfg.exits.dead_after_min * 60 - 5
+    run(t.refresh({}, {"MINT1": tok}, 80.0))
+    assert not t.positions                 # reaper fired despite stale price
+    assert t.closed[-1].exit_reason == "dead-token"
+
+
+def test_concurrent_opens_cannot_double_book(cfg):
+    t = Trader(cfg, cfg.data_dir)
+
+    async def race():
+        await asyncio.gather(t.open(make_tok(), 0.1, "a", "L1", 80.0),
+                             t.open(make_tok(), 0.1, "b", "L2", 80.0))
+    run(race())
+    assert len(t.positions) == 1
+    assert abs(t.day_spent_sol - 0.1) < 1e-9   # spent once, not twice
+
+
+def test_passive_trader_never_touches_disk(cfg):
+    import os
+    t = Trader(cfg, cfg.data_dir)
+    t.persist = False
+    run(t.open(make_tok(), 0.1, "test", "", 80.0))
+    t.save()
+    t.journal("open", mint="M")
+    assert not os.path.exists(os.path.join(cfg.data_dir, "trader_state.json"))
+    assert not os.path.exists(os.path.join(cfg.data_dir, "ledger.jsonl"))
+
+
+def test_graded_prune_keeps_traderdb_reference_alive(cfg, tmp_path):
+    import time as _t
+    from memehound import scout
+    from memehound.models import WalletGrade
+    from memehound.traderdb import TraderDB
+    store = scout.Store(str(tmp_path))
+    db = TraderDB(store.graded)
+    for i in range(2001):
+        store.graded[f"w{i}"] = {"at": _t.time() + i, "closed_trades": 0}
+    store.save()                                       # triggers the prune
+    g = WalletGrade(wallet="FRESH", closed_trades=6, wins=5, net_sol=3.0,
+                    median_hold_min=30.0)
+    store.record(g, passed=True)
+    assert db.tier("FRESH") == "proven"    # live reference survived the prune

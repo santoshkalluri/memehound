@@ -45,10 +45,12 @@ def dump_radar(path: str, ranked: list[Token], scans: int, scan_s: float,
         row["smart"] = len(t.smart_buyers)
         rows.append(row)
     try:
-        with open(path, "w", encoding="utf-8") as f:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"t": time.time(), "scans": scans,
                        "scan_s": scan_s, "rows": rows, "ws_mb": ws_mb,
                        "top_series": top_series}, f)
+        os.replace(tmp, path)
     except OSError:
         pass
 
@@ -165,6 +167,14 @@ class App:
             except RuntimeError:
                 pass
 
+    def make_passive(self):
+        """CLI one-shot beside a running daemon: read everything, write
+        nothing, trade nothing — two engines must never share one book."""
+        self.trader.persist = False
+        for k in ("enabled", "fresh_green_paper", "smart_inflow_paper"):
+            self.cfg.copy.as_dict()[k] = False
+        self.log("👓 daemon owns the book — running read-only")
+
     async def resolve_token(self, mint: str) -> Token | None:
         tok = self.scanner.tokens.get(mint)
         if tok is not None and tok.roundtrip_pct is not None:
@@ -262,12 +272,14 @@ class App:
             series = list(self.scanner.price_hist.get(lead.mint, []))
             if len(series) >= 2:
                 top_series = [lead.symbol, series]
-        ws_mb = sum(f.bytes_in for f in
-                    (self.ws, getattr(self, "poolfeed", None),
-                     getattr(self, "programfeed", None)) if f) / 1e6
-        dump_radar(os.path.join(self.cfg.data_dir, RADAR_FILE), self.ranked,
-                   self.scanner.scans, self.scanner.last_scan_s, top_series,
-                   ws_mb=round(ws_mb, 1))
+        if self.trader.persist:
+            ws_mb = sum(f.bytes_in for f in
+                        (self.ws, getattr(self, "poolfeed", None),
+                         getattr(self, "programfeed", None)) if f) / 1e6
+            dump_radar(os.path.join(self.cfg.data_dir, RADAR_FILE),
+                       self.ranked, self.scanner.scans,
+                       self.scanner.last_scan_s, top_series,
+                       ws_mb=round(ws_mb, 1))
         self._sync_pool_subs()
 
     # ---- dashboard
@@ -321,7 +333,8 @@ class App:
         if self.cfg.launch.enabled and self.trader.executor is None:
             from .launch import PUMP_PROGRAM, LaunchLane
             launchlane = LaunchLane(self.cfg, self.rpc, self.trader, self.log)
-            programfeed = WsFeed(self.cfg.rpc_url, lambda *_: None,
+            self.programfeed = programfeed = WsFeed(
+                self.cfg.rpc_url, lambda *_: None,
                                  lambda *_: None, max_subs=2,
                                  logs_cb=launchlane.on_program_log)
             programfeed.want(PUMP_PROGRAM)
@@ -465,6 +478,8 @@ class App:
 # ------------------------------------------------------------------ commands
 
 async def cmd_scan(app: App):
+    if daemon_pid(app.cfg.data_dir):
+        app.make_passive()
     await app.scan_cycle()
     console.print(ui.radar_table(app.ranked, wide=console.width >= ui.WIDE_AT,
                                  max_rows=15))
@@ -540,6 +555,8 @@ async def cmd_top(app: App):
 
 
 async def cmd_check(app: App, mint: str):
+    if daemon_pid(app.cfg.data_dir):
+        app.make_passive()
     tok = await app.scanner.deep_check(mint)
     console.print(ui.radar_table([tok], wide=console.width >= ui.WIDE_AT,
                                  max_rows=1))
@@ -589,6 +606,8 @@ async def cmd_wallet(app: App, addr: str):
 
 
 async def cmd_scout(app: App):
+    if daemon_pid(app.cfg.data_dir):
+        app.make_passive()
     await app.scan_cycle()
     for w, action, label in await scout_mod.revalidate(
             app.cfg, app.rpc, app.store, progress=console.print):

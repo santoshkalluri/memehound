@@ -225,8 +225,12 @@ class Store:
     def save(self):
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
         if len(self.graded) > 2000:            # keep the freshest verdicts
-            self.graded = dict(sorted(self.graded.items(),
-                                      key=lambda kv: kv[1].get("at", 0))[-2000:])
+            keep = dict(sorted(self.graded.items(),
+                               key=lambda kv: kv[1].get("at", 0))[-2000:])
+            # in place: TraderDB holds a live reference to this dict — a
+            # rebind would freeze its tiers on the orphaned copy forever
+            self.graded.clear()
+            self.graded.update(keep)
         for path, payload in ((self.path, self.wallets),
                               (self.graded_path, self.graded)):
             tmp = path + ".tmp"

@@ -123,7 +123,9 @@ class Trader:
         self.recent_buys: dict[str, dict[str, float]] = {}   # mint -> wallet -> ts
         self.last_price_at: dict[str, float] = {}            # mint -> ts (reaper)
         self.recently_closed: dict[str, float] = {}
-        self.leader_stats: dict[str, list] = {}   # leader -> [[ts, pnl_usd] x8]          # mint -> closed ts
+        self.leader_stats: dict[str, list] = {}   # leader -> [[ts, pnl_usd] x8]
+        self._inflight: set[str] = set()          # mints mid-open/close
+        self.persist = True         # False = CLI one-shot beside the daemon          # mint -> closed ts
         self._regime_ok = True                                # log transitions once
         self.conv_scores: dict[str, float] = {}              # mint -> live conviction
         self.equity: list = []                                # [(ts, total pnl usd)]
@@ -196,6 +198,8 @@ class Trader:
     def save(self):
         """Atomic: write tmp + rename, so a crash mid-write can never leave a
         half-JSON book behind."""
+        if not self.persist:
+            return
         os.makedirs(self.data_dir, exist_ok=True)
         st = {"positions": {m: p.as_dict() for m, p in self.positions.items()},
               "closed": [p.as_dict() for p in self.closed[-200:]],
@@ -214,6 +218,8 @@ class Trader:
         os.replace(tmp, path)
 
     def journal(self, kind: str, **fields):
+        if not self.persist:
+            return
         os.makedirs(self.data_dir, exist_ok=True)
         path = os.path.join(self.data_dir, LEDGER)
         try:                                   # rotate a huge audit trail
@@ -383,9 +389,17 @@ class Trader:
                    leader: str, sol_price: float):
         # re-check the gate here: an await ran between the caller's check and
         # now, and two workers can race the same mint
-        if (tok.mint in self.positions
+        if (tok.mint in self.positions or tok.mint in self._inflight
                 or len(self.positions) >= self.cfg.copy.max_open_positions):
             return
+        self._inflight.add(tok.mint)
+        try:
+            await self._open(tok, sol, reason, leader, sol_price)
+        finally:
+            self._inflight.discard(tok.mint)
+
+    async def _open(self, tok: Token, sol: float, reason: str,
+                    leader: str, sol_price: float):
         price = tok.price_usd
         # confirm the print against Jupiter's routed price: a parasite pool's
         # fantasy tick must never become an entry (observed: feed $1.43 vs
@@ -433,6 +447,18 @@ class Trader:
     async def close(self, mint: str, price: float | None, why: str,
                     sol_price: float, fraction: float = 1.0,
                     force: bool = False) -> bool:
+        if mint in self._inflight:            # tick + sweep can race a mint
+            return False
+        self._inflight.add(mint)
+        try:
+            return await self._close(mint, price, why, sol_price, fraction,
+                                     force)
+        finally:
+            self._inflight.discard(mint)
+
+    async def _close(self, mint: str, price: float | None, why: str,
+                     sol_price: float, fraction: float = 1.0,
+                     force: bool = False) -> bool:
         pos = self.positions.get(mint)
         if not pos:
             return False
@@ -550,7 +576,11 @@ class Trader:
         for mint in list(self.positions):
             pos = self.positions[mint]
             tok = tokens.get(mint)
-            price = prices.get(mint) or (tok.price_usd if tok else 0.0)
+            price = prices.get(mint) or 0.0
+            if not price and tok and now - getattr(tok, "seen_at", 0) < 120:
+                price = tok.price_usd     # fresh feed only — a stale scanner
+                                          # price would freeze stops AND blind
+                                          # the dead-token reaper forever
             if not price:
                 # dead-token reaper: no price/route for too long = the exit is
                 # gone. Book the loss so breakers see reality, don't sit in limbo.
