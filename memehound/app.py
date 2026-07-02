@@ -348,6 +348,19 @@ class App:
                 if not hot and not winners:
                     continue
                 try:
+                    for w, action, label in await scout_mod.revalidate(
+                            self.cfg, self.rpc, self.store):
+                        if action == "demoted":
+                            self.tracker.untrack(w)
+                            self.alert(f"🧊 demoted {w}  {label} — "
+                                       f"spot un-earned, copies stop")
+                        elif action == "strike":
+                            self.log(f"⚠️ strike on {w[:6]}… ({label})")
+                        else:
+                            self.log(f"✅ revalidated {w[:6]}… ({label})")
+                except Exception as e:
+                    self.log(f"revalidate error: {e!r}")
+                try:
                     before = set(self.store.wallets)
                     self.log("🔭 auto-scout sweep… winners: " + (", ".join(
                         f"{t.symbol}+{max(t.chg_h1, t.chg_h24):.0f}%"
@@ -558,6 +571,11 @@ async def cmd_wallet(app: App, addr: str):
 
 async def cmd_scout(app: App):
     await app.scan_cycle()
+    for w, action, label in await scout_mod.revalidate(
+            app.cfg, app.rpc, app.store, progress=console.print):
+        if action == "demoted":
+            console.print(f"🧊 demoted {w}  [dim]{label}[/]")
+            app.tracker.untrack(w)
     # pairs need some age: traders on 2-minute-old pairs have no closed
     # round-trips to grade yet
     winners = scout_mod.pick_winners(app.scanner.tokens, app.cfg.scout)
