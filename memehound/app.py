@@ -34,7 +34,7 @@ RADAR_FILE = "radar.json"
 RADAR_KEYS = ("mint", "symbol", "score", "trend", "spark", "safety", "momentum",
               "liquidity_usd", "vol_m5", "pair_created_ms", "roundtrip_pct",
               "mint_renounced", "freeze_renounced", "rug_score", "verdict",
-              "boosts")
+              "boosts", "tape_organic", "inflow_dumb")
 def dump_radar(path: str, ranked: list[Token], scans: int, scan_s: float,
                top_series=None):
     """Publish the board so `top` can render it without running an engine."""
@@ -284,6 +284,7 @@ class App:
             prices=self.prices,
             feed=list(self.loglines),
             n_wallets=len(self.tracker.wallets),
+            db=self.traderdb.counts(),
             breaker=self.trader.breaker_status(self.sol),
             attach_mode=False,
             charts={"token": (
@@ -509,6 +510,7 @@ async def cmd_top(app: App):
             prices=prices,
             feed=tail,
             n_wallets=len(app.tracker.wallets),
+            db=app.traderdb.counts(),
             breaker=t.breaker_status(solp),
             attach_mode=True,
             charts={"token": tuple(meta["top_series"])

@@ -51,14 +51,18 @@ def braille_chart(values, width: int = 40, height: int = 5) -> list[str]:
             for row in grid]
 
 
-def chart_text(values, width: int, height: int, label: str = "") -> Text:
+def chart_text(values, width: int, height: int, label: str = "",
+               style: str | None = None, value: str = "") -> Text:
     txt = Text()
-    up = len(values) >= 2 and values[-1] >= values[0]
-    style = "green" if up else "red"
+    if style is None:
+        up = len(values) >= 2 and values[-1] >= values[0]
+        style = "green" if up else "red"
     for line in braille_chart(values, width, height):
         txt.append(line + "\n", style=style)
     if label:
-        txt.append(label, style="bright_black")
+        txt.append(label + "  ", style="bright_black")
+    if value:
+        txt.append(value, style=f"bold {style}")
     return txt
 
 
@@ -129,8 +133,8 @@ def pnl_cell(pct: float) -> Text:
 def radar_table(tokens, wide: bool, max_rows: int = 12) -> Table:
     t = Table(box=box.SIMPLE_HEAD, expand=True, pad_edge=False,
               padding=(0, 1), header_style="bold bright_black")
-    cols = [("", 2), ("token", None), ("score", 5), ("trend", 12),
-            ("liq", 7), ("vol5m", 7), ("age", 6), ("exit%", 5),
+    cols = [("", 2), ("token", 16 if wide else 13), ("score", 5),
+            ("trend", 12), ("liq", 7), ("vol5m", 7), ("age", 6), ("exit%", 5),
             ("tape", 4), ("auth", 4), ("rug", 4)]
     if wide:
         cols[3:3] = [("safe", 4), ("mom", 4)]
@@ -147,7 +151,9 @@ def radar_table(tokens, wide: bool, max_rows: int = 12) -> Table:
         auth = "".join({True: "✓", False: "✗", None: "·"}[x]
                        for x in (tok.mint_renounced, tok.freeze_renounced))
         rug = f"{tok.rug_score:.0f}" if tok.rug_score is not None else "·"
-        sym = Text(tok.symbol[:12] or "?", style="bold")
+        name = tok.symbol if any(ch.isalnum() for ch in tok.symbol) \
+            else tok.mint[:6] + "…"
+        sym = Text(name[:12], style="bold")
         if tok.smart_buyers:
             sym.append(f" 🧠{len(tok.smart_buyers)}", style="magenta")
         org = (Text(f"{tok.tape_organic:.0f}",
@@ -207,16 +213,29 @@ def positions_panel(trader, prices: dict) -> Table:
     return t
 
 
-def feed_panel(lines: list[str], max_rows: int) -> Text:
-    txt = Text()
-    for ln in lines[-max_rows:]:
+def feed_panel(lines: list[str], max_rows: int, width: int = 100) -> Text:
+    # collapse runs of the same message: bot storms read as one line ×N
+    rows: list[tuple[str, str, int]] = []
+    for ln in lines:
         m = LINE_RE.match(ln.rstrip())
         stamp, msg = (m.group(1), m.group(2)) if m else ("", ln.rstrip())
-        style = next((s for emoji, s in FEED_STYLES if emoji in msg[:8]),
-                     "white")
+        if rows and rows[-1][1] == msg:
+            rows[-1] = (stamp, msg, rows[-1][2] + 1)
+        else:
+            rows.append((stamp, msg, 1))
+    txt = Text(no_wrap=True, overflow="ellipsis")
+    room = max(20, width - 12)              # stamp + padding + emoji slack
+    for stamp, msg, n in rows[-max_rows:]:
         if stamp:
             txt.append(stamp + " ", style="bright_black")
-        txt.append(msg + "\n", style=style)
+        style = next((s for emoji, s in FEED_STYLES if emoji in msg[:8]),
+                     "white")
+        if len(msg) > room:
+            msg = msg[: room - 1] + "…"
+        txt.append(msg, style=style)
+        if n > 1:
+            txt.append(f"  ×{n}", style="bold bright_black")
+        txt.append("\n")
     if not lines:
         txt.append("… waiting for the market to do something stupid …",
                    style="dim")
@@ -224,7 +243,8 @@ def feed_panel(lines: list[str], max_rows: int) -> Text:
 
 
 def header_bar(*, mode, daemon, ws_live, pushes, sol, scan_n, scan_age,
-               n_radar, n_wallets, breaker, day_pnl_usd, regime) -> Panel:
+               n_radar, n_wallets, breaker, day_pnl_usd, regime,
+               db=None) -> Panel:
     h = Text()
     h.append(" 🐕 memehound ", style="bold white on dark_green")
     if mode:
@@ -250,6 +270,9 @@ def header_bar(*, mode, daemon, ws_live, pushes, sol, scan_n, scan_age,
     if scan_age is not None:
         h.append(f" ({scan_age:.0f}s)", style="bright_black")
     h.append(f"  ·  radar {n_radar}  ·  wallets {n_wallets}", style="white")
+    if db:
+        h.append(f"  ·  db {db.get('proven', 0)}✓{db.get('promising', 0)}≈",
+                 style="magenta")
     h.append("  ·  day ", style="white")
     h.append(f"${day_pnl_usd:+.2f}",
              style="bold green" if day_pnl_usd >= 0 else "bold red")
@@ -277,7 +300,7 @@ def footer_bar(shadow: dict, attach_mode: bool) -> Text:
 
 def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
           scan_age, tokens, trader, prices, feed, n_wallets, breaker,
-          attach_mode, charts=None) -> Layout:
+          attach_mode, charts=None, db=None) -> Layout:
     wide = console.width >= WIDE_AT
     height = console.height
     s = trader.pnl_summary(prices)
@@ -310,18 +333,20 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
             body["charts"].split_row(Layout(name="equity"),
                                      Layout(name="tokchart"))
             w = console.width // 2 - 6
-            eq_vals = [v for _, v in equity] if equity and isinstance(
-                equity[0], (list, tuple)) else equity
+            eq_vals = ([v for _, v in equity] if equity and isinstance(
+                equity[0], (list, tuple)) else equity)[-240:]
+            last_eq = (eq_vals or [0.0])[-1]
             body["charts"]["equity"].update(Panel(
-                chart_text(eq_vals or [0, 0], w, 5,
-                           f"paper equity  ${(eq_vals or [0])[-1]:+.2f}"),
+                chart_text(eq_vals or [0, 0], w, 5, "paper equity",
+                           style="green" if last_eq >= 0 else "red",
+                           value=f"${last_eq:+.2f}"),
                 title="[b]EQUITY[/]", title_align="left",
                 box=box.ROUNDED, border_style="bright_black"))
             sym, series = token_series or ("—", [])
-            label = (f"{sym}  {fmt_price(series[-1])}" if series else
-                     "waiting for scans…")
             body["charts"]["tokchart"].update(Panel(
-                chart_text(series or [0, 0], w, 5, label),
+                chart_text(series or [0, 0], w, 5,
+                           sym if series else "waiting for scans…",
+                           value=fmt_price(series[-1]) if series else ""),
                 title="[b]TOP TOKEN[/]", title_align="left",
                 box=box.ROUNDED, border_style="bright_black"))
     else:
@@ -335,7 +360,7 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
         mode=mode, daemon=daemon, ws_live=ws_live, pushes=pushes, sol=sol,
         scan_n=scan_n, scan_age=scan_age, n_radar=len(tokens),
         n_wallets=n_wallets, breaker=breaker, day_pnl_usd=day_pnl,
-        regime=regime))
+        regime=regime, db=db))
     body["radar"].update(Panel(
         radar_table(tokens, wide, radar_rows),
         title=f"[bold]RADAR[/] [bright_black]{scan_s:.0f}s scan[/]",
@@ -346,8 +371,9 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
               f"closed {s['closed']} · real ${s['realized_usd']:+.2f} · "
               f"unreal ${s['unrealized_usd']:+.2f}[/]",
         title_align="left", box=box.ROUNDED, border_style="bright_black"))
+    feed_w = (console.width * 2 // 5 if wide else console.width) - 6
     body["feed"].update(Panel(
-        feed_panel(feed, feed_rows),
+        feed_panel(feed, feed_rows, feed_w),
         title="[bold]FEED[/]", title_align="left",
         box=box.ROUNDED, border_style="bright_black"))
     root["ftr"].update(footer_bar(s["shadow"], attach_mode))
