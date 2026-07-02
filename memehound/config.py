@@ -59,6 +59,8 @@ DEFAULTS = {
         "breakeven_at_pct": 50,     # once up this much, stop-out at entry, not -35%
         "fresh_green_paper": True,  # paper-only strategy: buy brand-new greens
         "fresh_green_max_age_min": 30,
+        "regime_min_hit": 0.35,     # autonomous lane parks below this hit rate
+        "regime_lookback": 12,      # ...measured over this many recent signals
     },
     "exits": {
         "take_profit_pct": 100,

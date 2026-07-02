@@ -52,6 +52,18 @@ class Shadow:
                 if m[key] is None and now >= m["t0"] + delay:
                     m[key] = p
 
+    def recent_hit_rate(self, kinds=("green", "fresh-green"),
+                        lookback: int = 12) -> tuple[float, int]:
+        """Hit rate over the most recent `lookback` scored signals — the live
+        market-regime reading. Returns (rate, sample_count)."""
+        rows = sorted((m for m in self.marks
+                       if m["kind"] in kinds and m["p60"]),
+                      key=lambda m: m["t0"])[-lookback:]
+        if not rows:
+            return 0.5, 0
+        hits = sum(1 for m in rows if m["p60"] > m["p0"])
+        return hits / len(rows), len(rows)
+
     def stats(self) -> dict:
         out = {}
         for kind in ("green", "fresh-green", "convergence"):
@@ -84,6 +96,7 @@ class Trader:
         self.recent_buys: dict[str, dict[str, float]] = {}   # mint -> wallet -> ts
         self.last_price_at: dict[str, float] = {}            # mint -> ts (reaper)
         self.recently_closed: dict[str, float] = {}          # mint -> closed ts
+        self._regime_ok = True                                # log transitions once
         self.day = str(date.today())
         self.day_spent_sol = 0.0
         self.day_realized_usd = 0.0
@@ -441,6 +454,18 @@ class Trader:
             return
         if time.time() - self.recently_closed.get(tok.mint, 0) < REENTRY_COOLDOWN_S:
             return                    # no martingale re-buys of a fresh loser
+        # regime gate: the shadow ledger's own recent hit rate decides whether
+        # the autonomous lane is allowed to hunt. Bad tape -> it parks itself.
+        rate, n = self.shadow.recent_hit_rate(lookback=c.regime_lookback)
+        regime_ok = n < 6 or rate >= c.regime_min_hit
+        if regime_ok != self._regime_ok:
+            self._regime_ok = regime_ok
+            self.log(f"{'☀️ regime clear' if regime_ok else '🌧 regime gate'}: "
+                     f"{rate:.0%} hit over last {n} signals — fresh-green "
+                     f"{'hunting' if regime_ok else 'parked'}")
+        if not regime_ok:
+            self.shadow.mark("fresh-green", tok)   # keep measuring while parked
+            return
         age = tok.age_min
         if age is None or age > c.fresh_green_max_age_min:
             return
