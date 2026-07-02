@@ -55,3 +55,46 @@ def test_other_buyers_and_sells_dont_count_as_dev_buy():
 def test_garbage_logs_fall_through():
     assert decode_create_logs(["Program log: hi", "Program data: !!!"]) is None
     assert decode_create_logs([]) is None
+
+
+def test_launch_tape_bundle_detection():
+    from memehound.launch import Launch, launch_intel, intel_veto
+    import time as _t
+    l = Launch(mint="M", creator="DEV", curve="C", t0=_t.time())
+    # 4 wallets land in the same half-second at creation, each keeping 5% of
+    # supply -> 20% bundle-held: trench.bot "never happens by chance"
+    for i in range(4):
+        l.buyers[f"snipe{i}"] = {"tok": 50_000_000.0, "sol": 1.0, "t": 0.3}
+    l.buyers["organic"] = {"tok": 1_000_000.0, "sol": 0.1, "t": 45.0}
+    intel = launch_intel(l)
+    assert intel["snipers"] == 4 and intel["bundle_wallets"] == 4
+    assert abs(intel["sniper_held_pct"] - 20.0) < 0.1
+    assert "bundled" in intel_veto(intel)
+    # same wallets but they already dumped -> current-held ~0 -> no veto
+    for i in range(4):
+        l.buyers[f"snipe{i}"]["tok"] = 0.0
+    assert intel_veto(launch_intel(l)) is None
+
+
+def test_dev_sold_is_fatal():
+    from memehound.launch import Launch, launch_intel, intel_veto
+    import time as _t
+    l = Launch(mint="M", creator="DEV", curve="C", t0=_t.time(), dev_sold=True)
+    assert intel_veto(launch_intel(l)) == "dev sold"
+
+
+def test_farmed_wallets_never_pass_or_tier(cfg):
+    from memehound import scout
+    from memehound.models import WalletGrade
+    from memehound.traderdb import TraderDB
+    bait = WalletGrade(wallet="W", closed_trades=8, wins=8, net_sol=5.0,
+                       median_hold_min=0.4)
+    assert scout.looks_farmed(bait)
+    assert not scout.passes(bait, cfg.scout)      # perfect stats, still out
+    honest = WalletGrade(wallet="W", closed_trades=8, wins=6, net_sol=5.0,
+                         median_hold_min=45.0)
+    assert scout.passes(honest, cfg.scout)
+    db = TraderDB({"BAIT": {"closed_trades": 8, "wins": 8, "win_rate": 1.0,
+                            "net_sol": 5.0, "median_hold_min": 0.4,
+                            "passed": True}})
+    assert db.tier("BAIT") is None

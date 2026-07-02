@@ -73,6 +73,7 @@ def parse_trade_event(raw: bytes) -> dict | None:
     try:
         return {"mint": _pk(raw[8:40]),
                 "sol": int.from_bytes(raw[40:48], "little") / 1e9,
+                "tok": int.from_bytes(raw[48:56], "little") / 1e6,
                 "is_buy": raw[56] == 1,
                 "user": _pk(raw[57:89])}
     except Exception:
@@ -149,6 +150,9 @@ class Launch:
     peak_sol: float = 0.0
     funder: str | None = None
     outcome_recorded: bool = False
+    buyers: dict = field(default_factory=dict)  # first-100 wallets: net tok/sol/t
+    dev_sold: bool = False
+    trades_seen: int = 0
 
     @property
     def age_s(self) -> float:
@@ -168,6 +172,38 @@ def qualifies(launch: Launch, lcfg) -> bool:
             and lcfg.min_dev_buy_sol <= launch.dev_buy_sol <= lcfg.max_dev_buy_sol
             and launch.sol_raised >= lcfg.min_sol_raised
             and launch.velocity >= lcfg.min_sol_velocity)
+
+
+SNIPE_WINDOW_S = 3.0
+BUNDLE_BUCKET_S = 0.5           # ~one slot; same-bucket buys = orchestrated
+TOTAL_SUPPLY = 1_000_000_000.0
+
+
+def launch_intel(l: Launch) -> dict:
+    """GMGN/trench.bot-style launch tape, from events we already stream:
+    who sniped the first seconds, do they still hold, was it one entity."""
+    snipers = {w: b for w, b in l.buyers.items() if b["t"] <= SNIPE_WINDOW_S}
+    held = sum(max(0.0, b["tok"]) for b in snipers.values())
+    buckets: dict[int, int] = {}
+    for b in snipers.values():
+        k = int(b["t"] / BUNDLE_BUCKET_S)
+        buckets[k] = buckets.get(k, 0) + 1
+    return {"snipers": len(snipers),
+            "sniper_held_pct": round(100.0 * held / TOTAL_SUPPLY, 1),
+            "bundle_wallets": max(buckets.values()) if buckets else 0,
+            "buyers": len(l.buyers), "dev_sold": l.dev_sold}
+
+
+def intel_veto(intel: dict) -> str | None:
+    """Only the documented-fatal patterns veto (everything is recorded):
+    trench.bot: 3+ same-slot wallets is never chance; DeFade: >=15% supply
+    held by the bundle = insiders control the launch. Dev selling = over."""
+    if intel["dev_sold"]:
+        return "dev sold"
+    if intel["bundle_wallets"] >= 3 and intel["sniper_held_pct"] >= 15.0:
+        return (f"bundled: {intel['bundle_wallets']} same-slot wallets "
+                f"holding {intel['sniper_held_pct']:.0f}% of supply")
+    return None
 
 
 class LaunchLane:
@@ -190,6 +226,7 @@ class LaunchLane:
         """Firehose filter: Create notifications carry their own anchor events,
         so a launch normally costs ZERO extra RPC. Fetch only on decode failure."""
         if not any("Instruction: Create" in ln for ln in logs):
+            self.on_trade_logs(logs)
             return
         self.seen_creates += 1
         ev = decode_create_logs(logs)
@@ -208,6 +245,37 @@ class LaunchLane:
             self.createq.put_nowait(sig)
         except asyncio.QueueFull:
             self.dropped += 1
+
+    def on_trade_logs(self, logs: list[str]):
+        """TradeEvents for watched mints, from the same firehose — the launch
+        tape (snipers/bundles/dev-sells) costs zero marginal RPC."""
+        import base64
+        for ln in logs:
+            if not ln.startswith("Program data: "):
+                continue
+            try:
+                raw = base64.b64decode(ln[14:])
+            except Exception:
+                continue
+            tr = parse_trade_event(raw)
+            if not tr:
+                continue
+            l = self.launches.get(tr["mint"])
+            if l is None:
+                continue
+            l.trades_seen += 1
+            if tr["user"] == l.creator and not tr["is_buy"]:
+                l.dev_sold = True
+                continue
+            b = l.buyers.get(tr["user"])
+            if b is None:
+                if len(l.buyers) >= 100:      # first-100 window is the signal
+                    continue
+                b = l.buyers[tr["user"]] = {"tok": 0.0, "sol": 0.0,
+                                            "t": time.time() - l.t0}
+            b["tok"] += tr["tok"] if tr["is_buy"] else -tr["tok"]
+            if tr["is_buy"]:
+                b["sol"] += tr["sol"]
 
     async def _handle_create(self, sig: str):
         tx = await self.rpc.transaction(sig)
@@ -296,7 +364,13 @@ class LaunchLane:
 
             # feed held launch positions through the normal exit ladder
             if launch.mint in self.trader.positions and price_usd:
-                await self.trader.tick(launch.mint, price_usd, None, solp)
+                if launch.dev_sold:
+                    self.log(f"💀 dev sold {launch.symbol or launch.mint[:8]}… "
+                             f"— exiting now")
+                    await self.trader.close(launch.mint, price_usd,
+                                            "dev-sold", solp)
+                else:
+                    await self.trader.tick(launch.mint, price_usd, None, solp)
                 continue
 
             if launch.marked or not qualifies(launch, lcfg):
@@ -308,7 +382,9 @@ class LaunchLane:
             except Exception:
                 pass
             taint = self.book.taint(launch.creator, launch.funder)
-            veto = self.book.blocked(launch.creator, launch.funder)
+            intel = launch_intel(launch)
+            veto = intel_veto(intel) or self.book.blocked(launch.creator,
+                                                          launch.funder)
             tok = Token(mint=launch.mint,
                         symbol=launch.symbol or f"pump:{launch.mint[:4]}",
                         price_usd=price_usd,
@@ -324,13 +400,14 @@ class LaunchLane:
                                "sol_raised": round(launch.sol_raised, 2),
                                "creator_age_d": launch.creator_age_days,
                                "creator_txs": launch.creator_txs,
-                               **{f"taint_{k}": v for k, v in taint.items()}})
+                               **{f"taint_{k}": v for k, v in taint.items()},
+                               **intel})
             self.log(f"🚀 qualifier: {launch.mint[:8]}… "
                      f"{launch.velocity:.1f} SOL/min, "
                      f"{launch.sol_raised:.1f} raised, "
                      f"dev {launch.dev_buy_sol:.2f}")
             if veto:
-                self.log(f"💀 lineage veto {launch.mint[:8]}…: {veto}")
+                self.log(f"💀 veto {launch.symbol or launch.mint[:8]}…: {veto}")
                 continue
             # the lane's own shadow record governs whether it may spend:
             # a 4%-hit signal parks itself and re-arms only on evidence

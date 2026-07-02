@@ -171,10 +171,18 @@ def grade(events: list[WalletEvent], wallet: str) -> WalletGrade:
     return g
 
 
+def looks_farmed(g: WalletGrade) -> bool:
+    """Cielo/GMGN doctrine: >90% win rate on sub-2-minute holds is bait —
+    wash-farmed records built to attract copiers as exit liquidity."""
+    return (g.closed_trades >= 4 and g.win_rate >= 0.9
+            and 0 < g.median_hold_min < 2.0)
+
+
 def passes(g: WalletGrade, scfg) -> bool:
     return (g.closed_trades >= scfg.min_closed_trades
             and g.win_rate >= scfg.min_win_rate
-            and g.net_sol >= scfg.min_net_sol)
+            and g.net_sol >= scfg.min_net_sol
+            and not looks_farmed(g))
 
 
 def near_miss(g: WalletGrade, scfg) -> bool:

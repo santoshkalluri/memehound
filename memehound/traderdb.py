@@ -29,6 +29,10 @@ class TraderDB:
             closed = r.get("closed_trades", 0)
             wr = r.get("win_rate", 0.0)
             net = r.get("net_sol", 0.0)
+            farmed = closed >= 4 and wr >= 0.9 and 0 < r.get(
+                "median_hold_min", 0) < 2.0
+            if farmed:
+                continue                 # wash-farmed bait never tiers
             if r.get("passed") or (closed >= 4 and wr >= 0.55 and net >= 0.5):
                 tiers[w] = PROVEN
             elif closed >= 2 and net > 0 and wr >= 0.5:
