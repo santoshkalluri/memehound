@@ -68,6 +68,8 @@ DEFAULTS = {
         "max_chase_m5_pct": 30,     # don't copy a leader chasing a +30% 5-min candle
         "mute_after_losses": 3,     # K straight losing copies mutes the leader…
         "mute_hours": 12,           # …for this long (shadow keeps measuring)
+        "smart_inflow_paper": True, # PAPER lane: buy when the trader DB piles in
+        "min_inflow_proven": 2,     # …requiring this many proven DB wallets
         "breakeven_at_pct": 50,     # once up this much, stop-out at entry, not -35%
         "fresh_green_paper": True,  # paper-only strategy: buy brand-new greens
         "fresh_green_max_age_min": 30,

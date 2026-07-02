@@ -20,6 +20,7 @@ from .live import LiveExecutor
 from .models import Token
 from .rpc import Rpc
 from .scanner import Scanner
+from .traderdb import TraderDB
 from .tracker import Tracker, wallet_history
 from .trader import Trader
 from .ws import WsFeed
@@ -108,6 +109,8 @@ class App:
         self.scanner = Scanner(cfg, self.rpc)
         self.tracker = Tracker(cfg, self.rpc)
         self.store = scout_mod.Store(cfg.data_dir)
+        self.traderdb = TraderDB(self.store.graded)
+        self.scanner.enricher.traderdb = self.traderdb
         self.clusters = Clusters(os.path.join(cfg.data_dir, "clusters.json"))
         executor = LiveExecutor.create(cfg, self.rpc, live_flag, console.print)
         self.trader = Trader(cfg, cfg.data_dir, executor,
@@ -125,6 +128,7 @@ class App:
         self.poolq: asyncio.Queue = asyncio.Queue(maxsize=200)
         self._pool_last: dict[str, float] = {}
         self._alerted: set[str] = set()
+        self._inflow_alerted: set[str] = set()
         for w in cfg.tracked_wallets or []:
             self.tracker.track(w, "config")
         for w in extra_wallets:
@@ -221,6 +225,15 @@ class App:
                                f"liq ${tok.liquidity_usd:,.0f} "
                                f"age {tok.age_min:.0f}m  {tok.mint}")
                 await self.trader.maybe_fresh_green(tok, solp)
+        for tok in self.ranked:
+            if len(tok.inflow_proven) >= self.cfg.copy.min_inflow_proven:
+                if tok.mint not in self._inflow_alerted:
+                    self._inflow_alerted.add(tok.mint)
+                    self.alert(f"🧲 smart inflow: {len(tok.inflow_proven)} "
+                               f"proven trader(s) bought {tok.symbol} "
+                               f"(${sum(tok.inflow_proven.values()):,.0f})  "
+                               f"{tok.mint}")
+                await self.trader.maybe_smart_inflow(tok, solp)
         # ranked tokens count as priced only if a feed refreshed them THIS
         # scan — a token that left the feeds keeps a frozen price_usd, and
         # exiting on frozen prices is how stops silently stop working
@@ -668,7 +681,8 @@ async def cmd_report(app: App):
         f"unrealized ${s['unrealized_usd']:+.2f} · "
         f"deployed today {s['day_spent_sol']} SOL\n"
         f"shadow ledger: {s['shadow']}\n"
-        f"scout channels: {scout_line}",
+        f"scout channels: {scout_line}\n"
+        f"trader db: {app.traderdb.counts()}",
         title="performance", border_style="dim"))
 
 

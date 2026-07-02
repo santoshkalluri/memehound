@@ -53,6 +53,9 @@ class Token:
     t22_traps: list = field(default_factory=list)  # seizure/hook/soulbound extensions
     xfer_fee_bps: int = 0               # Token-2022 on-chain transfer tax
     smart_buyers: set = field(default_factory=set)
+    inflow_proven: dict = field(default_factory=dict)  # proven wallet -> USD bought (tape window)
+    inflow_promising: int = 0
+    inflow_dumb: int = 0      # proven losers buying = exit liquidity arriving
 
     # scoring output
     safety: float = 0.0

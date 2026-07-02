@@ -64,6 +64,8 @@ copy:
   max_chase_m5_pct: 30     # don't copy a leader who is chasing a +30% 5-min candle
   mute_after_losses: 3     # 3 straight losing copies mutes that leader…
   mute_hours: 12           # …for 12h (its signals stay shadow-tracked)
+  smart_inflow_paper: true # PAPER lane: enter when the trader DATABASE piles in
+  min_inflow_proven: 2     # …this many chain-proven wallets buying in the tape window
   breakeven_at_pct: 50     # once up 50%, stop-out at entry — winners never go red
   fresh_green_paper: true  # PAPER-ONLY strategy: half-size entries on new greens
   fresh_green_max_age_min: 30

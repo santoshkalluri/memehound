@@ -97,6 +97,17 @@ thresholds) are re-checked at ¼ the regrade TTL instead of freezing with the
 zero-trade bots. Expect most candidates to fail — that's the point. Rerun
 it; the bar stays up so the list stays honest.
 
+**Trader database + smart inflow.** Every wallet the scout has ever graded
+(900+ and counting) is tiered into proven / promising / known-loser — chain
+evidence, no external labels. The tape already fetched for authenticity is
+crossed against that database, so every radar token carries a live answer to
+"are provably profitable traders buying this right now?" (🧠 on the board,
+🧲 alert at quorum) — and the inverse: proven losers piling in is exit
+liquidity arriving, and costs momentum points. When ≥2 proven wallets buy
+inside one tape window, a paper lane takes the entry at full size — the
+strongest discovery signal the tool produces, measured in the shadow ledger
+like everything else.
+
 **Tracker.** Realtime: one WebSocket subscription per tracked wallet — the
 node pushes every confirmed transaction the moment it lands (~1s copy
 latency). A relaxed polling sweep runs underneath as the safety net, sharing

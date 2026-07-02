@@ -32,7 +32,8 @@ class Enricher:
         self._rug: dict[str, tuple[float, dict | None]] = {}
         self._trip: dict[str, tuple[float, float | None]] = {}
         self._top10: dict[str, tuple[float, float | None]] = {}
-        self._tape: dict[str, tuple[float, float | None]] = {}
+        self._tape: dict[str, tuple[float, tuple | None]] = {}
+        self.traderdb = None                      # set by the app after Store loads
         self._sem = asyncio.Semaphore(4)
 
     def prune(self, alive: set):
@@ -81,12 +82,20 @@ class Enricher:
                 self._trip[tok.mint] = (now, trip)
             tok.roundtrip_pct = trip
 
-            at, organic = self._tape.get(tok.mint, (0.0, None))
+            at, cached = self._tape.get(tok.mint, (0.0, None))
             if tok.pair_address and now - at > TAPE_TTL:
-                fp = tape.analyze(await S.gecko_trades(tok.pair_address))
-                organic = fp["organic"] if fp else None
-                self._tape[tok.mint] = (now, organic)
+                trades = await S.gecko_trades(tok.pair_address)
+                fp = tape.analyze(trades)
+                flow = self.traderdb.inflow(trades) if self.traderdb else None
+                cached = (fp["organic"] if fp else None, flow)
+                self._tape[tok.mint] = (now, cached)
+            organic, flow = cached if cached else (None, None)
             tok.tape_organic = organic
+            if flow:
+                tok.inflow_proven = flow["proven"]
+                tok.inflow_promising = flow["promising"]
+                tok.inflow_dumb = flow["dumb"]
+                tok.smart_buyers |= set(flow["proven"])
 
 
 def _pick(value, table, unknown):
@@ -144,13 +153,15 @@ def score(tok: Token, cfg) -> None:
                [(-60, 10), (-240, 7), (-720, 4), (-1e9, 1)], 4)
     m += {0: 0.0, 1: 2.0, 2: 6.0}.get(len(tok.sources), 10.0)
     m += 10.0 if len(tok.smart_buyers) >= 2 else 6.0 if tok.smart_buyers else 0.0
+    if tok.inflow_dumb >= 3 and not tok.inflow_proven:
+        m -= min(8.0, 2.0 * tok.inflow_dumb)    # proven losers arriving = distribution
     if tok.boosts:
         m += 3.0
     if tok.socials >= 2:
         m += 2.0
 
     tok.safety = round(max(0.0, min(100.0, s)), 1)
-    tok.momentum = round(min(100.0, m), 1)
+    tok.momentum = round(max(0.0, min(100.0, m)), 1)
     combine(tok)
 
     # hard vetoes trump points

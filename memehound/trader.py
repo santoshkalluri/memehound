@@ -80,7 +80,7 @@ class Shadow:
 
     def stats(self) -> dict:
         out = {}
-        for kind in ("green", "fresh-green", "convergence", "launch"):
+        for kind in sorted({m["kind"] for m in self.marks}):
             rows = [m for m in self.marks if m["kind"] == kind and m["p60"]]
             if not rows:
                 out[kind] = {"n": 0}
@@ -568,6 +568,34 @@ class Trader:
             self.equity.append([round(now, 1), round(total, 2)])
             del self.equity[:-288]
         self.shadow.fill(prices)
+
+    async def maybe_smart_inflow(self, tok: Token, sol_price: float):
+        """Paper lane: ≥N wallets from the trader DATABASE — every wallet the
+        scout ever proved profitable, not just the copy roster — bought this
+        token inside the current tape window. The discovery flagship: the
+        database's live opinion, traded at full size. Never runs live."""
+        c = self.cfg.copy
+        if (self.executor is not None or not c.smart_inflow_paper
+                or len(tok.inflow_proven) < c.min_inflow_proven
+                or tok.mint in self.positions):
+            return
+        self.shadow.mark("smart-inflow", tok)   # measure the signal regardless
+        if tok.verdict == "🔴" or tok.safety < c.require_safety:
+            return
+        if (tok.tape_organic is not None
+                and tok.tape_organic < self.cfg.score.min_organic_green):
+            return
+        if tok.roundtrip_pct is not None and                 tok.roundtrip_pct < self.cfg.honeypot.min_roundtrip_pct:
+            return
+        if time.time() - self.recently_closed.get(tok.mint, 0) < REENTRY_COOLDOWN_S:
+            return
+        if len(self.positions) >= c.max_open_positions or self.breaker(sol_price):
+            return
+        sol = self._size_sol(tok, False, sol_price)
+        if sol < 0.01:
+            return
+        who = "+".join(w[:4] for w in list(tok.inflow_proven)[:3])
+        await self.open(tok, sol, f"inflow:{who}", "", sol_price)
 
     async def maybe_fresh_green(self, tok: Token, sol_price: float):
         """Paper-only strategy: take brand-new 🟢 tokens at half size. Runs only
