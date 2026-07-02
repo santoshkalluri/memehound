@@ -32,6 +32,7 @@ MIN_WINNER_TAPE = 35         # wash-traded "winners" only yield the operator's w
 MAX_WINNER_CHG_PCT = 2000    # beyond ~20x the "gain" is a launch-tick artifact and the
                              # tape is all snipers (measured: 3/3 tokens >2700% gave zero
                              # profit-takers; 3/3 in 110-470% gave 4-7)
+_last_birdeye = 0.0          # module-level cadence guard (CU budget is monthly)
 
 
 def _tx_signer(tx) -> str | None:
@@ -187,7 +188,7 @@ def near_miss(g: WalletGrade, scfg) -> bool:
 def label_for(g: WalletGrade, via: str = "") -> str:
     tier = ("S" if g.net_sol >= 10 and g.win_rate >= 0.7 else
             "A" if g.net_sol >= 3 and g.win_rate >= 0.6 else "B")
-    tag = "💰" if via == "winner" else ""      # found cashing out on a winner
+    tag = {"winner": "💰", "birdeye": "🐦"}.get(via, "")
     return (f"scout:{tier}{tag} {g.win_rate:.0%} wr, {g.net_sol:+.1f} SOL, "
             f"{g.closed_trades} trades")
 
@@ -263,6 +264,18 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
         for w in await discover_sellers(rpc, winners, scfg.txs_per_winner,
                                         progress):
             via[w] = "winner"
+            cands.append(w)
+    global _last_birdeye
+    if (S.BIRDEYE_KEY and len(cands) < scfg.grade_per_run
+            and time.time() - _last_birdeye > scfg.birdeye_every_min * 60):
+        _last_birdeye = time.time()
+        bd = list(await S.birdeye_gainers())
+        if winners:                        # their view of our freshest winner
+            bd += await S.birdeye_top_traders(winners[0].mint)
+        fresh = [w for w in bd if w not in via]
+        say(f"birdeye nominates {len(fresh)} wallet(s) — chain grader decides")
+        for w in fresh:
+            via[w] = "birdeye"
             cands.append(w)
     if pair_addrs and len(cands) < scfg.grade_per_run:
         say(f"padding with traders on {len(pair_addrs)} hot pairs…")

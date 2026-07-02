@@ -45,6 +45,14 @@ faster and unlocks holder-concentration checks the public RPC starves.
 boosts, GeckoTerminal new + trending pools, Pump.fun when reachable). A token
 surfacing on several feeds within minutes is itself a signal.
 
+**Contract checks.** The mint account is read raw from chain: mint/freeze
+authority (hard vetoes if live) — and **Token-2022 extension traps**:
+`permanentDelegate` (creator can seize your tokens), `transferHook`
+(arbitrary code on every transfer — sells work today, blocked tomorrow),
+`nonTransferable`, frozen-by-default, and on-chain transfer taxes. The traps
+are hard 🔴 vetoes: they're honeypots on a timer that no instant buy/sell
+probe can catch.
+
 **Safety scoring (0–100).** Mint/freeze authority renounced (on-chain),
 holder concentration excluding the pool vault, RugCheck risk report, and a
 **honeypot probe**: quote a buy *and* a sell through Jupiter before ever
@@ -79,7 +87,10 @@ pre/post balance diffs (works across every DEX, no program decoding), scored
 for realized PnL / win rate / hold times, and only wallets with a provable
 record (default: ≥4 closed, ≥55% wins, ≥0.5 SOL net) earn a spot in
 `data/tracked.json` — 💰 in the label marks the winner-seller channel, and
-`report` shows which channel actually produces passers. Winner-sellers get
+`report` shows which channel actually produces passers. With a Birdeye key
+in config, a third channel (🐦) lets their gainers/top-traders lists
+NOMINATE wallets — filtered to positive *realized* PnL (their headline
+number is mark-to-market fantasy) — but the chain grader alone decides. Winner-sellers get
 graded at 2× history depth (they earned the deeper read — it both rescues
 selective traders and exposes lucky ones), and near-misses (2 of 3
 thresholds) are re-checked at ¼ the regrade TTL instead of freezing with the

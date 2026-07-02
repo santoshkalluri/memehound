@@ -103,6 +103,7 @@ class App:
                  headless: bool = False):
         self.cfg = cfg
         self.headless = headless
+        S.BIRDEYE_KEY = getattr(cfg, "birdeye_key", "") or ""
         self.rpc = Rpc(cfg.rpc_url)
         self.scanner = Scanner(cfg, self.rpc)
         self.tracker = Tracker(cfg, self.rpc)
@@ -515,6 +516,10 @@ async def cmd_check(app: App, mint: str):
         f"name       {tok.name}  ·  dex {tok.dex}  ·  pair {tok.pair_address[:12]}…",
         f"authority  mint renounced: {tok.mint_renounced}  ·  "
         f"freeze renounced: {tok.freeze_renounced}",
+        f"program    {'Token-2022' if tok.token2022 else 'SPL Token'}"
+        + (f"  ·  ⚠️ {', '.join(tok.t22_traps)}" if tok.t22_traps else "")
+        + (f"  ·  transfer tax {tok.xfer_fee_bps / 100:.2f}%"
+           if tok.xfer_fee_bps else ""),
         f"holders    top10 (excl. pool): "
         + (f"{tok.top10_pct:.1f}%" if tok.top10_pct is not None
            else "unavailable on this RPC"),

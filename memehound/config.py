@@ -38,6 +38,7 @@ DEFAULTS = {
         "winner_min_chg_pct": 80,   # winner = +this% h24 (or half of it h1)
         "winner_min_liq_usd": 15000,
         "txs_per_winner": 15,
+        "birdeye_every_min": 90,    # birdeye channel cadence (CU budget is monthly)
         "pairs_to_sample": 3,
         "traders_per_pair": 12,
         "grade_per_run": 16,
@@ -96,6 +97,7 @@ DEFAULTS = {
         "max_consecutive_losses": 4,
         "cooldown_min": 90,
     },
+    "birdeye_key": "",              # optional: unlocks the birdeye scout channel
     "live_trading": False,
     "tracked_wallets": [],
 }
@@ -137,4 +139,6 @@ def load(path: str = "config.yaml") -> Section:
                           + os.environ["MEMEHOUND_HELIUS_KEY"])
     if os.environ.get("MEMEHOUND_WEBHOOK"):
         cfg["alerts"]["webhook_url"] = os.environ["MEMEHOUND_WEBHOOK"]
+    if os.environ.get("MEMEHOUND_BIRDEYE_KEY"):
+        cfg["birdeye_key"] = os.environ["MEMEHOUND_BIRDEYE_KEY"]
     return Section(cfg)

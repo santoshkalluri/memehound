@@ -159,6 +159,57 @@ async def gecko_trades(pool: str) -> list[dict]:
     return out
 
 
+# -------------------------------------------------------------------- Birdeye
+
+BIRDEYE = "https://public-api.birdeye.so"
+BIRDEYE_KEY = ""     # set from config at app startup; empty = channel disabled
+
+
+def _bd_headers() -> dict:
+    return {"X-API-KEY": BIRDEYE_KEY, "x-chain": "solana"}
+
+
+def filter_gainers(items: list[dict]) -> list[str]:
+    """Wallets with POSITIVE REALIZED PnL only. Birdeye's headline "pnl" is
+    mostly unrealized mark-to-market — a bag-holder of an illiquid token can
+    show +$300M while being down cash. Realized is the only claim our chain
+    grader can confirm, so it's the only one worth nominating."""
+    out = []
+    for it in items:
+        if not isinstance(it, dict) or not it.get("address"):
+            continue
+        if _f(it.get("realized_pnl")) <= 0:
+            continue
+        trades = int(_f(it.get("trade_count")))
+        if not 5 <= trades <= 5000:        # too few = luck, too many = MEV bot
+            continue
+        out.append(it["address"])
+    return out
+
+
+async def birdeye_gainers(limit: int = 10) -> list[str]:
+    """Chain-wide weekly top gainers — birdeye's nomination, our verification."""
+    if not BIRDEYE_KEY:
+        return []
+    res = await HTTP.get_json(
+        f"{BIRDEYE}/trader/gainers-losers?type=1W&sort_by=PnL&sort_type=desc"
+        f"&offset=0&limit={limit}", headers=_bd_headers(), tries=1)
+    return filter_gainers(((res or {}).get("data") or {}).get("items") or [])
+
+
+async def birdeye_top_traders(mint: str, limit: int = 10) -> list[str]:
+    """Top traders on one token by volume over 24h."""
+    if not BIRDEYE_KEY:
+        return []
+    res = await HTTP.get_json(
+        f"{BIRDEYE}/defi/v2/tokens/top_traders?address={mint}&time_frame=24h"
+        f"&sort_type=desc&sort_by=volume&offset=0&limit={limit}",
+        headers=_bd_headers(), tries=1)
+    items = ((res or {}).get("data") or {}).get("items") or []
+    return [it["owner"] for it in items
+            if isinstance(it, dict) and it.get("owner")]
+
+
 # ------------------------------------------------------------------- Pump.fun
 
 async def pump_recent() -> list[str]:

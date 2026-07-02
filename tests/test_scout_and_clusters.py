@@ -171,3 +171,25 @@ def test_discover_sellers_keeps_pure_profit_takers_only(cfg):
 
     sellers = asyncio.run(run())
     assert sellers == ["SELLER"]
+
+
+def test_birdeye_gainers_filter_realized_only():
+    """Birdeye's headline pnl is mark-to-market: a bag-holder can show +300M
+    unrealized while being down cash. Only positive REALIZED survives."""
+    from memehound.sources import filter_gainers
+    items = [
+        {"address": "BAGHOLDER", "pnl": 3.2e8, "realized_pnl": -15295.0,
+         "trade_count": 337},
+        {"address": "REALIZED", "pnl": 5000.0, "realized_pnl": 4200.0,
+         "trade_count": 80},
+        {"address": "LUCKY", "realized_pnl": 900.0, "trade_count": 2},
+        {"address": "MEVBOT", "realized_pnl": 9000.0, "trade_count": 80000},
+        {"realized_pnl": 100.0, "trade_count": 50},
+    ]
+    assert filter_gainers(items) == ["REALIZED"]
+
+
+def test_birdeye_label_tag():
+    from memehound.models import WalletGrade
+    g = WalletGrade(wallet="W", closed_trades=5, wins=4, net_sol=1.0)
+    assert "🐦" in scout.label_for(g, "birdeye")

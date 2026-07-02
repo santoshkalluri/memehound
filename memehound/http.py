@@ -16,6 +16,7 @@ HOST_RPS = {
     "api.mainnet-beta.solana.com": 3.0,
     "mainnet.helius-rpc.com": 8.0,
     "frontend-api.pump.fun": 1.0,
+    "public-api.birdeye.so": 0.8,      # 1 rps hard cap on standard keys
 }
 DEFAULT_RPS = 2.0
 TIMEOUT = httpx.Timeout(12.0, connect=8.0)
