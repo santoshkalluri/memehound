@@ -1,0 +1,137 @@
+# memehound 🐕
+
+Solana memecoin radar + smart-wallet scout + copy-trader. One process, zero
+API keys required, **paper trading by default**.
+
+**v2:** realtime WebSocket wallet feed (~1s copy latency, polling as safety
+net), wallet-cluster detection (coordinated wallets can't fake convergence),
+auto-scout that grows the smart-money list while you watch, break-even stops,
+dead-token write-offs, score-velocity sparklines, optional webhook alerts.
+
+```
+┌─────────────┐   ┌──────────────┐   ┌─────────────┐   ┌──────────────┐
+│   SCANNER    │   │   SAFETY     │   │   TRACKER   │   │    TRADER    │
+│ DexScreener  │──▶│ authorities  │   │ poll wallets│──▶│ copy entries │
+│ GeckoTerminal│   │ holders      │   │ parse swaps │   │ convergence  │
+│ Pump.fun     │   │ RugCheck     │   │ from balance│   │ sizing+exits │
+│ DEX boosts   │   │ honeypot     │   │ diffs       │   │ breakers     │
+└─────────────┘   │ round-trip   │   └──────▲──────┘   │ shadow ledger│
+                  └──────────────┘          │          └──────────────┘
+                                     ┌──────┴──────┐
+                                     │    SCOUT    │  finds & grades the
+                                     │ PnL grading │  wallets worth copying
+                                     └─────────────┘
+```
+
+## Quick start
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+.venv/bin/python run.py scan                 # one radar sweep
+.venv/bin/python run.py check <MINT>         # deep-dive a token
+.venv/bin/python run.py wallet <ADDR>        # grade any wallet's recent trading
+.venv/bin/python run.py scout                # discover + grade smart wallets
+.venv/bin/python run.py watch                # the full dashboard (Ctrl-C to stop)
+.venv/bin/python run.py report               # PnL + signal quality
+```
+
+Strongly recommended (free): a [Helius](https://helius.dev) RPC key —
+`export MEMEHOUND_HELIUS_KEY=...` — makes wallet tracking/scouting ~10x
+faster and unlocks holder-concentration checks the public RPC starves.
+
+## What it actually does
+
+**Radar.** Merges four discovery feeds (DexScreener token profiles, paid
+boosts, GeckoTerminal new + trending pools, Pump.fun when reachable). A token
+surfacing on several feeds within minutes is itself a signal.
+
+**Safety scoring (0–100).** Mint/freeze authority renounced (on-chain),
+holder concentration excluding the pool vault, RugCheck risk report, and a
+**honeypot probe**: quote a buy *and* a sell through Jupiter before ever
+entering — if a round-trip wouldn't return ≥70%, you were never getting out.
+Hard vetoes: freeze authority live → 🔴 always; can't sell → 🔴 always.
+
+**Momentum scoring (0–100).** Volume acceleration (5m vs 1h), buy/sell
+pressure weighted by tape depth, healthy-vs-chasing price action, freshness,
+source overlap, smart-money inflow. 🟢 requires BOTH axes to clear the bar.
+
+**Scout.** Samples signers on the hottest pairs, rebuilds each wallet's last
+~20 swaps from raw pre/post balance diffs (works across every DEX, no program
+decoding), computes realized PnL / win rate / hold times, and only wallets
+with a provable record (default: ≥4 closed, ≥55% wins, ≥0.5 SOL net) earn a
+spot in `data/tracked.json`. Expect most candidates to fail — that's the
+point. Rerun it; the bar stays up so the list stays honest.
+
+**Tracker.** Realtime: one WebSocket subscription per tracked wallet — the
+node pushes every confirmed transaction the moment it lands (~1s copy
+latency). A relaxed polling sweep runs underneath as the safety net, sharing
+one dedupe set. Hyperactive bot wallets get flood-guarded to polling pace so
+they can't starve the pipeline. First sighting only sets a cursor — history
+is never replayed into the trade engine.
+
+**Clusters.** The scam defense: wallets that co-buy the same mints within
+minutes of each other, repeatedly, get unioned into one entity. "Convergence"
+then counts independent *clusters*, not wallets — five sock-puppets pumping
+their own launch look like five confirmations to a naive copy-bot and like
+exactly one opinion to memehound.
+
+**Trader.** On a tracked BUY: safety gate → honeypot gate → size by score
+(0.5–1.5× base), capped by max-per-trade, daily budget, and ≤2% of the pool's
+5-minute volume so the exit is real. **Convergence** (≥2 *independent* smart
+clusters buying the same mint within 30 min) boosts size — the strongest
+signal this tool produces. Exits: leader-sell mirroring, +100% → sell half &
+trail a moonbag, **break-even stop** (once +50%, a winner is never allowed to
+go red), hard stop-loss, max-hold, momentum-fade, and the **dead-token
+reaper** — if a held token loses its price/route for 10 minutes, the loss is
+booked for real so the breakers see the truth instead of a position rotting
+in limbo. Circuit breakers stop all entries after a daily loss cap or
+consecutive-loss streak. A paper-only **fresh-green** strategy takes
+half-size entries on brand-new 🟢 tokens so the book gathers evidence even
+while tracked wallets sleep (never runs in live mode).
+
+**Auto-scout.** Inside `watch`, the scout re-runs every 20 min against the
+current hottest pairs, skipping every wallet graded in the last 24h
+(`data/graded.json` remembers losers so budget goes to new blood). Wallets
+that pass are tracked — and subscribed on the realtime feed — immediately.
+
+**Shadow ledger.** Every 🟢 and every convergence signal is phantom-recorded
+and re-priced at +15m/+1h/+4h even when not traded. `report` shows the hit
+rate — the tool builds evidence about itself. If its signals don't beat a
+coin flip *in paper*, you have your answer for free.
+
+## Going live (read this twice)
+
+Live execution (Jupiter swap + local signing) stays OFF unless **all three**:
+
+1. `config.yaml` → `live_trading: true`
+2. `watch --live`
+3. `export MEMEHOUND_PRIVATE_KEY=<base58>` (never written to disk or logs)
+
+Even then: hard caps from config apply to every order. Use a burner wallet
+funded with only what you're prepared to lose entirely.
+
+## The honest part
+
+Most memecoins go to zero. Wallet performance decays; copy-trading executes
+*after* the leader, so your fill is worse than theirs by construction; public
+RPC latency costs real seconds; known-profitable wallets get baited. The scout
+run you'll do today will likely reject 10/10 wallets — that is the tool
+working correctly, not failing. Paper-trade until `report` proves an edge
+over a meaningful sample. If it never does, it just saved you money.
+
+## Layout
+
+```
+memehound/
+  http.py      shared client: per-host rate limits, retries, fast-fail 429s
+  sources.py   DexScreener / GeckoTerminal / RugCheck / Jupiter / Pump.fun
+  rpc.py       Solana JSON-RPC + the balance-diff swap parser
+  scanner.py   feed merge -> enrich -> rank
+  safety.py    enrichment cache + fusion scorer (safety × momentum)
+  tracker.py   wallet polling -> WalletEvents
+  scout.py     wallet discovery + realized-PnL grading
+  trader.py    copy engine, sizing, exits, breakers, shadow ledger
+  live.py      triple-gated Jupiter executor
+  app.py       CLI + dashboard
+data/          tracked.json, trader_state.json, ledger.jsonl (audit trail)
+```

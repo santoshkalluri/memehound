@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+*.pyc
+# config.yaml holds your RPC key — start from config.example.yaml
+config.yaml
+# runtime state
+data/
+nohup.out

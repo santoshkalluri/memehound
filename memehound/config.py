@@ -1,0 +1,121 @@
+"""Config loading: config.yaml deep-merged over safe defaults + env overrides."""
+from __future__ import annotations
+
+import os
+
+import yaml
+
+DEFAULTS = {
+    "rpc_url": "https://api.mainnet-beta.solana.com",
+    "scan_interval_s": 45,
+    "enrich_top_n": 10,
+    "data_dir": "data",
+    "radar": {
+        "min_liquidity_usd": 8000,
+        "max_age_min": 720,
+        "min_vol_m5_usd": 500,
+    },
+    "score": {
+        "green_safety": 60,
+        "green_momentum": 45,
+        "yellow_safety": 40,
+    },
+    "honeypot": {
+        "probe_sol": 0.05,
+        "min_roundtrip_pct": 70,
+    },
+    "tracker": {
+        "websocket": True,
+        "ws_max_subs": 25,
+        "poll_interval_s": 15,      # cadence when websocket is down
+        "fallback_poll_s": 60,      # relaxed cadence when websocket is live
+        "max_tx_per_poll": 6,
+        "min_sol_amount": 0.1,
+    },
+    "scout": {
+        "pairs_to_sample": 3,
+        "traders_per_pair": 12,
+        "grade_per_run": 16,
+        "swaps_per_wallet": 20,
+        "min_closed_trades": 4,
+        "min_win_rate": 0.55,
+        "min_net_sol": 0.5,
+        "max_wallets": 40,
+        "auto_every_min": 20,       # rerun scout inside `watch` this often (0 = off)
+        "regrade_after_h": 24,      # don't re-grade a wallet sooner than this
+    },
+    "copy": {
+        "enabled": True,
+        "base_sol": 0.1,
+        "max_sol_per_trade": 0.25,
+        "max_open_positions": 6,
+        "daily_sol_budget": 1.5,
+        "max_pct_of_m5_vol": 2.0,
+        "convergence_window_min": 30,
+        "convergence_boost": 1.5,
+        "require_safety": 45,
+        "slippage_bps": 250,
+        "sim_haircut_pct": 1.5,
+        "breakeven_at_pct": 50,     # once up this much, stop-out at entry, not -35%
+        "fresh_green_paper": True,  # paper-only strategy: buy brand-new greens
+        "fresh_green_max_age_min": 30,
+    },
+    "exits": {
+        "take_profit_pct": 100,
+        "trail_pct": 30,
+        "stop_loss_pct": -35,
+        "max_hold_min": 360,
+        "momentum_fade_exit": True,
+        "follow_leader_sell": True,
+        "dead_after_min": 10,       # no price/route this long -> write it off as a loss
+    },
+    "alerts": {
+        "webhook_url": "",          # optional: Discord webhook or any JSON endpoint
+    },
+    "breakers": {
+        "max_daily_loss_sol": 0.75,
+        "max_consecutive_losses": 4,
+        "cooldown_min": 90,
+    },
+    "live_trading": False,
+    "tracked_wallets": [],
+}
+
+
+def _merge(base: dict, over: dict) -> dict:
+    out = dict(base)
+    for k, v in (over or {}).items():
+        out[k] = _merge(base[k], v) if isinstance(v, dict) and isinstance(base.get(k), dict) else v
+    return out
+
+
+class Section:
+    def __init__(self, d: dict):
+        self._d = d
+
+    def __getattr__(self, k):
+        try:
+            v = self._d[k]
+        except KeyError:
+            raise AttributeError(k) from None
+        return Section(v) if isinstance(v, dict) else v
+
+    def as_dict(self):
+        return self._d
+
+
+def load(path: str = "config.yaml") -> Section:
+    user = {}
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            user = yaml.safe_load(f) or {}
+    cfg = _merge(DEFAULTS, user)
+    # env overrides
+    if os.environ.get("MEMEHOUND_RPC_URL"):
+        cfg["rpc_url"] = os.environ["MEMEHOUND_RPC_URL"]
+    elif os.environ.get("MEMEHOUND_HELIUS_KEY"):
+        cfg["rpc_url"] = ("https://mainnet.helius-rpc.com/?api-key="
+                          + os.environ["MEMEHOUND_HELIUS_KEY"])
+    if os.environ.get("MEMEHOUND_WEBHOOK"):
+        cfg["alerts"]["webhook_url"] = os.environ["MEMEHOUND_WEBHOOK"]
+    return Section(cfg)

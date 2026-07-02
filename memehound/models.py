@@ -1,0 +1,147 @@
+"""Core data models."""
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field, asdict
+
+SOL_MINT = "So11111111111111111111111111111111111111112"
+USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+USDT_MINT = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB"
+QUOTE_MINTS = {SOL_MINT, USDC_MINT, USDT_MINT}  # the "money" side of a swap
+
+
+@dataclass
+class Token:
+    """A memecoin candidate, merged from all sources + on-chain enrichment."""
+    mint: str
+    symbol: str = "?"
+    name: str = ""
+    price_usd: float = 0.0
+    liquidity_usd: float = 0.0
+    fdv: float = 0.0
+    vol_m5: float = 0.0
+    vol_h1: float = 0.0
+    vol_h24: float = 0.0
+    buys_m5: int = 0
+    sells_m5: int = 0
+    buys_h1: int = 0
+    sells_h1: int = 0
+    chg_m5: float = 0.0
+    chg_h1: float = 0.0
+    chg_h24: float = 0.0
+    pair_created_ms: int = 0
+    pair_address: str = ""
+    dex: str = ""
+    sources: set = field(default_factory=set)
+    socials: int = 0
+    websites: int = 0
+    boosts: int = 0
+    first_seen: float = field(default_factory=time.time)
+
+    # on-chain / third-party enrichment (None = not checked yet)
+    mint_renounced: bool | None = None
+    freeze_renounced: bool | None = None
+    decimals: int = 6
+    supply: float = 0.0
+    top10_pct: float | None = None      # excludes largest account (usually the pool)
+    rug_score: float | None = None      # RugCheck normalised risk, 0 good .. 100 bad
+    rug_risks: list = field(default_factory=list)
+    roundtrip_pct: float | None = None  # honeypot probe: % of SOL retained buy+sell
+    smart_buyers: set = field(default_factory=set)
+
+    # scoring output
+    safety: float = 0.0
+    momentum: float = 0.0
+    score: float = 0.0
+    verdict: str = "🔴"
+    trend: float = 0.0        # score change across recent scans (velocity)
+    spark: str = ""           # unicode sparkline of score history (display)
+
+    @property
+    def age_min(self) -> float | None:
+        if not self.pair_created_ms:
+            return None
+        return max(0.0, (time.time() - self.pair_created_ms / 1000) / 60)
+
+    @property
+    def buy_ratio_m5(self) -> float:
+        total = self.buys_m5 + self.sells_m5
+        return self.buys_m5 / total if total else 0.5
+
+
+@dataclass
+class WalletEvent:
+    """A swap detected on a tracked wallet."""
+    wallet: str
+    side: str            # BUY | SELL
+    mint: str
+    token_amount: float
+    sol_amount: float    # money-leg size in SOL equivalent
+    sig: str
+    ts: float
+    symbol: str = "?"
+
+    def as_dict(self):
+        return asdict(self)
+
+
+@dataclass
+class WalletGrade:
+    """Scout verdict on a wallet's recent performance."""
+    wallet: str
+    closed_trades: int = 0
+    wins: int = 0
+    net_sol: float = 0.0
+    best_multiple: float = 0.0
+    median_hold_min: float = 0.0
+    open_positions: int = 0
+    swaps_seen: int = 0
+    graded_at: float = field(default_factory=time.time)
+
+    @property
+    def win_rate(self) -> float:
+        return self.wins / self.closed_trades if self.closed_trades else 0.0
+
+    def as_dict(self):
+        d = asdict(self)
+        d["win_rate"] = round(self.win_rate, 3)
+        return d
+
+
+@dataclass
+class Position:
+    mint: str
+    symbol: str
+    entry_price: float           # USD per token at entry (after haircut)
+    qty: float
+    sol_in: float
+    usd_in: float
+    opened: float
+    reason: str                  # copy:<wallet> | convergence | fresh-green
+    leader: str = ""
+    peak_price: float = 0.0
+    took_profit: bool = False    # sold half at TP, trailing the rest
+    be_armed: bool = False       # hit +breakeven_at_pct once; never let it go red
+    closed: float = 0.0
+    exit_price: float = 0.0
+    exit_reason: str = ""
+    realized_usd: float = 0.0    # cumulative realized PnL in USD
+
+    @property
+    def is_open(self) -> bool:
+        return self.closed == 0.0
+
+    def unrealized_usd(self, price: float) -> float:
+        return (price - self.entry_price) * self.qty
+
+    def pnl_pct(self, price: float) -> float:
+        if not self.entry_price:
+            return 0.0
+        return (price / self.entry_price - 1) * 100
+
+    def as_dict(self):
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d):
+        return cls(**d)

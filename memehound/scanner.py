@@ -1,0 +1,128 @@
+"""The radar: merge every discovery feed, enrich the leaders, rank everything."""
+from __future__ import annotations
+
+import asyncio
+import time
+from collections import deque
+
+from . import safety, sources as S
+from .models import Token
+from .rpc import Rpc
+
+PRUNE_AFTER_S = 24 * 3600
+BARS = "▁▂▃▄▅▆▇█"
+
+
+def sparkline(values, width: int = 10) -> str:
+    vals = list(values)[-width:]
+    if len(vals) < 2:
+        return ""
+    lo, hi = min(vals), max(vals)
+    span = (hi - lo) or 1.0
+    return "".join(BARS[int((v - lo) / span * (len(BARS) - 1))] for v in vals)
+
+
+class Scanner:
+    def __init__(self, cfg, rpc: Rpc):
+        self.cfg = cfg
+        self.rpc = rpc
+        self.enricher = safety.Enricher(rpc, cfg)
+        self.tokens: dict[str, Token] = {}
+        self.history: dict[str, deque] = {}     # mint -> recent scores
+        self.scans = 0
+        self.last_scan_s = 0.0
+
+    async def _discover(self) -> dict[str, set[str]]:
+        """mint -> which feeds surfaced it (source overlap is itself a signal)."""
+        profiles, boosts, newp, trend, pump = await asyncio.gather(
+            S.dex_profile_mints(), S.dex_boosted_mints(),
+            S.gecko_pools("new_pools"), S.gecko_pools("trending_pools"),
+            S.pump_recent(),
+        )
+        found: dict[str, set[str]] = {}
+
+        def add(mint, src):
+            found.setdefault(mint, set()).add(src)
+
+        for m in profiles:
+            add(m, "profile")
+        for m, amt in boosts.items():
+            add(m, "boost")
+            if m in self.tokens:
+                self.tokens[m].boosts = max(self.tokens[m].boosts, amt)
+        for m, fields in {**newp, **trend}.items():
+            add(m, "gecko-new" if m in newp else "gecko-trend")
+            tok = self.tokens.get(m) or Token(mint=m)
+            for k, v in fields.items():
+                if v:
+                    setattr(tok, k, v)
+            self.tokens[m] = tok
+        for m in pump:
+            add(m, "pumpfun")
+        return found
+
+    def _radar_ok(self, tok: Token) -> bool:
+        r = self.cfg.radar
+        age = tok.age_min
+        return (tok.liquidity_usd >= r.min_liquidity_usd
+                and tok.vol_m5 >= r.min_vol_m5_usd
+                and (age is None or age <= r.max_age_min))
+
+    async def scan(self) -> list[Token]:
+        t0 = time.time()
+        found = await self._discover()
+
+        # DexScreener pair data for everything discovered this round
+        fields_by_mint = await S.dex_token_pairs(list(found))
+        for mint, srcs in found.items():
+            tok = self.tokens.get(mint) or Token(mint=mint)
+            tok.sources |= srcs
+            for k, v in (fields_by_mint.get(mint) or {}).items():
+                if v or k in ("chg_m5", "chg_h1", "chg_h24"):
+                    setattr(tok, k, v)
+            self.tokens[mint] = tok
+
+        # rank on what we have, then deep-check the most interesting
+        candidates = [t for t in self.tokens.values() if self._radar_ok(t)]
+        for tok in candidates:
+            safety.score(tok, self.cfg)
+        candidates.sort(key=lambda t: t.score, reverse=True)
+        top = candidates[: self.cfg.enrich_top_n]
+        if top:
+            await asyncio.gather(*(self.enricher.enrich(t) for t in top))
+            for tok in top:
+                safety.score(tok, self.cfg)
+
+        # score velocity: reward tokens whose composite is climbing scan-over-scan
+        for tok in candidates:
+            hist = self.history.setdefault(tok.mint, deque(maxlen=30))
+            hist.append(tok.score)
+            base = hist[-4] if len(hist) >= 4 else hist[0]
+            tok.trend = round(tok.score - base, 1)
+            if tok.trend > 0:
+                tok.momentum = min(100.0, tok.momentum + min(5.0, tok.trend))
+                safety.combine(tok)
+            tok.spark = sparkline(hist)
+        candidates.sort(key=lambda t: t.score, reverse=True)
+
+        # forget stale tokens so a long-running watch doesn't grow forever
+        cutoff = time.time() - PRUNE_AFTER_S
+        for mint in [m for m, t in self.tokens.items() if t.first_seen < cutoff]:
+            del self.tokens[mint]
+
+        self.scans += 1
+        self.last_scan_s = time.time() - t0
+        return candidates
+
+    async def deep_check(self, mint: str) -> Token:
+        """Full workup of a single mint for the `check` command."""
+        fields = await S.dex_token_pairs([mint])
+        tok = self.tokens.get(mint) or Token(mint=mint)
+        for k, v in (fields.get(mint) or {}).items():
+            if v or k in ("chg_m5", "chg_h1", "chg_h24"):
+                setattr(tok, k, v)
+        tok.sources.add("manual")
+        self.tokens[mint] = tok
+        await self.enricher.enrich(tok)
+        safety.score(tok, self.cfg)
+        return tok

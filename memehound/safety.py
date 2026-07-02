@@ -1,0 +1,150 @@
+"""Enrichment + the fusion scorer: safety and momentum on independent axes.
+
+Safety = "can this rug me" (authorities, holders, rugcheck, sellability).
+Momentum = "is this moving" (volume acceleration, buy pressure, freshness,
+source overlap, smart-money inflow). A token needs BOTH to go green.
+"""
+from __future__ import annotations
+
+import asyncio
+import time
+
+from . import sources as S
+from .models import Token
+from .rpc import Rpc
+
+RUG_TTL = 600
+TRIP_TTL = 300
+HOLDER_TTL = 600
+W_SAFETY, W_MOMENTUM = 0.55, 0.45
+
+
+def combine(tok: Token):
+    tok.score = round(W_SAFETY * tok.safety + W_MOMENTUM * tok.momentum, 1)
+
+
+class Enricher:
+    def __init__(self, rpc: Rpc, cfg):
+        self.rpc = rpc
+        self.cfg = cfg
+        self._mint: dict[str, dict] = {}          # immutable once fetched
+        self._rug: dict[str, tuple[float, dict | None]] = {}
+        self._trip: dict[str, tuple[float, float | None]] = {}
+        self._top10: dict[str, tuple[float, float | None]] = {}
+        self._sem = asyncio.Semaphore(4)
+
+    async def enrich(self, tok: Token):
+        async with self._sem:
+            now = time.time()
+
+            info = self._mint.get(tok.mint)
+            if info is None:
+                info = await self.rpc.mint_info(tok.mint)
+                if info:
+                    self._mint[tok.mint] = info
+            if info:
+                tok.mint_renounced = info["mint_renounced"]
+                tok.freeze_renounced = info["freeze_renounced"]
+                tok.decimals = info["decimals"]
+                tok.supply = info["supply"]
+
+            at, rug = self._rug.get(tok.mint, (0.0, None))
+            if now - at > RUG_TTL:
+                rug = await S.rug_summary(tok.mint)
+                self._rug[tok.mint] = (now, rug)
+            if rug:
+                tok.rug_score = rug["score"]
+                tok.rug_risks = rug["risks"]
+
+            at, pct = self._top10.get(tok.mint, (0.0, None))
+            if (now - at > HOLDER_TTL and tok.supply
+                    and not self.rpc.unavailable("getTokenLargestAccounts")):
+                pct = await self.rpc.top10_pct(tok.mint, tok.supply)
+                self._top10[tok.mint] = (now, pct)
+            tok.top10_pct = pct
+
+            at, trip = self._trip.get(tok.mint, (0.0, None))
+            if now - at > TRIP_TTL:
+                trip = await S.roundtrip_pct(tok.mint, self.cfg.honeypot.probe_sol)
+                self._trip[tok.mint] = (now, trip)
+            tok.roundtrip_pct = trip
+
+
+def _pick(value, table, unknown):
+    """table: list of (threshold, points) descending; value None -> unknown."""
+    if value is None:
+        return unknown
+    for thr, pts in table:
+        if value >= thr:
+            return pts
+    return 0.0
+
+
+def score(tok: Token, cfg) -> None:
+    """Mutates tok.safety / tok.momentum / tok.score / tok.verdict."""
+    # ---------- SAFETY (0-100)
+    s = 0.0
+    s += {True: 20.0, None: 8.0, False: 0.0}[tok.mint_renounced]
+    s += {True: 10.0, None: 4.0, False: 0.0}[tok.freeze_renounced]
+    # RugCheck: 0 risk -> 25 pts
+    s += _pick(100 - tok.rug_score if tok.rug_score is not None else None,
+               [(90, 25), (70, 19), (50, 12), (30, 6), (0, 0)], unknown=12)
+    # holder concentration (top10 excl. pool); RugCheck risk names as fallback
+    if tok.top10_pct is not None:
+        s += _pick(-tok.top10_pct, [(-15, 20), (-30, 13), (-50, 6), (-101, 0)], 0)
+    else:
+        risky = any("holder" in r.lower() or "ownership" in r.lower()
+                    for r in tok.rug_risks)
+        s += 4.0 if risky else 10.0
+    # sellability probe
+    trip_min = cfg.honeypot.min_roundtrip_pct
+    s += _pick(tok.roundtrip_pct,
+               [(95, 15), (85, 10), (trip_min, 6), (0, 0)], unknown=7)
+    s += _pick(tok.liquidity_usd, [(100_000, 10), (25_000, 7),
+                                   (cfg.radar.min_liquidity_usd, 4), (0, 0)], 2)
+
+    # ---------- MOMENTUM (0-100)
+    m = 0.0
+    accel = (tok.vol_m5 * 12) / max(tok.vol_h1, 1.0)   # last 5m annualised vs hour
+    m += _pick(accel, [(3, 25), (1.5, 18), (0.8, 10), (0, 3)], 3)
+    trades_m5 = tok.buys_m5 + tok.sells_m5
+    pressure = _pick(tok.buy_ratio_m5, [(0.65, 25), (0.55, 18), (0.45, 10), (0, 2)], 2)
+    m += pressure * min(1.0, trades_m5 / 20.0)          # thin tape = weak signal
+    if 2 <= tok.chg_m5 <= 25:
+        m += 20.0                                       # healthy climb
+    elif 0 <= tok.chg_m5 < 2:
+        m += 10.0
+    elif tok.chg_m5 > 25:
+        m += 8.0                                        # you're late, chasing
+    else:
+        m += max(0.0, 10.0 + tok.chg_m5 / 2)
+    age = tok.age_min
+    m += _pick(-age if age is not None else None,
+               [(-60, 10), (-240, 7), (-720, 4), (-1e9, 1)], 4)
+    m += {0: 0.0, 1: 2.0, 2: 6.0}.get(len(tok.sources), 10.0)
+    m += 10.0 if len(tok.smart_buyers) >= 2 else 6.0 if tok.smart_buyers else 0.0
+    if tok.boosts:
+        m += 3.0
+    if tok.socials >= 2:
+        m += 2.0
+
+    tok.safety = round(min(100.0, s), 1)
+    tok.momentum = round(min(100.0, m), 1)
+    combine(tok)
+
+    # hard vetoes trump points
+    if tok.freeze_renounced is False:
+        tok.verdict = "🔴"      # they can freeze your tokens. never.
+    elif tok.roundtrip_pct is not None and tok.roundtrip_pct < trip_min:
+        tok.verdict = "🔴"      # you can buy but not leave
+    elif tok.rug_score is not None and tok.rug_score >= 70:
+        tok.verdict = "🔴"
+    elif (tok.safety >= cfg.score.green_safety
+          and tok.momentum >= cfg.score.green_momentum
+          and tok.mint_renounced is not False
+          and (tok.rug_score is None or tok.rug_score < 50)):
+        tok.verdict = "🟢"
+    elif tok.safety >= cfg.score.yellow_safety:
+        tok.verdict = "🟡"
+    else:
+        tok.verdict = "🔴"

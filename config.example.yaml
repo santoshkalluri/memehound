@@ -1,0 +1,81 @@
+# memehound configuration. Every value has a safe default; delete anything to fall back.
+
+# Helius RPC (free tier) — full speed. Public fallback: https://api.mainnet-beta.solana.com
+rpc_url: https://mainnet.helius-rpc.com/?api-key=YOUR_HELIUS_KEY_HERE
+
+scan_interval_s: 45        # radar refresh cadence
+enrich_top_n: 10           # deep-check (authorities/holders/rugcheck) this many per scan
+
+radar:
+  min_liquidity_usd: 8000  # ignore anything thinner than this
+  max_age_min: 720         # only tokens younger than 12h
+  min_vol_m5_usd: 500      # must actually be trading
+
+score:
+  green_safety: 60         # 🟢 needs safety ≥ this ...
+  green_momentum: 45       # ... and momentum ≥ this
+  yellow_safety: 40
+
+honeypot:
+  probe_sol: 0.05          # size of the Jupiter round-trip probe (quotes only, no trade)
+  min_roundtrip_pct: 70    # must get back ≥70% instantly or it's a trap / too thin
+
+tracker:
+  websocket: true          # realtime push feed (falls back to polling if it drops)
+  ws_max_subs: 50          # helius free tier handles this comfortably
+  poll_interval_s: 15      # poll cadence when the websocket is DOWN
+  fallback_poll_s: 60      # relaxed sweep while the websocket is live (safety net)
+  max_tx_per_poll: 6
+  min_sol_amount: 0.1      # ignore trades smaller than this (dust/noise)
+
+scout:                     # smart-wallet auto-discovery
+  pairs_to_sample: 4       # hot pairs to pull recent traders from
+  traders_per_pair: 20
+  grade_per_run: 24        # wallets to grade per scout run (parallel, helius-speed)
+  swaps_per_wallet: 20     # history depth when grading a wallet
+  min_closed_trades: 4     # grading thresholds to earn "smart" status:
+  min_win_rate: 0.55       #   ≥55% winning round-trips
+  min_net_sol: 0.5         #   ≥0.5 SOL realized profit in sampled window
+  max_wallets: 40
+  auto_every_min: 20       # rerun the scout inside `watch` this often (0 = off)
+  regrade_after_h: 24      # never re-grade the same wallet sooner than this
+
+copy:
+  enabled: true
+  base_sol: 0.1            # base position size (scaled 0.5-1.5x by token score)
+  max_sol_per_trade: 0.25  # hard cap, never exceeded
+  max_open_positions: 6
+  daily_sol_budget: 1.5    # stop opening once this much SOL deployed in a day
+  max_pct_of_m5_vol: 2.0   # position ≤2% of 5-min volume so the exit is real
+  convergence_window_min: 30  # ≥2 smart wallets buying within this = strongest signal
+  convergence_boost: 1.5
+  require_safety: 45       # don't copy into tokens below this safety score
+  slippage_bps: 250
+  sim_haircut_pct: 1.5     # paper mode: simulated slippage+fees per side
+  breakeven_at_pct: 50     # once up 50%, stop-out at entry — winners never go red
+  fresh_green_paper: true  # PAPER-ONLY strategy: half-size entries on new greens
+  fresh_green_max_age_min: 30
+
+exits:
+  take_profit_pct: 100     # at +100%: sell half, trail the rest (moonbag)
+  trail_pct: 30            # trailing stop distance from peak
+  stop_loss_pct: -35
+  max_hold_min: 360
+  momentum_fade_exit: true # exit if sells overwhelm buys while underwater
+  follow_leader_sell: true # mirror the copied wallet's exit
+  dead_after_min: 10       # no price/route this long -> write the loss off for real
+
+alerts:
+  webhook_url: ""          # optional: Discord webhook / any JSON endpoint
+                           # (or export MEMEHOUND_WEBHOOK=...)
+
+breakers:                  # circuit breakers — the feature that keeps you solvent
+  max_daily_loss_sol: 0.75
+  max_consecutive_losses: 4
+  cooldown_min: 90
+
+# LIVE TRADING stays off unless ALL THREE: this flag + --live on the CLI +
+# MEMEHOUND_PRIVATE_KEY in the environment. Paper mode needs none of them.
+live_trading: false
+
+tracked_wallets: []        # optional manual additions; `scout` fills data/tracked.json
