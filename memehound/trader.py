@@ -97,6 +97,9 @@ class Trader:
         self.last_price_at: dict[str, float] = {}            # mint -> ts (reaper)
         self.recently_closed: dict[str, float] = {}          # mint -> closed ts
         self._regime_ok = True                                # log transitions once
+        self.conv_scores: dict[str, float] = {}              # mint -> live conviction
+        self.equity: list = []                                # [(ts, total pnl usd)]
+        self._last_eq = 0.0
         self.day = str(date.today())
         self.day_spent_sol = 0.0
         self.day_realized_usd = 0.0
@@ -136,6 +139,8 @@ class Trader:
             self.log(f"⚠️ {bad} unreadable row(s) in trader state — backed up "
                      f"to {STATE}.bak")
         self.shadow.marks = st.get("shadow", []) or []
+        self.equity = st.get("equity", []) or []
+        self.conv_scores = st.get("conv", {}) or {}
         if st.get("day") == str(date.today()):
             self.day_spent_sol = st.get("day_spent_sol", 0.0)
             self.day_realized_usd = st.get("day_realized_usd", 0.0)
@@ -151,6 +156,8 @@ class Trader:
         st = {"positions": {m: p.as_dict() for m, p in self.positions.items()},
               "closed": [p.as_dict() for p in self.closed[-200:]],
               "shadow": self.shadow.marks,
+              "equity": self.equity[-288:],
+              "conv": self.conv_scores,
               "day": self.day, "day_spent_sol": self.day_spent_sol,
               "day_realized_usd": self.day_realized_usd,
               "consec_losses": self.consec_losses,
@@ -359,6 +366,7 @@ class Trader:
             self.closed.append(self.positions.pop(mint))
             self.consec_losses = 0 if pos.realized_usd > 0 else self.consec_losses + 1
             self.conviction.forget(mint)
+            self.conv_scores.pop(mint, None)
             self.last_price_at.pop(mint, None)
             self.recently_closed[mint] = time.time()
             if len(self.recently_closed) > 100:
@@ -400,8 +408,10 @@ class Trader:
 
             v = (self.conviction.evaluate(pos, tok, price, now)
                  if getattr(self.cfg.exits, "conviction", True) else None)
-            if v is not None and v.action != "hold":
-                self.log(f"🛰 {pos.symbol} conviction {v.score:.0f} — {v.why}")
+            if v is not None:
+                self.conv_scores[mint] = v.score
+                if v.action != "hold":
+                    self.log(f"🛰 {pos.symbol} conviction {v.score:.0f} — {v.why}")
 
             if pnl <= e.stop_loss_pct:
                 await self.close(mint, price, "stop-loss", sol_price)
@@ -443,6 +453,16 @@ class Trader:
                 self.recent_buys[m] = live
             else:
                 del self.recent_buys[m]
+
+        # equity curve sample (max 1/min): total realized + marked-to-market
+        if now - self._last_eq >= 60:
+            self._last_eq = now
+            total = (sum(p.realized_usd for p in self.closed)
+                     + sum(p.realized_usd for p in self.positions.values())
+                     + sum(p.unrealized_usd(prices.get(m, p.entry_price))
+                           for m, p in self.positions.items()))
+            self.equity.append([round(now, 1), round(total, 2)])
+            del self.equity[:-288]
         self.shadow.fill(prices)
 
     async def maybe_fresh_green(self, tok: Token, sol_price: float):

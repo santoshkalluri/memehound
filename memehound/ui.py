@@ -28,6 +28,48 @@ FEED_STYLES = (("🟩", "bold green"), ("🟥", "bold red"), ("🟢", "green"),
                ("⚡", "bright_black"))
 
 
+# braille dots: row-in-cell (0..3) -> (left-column bit, right-column bit)
+BRAILLE_DOTS = ((0x01, 0x08), (0x02, 0x10), (0x04, 0x20), (0x40, 0x80))
+
+
+def braille_chart(values, width: int = 40, height: int = 5) -> list[str]:
+    """btop-style filled area chart: 2x4 braille dots per cell."""
+    if not values or len(values) < 2:
+        return [" " * width] * height
+    n = width * 2
+    vs = [float(values[int(i * (len(values) - 1) / (n - 1))]) for i in range(n)]
+    lo, hi = min(vs), max(vs)
+    span = (hi - lo) or 1.0
+    rows = height * 4
+    grid = [[0] * width for _ in range(height)]
+    for x, v in enumerate(vs):
+        lvl = int((v - lo) / span * (rows - 1))
+        for y in range(lvl + 1):                     # fill down = area chart
+            ry = rows - 1 - y
+            grid[ry // 4][x // 2] |= BRAILLE_DOTS[ry % 4][x % 2]
+    return ["".join(chr(0x2800 + c) if c else " " for c in row)
+            for row in grid]
+
+
+def chart_text(values, width: int, height: int, label: str = "") -> Text:
+    txt = Text()
+    up = len(values) >= 2 and values[-1] >= values[0]
+    style = "green" if up else "red"
+    for line in braille_chart(values, width, height):
+        txt.append(line + "\n", style=style)
+    if label:
+        txt.append(label, style="bright_black")
+    return txt
+
+
+def meter(v: float, width: int = 5) -> Text:
+    """Conviction gauge: ▰▰▰▱▱ 62"""
+    filled = max(0, min(width, round(v / 100 * width)))
+    style = "green" if v >= 55 else "yellow" if v >= 40 else "red"
+    return Text("▰" * filled + "▱" * (width - filled) + f" {v:.0f}",
+                style=style)
+
+
 # ------------------------------------------------------------- formatters
 
 def fmt_price(p: float) -> str:
@@ -125,16 +167,19 @@ def radar_table(tokens, wide: bool, max_rows: int = 12) -> Table:
 def positions_panel(trader, prices: dict) -> Table:
     t = Table(box=box.SIMPLE_HEAD, expand=True, pad_edge=False,
               padding=(0, 1), header_style="bold bright_black")
-    for name, j in (("token", "left"), ("via", "left"), ("SOL", "right"),
-                    ("entry", "right"), ("now", "right"), ("pnl", "right"),
-                    ("usd", "right"), ("held", "right")):
+    for name, j in (("token", "left"), ("via", "left"), ("conviction", "left"),
+                    ("SOL", "right"), ("entry", "right"), ("now", "right"),
+                    ("pnl", "right"), ("usd", "right"), ("held", "right")):
         t.add_column(name, justify=j, no_wrap=True)
+    conv = getattr(trader, "conv_scores", {}) or {}
     for pos in trader.positions.values():
         now = prices.get(pos.mint, pos.entry_price)
         pct = pos.pnl_pct(now)
         upnl = pos.unrealized_usd(now)
+        c = conv.get(pos.mint)
         t.add_row(Text(pos.symbol[:10], style="bold"),
                   Text(pos.reason[:12], style="cyan"),
+                  meter(c) if c is not None else Text("▱▱▱▱▱ ·", style="dim"),
                   f"{pos.sol_in:.2f}", fmt_price(pos.entry_price),
                   fmt_price(now), pnl_cell(pct),
                   Text(f"{upnl:+.2f}",
@@ -144,6 +189,7 @@ def positions_panel(trader, prices: dict) -> Table:
         style = "green" if pos.realized_usd > 0 else "red"
         t.add_row(Text(pos.symbol[:10], style="dim"),
                   Text(pos.exit_reason[:12], style="dim"),
+                  Text("", style="dim"),
                   Text(f"{pos.sol_in:.2f}", style="dim"),
                   Text(fmt_price(pos.entry_price), style="dim"),
                   Text(fmt_price(pos.exit_price), style="dim"),
@@ -152,7 +198,7 @@ def positions_panel(trader, prices: dict) -> Table:
                   Text("—", style="dim"))
     if not trader.positions and not trader.closed:
         t.add_row("", Text("no positions — hunting", style="dim"),
-                  "", "", "", "", "", "")
+                  "", "", "", "", "", "", "")
     return t
 
 
@@ -173,7 +219,7 @@ def feed_panel(lines: list[str], max_rows: int) -> Text:
 
 
 def header_bar(*, mode, daemon, ws_live, pushes, sol, scan_n, scan_age,
-               n_radar, n_wallets, breaker, day_pnl_usd) -> Panel:
+               n_radar, n_wallets, breaker, day_pnl_usd, regime) -> Panel:
     h = Text()
     h.append(" 🐕 memehound ", style="bold white on dark_green")
     if mode:
@@ -181,23 +227,27 @@ def header_bar(*, mode, daemon, ws_live, pushes, sol, scan_n, scan_age,
                  style="bold white on red" if mode == "LIVE"
                  else "black on cyan")
     if daemon is not None:
-        h.append(" ● ", style="bold green" if daemon else "bold red")
-        h.append("daemon " if daemon else "daemon down ",
-                 style="green" if daemon else "red")
+        h.append(" ● UP " if daemon else " ○ DOWN ",
+                 style="black on green" if daemon else "white on red")
+    if regime is not None:
+        rate, n = regime
+        if n >= 6:
+            good = rate >= 0.35
+            h.append(f" {'☀' if good else '🌧'} {rate:.0%}/{n} ",
+                     style="black on green" if good else "black on yellow")
+    if breaker:
+        h.append(f" ⛔ {breaker} ", style="black on yellow")
     if ws_live is not None:
         h.append(" ⚡" if ws_live else " ○", style="yellow")
         h.append(f"{pushes} ", style="bright_black")
     h.append(f"  SOL ${sol:,.0f}", style="bold")
     h.append(f"  ·  scan #{scan_n}", style="white")
     if scan_age is not None:
-        h.append(f" ({scan_age:.0f}s ago)", style="bright_black")
+        h.append(f" ({scan_age:.0f}s)", style="bright_black")
     h.append(f"  ·  radar {n_radar}  ·  wallets {n_wallets}", style="white")
     h.append("  ·  day ", style="white")
     h.append(f"${day_pnl_usd:+.2f}",
              style="bold green" if day_pnl_usd >= 0 else "bold red")
-    h.append("  ·  ", style="white")
-    h.append("breaker ok" if not breaker else f"⛔ {breaker}",
-             style="green" if not breaker else "bold yellow")
     h.append(f"  ·  {time.strftime('%H:%M:%S')}", style="bright_black")
     return Panel(Align.center(h), box=box.HEAVY, border_style="dark_green",
                  padding=0)
@@ -222,24 +272,53 @@ def footer_bar(shadow: dict, attach_mode: bool) -> Text:
 
 def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
           scan_age, tokens, trader, prices, feed, n_wallets, breaker,
-          attach_mode) -> Layout:
+          attach_mode, charts=None) -> Layout:
     wide = console.width >= WIDE_AT
     height = console.height
     s = trader.pnl_summary(prices)
     day_pnl = s["realized_usd"] + s["unrealized_usd"]
+    equity = list(getattr(trader, "equity", []) or [])
+    token_series = (charts or {}).get("token")          # (symbol, [prices])
+    show_charts = wide and height >= 38 and (len(equity) >= 2 or token_series)
+    regime = None
+    try:
+        regime = trader.shadow.recent_hit_rate()
+    except Exception:
+        pass
 
     root = Layout()
     root.split_column(Layout(name="hdr", size=3),
                       Layout(name="body"),
                       Layout(name="ftr", size=1))
     body = root["body"]
-    radar_rows = max(4, min(12, height - 18))
+    radar_rows = max(4, min(12, height - (26 if show_charts else 18)))
     if wide:
-        body.split_column(Layout(name="radar", size=radar_rows + 4),
-                          Layout(name="lower"))
+        rows = [Layout(name="radar", size=radar_rows + 4)]
+        if show_charts:
+            rows.append(Layout(name="charts", size=8))
+        rows.append(Layout(name="lower"))
+        body.split_column(*rows)
         body["lower"].split_row(Layout(name="feed", ratio=2),
                                 Layout(name="pos", ratio=3))
-        feed_rows = max(4, height - radar_rows - 10)
+        feed_rows = max(4, height - radar_rows - (18 if show_charts else 10))
+        if show_charts:
+            body["charts"].split_row(Layout(name="equity"),
+                                     Layout(name="tokchart"))
+            w = console.width // 2 - 6
+            eq_vals = [v for _, v in equity] if equity and isinstance(
+                equity[0], (list, tuple)) else equity
+            body["charts"]["equity"].update(Panel(
+                chart_text(eq_vals or [0, 0], w, 5,
+                           f"paper equity  ${(eq_vals or [0])[-1]:+.2f}"),
+                title="[b]EQUITY[/]", title_align="left",
+                box=box.ROUNDED, border_style="bright_black"))
+            sym, series = token_series or ("—", [])
+            label = (f"{sym}  {fmt_price(series[-1])}" if series else
+                     "waiting for scans…")
+            body["charts"]["tokchart"].update(Panel(
+                chart_text(series or [0, 0], w, 5, label),
+                title="[b]TOP TOKEN[/]", title_align="left",
+                box=box.ROUNDED, border_style="bright_black"))
     else:
         body.split_column(Layout(name="radar", ratio=3),
                           Layout(name="pos", ratio=2),
@@ -250,7 +329,8 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
     root["hdr"].update(header_bar(
         mode=mode, daemon=daemon, ws_live=ws_live, pushes=pushes, sol=sol,
         scan_n=scan_n, scan_age=scan_age, n_radar=len(tokens),
-        n_wallets=n_wallets, breaker=breaker, day_pnl_usd=day_pnl))
+        n_wallets=n_wallets, breaker=breaker, day_pnl_usd=day_pnl,
+        regime=regime))
     body["radar"].update(Panel(
         radar_table(tokens, wide, radar_rows),
         title=f"[bold]RADAR[/] [bright_black]{scan_s:.0f}s scan[/]",

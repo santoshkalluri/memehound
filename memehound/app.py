@@ -34,7 +34,8 @@ RADAR_KEYS = ("mint", "symbol", "score", "trend", "spark", "safety", "momentum",
               "liquidity_usd", "vol_m5", "pair_created_ms", "roundtrip_pct",
               "mint_renounced", "freeze_renounced", "rug_score", "verdict",
               "boosts")
-def dump_radar(path: str, ranked: list[Token], scans: int, scan_s: float):
+def dump_radar(path: str, ranked: list[Token], scans: int, scan_s: float,
+               top_series=None):
     """Publish the board so `top` can render it without running an engine."""
     rows = []
     for t in ranked[:15]:
@@ -45,7 +46,8 @@ def dump_radar(path: str, ranked: list[Token], scans: int, scan_s: float):
     try:
         with open(path, "w", encoding="utf-8") as f:
             json.dump({"t": time.time(), "scans": scans,
-                       "scan_s": scan_s, "rows": rows}, f)
+                       "scan_s": scan_s, "rows": rows,
+                       "top_series": top_series}, f)
     except OSError:
         pass
 
@@ -183,8 +185,14 @@ class App:
         self.prices = prices
         await self.trader.refresh(prices, self.scanner.tokens, await S.sol_price())
         self.trader.save()
+        top_series = None
+        if self.ranked:
+            lead = self.ranked[0]
+            series = list(self.scanner.price_hist.get(lead.mint, []))
+            if len(series) >= 2:
+                top_series = [lead.symbol, series]
         dump_radar(os.path.join(self.cfg.data_dir, RADAR_FILE), self.ranked,
-                   self.scanner.scans, self.scanner.last_scan_s)
+                   self.scanner.scans, self.scanner.last_scan_s, top_series)
 
     # ---- dashboard
 
@@ -206,6 +214,10 @@ class App:
             n_wallets=len(self.tracker.wallets),
             breaker=self.trader.breaker_status(self.sol),
             attach_mode=False,
+            charts={"token": (
+                (self.ranked[0].symbol,
+                 list(self.scanner.price_hist.get(self.ranked[0].mint, [])))
+                if self.ranked else None)},
         )
 
     async def watch(self, minutes: float | None = None):
@@ -361,6 +373,8 @@ async def cmd_top(app: App):
             n_wallets=len(app.tracker.wallets),
             breaker=t.breaker_status(solp),
             attach_mode=True,
+            charts={"token": tuple(meta["top_series"])
+                    if meta.get("top_series") else None},
         )
 
     solp = await S.sol_price()

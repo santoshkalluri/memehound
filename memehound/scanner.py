@@ -29,6 +29,7 @@ class Scanner:
         self.enricher = safety.Enricher(rpc, cfg)
         self.tokens: dict[str, Token] = {}
         self.history: dict[str, deque] = {}     # mint -> recent scores
+        self.price_hist: dict[str, deque] = {}  # mint -> recent prices (charts)
         self.scans = 0
         self.last_scan_s = 0.0
 
@@ -97,6 +98,9 @@ class Scanner:
 
         # score velocity: reward tokens whose composite is climbing scan-over-scan
         for tok in candidates:
+            if tok.price_usd:
+                self.price_hist.setdefault(tok.mint, deque(maxlen=60)) \
+                    .append(tok.price_usd)
             hist = self.history.setdefault(tok.mint, deque(maxlen=30))
             hist.append(tok.score)
             base = hist[-4] if len(hist) >= 4 else hist[0]
@@ -115,6 +119,8 @@ class Scanner:
         alive = set(self.tokens)
         for mint in [m for m in self.history if m not in alive]:
             del self.history[mint]
+        for mint in [m for m in self.price_hist if m not in alive]:
+            del self.price_hist[mint]
         self.enricher.prune(alive)
 
         self.scans += 1
