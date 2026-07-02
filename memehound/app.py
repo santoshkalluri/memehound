@@ -348,7 +348,9 @@ class App:
                     continue
                 try:
                     before = set(self.store.wallets)
-                    self.log("🔭 auto-scout sweep…")
+                    self.log("🔭 auto-scout sweep… winners: " + (", ".join(
+                        f"{t.symbol}+{max(t.chg_h1, t.chg_h24):.0f}%"
+                        for t in winners) or "none"))
                     await scout_mod.run_scout(self.cfg, self.rpc, hot,
                                               self.store, winners=winners)
                     new = set(self.store.wallets) - before
