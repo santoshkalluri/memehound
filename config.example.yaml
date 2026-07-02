@@ -25,7 +25,7 @@ tracker:
   websocket: true          # realtime push feed (falls back to polling if it drops)
   ws_max_subs: 50          # helius free tier handles this comfortably
   poll_interval_s: 15      # poll cadence when the websocket is DOWN
-  fallback_poll_s: 60      # relaxed sweep while the websocket is live (safety net)
+  fallback_poll_s: 180     # WS is realtime; the net only catches its misses
   max_tx_per_poll: 6
   min_sol_amount: 0.1      # ignore trades smaller than this (dust/noise)
 
