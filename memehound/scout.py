@@ -29,6 +29,9 @@ GRADED_FILE = "graded.json"
 GRADE_PARALLEL = 4
 MIN_TAKE_SOL = 0.05          # smaller sells are dust/bot noise, not profit-taking
 MIN_WINNER_TAPE = 35         # wash-traded "winners" only yield the operator's wallets
+MAX_WINNER_CHG_PCT = 2000    # beyond ~20x the "gain" is a launch-tick artifact and the
+                             # tape is all snipers (measured: 3/3 tokens >2700% gave zero
+                             # profit-takers; 3/3 in 110-470% gave 4-7)
 
 
 def _tx_signer(tx) -> str | None:
@@ -65,6 +68,7 @@ def pick_winners(tokens: dict[str, Token], scfg) -> list[Token]:
           and t.liquidity_usd >= scfg.winner_min_liq_usd
           and t.vol_h1 >= 1000
           and (t.tape_organic is None or t.tape_organic >= MIN_WINNER_TAPE)
+          and max(t.chg_h1, t.chg_h24) <= MAX_WINNER_CHG_PCT
           and (t.chg_h1 >= scfg.winner_min_chg_pct / 2
                or t.chg_h24 >= scfg.winner_min_chg_pct)]
     # fresher pumps first: whoever is selling a +40% h1 move is sharper signal

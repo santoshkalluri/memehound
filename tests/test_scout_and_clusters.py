@@ -86,10 +86,11 @@ def test_pick_winners_filters_and_ranks_fresh_pumps_first(cfg):
         "flat": tok("flat", "FLAT", chg_h1=5, chg_h24=20),
         "nopair": tok("nopair", "NOPAIR", chg_h1=90, chg_h24=90, pair=""),
         "quiet": tok("quiet", "QUIET", vol_h1=100, chg_h1=90, chg_h24=90),
+        "glitch": tok("glitch", "GLITCH", chg_h1=50, chg_h24=2e11),
     }
     w = scout.pick_winners(tokens, cfg.scout)
-    # fresh h1 pump outranks a bigger pump that ended hours ago;
-    # thin liquidity / dead tape / no pair never qualify
+    # fresh h1 pump outranks a bigger pump that ended hours ago; thin
+    # liquidity / dead tape / no pair / launch-tick-artifact never qualify
     assert [t.symbol for t in w] == ["FRESH", "STALE"]
 
 
