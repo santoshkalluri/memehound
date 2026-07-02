@@ -99,6 +99,8 @@ DEFAULTS = {
         "max_dev_buy_sol": 5.0,     # above this the dev IS the exit liquidity
         "min_sol_raised": 3.0,      # real interest, not just the dev
         "min_sol_velocity": 1.0,    # SOL/min into the curve
+        "regime_min_hit": 0.15,     # lane parks below this 60m hit rate…
+        "regime_lookback": 30,      # …measured over its last N scored shadows
     },
     "breakers": {
         "max_daily_loss_sol": 0.75,

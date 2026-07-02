@@ -25,6 +25,7 @@ import time
 from dataclasses import dataclass, field
 
 from . import sources as S
+from .forensics import CreatorBook, classify_outcome, funding_source
 from .models import Token
 from .rpc import Rpc, parse_swaps
 
@@ -73,6 +74,9 @@ class Launch:
     marked: bool = False
     checked: float = 0.0
     history: list = field(default_factory=list)   # (age_s, sol_raised)
+    peak_sol: float = 0.0
+    funder: str | None = None
+    outcome_recorded: bool = False
 
     @property
     def age_s(self) -> float:
@@ -101,6 +105,8 @@ class LaunchLane:
         self.trader = trader
         self.log = log
         self.launches: dict[str, Launch] = {}
+        self.book = CreatorBook(cfg.data_dir)
+        self._lane_ok = True
         self.createq: asyncio.Queue = asyncio.Queue(maxsize=50)
         self.seen_creates = 0
         self.dropped = 0
@@ -156,6 +162,21 @@ class LaunchLane:
             launch.creator_age_days = round(
                 (time.time() - min(times)) / 86400, 2)
 
+    async def _finalize(self, launch: Launch):
+        """Book the launch's OUTCOME to its creator (and, for real rugs, walk
+        one hop to the funder). This is how the lineage book learns."""
+        if launch.outcome_recorded:
+            return
+        launch.outcome_recorded = True
+        outcome = classify_outcome(launch.peak_sol, launch.sol_raised,
+                                   launch.complete)
+        if (outcome == "rugged" and launch.funder is None):
+            try:                          # rugs are rare; the walk is bounded
+                launch.funder = await funding_source(self.rpc, launch.creator)
+            except Exception:
+                pass
+        self.book.record(launch.creator, outcome, launch.funder)
+
     # ------------------------------------------------------------ the loop
 
     async def _sweep(self):
@@ -166,7 +187,7 @@ class LaunchLane:
         horizon = lcfg.watch_min * 60 + 300
         for m in [m for m, l in self.launches.items()
                   if l.age_s > horizon and m not in self.trader.positions]:
-            del self.launches[m]
+            await self._finalize(self.launches.pop(m))
         watch = [l for l in self.launches.values()
                  if l.age_s <= horizon or l.mint in self.trader.positions]
         if not watch:
@@ -180,8 +201,11 @@ class LaunchLane:
             if not state:
                 continue
             launch.sol_raised = state["sol_raised"]
+            launch.peak_sol = max(launch.peak_sol, launch.sol_raised)
             launch.price_sol = state["price_sol"]
             launch.complete = state["complete"]
+            if launch.complete:
+                await self._finalize(launch)      # graduation books instantly
             launch.history.append((round(launch.age_s), launch.sol_raised))
             price_usd = launch.price_sol * solp if solp else 0.0
 
@@ -194,6 +218,12 @@ class LaunchLane:
                 continue
             launch.marked = True
             await self._creator_snapshot(launch)
+            try:
+                launch.funder = await funding_source(self.rpc, launch.creator)
+            except Exception:
+                pass
+            taint = self.book.taint(launch.creator, launch.funder)
+            veto = self.book.blocked(launch.creator, launch.funder)
             tok = Token(mint=launch.mint, symbol=f"pump:{launch.mint[:4]}",
                         price_usd=price_usd,
                         liquidity_usd=launch.sol_raised * (solp or 0) * 2,
@@ -207,14 +237,27 @@ class LaunchLane:
                                "velocity": round(launch.velocity, 2),
                                "sol_raised": round(launch.sol_raised, 2),
                                "creator_age_d": launch.creator_age_days,
-                               "creator_txs": launch.creator_txs})
+                               "creator_txs": launch.creator_txs,
+                               **{f"taint_{k}": v for k, v in taint.items()}})
             self.log(f"🚀 qualifier: {launch.mint[:8]}… "
                      f"{launch.velocity:.1f} SOL/min, "
                      f"{launch.sol_raised:.1f} raised, "
                      f"dev {launch.dev_buy_sol:.2f}")
+            if veto:
+                self.log(f"💀 lineage veto {launch.mint[:8]}…: {veto}")
+                continue
+            # the lane's own shadow record governs whether it may spend:
+            # a 4%-hit signal parks itself and re-arms only on evidence
+            rate, n = self.trader.shadow.recent_hit_rate(
+                kinds=("launch",), lookback=lcfg.regime_lookback)
+            lane_ok = n < 10 or rate >= lcfg.regime_min_hit
+            if lane_ok != self._lane_ok:
+                self._lane_ok = lane_ok
+                self.log(f"🚀 {'☀ launch lane re-armed' if lane_ok else '🌧 launch lane parked'}: "
+                         f"{rate:.0%} hit over last {n} scored")
             open_launch = sum(1 for p in self.trader.positions.values()
                               if p.reason == "launch")
-            if (lcfg.enabled and open_launch < lcfg.max_positions
+            if (lcfg.enabled and lane_ok and open_launch < lcfg.max_positions
                     and not self.trader.breaker(solp) and price_usd):
                 await self.trader.open(tok, lcfg.base_sol, "launch", "", solp)
 
