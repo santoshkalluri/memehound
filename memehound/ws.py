@@ -106,7 +106,8 @@ class WsFeed:
         while not stop.is_set():
             try:
                 async with websockets.connect(
-                        self.url, ping_interval=20, ping_timeout=20,
+                        self.url, ping_interval=20, ping_timeout=60,
+                        close_timeout=5,
                         max_size=2 ** 22, open_timeout=15) as ws:
                     self.connected = True
                     self.subscribed.clear()
@@ -123,6 +124,15 @@ class WsFeed:
                         return_when=asyncio.FIRST_COMPLETED)
                     for t in pending:
                         t.cancel()
+                    # consume every task's outcome — an unretrieved exception
+                    # (recv dying on a closed socket) spams the log via
+                    # asyncio's "Task exception was never retrieved" forever
+                    results = await asyncio.gather(recv, top, stopper,
+                                                   return_exceptions=True)
+                    err = next((r for r in results
+                                if isinstance(r, Exception)), None)
+                    if err is not None and not stop.is_set():
+                        raise err          # one unified drop-and-retry path
             except Exception as e:
                 if not stop.is_set():
                     self.say(f"⚡ feed dropped ({type(e).__name__}), "
