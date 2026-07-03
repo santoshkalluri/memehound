@@ -24,6 +24,14 @@ READ-ONLY except for the single brief file you write.
    project monthly Helius credits (HTTP ~17k calls/day + streamed MB × 20).
    Flag if the projection exceeds 800k/month or the tape governor shed
    (`🌧`) fired.
+6. `data/launches.jsonl` — one row per finalized launch (ALL of them, not
+   just qualifiers), with features and outcome. Use it for population-level
+   splits the shadow ledger is too small for: graduation rate by mayhem /
+   wave / dev_buy / sniper structure. Also report its row count and file
+   size; recommend rotation if it exceeds 500 MB.
+7. Read the most recent prior brief in `data/briefs/` (if any) and follow
+   up on what it flagged: did yesterday's anomalies persist or resolve?
+   Note verdict changes explicitly ("mayhem: too-early → trending").
 
 ## Write
 

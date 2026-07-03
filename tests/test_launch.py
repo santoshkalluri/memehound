@@ -107,3 +107,22 @@ def test_name_waves_track_meme_stampedes(cfg):
     assert lane.launches["M0"].name_wave == 0.0      # first of the wave
     assert lane.launches["M3"].name_wave >= 3.0      # 4th same-name launch
     assert lane.launches["M9"].name_wave == 0.0      # unrelated name
+
+
+def test_finalize_writes_outcome_row(cfg):
+    import asyncio
+    import json
+    import os
+    from memehound.launch import LaunchLane
+
+    class T:
+        executor = None
+        positions = {}
+    lane = LaunchLane(cfg, rpc=None, trader=T(), log=lambda *_: None)
+    l = make_launch(complete=True, peak_sol=80.0, sol_raised=79.0)
+    l.name_wave = 4.0
+    asyncio.new_event_loop().run_until_complete(lane._finalize(l))
+    path = os.path.join(cfg.data_dir, "launches.jsonl")
+    rows = [json.loads(ln) for ln in open(path)]
+    assert rows[-1]["mint"] == "M" and rows[-1]["outcome"] == "graduated"
+    assert rows[-1]["wave"] == 4.0 and rows[-1]["qualified"] is False

@@ -412,6 +412,7 @@ class LaunchLane:
             except Exception:
                 pass
         self.book.record(launch.creator, outcome, launch.funder)
+        self._record_outcome(launch, outcome)
         if outcome == "graduated" and launch.buyers:
             # the tape's gift: wallets that bought BEFORE graduation —
             # early conviction, but not bundle-timed (t < 2s = sniper
@@ -422,6 +423,39 @@ class LaunchLane:
                            key=lambda kv: kv[1]["t"])[:10]
             self.winner_buyers.extend(w for w, _ in early)
             del self.winner_buyers[:-200]     # bounded: newest wins
+
+    def _record_outcome(self, launch: Launch, outcome: str):
+        """Every finalized launch writes one row to data/launches.jsonl —
+        the full feature set WITH its outcome. Shadow marks only snapshot
+        the ~1% that qualify; this is the training corpus for the learned
+        scorer, and it was being thrown away 29k times a day."""
+        import json
+        import os
+        try:
+            intel = launch_intel(launch)
+            row = {"t": round(time.time()), "mint": launch.mint,
+                   "sym": launch.symbol, "creator": launch.creator,
+                   "funder": launch.funder, "outcome": outcome,
+                   "mayhem": int(launch.mayhem), "wave": launch.name_wave,
+                   "dev_buy": round(launch.dev_buy_sol, 3),
+                   "peak_sol": round(launch.peak_sol, 2),
+                   "raised": round(launch.sol_raised, 2),
+                   "trades": launch.trades_seen, "buyers": len(launch.buyers),
+                   "smart": len(launch.smart_buyers),
+                   "insiders": sum(1 for v in launch.smart_buyers.values()
+                                   if v == "insider"),
+                   "qualified": launch.marked,
+                   "creator_age_d": launch.creator_age_days,
+                   "creator_txs": launch.creator_txs,
+                   "snipers": intel["snipers"],
+                   "bundle_wallets": intel["bundle_wallets"],
+                   "sniper_held_pct": intel["sniper_held_pct"]}
+            os.makedirs(self.cfg.data_dir, exist_ok=True)
+            with open(os.path.join(self.cfg.data_dir, "launches.jsonl"),
+                      "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(row) + "\n")
+        except Exception:
+            pass                     # the book must never die for the log
 
     # ------------------------------------------------------------ the loop
 
