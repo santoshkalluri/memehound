@@ -138,10 +138,11 @@ class PumpPortalCreates:
     """
     name = "pumpportal"
 
-    def __init__(self, on_event, say, url: str = PUMPPORTAL_URL):
+    def __init__(self, on_event, say, url: str = PUMPPORTAL_URL,
+                 api_key: str = ""):
         self.on_event = on_event
         self.say = say
-        self.url = url
+        self.url = url + (f"?api-key={api_key}" if api_key else "")
         self.connected = False
         self.bytes_in = 0
         self.events: dict[str, int] = {}

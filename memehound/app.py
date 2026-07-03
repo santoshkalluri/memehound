@@ -341,7 +341,8 @@ class App:
             # firehose is dead money (26 GB/day ≈ 15M credits/mo at 20/MB).
             # The tape comes back per-mint, governed by a daily byte budget.
             self.programfeed = programfeed = PumpPortalCreates(
-                launchlane.on_event, self.log)
+                launchlane.on_event, self.log,
+                api_key=getattr(self.cfg, "pumpportal_key", ""))
             # the tape rides the second key when one exists — its own
             # credit pool, so tape bytes never crowd out HTTP reads
             self.tapefeed = HeliusMintTape(

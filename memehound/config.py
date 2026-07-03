@@ -114,6 +114,8 @@ DEFAULTS = {
         "cooldown_min": 90,
     },
     "birdeye_key": "",              # optional: unlocks the birdeye scout channel
+    "pumpportal_key": "",           # optional: keyed data connection now;
+                                    # Lightning execution option for live probes
     "live_trading": False,
     "tracked_wallets": [],
 }
