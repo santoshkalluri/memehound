@@ -57,3 +57,42 @@ def test_funding_source_reads_oldest_credit():
     got = asyncio.get_event_loop_policy().new_event_loop() \
         .run_until_complete(funding_source(FakeRpc(), creator))
     assert got == "TREASURY"
+
+
+class RpcSpy:
+    """Counts calls; serves a funding tx where FUNDER pays CREATOR."""
+    def __init__(self):
+        self.signatures_calls = 0
+        self.transaction_calls = 0
+
+    async def signatures(self, addr, limit=20, before=None):
+        self.signatures_calls += 1
+        return [{"signature": f"s{i}"} for i in range(3)]
+
+    async def transaction(self, sig):
+        self.transaction_calls += 1
+        return {"transaction": {"message": {"accountKeys": [
+                    {"pubkey": "FUNDER", "signer": True},
+                    {"pubkey": "CREATOR", "signer": False}]}},
+                "meta": {"preBalances": [10_000, 0],
+                         "postBalances": [1_000, 9_000]}}
+
+
+def test_funding_source_reuses_partial_page():
+    rpc = RpcSpy()
+    sigs = [{"signature": "old3"}, {"signature": "old2"},
+            {"signature": "oldest"}]                      # < 25: complete
+    out = asyncio.new_event_loop().run_until_complete(
+        funding_source(rpc, "CREATOR", sigs=sigs))
+    assert out == "FUNDER"
+    assert rpc.signatures_calls == 0        # no 200-row re-fetch
+    assert rpc.transaction_calls == 1
+
+
+def test_funding_source_full_page_still_refetches():
+    rpc = RpcSpy()
+    full_page = [{"signature": f"s{i}"} for i in range(25)]   # maybe more
+    out = asyncio.new_event_loop().run_until_complete(
+        funding_source(rpc, "CREATOR", sigs=full_page))
+    assert rpc.signatures_calls == 1        # history unproven -> deep page
+    assert out == "FUNDER"

@@ -113,14 +113,22 @@ class CreatorBook:
         return None
 
 
-async def funding_source(rpc: Rpc, creator: str) -> str | None:
+async def funding_source(rpc: Rpc, creator: str,
+                         sigs: list | None = None) -> str | None:
     """One hop up the tree: who sent this wallet its first SOL?
 
     Burners have short histories, so the oldest visible signature IS the
     funding tx. Organic wallets with deep history aren't burners — skip.
+
+    A caller that already paged this wallet can pass its `sigs`: a partial
+    page (< 25 rows) proves the history is complete, so the 200-row
+    re-fetch is skipped entirely — most burners fit in one page.
     """
-    sigs = await rpc.signatures(creator, limit=200)
-    if not sigs or len(sigs) >= 200:
+    if sigs is None or len(sigs) >= 25:
+        sigs = await rpc.signatures(creator, limit=200)
+        if len(sigs) >= 200:
+            return None
+    if not sigs:
         return None
     oldest_sig = sigs[-1]["signature"]
     tx = await rpc.transaction(oldest_sig)

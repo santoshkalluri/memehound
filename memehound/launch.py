@@ -230,6 +230,7 @@ class LaunchLane:
         self.seen_creates = 0
         self.dropped = 0
         self._last_fetch = 0.0
+        self._funders: dict[str, str | None] = {}   # creator -> funder cache
 
     # ------------------------------------------------------------ intake
 
@@ -347,14 +348,16 @@ class LaunchLane:
         self.log(f"🚀 launch: {mint[:8]}… dev buy {dev_buy:.2f} SOL "
                  f"(watching {len(self.launches)})")
 
-    async def _creator_snapshot(self, launch: Launch):
-        """Cheap forensics for the dataset: wallet age + activity count."""
+    async def _creator_snapshot(self, launch: Launch) -> list:
+        """Cheap forensics for the dataset: wallet age + activity count.
+        Returns the signature page so the funder walk can reuse it."""
         sigs = await self.rpc.signatures(launch.creator, limit=25)
         launch.creator_txs = len(sigs)
         times = [s.get("blockTime") for s in sigs if s.get("blockTime")]
         if times:
             launch.creator_age_days = round(
                 (time.time() - min(times)) / 86400, 2)
+        return sigs
 
     async def _finalize(self, launch: Launch):
         """Book the launch's OUTCOME to its creator (and, for real rugs, walk
@@ -467,11 +470,20 @@ class LaunchLane:
             if launch.marked or not qualifies(launch, lcfg):
                 continue
             launch.marked = True
-            await self._creator_snapshot(launch)
-            try:
-                launch.funder = await funding_source(self.rpc, launch.creator)
-            except Exception:
-                pass
+            sigs = await self._creator_snapshot(launch)
+            # serial deployers relaunch within seconds — funding is
+            # immutable per wallet, so one walk serves every relaunch
+            if launch.creator in self._funders:
+                launch.funder = self._funders[launch.creator]
+            else:
+                try:
+                    launch.funder = await funding_source(
+                        self.rpc, launch.creator, sigs=sigs)
+                except Exception:
+                    pass
+                self._funders[launch.creator] = launch.funder
+                if len(self._funders) > 4000:
+                    self._funders.pop(next(iter(self._funders)))
             taint = self.book.taint(launch.creator, launch.funder)
             intel = launch_intel(launch)
             veto = intel_veto(intel) or self.book.blocked(launch.creator,
