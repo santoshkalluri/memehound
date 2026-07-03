@@ -287,10 +287,10 @@ def header_bar(*, mode, daemon, ws_live, pushes, sol, scan_n, scan_age,
     h.append(f"  ·  scan #{scan_n}", style="white")
     if scan_age is not None:
         h.append(f" ({scan_age:.0f}s)", style="bright_black")
-    h.append(f"  ·  radar {n_radar}  ·  wallets {n_wallets}", style="white")
+    h.append(f"  ·  radar {n_radar}  ·  copy roster {n_wallets}", style="white")
     if db:
-        h.append(f"  ·  db {db.get('proven', 0)}✓{db.get('promising', 0)}≈",
-                 style="magenta")
+        h.append(f"  ·  sensors {db.get('proven', 0)}✓ {db.get('promising', 0)}≈ "
+                 f"of {db.get('graded', 0)}", style="magenta")
     h.append("  ·  day ", style="white")
     h.append(f"${day_pnl_usd:+.2f}",
              style="bold green" if day_pnl_usd >= 0 else "bold red")
