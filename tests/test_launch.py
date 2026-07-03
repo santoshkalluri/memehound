@@ -64,3 +64,28 @@ def test_firehose_filters_creates_only(cfg):
     lane.on_program_log("p", "sig2", ["Program log: Instruction: Create",
                                       "Program log: ..."])
     assert lane.createq.qsize() == 1 and lane.seen_creates == 1
+
+
+def test_graduation_nominates_early_buyers(cfg):
+    import asyncio
+    from memehound.launch import LaunchLane
+
+    class T:
+        executor = None
+        positions = {}
+    lane = LaunchLane(cfg, rpc=None, trader=T(), log=lambda *_: None)
+    l = make_launch(complete=True, peak_sol=80.0, sol_raised=79.0)
+    l.buyers = {
+        "sniper": {"tok": 1.0, "sol": 2.0, "t": 0.4},    # bundle-timed: out
+        "dust":   {"tok": 1.0, "sol": 0.05, "t": 30.0},  # no skin: out
+        "early":  {"tok": 1.0, "sol": 0.8, "t": 5.0},
+        "later":  {"tok": 1.0, "sol": 0.5, "t": 90.0},
+    }
+    asyncio.new_event_loop().run_until_complete(lane._finalize(l))
+    assert lane.winner_buyers == ["early", "later"]      # t-ordered
+    # a faded launch nominates nobody
+    lane.winner_buyers.clear()
+    dead = make_launch(mint="M2", peak_sol=5.0, sol_raised=1.0)
+    dead.buyers = {"early": {"tok": 1.0, "sol": 0.8, "t": 5.0}}
+    asyncio.new_event_loop().run_until_complete(lane._finalize(dead))
+    assert lane.winner_buyers == []

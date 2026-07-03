@@ -405,8 +405,13 @@ class App:
                     self.log("🔭 auto-scout sweep… winners: " + (", ".join(
                         f"{t.symbol}+{max(t.chg_h1, t.chg_h24):.0f}%"
                         for t in winners) or "none"))
+                    lb = None
+                    if launchlane is not None and launchlane.winner_buyers:
+                        lb = launchlane.winner_buyers[:]
+                        launchlane.winner_buyers.clear()
                     await scout_mod.run_scout(self.cfg, self.rpc, hot,
-                                              self.store, winners=winners)
+                                              self.store, winners=winners,
+                                              launch_buyers=lb)
                     new = set(self.store.wallets) - before
                     for w in new:
                         self.tracker.track(w, grade_line(self.store.wallets[w]))

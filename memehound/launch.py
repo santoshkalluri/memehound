@@ -231,6 +231,8 @@ class LaunchLane:
         self.dropped = 0
         self._last_fetch = 0.0
         self._funders: dict[str, str | None] = {}   # creator -> funder cache
+        self.winner_buyers: list[str] = []   # early buyers of graduated
+                                             # launches -> scout nominations
 
     # ------------------------------------------------------------ intake
 
@@ -373,6 +375,16 @@ class LaunchLane:
             except Exception:
                 pass
         self.book.record(launch.creator, outcome, launch.funder)
+        if outcome == "graduated" and launch.buyers:
+            # the tape's gift: wallets that bought BEFORE graduation —
+            # early conviction, but not bundle-timed (t < 2s = sniper
+            # infrastructure, not judgment) and not dust. The scout
+            # grades them like any other candidate; this only nominates.
+            early = sorted(((w, b) for w, b in launch.buyers.items()
+                            if b["t"] >= 2.0 and b["sol"] >= 0.1),
+                           key=lambda kv: kv[1]["t"])[:10]
+            self.winner_buyers.extend(w for w, _ in early)
+            del self.winner_buyers[:-200]     # bounded: newest wins
 
     # ------------------------------------------------------------ the loop
 

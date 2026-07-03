@@ -312,7 +312,9 @@ async def revalidate(cfg, rpc: Rpc, store: Store,
 
 async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
                     progress=None,
-                    winners: list[Token] | None = None) -> list[WalletGrade]:
+                    winners: list[Token] | None = None,
+                    launch_buyers: list[str] | None = None
+                    ) -> list[WalletGrade]:
     """Discover (winner-sellers first, hot-pair signers as padding) -> grade
     (parallel) -> persist. Known wallets inside the regrade TTL are skipped,
     so every run spends its budget on new blood."""
@@ -326,6 +328,15 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
         for w in await discover_sellers(rpc, winners, scfg.txs_per_winner,
                                         progress):
             via[w] = "winner"
+            cands.append(w)
+    if launch_buyers and len(cands) < scfg.grade_per_run:
+        # nominated by the launch tape: they bought a token BEFORE it
+        # graduated — early pickers, a profile winner-sellers can't surface
+        fresh = [w for w in launch_buyers if w not in via]
+        if fresh:
+            say(f"{len(fresh)} early buyer(s) of graduated launches nominated")
+        for w in fresh:
+            via[w] = "launchwin"
             cands.append(w)
     global _last_birdeye
     if (S.BIRDEYE_KEY and len(cands) < scfg.grade_per_run
@@ -360,9 +371,11 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
 
     async def grade_one(w: str) -> WalletGrade:
         nonlocal done
-        # a winner-seller earned a deeper read: same bar, enough sample to
-        # actually judge a selective trader (2 closed in 20 swaps ≠ evidence)
-        depth = scfg.swaps_per_wallet * (2 if via.get(w) == "winner" else 1)
+        # a winner-seller or graduated-launch buyer earned a deeper read:
+        # same bar, enough sample to judge a selective trader (2 closed
+        # in 20 swaps ≠ evidence)
+        depth = scfg.swaps_per_wallet * (
+            2 if via.get(w) in ("winner", "launchwin") else 1)
         async with sem:
             events = await wallet_history(rpc, w, depth, max_tx=depth + 10)
         g = grade(events, w)
