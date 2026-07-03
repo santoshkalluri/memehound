@@ -136,9 +136,15 @@ class WsFeed:
                     if err is not None and not stop.is_set():
                         raise err          # one unified drop-and-retry path
             except Exception as e:
+                # a REJECTED handshake (InvalidStatus: 429 capped key, 401)
+                # won't heal in a minute — back off to 15 min, not 60 s
+                cap = (900.0 if type(e).__name__.startswith("InvalidStatus")
+                       else 60.0)
                 if not stop.is_set():
                     self.say(f"⚡ feed dropped ({type(e).__name__}), "
                              f"retry in {self._backoff:.0f}s — polling covers the gap")
+            else:
+                cap = 60.0
             self.connected = False
             if stop.is_set():
                 return
@@ -146,4 +152,4 @@ class WsFeed:
                 await asyncio.wait_for(stop.wait(), timeout=self._backoff)
                 return
             except asyncio.TimeoutError:
-                self._backoff = min(self._backoff * 2, 60.0)
+                self._backoff = min(self._backoff * 2, cap)

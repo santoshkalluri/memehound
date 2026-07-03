@@ -332,13 +332,15 @@ class App:
 
         launchlane = programfeed = None
         if self.cfg.launch.enabled and self.trader.executor is None:
-            from .launch import PUMP_PROGRAM, LaunchLane
+            from .feeds import PumpPortalCreates
+            from .launch import LaunchLane
             launchlane = LaunchLane(self.cfg, self.rpc, self.trader, self.log)
-            self.programfeed = programfeed = WsFeed(
-                self.cfg.rpc_url, lambda *_: None,
-                                 lambda *_: None, max_subs=2,
-                                 logs_cb=launchlane.on_program_log)
-            programfeed.want(PUMP_PROGRAM)
+            # creates ride PumpPortal's free stream; the Helius program
+            # firehose is dead money (26 GB/day ≈ 15M credits/mo at 20/MB).
+            # Launch tape (snipers/dev-sells) is dark until a per-mint
+            # tape source lands — the shadow ledger scores the lane as-is.
+            self.programfeed = programfeed = PumpPortalCreates(
+                launchlane.on_event, self.log)
             self.log("🚀 launch lane armed (paper): watching pump.fun creates")
 
         async def tick_loop():

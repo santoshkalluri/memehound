@@ -226,33 +226,64 @@ class LaunchLane:
 
     # ------------------------------------------------------------ intake
 
+    def on_event(self, ev: dict):
+        """The ingest seam: normalized create/trade events, any transport.
+        A launch normally costs ZERO extra RPC — create events carry their
+        own anchor data; create_sig is the decode-failure fallback that pays
+        one tx fetch."""
+        kind = ev.get("kind")
+        if kind == "create":
+            self.seen_creates += 1
+            self._intake_create(ev)
+        elif kind == "create_sig":
+            self.seen_creates += 1
+            try:
+                self.createq.put_nowait(ev["sig"])
+            except asyncio.QueueFull:
+                self.dropped += 1
+        elif kind == "trade":
+            self._intake_trade(ev)
+
+    def _intake_create(self, ev: dict):
+        if ev["mint"] in self.launches:
+            return                       # duplicate create notification
+        self.launches[ev["mint"]] = Launch(
+            mint=ev["mint"], creator=ev["creator"], curve=ev["curve"],
+            t0=time.time(), symbol=(ev.get("symbol") or "")[:12],
+            dev_buy_sol=ev["dev_buy_sol"])
+        self.log(f"🚀 launch: {ev.get('symbol') or ev['mint'][:8]}… "
+                 f"dev buy {ev['dev_buy_sol']:.2f} SOL "
+                 f"(watching {len(self.launches)})")
+
+    def _intake_trade(self, tr: dict):
+        """The launch tape (snipers/bundles/dev-sells), zero marginal RPC."""
+        l = self.launches.get(tr["mint"])
+        if l is None:
+            return
+        l.trades_seen += 1
+        if tr["user"] == l.creator and not tr["is_buy"]:
+            l.dev_sold = True
+            return
+        b = l.buyers.get(tr["user"])
+        if b is None:
+            if len(l.buyers) >= 100:      # first-100 window is the signal
+                return
+            b = l.buyers[tr["user"]] = {"tok": 0.0, "sol": 0.0,
+                                        "t": time.time() - l.t0}
+        b["tok"] += tr["tok"] if tr["is_buy"] else -tr["tok"]
+        if tr["is_buy"]:
+            b["sol"] += tr["sol"]
+
     def on_program_log(self, _addr: str, sig: str, logs: list[str]):
-        """Firehose filter: Create notifications carry their own anchor events,
-        so a launch normally costs ZERO extra RPC. Fetch only on decode failure."""
+        """Raw-log adapter (Helius logsSubscribe payloads) over on_event."""
         if not any("Instruction: Create" in ln for ln in logs):
             self.on_trade_logs(logs)
             return
-        self.seen_creates += 1
         ev = decode_create_logs(logs)
-        if ev and ev["mint"] not in self.launches:
-            self.launches[ev["mint"]] = Launch(
-                mint=ev["mint"], creator=ev["creator"], curve=ev["curve"],
-                t0=time.time(), symbol=(ev.get("symbol") or "")[:12],
-                dev_buy_sol=ev["dev_buy_sol"])
-            self.log(f"🚀 launch: {ev.get('symbol') or ev['mint'][:8]}… "
-                     f"dev buy {ev['dev_buy_sol']:.2f} SOL "
-                     f"(watching {len(self.launches)})")
-            return
-        if ev:
-            return                       # duplicate create notification
-        try:
-            self.createq.put_nowait(sig)
-        except asyncio.QueueFull:
-            self.dropped += 1
+        self.on_event({"kind": "create", **ev} if ev
+                      else {"kind": "create_sig", "sig": sig})
 
     def on_trade_logs(self, logs: list[str]):
-        """TradeEvents for watched mints, from the same firehose — the launch
-        tape (snipers/bundles/dev-sells) costs zero marginal RPC."""
         import base64
         for ln in logs:
             if not ln.startswith("Program data: "):
@@ -262,24 +293,8 @@ class LaunchLane:
             except Exception:
                 continue
             tr = parse_trade_event(raw)
-            if not tr:
-                continue
-            l = self.launches.get(tr["mint"])
-            if l is None:
-                continue
-            l.trades_seen += 1
-            if tr["user"] == l.creator and not tr["is_buy"]:
-                l.dev_sold = True
-                continue
-            b = l.buyers.get(tr["user"])
-            if b is None:
-                if len(l.buyers) >= 100:      # first-100 window is the signal
-                    continue
-                b = l.buyers[tr["user"]] = {"tok": 0.0, "sol": 0.0,
-                                            "t": time.time() - l.t0}
-            b["tok"] += tr["tok"] if tr["is_buy"] else -tr["tok"]
-            if tr["is_buy"]:
-                b["sol"] += tr["sol"]
+            if tr:
+                self.on_event({"kind": "trade", **tr})
 
     async def _handle_create(self, sig: str):
         tx = await self.rpc.transaction(sig)

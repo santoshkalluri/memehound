@@ -13,11 +13,19 @@ LAMPORTS = 1_000_000_000
 STABLES = {USDC_MINT, USDT_MINT}
 
 
+PUBLIC_RPC = "https://api.mainnet-beta.solana.com"
+
+
 class Rpc:
-    def __init__(self, url: str):
+    def __init__(self, url: str, fallback_url: str | None = None):
         self.url = url
+        # a keyed provider at its monthly cap answers EVERY call with
+        # -32429 until reset — the public node is starved but alive
+        self.fallback_url = (fallback_url if fallback_url is not None
+                             else (PUBLIC_RPC if url != PUBLIC_RPC else None))
         self._id = 0
         self._method_down: dict[str, float] = {}  # method -> retry-after ts
+        self._primary_down_until = 0.0
 
     def unavailable(self, method: str) -> bool:
         import time
@@ -26,16 +34,23 @@ class Rpc:
     async def call(self, method: str, params: list):
         """JSON-RPC call. Public mainnet returns per-method 429s inside a 200
         body (getTokenLargestAccounts has a tiny quota). One quick retry, then
-        circuit-break the method for 10 min so scans don't crawl."""
+        circuit-break the method for 10 min so scans don't crawl.
+
+        A capped KEY ("max usage reached": whole key, not one method) fails
+        over to the public node for 10 min at a time instead of benching
+        methods one by one."""
         import asyncio
         import random
         import time
         if self.unavailable(method):
             return None
+        url = self.url
+        if self.fallback_url and time.time() < self._primary_down_until:
+            url = self.fallback_url
         for attempt in range(2):
             self._id += 1
             res = await HTTP.post_json(
-                self.url,
+                url,
                 {"jsonrpc": "2.0", "id": self._id, "method": method,
                  "params": params},
             )
@@ -46,6 +61,11 @@ class Rpc:
                 self._method_down.pop(method, None)
                 return res.get("result")
             if err.get("code") in (429, -32429):
+                if ("max usage" in str(err.get("message", "")).lower()
+                        and url == self.url and self.fallback_url):
+                    self._primary_down_until = time.time() + 600
+                    url = self.fallback_url   # retry this call on public now
+                    continue
                 if attempt == 0:
                     await asyncio.sleep(0.8 + random.random() * 0.4)
                     continue
@@ -85,12 +105,15 @@ class Rpc:
         return 100.0 * sum(vals[1:11]) / supply
 
     async def get_accounts_b64(self, pubkeys: list[str]) -> list:
-        """getMultipleAccounts, base64 — one round-trip for many accounts."""
-        if not pubkeys:
-            return []
-        res = await self.call("getMultipleAccounts", [
-            pubkeys, {"encoding": "base64", "commitment": "confirmed"}])
-        return (res or {}).get("value") or [None] * len(pubkeys)
+        """getMultipleAccounts, base64 — few round-trips for many accounts.
+        Chunked at 100: the protocol maximum, which the public node enforces."""
+        out: list = []
+        for i in range(0, len(pubkeys), 100):
+            chunk = pubkeys[i:i + 100]
+            res = await self.call("getMultipleAccounts", [
+                chunk, {"encoding": "base64", "commitment": "confirmed"}])
+            out.extend((res or {}).get("value") or [None] * len(chunk))
+        return out
 
     # ---- wallet activity reads
 

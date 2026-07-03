@@ -1,0 +1,145 @@
+"""The ingest seam: transport payloads become normalized events, and the
+lane ends up in the same state whichever intake path delivered them."""
+import base64
+import struct
+
+from memehound.feeds import HeliusFirehose, PumpPortalCreates
+from memehound.launch import (CREATE_EVENT_DISC, TRADE_EVENT_DISC, LaunchLane)
+
+MINT = bytes(range(32))
+CURVE = bytes(range(1, 33))
+DEV = bytes(range(2, 34))
+OTHER = bytes(range(3, 35))
+
+
+def b58(raw):
+    from solders.pubkey import Pubkey
+    return str(Pubkey(raw))
+
+
+def create_event(name="DOG", symbol="DOG", uri="u"):
+    out = CREATE_EVENT_DISC
+    for s in (name, symbol, uri):
+        out += struct.pack("<I", len(s)) + s.encode()
+    return out + MINT + CURVE + DEV + b"\x00" * 40
+
+
+def trade_event(sol_lamports, is_buy=True, user=DEV, mint=MINT):
+    return (TRADE_EVENT_DISC + mint + struct.pack("<Q", sol_lamports)
+            + struct.pack("<Q", 10**9) + bytes([1 if is_buy else 0])
+            + user + b"\x00" * 24)
+
+
+def logline(raw):
+    return "Program data: " + base64.b64encode(raw).decode()
+
+
+def firehose(sink):
+    return HeliusFirehose("https://x", "PROG", sink, lambda *_: None)
+
+
+class T:
+    executor = None
+    positions = {}
+
+
+def lane(cfg):
+    return LaunchLane(cfg, rpc=None, trader=T(), log=lambda *_: None)
+
+
+def test_create_logs_normalize_to_create_event():
+    seen = []
+    fh = firehose(seen.append)
+    fh._on_logs("p", "sig", ["Program log: Instruction: Create",
+                             logline(create_event()),
+                             logline(trade_event(2_500_000_000))])
+    assert [e["kind"] for e in seen] == ["create"]
+    ev = seen[0]
+    assert ev["mint"] == b58(MINT) and ev["creator"] == b58(DEV)
+    assert abs(ev["dev_buy_sol"] - 2.5) < 1e-9
+    assert fh.stats()["events"] == {"create": 1}
+    assert fh.stats()["last_event_age_s"] is not None
+
+
+def test_undecodable_create_falls_back_to_sig():
+    seen = []
+    firehose(seen.append)._on_logs(
+        "p", "sig9", ["Program log: Instruction: Create", "Program data: !!!"])
+    assert seen == [{"kind": "create_sig", "sig": "sig9"}]
+
+
+def test_trade_logs_normalize_to_trade_events():
+    seen = []
+    fh = firehose(seen.append)
+    fh._on_logs("p", "s", [logline(trade_event(1_000_000_000, user=OTHER)),
+                           "Program log: noise",
+                           logline(trade_event(2_000_000_000, is_buy=False))])
+    assert [e["kind"] for e in seen] == ["trade", "trade"]
+    assert seen[0]["user"] == b58(OTHER) and seen[0]["is_buy"]
+    assert not seen[1]["is_buy"]
+
+
+def test_event_path_matches_raw_log_path(cfg):
+    """The parity gate: same payloads through on_program_log (old path) and
+    through the firehose seam (new path) leave identical lane state."""
+    payloads = [
+        ("sigA", ["Program log: Instruction: Create",
+                  logline(create_event()),
+                  logline(trade_event(2_500_000_000))]),
+        ("sigB", [logline(trade_event(1_000_000_000, user=OTHER))]),
+        ("sigC", [logline(trade_event(500_000_000, user=DEV, is_buy=False))]),
+        ("sigD", ["Program log: Instruction: Create", "Program data: !!!"]),
+        ("sigE", ["Program log: Instruction: Buy"]),
+    ]
+    old, new = lane(cfg), lane(cfg)
+    for sig, logs in payloads:
+        old.on_program_log("p", sig, logs)
+    fh = firehose(new.on_event)
+    for sig, logs in payloads:
+        fh._on_logs("p", sig, logs)
+
+    assert old.seen_creates == new.seen_creates == 2
+    assert old.createq.qsize() == new.createq.qsize() == 1
+    assert set(old.launches) == set(new.launches)
+    lo, ln_ = old.launches[b58(MINT)], new.launches[b58(MINT)]
+    assert lo.creator == ln_.creator == b58(DEV)
+    assert lo.dev_sold and ln_.dev_sold            # sigC: dev sold
+    assert lo.trades_seen == ln_.trades_seen == 2
+    assert lo.buyers.keys() == ln_.buyers.keys()
+    assert lo.buyers[b58(OTHER)]["sol"] == ln_.buyers[b58(OTHER)]["sol"] == 1.0
+
+
+PP_CREATE = {"signature": "s", "mint": "So1Mint", "txType": "create",
+             "traderPublicKey": "DevWallet", "bondingCurveKey": "CurveAddr",
+             "initialBuy": 35_000_000.0, "solAmount": 1.05,
+             "vSolInBondingCurve": 31.05, "name": "Dog", "symbol": "DOG",
+             "pool": "pump"}
+
+
+def test_pumpportal_create_normalizes(cfg):
+    seen = []
+    pp = PumpPortalCreates(seen.append, lambda *_: None)
+    ev = pp._normalize(dict(PP_CREATE))
+    assert ev == {"kind": "create", "mint": "So1Mint", "creator": "DevWallet",
+                  "curve": "CurveAddr", "symbol": "DOG", "dev_buy_sol": 1.05}
+    ln_ = lane(cfg)
+    ln_.on_event(ev)
+    assert "So1Mint" in ln_.launches
+    assert ln_.launches["So1Mint"].dev_buy_sol == 1.05
+
+
+def test_pumpportal_ignores_acks_trades_and_other_pools():
+    pp = PumpPortalCreates(lambda *_: None, lambda *_: None)
+    assert pp._normalize({"message": "Successfully subscribed."}) is None
+    assert pp._normalize({"txType": "buy", "mint": "M"}) is None
+    assert pp._normalize({**PP_CREATE, "pool": "bonk"}) is None
+    assert pp.odd_shapes == 0
+
+
+def test_pumpportal_flags_odd_create_shape_once():
+    said = []
+    pp = PumpPortalCreates(lambda *_: None, said.append)
+    broken = {k: v for k, v in PP_CREATE.items() if k != "bondingCurveKey"}
+    assert pp._normalize(dict(broken)) is None
+    assert pp._normalize(dict(broken)) is None
+    assert pp.odd_shapes == 2 and len(said) == 1
