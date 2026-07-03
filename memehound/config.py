@@ -7,6 +7,8 @@ import yaml
 
 DEFAULTS = {
     "rpc_url": "https://api.mainnet-beta.solana.com",
+    "rpc_url_2": "",   # optional second keyed RPC: failover before the
+                       # public node, and carries the tape websocket
     "scan_interval_s": 45,
     "enrich_top_n": 10,
     "data_dir": "data",

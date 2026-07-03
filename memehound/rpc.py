@@ -61,10 +61,15 @@ class Rpc:
                 self._method_down.pop(method, None)
                 return res.get("result")
             if err.get("code") in (429, -32429):
-                if ("max usage" in str(err.get("message", "")).lower()
-                        and url == self.url and self.fallback_url):
+                capped = "max usage" in str(err.get("message", "")).lower()
+                if capped and url == self.url and self.fallback_url:
                     self._primary_down_until = time.time() + 600
-                    url = self.fallback_url   # retry this call on public now
+                    url = self.fallback_url   # retry on the fallback now
+                    continue
+                if (capped and url == self.fallback_url
+                        and self.fallback_url != PUBLIC_RPC):
+                    # the second key capped too — public node is the floor
+                    self.fallback_url = url = PUBLIC_RPC
                     continue
                 if attempt == 0:
                     await asyncio.sleep(0.8 + random.random() * 0.4)

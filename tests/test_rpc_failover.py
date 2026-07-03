@@ -57,3 +57,15 @@ def test_get_accounts_chunks_at_100(monkeypatch):
     out = run(rpc.get_accounts_b64([f"k{i}" for i in range(250)]))
     assert len(out) == 250
     assert [n for _, _, n in fake.calls] == [100, 100, 50]
+
+
+def test_custom_fallback_then_public_floor(monkeypatch):
+    """key1 capped -> key2; key2 capped too -> public node is the floor."""
+    rpc = Rpc("https://helius.example/?api-key=k1",
+              fallback_url="https://helius.example/?api-key=k2")
+    fake = FakeHTTP({"api-key=k1": CAPPED, "api-key=k2": CAPPED,
+                     "mainnet-beta": {"jsonrpc": "2.0", "result": 5}})
+    monkeypatch.setattr("memehound.rpc.HTTP", fake)
+    run(rpc.call("getSlot", []))              # walks k1 -> k2 (both capped)
+    assert run(rpc.call("getSlot", [])) == 5  # now floored on public
+    assert rpc.fallback_url == PUBLIC_RPC

@@ -107,7 +107,7 @@ class App:
         self.cfg = cfg
         self.headless = headless
         S.BIRDEYE_KEY = getattr(cfg, "birdeye_key", "") or ""
-        self.rpc = Rpc(cfg.rpc_url)
+        self.rpc = Rpc(cfg.rpc_url, fallback_url=(cfg.rpc_url_2 or None))
         self.scanner = Scanner(cfg, self.rpc)
         self.tracker = Tracker(cfg, self.rpc)
         self.store = scout_mod.Store(cfg.data_dir)
@@ -342,8 +342,11 @@ class App:
             # The tape comes back per-mint, governed by a daily byte budget.
             self.programfeed = programfeed = PumpPortalCreates(
                 launchlane.on_event, self.log)
+            # the tape rides the second key when one exists — its own
+            # credit pool, so tape bytes never crowd out HTTP reads
             self.tapefeed = HeliusMintTape(
-                self.cfg.rpc_url, launchlane.on_event, self.log,
+                self.cfg.rpc_url_2 or self.cfg.rpc_url,
+                launchlane.on_event, self.log,
                 max_subs=self.cfg.launch.tape_max_subs,
                 mb_per_day=self.cfg.launch.tape_mb_per_day)
             launchlane.tape = self.tapefeed
