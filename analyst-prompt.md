@@ -32,6 +32,11 @@ READ-ONLY except for the single brief file you write.
 7. Read the most recent prior brief in `data/briefs/` (if any) and follow
    up on what it flagged: did yesterday's anomalies persist or resolve?
    Note verdict changes explicitly ("mayhem: too-early → trending").
+8. Narrative color (optional, max 2 web searches): if a name-wave
+   dominated the last 24h (many same-word launches in launches.jsonl),
+   search the web for what that meme refers to. One line in the brief:
+   the narrative, and whether it looks fresh or already peaked in wider
+   coverage. Skip entirely if no wave stands out — never pad.
 
 ## Write
 
