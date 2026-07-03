@@ -214,3 +214,43 @@ def test_pumpportal_flags_odd_create_shape_once():
     assert pp._normalize(dict(broken)) is None
     assert pp._normalize(dict(broken)) is None
     assert pp.odd_shapes == 2 and len(said) == 1
+
+
+def test_insider_smart_buyer_loses_magnet(cfg, monkeypatch):
+    """A 'smart' wallet funded by the launch's own lineage is an insider:
+    🧲 revoked before any probe can fire on its buy."""
+    import asyncio
+    said = []
+    ln_ = LaunchLane(cfg, rpc=None, trader=T(), log=said.append,
+                     tiers=lambda w: "proven")
+    ln_.on_event({"kind": "create", "mint": "M1", "creator": "DEV",
+                  "curve": "C", "symbol": "DOG", "dev_buy_sol": 1.0})
+    ln_.launches["M1"].funder = "TREASURY"
+    ln_.on_event({"kind": "trade", "mint": "M1", "user": "SHILL",
+                  "sol": 2.0, "tok": 1.0, "is_buy": True})
+    assert ln_.launches["M1"].smart_buyers == {"SHILL": "proven"}
+
+    async def fake_funding(rpc, wallet, sigs=None):
+        return "TREASURY"                      # same funder as the launch
+    monkeypatch.setattr("memehound.launch.funding_source", fake_funding)
+    asyncio.new_event_loop().run_until_complete(ln_._vet_smart())
+    assert ln_.launches["M1"].smart_buyers == {"SHILL": "insider"}
+    assert any("insider" in s for s in said)
+    # insider buys stop counting toward smart flow
+    before = ln_.launches["M1"].smart_sol
+    ln_.on_event({"kind": "trade", "mint": "M1", "user": "SHILL",
+                  "sol": 9.0, "tok": 1.0, "is_buy": True})
+    assert ln_.launches["M1"].smart_sol == before
+
+
+def test_create_subscribes_tape_immediately(cfg):
+    ln_ = lane(cfg)
+    tape = HeliusMintTape("https://x", ln_.on_event, lambda *_: None)
+    ln_.tape = tape
+    ln_.on_event({"kind": "create", "mint": "MFAST", "creator": "DEV",
+                  "curve": "C", "symbol": "DOG", "dev_buy_sol": 1.0})
+    assert "MFAST" in tape.ws.wanted           # no waiting for the sweep
+    tape.shedding = True
+    ln_.on_event({"kind": "create", "mint": "MSHED", "creator": "DEV",
+                  "curve": "C", "symbol": "DOG", "dev_buy_sol": 1.0})
+    assert "MSHED" not in tape.ws.wanted       # budget shed is respected

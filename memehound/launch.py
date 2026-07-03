@@ -234,6 +234,8 @@ class LaunchLane:
         self._funders: dict[str, str | None] = {}   # creator -> funder cache
         self.winner_buyers: list[str] = []   # early buyers of graduated
                                              # launches -> scout nominations
+        self._smartq: list[tuple[str, str]] = []  # (mint, wallet) pending
+                                                  # funding-lineage vetting
         self._waves: dict[str, list] = {}    # word -> [weight, last_ts]:
                                              # the create stream IS social
                                              # data — deployers chase memes
@@ -291,6 +293,10 @@ class LaunchLane:
             t0=time.time(), symbol=(ev.get("symbol") or "")[:12],
             dev_buy_sol=ev["dev_buy_sol"], mayhem=bool(ev.get("mayhem")),
             name_wave=round(wave, 1))
+        if self.tape is not None and not self.tape.shedding:
+            # close the first-100 gap: subscribe the tape NOW — the very
+            # first trades are where snipers/bundles show; sync reconciles
+            self.tape.ws.want(ev["mint"])
         self.log(f"🚀 launch: {ev.get('symbol') or ev['mint'][:8]}… "
                  f"dev buy {ev['dev_buy_sol']:.2f} SOL "
                  f"(watching {len(self.launches)})")
@@ -317,16 +323,17 @@ class LaunchLane:
             # is buying this launch — the database becomes an entry signal
             if self.tiers is not None:
                 tier = l.smart_buyers.get(tr["user"])
-                if tier is None:
+                if tier is None and tr["user"] not in l.smart_buyers:
                     tier = self.tiers(tr["user"])
                     if tier in ("proven", "promising"):
                         l.smart_buyers[tr["user"]] = tier
+                        self._smartq.append((l.mint, tr["user"]))
                         self.log(f"🧲 {tier} wallet {tr['user'][:6]}… bought "
                                  f"{l.symbol or l.mint[:8]}… {tr['sol']:.2f} "
                                  f"SOL ({len(l.smart_buyers)} smart)")
                     else:
                         tier = None
-                if tier:
+                if tier and tier != "insider":
                     l.smart_sol += tr["sol"]
 
     def on_program_log(self, _addr: str, sig: str, logs: list[str]):
@@ -418,10 +425,35 @@ class LaunchLane:
 
     # ------------------------------------------------------------ the loop
 
+    async def _vet_smart(self):
+        """Funding-lineage check on newly noted smart buyers: a 'smart'
+        wallet funded by the launch's creator lineage is an insider whose
+        buy is choreography, not conviction."""
+        while self._smartq:
+            mint, wallet = self._smartq.pop()
+            l = self.launches.get(mint)
+            if l is None:
+                continue
+            if wallet not in self._funders:
+                try:
+                    self._funders[wallet] = await funding_source(self.rpc,
+                                                                 wallet)
+                except Exception:
+                    self._funders[wallet] = None
+            funder = self._funders[wallet]
+            linked = {l.creator, l.funder, self._funders.get(l.creator)}
+            linked.discard(None)
+            if wallet == l.creator or (funder and funder in linked):
+                l.smart_buyers[wallet] = "insider"
+                self.log(f"🕵 not smart, insider: {wallet[:6]}… shares "
+                         f"funding lineage with {l.symbol or l.mint[:8]}… "
+                         f"— 🧲 revoked")
+
     async def _sweep(self):
         """Read every watched curve in one RPC call; decide on qualifiers."""
         lcfg = self.cfg.launch
         now = time.time()
+        await self._vet_smart()      # insiders lose 🧲 before probes fire
         # prune: too old, graduated, or dead
         horizon = lcfg.watch_min * 60 + 300
         for m in [m for m, l in self.launches.items()
@@ -494,6 +526,8 @@ class LaunchLane:
                         "smart_buyers": len(launch.smart_buyers),
                         "smart_proven": sum(1 for t in launch.smart_buyers
                                             .values() if t == "proven"),
+                        "smart_insiders": sum(1 for t in launch.smart_buyers
+                                              .values() if t == "insider"),
                         "smart_sol": round(launch.smart_sol, 2)})
                 srate, sn = self.trader.shadow.recent_hit_rate(
                     kinds=("launch-smart",), lookback=lcfg.regime_lookback)
