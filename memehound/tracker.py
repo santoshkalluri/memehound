@@ -180,14 +180,18 @@ class Tracker:
 
 
 async def wallet_history(rpc: Rpc, addr: str, max_swaps: int = 20,
-                         max_tx: int = 30) -> list[WalletEvent]:
+                         max_tx: int = 30,
+                         max_age_s: float = HISTORY_MAX_AGE_S
+                         ) -> list[WalletEvent]:
     """Recent swaps for one wallet (powers the `wallet` command and the scout).
 
     Pages signatures newest-first, skips failed txs without fetching them,
-    stops at max_swaps swaps / max_tx fetches / 3-day lookback.
+    stops at max_swaps swaps / max_tx fetches / the lookback horizon
+    (default 3 days: recent form. Position graders pass ~30 days: a slow
+    wallet's round-trips simply don't exist on a scalper's ruler).
     """
     solp = await S.sol_price()
-    horizon = time.time() - HISTORY_MAX_AGE_S
+    horizon = time.time() - max_age_s
     out: list[WalletEvent] = []
     before: str | None = None
     fetched = 0

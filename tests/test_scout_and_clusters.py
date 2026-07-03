@@ -195,3 +195,36 @@ def test_birdeye_label_tag():
     from memehound.models import WalletGrade
     g = WalletGrade(wallet="W", closed_trades=5, wins=4, net_sol=1.0)
     assert "🐦" in scout.label_for(g, "birdeye")
+
+
+def test_wallet_history_horizon_is_a_parameter(monkeypatch):
+    """The 30-day position ruler reads history the 3-day scalper ruler
+    stops at."""
+    import asyncio, time
+    from memehound import tracker
+
+    async def solp():
+        return 150.0
+    monkeypatch.setattr("memehound.tracker.S.sol_price", solp)
+
+    now = time.time()
+
+    class Rpc:
+        tx_calls = 0
+
+        async def signatures(self, addr, limit=50, before=None):
+            if before:                       # single page
+                return []
+            return [{"signature": "new", "blockTime": now - 3600},
+                    {"signature": "old", "blockTime": now - 10 * 86400}]
+
+        async def transaction(self, sig):
+            Rpc.tx_calls += 1
+            return {"meta": {}, "transaction": {"message": {}}}
+
+    run = asyncio.new_event_loop().run_until_complete
+    run(tracker.wallet_history(Rpc(), "W", max_age_s=86400))
+    assert Rpc.tx_calls == 1                 # stopped at the old row
+    Rpc.tx_calls = 0
+    run(tracker.wallet_history(Rpc(), "W", max_age_s=30 * 86400))
+    assert Rpc.tx_calls == 2                 # position ruler reads it

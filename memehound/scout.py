@@ -197,7 +197,8 @@ def near_miss(g: WalletGrade, scfg) -> bool:
 def label_for(g: WalletGrade, via: str = "") -> str:
     tier = ("S" if g.net_sol >= 10 and g.win_rate >= 0.7 else
             "A" if g.net_sol >= 3 and g.win_rate >= 0.6 else "B")
-    tag = {"winner": "💰", "birdeye": "🐦"}.get(via, "")
+    tag = {"winner": "💰", "birdeye": "🐦", "launchwin": "🎓",
+           "position": "🐳"}.get(via, "")
     return (f"scout:{tier}{tag} {g.win_rate:.0%} wr, {g.net_sol:+.1f} SOL, "
             f"{g.closed_trades} trades")
 
@@ -348,7 +349,10 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
         fresh = [w for w in bd if w not in via]
         say(f"birdeye nominates {len(fresh)} wallet(s) — chain grader decides")
         for w in fresh:
-            via[w] = "birdeye"
+            # birdeye surfaces BIG gainers — position traders whose round
+            # trips don't exist on the 3-day scalper ruler (0/9 all-time on
+            # it). They get the 30-day ruler and grade-only status instead.
+            via[w] = "position"
             cands.append(w)
     if pair_addrs and len(cands) < scfg.grade_per_run:
         say(f"padding with traders on {len(pair_addrs)} hot pairs…")
@@ -374,12 +378,18 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
         # a winner-seller or graduated-launch buyer earned a deeper read:
         # same bar, enough sample to judge a selective trader (2 closed
         # in 20 swaps ≠ evidence)
+        slow = via.get(w) == "position"
         depth = scfg.swaps_per_wallet * (
-            2 if via.get(w) in ("winner", "launchwin") else 1)
+            2 if slow or via.get(w) in ("winner", "launchwin") else 1)
         async with sem:
-            events = await wallet_history(rpc, w, depth, max_tx=depth + 10)
+            events = await wallet_history(
+                rpc, w, depth, max_tx=depth + 10,
+                max_age_s=(30 * 86400 if slow else 3 * 86400))
         g = grade(events, w)
-        ok = passes(g, scfg)
+        # position wallets are grade-only: their tiers feed the smart-money
+        # signals, but the copy lane's 6h exits would scratch a day-scale
+        # thesis every time — no roster spot until a position lane exists
+        ok = passes(g, scfg) and not slow
         store.record(g, ok, via.get(w, ""), near=near_miss(g, scfg))
         if ok:
             store.add(g, scfg.max_wallets, via.get(w, ""))
