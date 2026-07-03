@@ -101,6 +101,8 @@ DEFAULTS = {
         "min_sol_velocity": 1.0,    # SOL/min into the curve
         "regime_min_hit": 0.15,     # lane parks below this 60m hit rate…
         "regime_lookback": 30,      # …measured over its last N scored shadows
+        "tape_max_subs": 45,        # per-mint trade subs (positions first)
+        "tape_mb_per_day": 400,     # ~8k credits/day; governor sheds beyond
     },
     "breakers": {
         "max_daily_loss_sol": 0.75,

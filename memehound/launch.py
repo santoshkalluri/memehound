@@ -155,6 +155,9 @@ class Launch:
     trades_seen: int = 0
     mayhem: bool = False    # pump's AI agent trades it for 24h: velocity and
                             # volume are partly synthetic; recorded, not gated
+    smart_buyers: dict = field(default_factory=dict)  # wallet -> graded tier
+    smart_sol: float = 0.0
+    smart_marked: bool = False
 
     @property
     def age_s(self) -> float:
@@ -212,11 +215,13 @@ def intel_veto(intel: dict) -> str | None:
 
 
 class LaunchLane:
-    def __init__(self, cfg, rpc: Rpc, trader, log):
+    def __init__(self, cfg, rpc: Rpc, trader, log, tiers=None, tape=None):
         self.cfg = cfg
         self.rpc = rpc
         self.trader = trader
         self.log = log
+        self.tiers = tiers            # wallet -> graded tier, or None
+        self.tape = tape              # per-mint trade feed, or None
         self.launches: dict[str, Launch] = {}
         self.book = CreatorBook(cfg.data_dir)
         self._lane_ok = True
@@ -275,6 +280,21 @@ class LaunchLane:
         b["tok"] += tr["tok"] if tr["is_buy"] else -tr["tok"]
         if tr["is_buy"]:
             b["sol"] += tr["sol"]
+            # smart money: a wallet the scout has ALREADY graded profitable
+            # is buying this launch — the database becomes an entry signal
+            if self.tiers is not None:
+                tier = l.smart_buyers.get(tr["user"])
+                if tier is None:
+                    tier = self.tiers(tr["user"])
+                    if tier in ("proven", "promising"):
+                        l.smart_buyers[tr["user"]] = tier
+                        self.log(f"🧲 {tier} wallet {tr['user'][:6]}… bought "
+                                 f"{l.symbol or l.mint[:8]}… {tr['sol']:.2f} "
+                                 f"SOL ({len(l.smart_buyers)} smart)")
+                    else:
+                        tier = None
+                if tier:
+                    l.smart_sol += tr["sol"]
 
     def on_program_log(self, _addr: str, sig: str, logs: list[str]):
         """Raw-log adapter (Helius logsSubscribe payloads) over on_event."""
@@ -364,6 +384,16 @@ class LaunchLane:
             await self._finalize(self.launches.pop(m))
         watch = [l for l in self.launches.values()
                  if l.age_s <= horizon or l.mint in self.trader.positions]
+        if self.tape is not None:
+            # tape priority: positions (dev-sold exits) > the youngest
+            # unmarked launches (the first-100-buyer window is where
+            # sniper/bundle intel forms, BEFORE qualification) > qualifiers
+            crit = {l.mint for l in watch if l.mint in self.trader.positions}
+            young = [l.mint for l in sorted(watch, key=lambda l: l.age_s)
+                     if not l.marked and l.mint not in crit]
+            qual = [l.mint for l in watch
+                    if l.marked and l.mint not in crit]
+            self.tape.sync(sorted(crit) + young + qual, critical=crit)
         if not watch:
             return
         accounts = await self.rpc.get_accounts_b64([l.curve for l in watch])
@@ -394,6 +424,46 @@ class LaunchLane:
                     await self.trader.tick(launch.mint, price_usd, None, solp)
                 continue
 
+            # smart-money lane: a graded-profitable wallet bought this
+            # launch — mark the signal first (evidence), probe only if the
+            # lane's own shadow record and a proven-tier buyer both say so
+            if (launch.smart_buyers and not launch.smart_marked
+                    and not launch.dev_sold and price_usd):
+                launch.smart_marked = True
+                stok = Token(mint=launch.mint,
+                             symbol=launch.symbol or f"pump:{launch.mint[:4]}",
+                             price_usd=price_usd,
+                             liquidity_usd=launch.sol_raised * (solp or 0) * 2,
+                             pair_created_ms=int(launch.t0 * 1000),
+                             score=60.0, safety=50.0, momentum=60.0,
+                             verdict="🟡")
+                stok.sources.add("pump-launch")
+                self.trader.shadow.mark("launch-smart", stok)
+                sm = self.trader.shadow.marks[-1]
+                if sm.get("mint") == launch.mint and sm["kind"] == "launch-smart":
+                    sm["f"].update({
+                        "dev_buy": round(launch.dev_buy_sol, 3),
+                        "mayhem": int(launch.mayhem),
+                        "velocity": round(launch.velocity, 2),
+                        "sol_raised": round(launch.sol_raised, 2),
+                        "smart_buyers": len(launch.smart_buyers),
+                        "smart_proven": sum(1 for t in launch.smart_buyers
+                                            .values() if t == "proven"),
+                        "smart_sol": round(launch.smart_sol, 2)})
+                srate, sn = self.trader.shadow.recent_hit_rate(
+                    kinds=("launch-smart",), lookback=lcfg.regime_lookback)
+                open_launch = sum(1 for p in self.trader.positions.values()
+                                  if p.reason.startswith("launch"))
+                if (lcfg.enabled
+                        and (sn < 10 or srate >= lcfg.regime_min_hit)
+                        and "proven" in launch.smart_buyers.values()
+                        and open_launch < lcfg.max_positions
+                        and not self.trader.breaker(solp)
+                        and not self.book.blocked(launch.creator,
+                                                  launch.funder)):
+                    await self.trader.open(stok, lcfg.base_sol,
+                                           "launch-smart", "", solp)
+
             if launch.marked or not qualifies(launch, lcfg):
                 continue
             launch.marked = True
@@ -418,6 +488,8 @@ class LaunchLane:
             if m.get("mint") == launch.mint:      # extend the training row
                 m["f"].update({"dev_buy": round(launch.dev_buy_sol, 3),
                                "mayhem": int(launch.mayhem),
+                               "smart_buyers": len(launch.smart_buyers),
+                               "smart_sol": round(launch.smart_sol, 2),
                                "velocity": round(launch.velocity, 2),
                                "sol_raised": round(launch.sol_raised, 2),
                                "creator_age_d": launch.creator_age_days,

@@ -3,7 +3,8 @@ lane ends up in the same state whichever intake path delivered them."""
 import base64
 import struct
 
-from memehound.feeds import HeliusFirehose, PumpPortalCreates
+from memehound.feeds import (HeliusFirehose, HeliusMintTape,
+                             PumpPortalCreates)
 from memehound.launch import (CREATE_EVENT_DISC, TRADE_EVENT_DISC, LaunchLane)
 
 MINT = bytes(range(32))
@@ -153,6 +154,57 @@ def test_pumpportal_ignores_acks_trades_and_other_pools():
     assert pp._normalize({"txType": "buy", "mint": "M"}) is None
     assert pp._normalize({**PP_CREATE, "pool": "bonk"}) is None
     assert pp.odd_shapes == 0
+
+
+def test_tape_sync_priority_cap_and_budget_shed():
+    said = []
+    tape = HeliusMintTape("https://x", lambda *_: None, said.append,
+                          max_subs=3, mb_per_day=100)
+    wanted = ["pos1", "qualA", "qualB", "youngC"]
+    tape.sync(wanted, critical={"pos1"})
+    assert tape.ws.wanted == {"pos1", "qualA", "qualB"}   # capped at 3
+    tape.ws.bytes_in += 150_000_000                       # blow the budget
+    tape.sync(wanted, critical={"pos1"})
+    assert tape.ws.wanted == {"pos1"}                     # critical only
+    assert tape.shedding and any("budget spent" in s for s in said)
+    tape.ws.bytes_in = tape._day_start_bytes              # day-reset stand-in
+    tape.sync(wanted, critical={"pos1"})
+    assert not tape.shedding and len(tape.ws.wanted) == 3
+
+
+def test_tape_trade_logs_reach_lane(cfg):
+    ln_ = lane(cfg)
+    ln_.on_event({"kind": "create", "mint": b58(MINT), "creator": b58(DEV),
+                  "curve": b58(CURVE), "symbol": "DOG", "dev_buy_sol": 1.0})
+    tape = HeliusMintTape("https://x", ln_.on_event, lambda *_: None)
+    tape._on_logs(b58(MINT), "sig",
+                  [logline(trade_event(2_000_000_000, user=OTHER))])
+    l = ln_.launches[b58(MINT)]
+    assert l.trades_seen == 1 and l.buyers[b58(OTHER)]["sol"] == 2.0
+
+
+def test_smart_money_detection_and_accumulation(cfg):
+    proven = b58(OTHER)
+    said = []
+    ln_ = LaunchLane(cfg, rpc=None, trader=T(), log=said.append,
+                     tiers=lambda w: "proven" if w == proven else None)
+    ln_.on_event({"kind": "create", "mint": "M1", "creator": "DEV",
+                  "curve": "C", "symbol": "DOG", "dev_buy_sol": 1.0})
+    ln_.on_event({"kind": "trade", "mint": "M1", "user": "nobody",
+                  "sol": 5.0, "tok": 1.0, "is_buy": True})
+    assert not ln_.launches["M1"].smart_buyers
+    ln_.on_event({"kind": "trade", "mint": "M1", "user": proven,
+                  "sol": 1.5, "tok": 1.0, "is_buy": True})
+    ln_.on_event({"kind": "trade", "mint": "M1", "user": proven,
+                  "sol": 0.5, "tok": 1.0, "is_buy": True})
+    l = ln_.launches["M1"]
+    assert l.smart_buyers == {proven: "proven"}
+    assert abs(l.smart_sol - 2.0) < 1e-9
+    assert sum("🧲" in s for s in said) == 1              # logged once
+    # sells never count toward smart flow
+    ln_.on_event({"kind": "trade", "mint": "M1", "user": proven,
+                  "sol": 9.0, "tok": 1.0, "is_buy": False})
+    assert abs(l.smart_sol - 2.0) < 1e-9
 
 
 def test_pumpportal_flags_odd_create_shape_once():

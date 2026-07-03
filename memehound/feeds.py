@@ -40,6 +40,94 @@ async def _meter(src, stop: asyncio.Event):
                 f"(~{mb * CREDITS_PER_MB:,.0f} credits if metered)")
 
 
+class HeliusMintTape:
+    """Per-mint trade tape: logsSubscribe(mentions=[mint]) on the mints that
+    deserve it, instead of the whole-program firehose that cost 26 GB/day.
+
+    A daily byte budget governs spending: when today's stream crosses it,
+    everything but the critical set (open positions) is shed until the UTC
+    day rolls — the meter doesn't just report the invoice, it enforces it.
+    """
+    name = "helius-tape"
+
+    def __init__(self, rpc_url: str, on_event, say,
+                 max_subs: int = 45, mb_per_day: float = 400.0):
+        from .launch import parse_trade_event   # lazy: pulls solders
+        self._parse_trade = parse_trade_event
+        self.on_event = on_event
+        self.say = say
+        self.mb_per_day = mb_per_day
+        self.events: dict[str, int] = {}
+        self.last_event = 0.0
+        self.shedding = False
+        self._day = None
+        self._day_start_bytes = 0
+        self.ws = WsFeed(rpc_url, lambda *_: None, say, max_subs=max_subs,
+                         logs_cb=self._on_logs)
+
+    def _on_logs(self, _mint: str, sig: str, logs: list[str]):
+        for ln in logs:
+            if not ln.startswith("Program data: "):
+                continue
+            try:
+                raw = base64.b64decode(ln[14:])
+            except Exception:
+                continue
+            tr = self._parse_trade(raw)
+            if tr:
+                self.events["trade"] = self.events.get("trade", 0) + 1
+                self.last_event = time.time()
+                self.on_event({"kind": "trade", **tr})
+
+    def spent_today_mb(self) -> float:
+        day = time.gmtime().tm_yday
+        if day != self._day:
+            self._day = day
+            self._day_start_bytes = self.ws.bytes_in
+        return (self.ws.bytes_in - self._day_start_bytes) / 1e6
+
+    def sync(self, wanted: list[str], critical: set[str] = frozenset()):
+        """Reconcile subscriptions to `wanted` (priority order, critical
+        first); over budget, only the critical set stays subscribed."""
+        over = self.spent_today_mb() >= self.mb_per_day
+        if over != self.shedding:
+            self.shedding = over
+            self.say("🌧 tape budget spent — critical subs only until UTC "
+                     "midnight" if over else "☀ tape budget reset — full "
+                     "subscriptions resume")
+        keep = ([m for m in wanted if m in critical] if over
+                else wanted[: self.ws.max_subs])
+        keepset = set(keep)
+        for m in list(self.ws.wanted):
+            if m not in keepset:
+                self.ws.unwant(m)
+        for m in keep:
+            self.ws.want(m)
+
+    @property
+    def connected(self) -> bool:
+        return self.ws.connected
+
+    @property
+    def bytes_in(self) -> int:
+        return self.ws.bytes_in
+
+    def stats(self) -> dict:
+        return {"source": self.name, "bytes_in": self.bytes_in,
+                "events": dict(self.events), "subs": len(self.ws.subscribed),
+                "spent_today_mb": round(self.spent_today_mb(), 1),
+                "shedding": self.shedding}
+
+    async def run(self, stop: asyncio.Event):
+        meter = asyncio.create_task(_meter(self, stop))
+        try:
+            await self.ws.run(stop)
+        finally:
+            meter.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await meter
+
+
 class PumpPortalCreates:
     """Pump.fun creates via PumpPortal's free subscribeNewToken stream.
 

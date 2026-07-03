@@ -275,7 +275,8 @@ class App:
         if self.trader.persist:
             ws_mb = sum(f.bytes_in for f in
                         (self.ws, getattr(self, "poolfeed", None),
-                         getattr(self, "programfeed", None)) if f) / 1e6
+                         getattr(self, "programfeed", None),
+                         getattr(self, "tapefeed", None)) if f) / 1e6
             dump_radar(os.path.join(self.cfg.data_dir, RADAR_FILE),
                        self.ranked, self.scanner.scans,
                        self.scanner.last_scan_s, top_series,
@@ -332,15 +333,20 @@ class App:
 
         launchlane = programfeed = None
         if self.cfg.launch.enabled and self.trader.executor is None:
-            from .feeds import PumpPortalCreates
+            from .feeds import HeliusMintTape, PumpPortalCreates
             from .launch import LaunchLane
-            launchlane = LaunchLane(self.cfg, self.rpc, self.trader, self.log)
+            launchlane = LaunchLane(self.cfg, self.rpc, self.trader, self.log,
+                                    tiers=self.traderdb.tier)
             # creates ride PumpPortal's free stream; the Helius program
             # firehose is dead money (26 GB/day ≈ 15M credits/mo at 20/MB).
-            # Launch tape (snipers/dev-sells) is dark until a per-mint
-            # tape source lands — the shadow ledger scores the lane as-is.
+            # The tape comes back per-mint, governed by a daily byte budget.
             self.programfeed = programfeed = PumpPortalCreates(
                 launchlane.on_event, self.log)
+            self.tapefeed = HeliusMintTape(
+                self.cfg.rpc_url, launchlane.on_event, self.log,
+                max_subs=self.cfg.launch.tape_max_subs,
+                mb_per_day=self.cfg.launch.tape_mb_per_day)
+            launchlane.tape = self.tapefeed
             self.log("🚀 launch lane armed (paper): watching pump.fun creates")
 
         async def tick_loop():
@@ -450,6 +456,7 @@ class App:
         if launchlane is not None:
             tasks.append(asyncio.create_task(launchlane.run(stop)))
             tasks.append(asyncio.create_task(programfeed.run(stop)))
+            tasks.append(asyncio.create_task(self.tapefeed.run(stop)))
         deadline = time.time() + minutes * 60 if minutes else None
         try:
             if self.headless:
