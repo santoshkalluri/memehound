@@ -621,6 +621,57 @@ async def cmd_wallet(app: App, addr: str):
         title=f"grade: {addr[:10]}…", border_style="dim"))
 
 
+async def cmd_grade(app: App, path: str):
+    """Batch-grade a file of wallet addresses on the 30-day position ruler.
+
+    Grade-only by design: results land in graded.json where the tiers feed
+    the 🧲/smart-inflow signals — nobody joins the copy roster by being on
+    a list, theirs or ours."""
+    if daemon_pid(app.cfg.data_dir):
+        app.make_passive()
+    try:
+        with open(path) as fh:
+            rows = [ln.strip() for ln in fh]
+    except OSError as e:
+        console.print(f"[red]cannot read {path}: {e}[/]")
+        return
+    wallets = [w for w in dict.fromkeys(rows) if w and not w.startswith("#")]
+    scfg = app.cfg.scout
+    fresh = [w for w in wallets
+             if not app.store.graded_recently(w, scfg.regrade_after_h)]
+    console.print(f"grading {len(fresh)} of {len(wallets)} wallet(s) on the "
+                  f"30-day ruler ({len(wallets) - len(fresh)} recently graded)…")
+    from .tracker import wallet_history
+    sem = asyncio.Semaphore(4)
+    done = 0
+    graded: list = []
+
+    async def one(w: str):
+        nonlocal done
+        depth = scfg.swaps_per_wallet * 2
+        async with sem:
+            events = await wallet_history(app.rpc, w, depth,
+                                          max_tx=depth + 10,
+                                          max_age_s=30 * 86400)
+        g = scout_mod.grade(events, w)
+        ok = scout_mod.passes(g, scfg)
+        app.store.record(g, ok, "import", near=scout_mod.near_miss(g, scfg))
+        graded.append(g)
+        done += 1
+        if done % 25 == 0:
+            console.print(f"  …{done}/{len(fresh)}")
+
+    await asyncio.gather(*(one(w) for w in fresh))
+    app.store.save()
+    keepers = sorted((g for g in graded if g.net_sol > 0 and g.closed_trades),
+                     key=lambda g: g.net_sol, reverse=True)
+    console.print(f"\n[b]{len(keepers)}[/] of {len(graded)} showed positive "
+                  f"realized PnL over 30d — tiered into the smart-money "
+                  f"signals (graded.json), not the copy roster")
+    for g in keepers[:15]:
+        console.print(f"  {g.wallet}  [dim]{scout_mod.label_for(g, 'import')}[/]")
+
+
 async def cmd_scout(app: App):
     if daemon_pid(app.cfg.data_dir):
         app.make_passive()
@@ -743,6 +794,9 @@ def main(argv=None):
     p = sub.add_parser("wallet", help="recent trades + grade for a wallet")
     p.add_argument("addr")
     sub.add_parser("scout", help="discover + grade smart wallets, save winners")
+    p = sub.add_parser("grade", help="batch-grade a file of wallet addresses "
+                                     "(30-day ruler, grade-only)")
+    p.add_argument("file", help="one address per line, # comments ok")
     p = sub.add_parser("watch", help="run radar + tracker + trader")
     p.add_argument("--live", action="store_true",
                    help="arm live trading (also needs config + env key)")
@@ -774,6 +828,8 @@ def main(argv=None):
                 await cmd_wallet(app, args.addr)
             elif args.cmd == "scout":
                 await cmd_scout(app)
+            elif args.cmd == "grade":
+                await cmd_grade(app, args.file)
             elif args.cmd == "watch":
                 await app.watch(args.minutes)
             elif args.cmd == "report":

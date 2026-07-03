@@ -225,6 +225,14 @@ class Store:
 
     def save(self):
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        # merge-on-save: the daemon and a CLI one-shot (grade/scout) each
+        # hold their own copy — per-wallet newest verdict wins, so neither
+        # clobbers the other's fresh grades (in place: TraderDB holds a
+        # live reference to this dict)
+        for w, row in self._read(self.graded_path).items():
+            mine = self.graded.get(w)
+            if mine is None or row.get("at", 0) > mine.get("at", 0):
+                self.graded[w] = row
         if len(self.graded) > 2000:            # keep the freshest verdicts
             keep = dict(sorted(self.graded.items(),
                                key=lambda kv: kv[1].get("at", 0))[-2000:])

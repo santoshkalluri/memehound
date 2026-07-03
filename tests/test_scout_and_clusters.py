@@ -228,3 +228,20 @@ def test_wallet_history_horizon_is_a_parameter(monkeypatch):
     Rpc.tx_calls = 0
     run(tracker.wallet_history(Rpc(), "W", max_age_s=30 * 86400))
     assert Rpc.tx_calls == 2                 # position ruler reads it
+
+
+def test_store_save_merges_disk_grades(tmp_path):
+    """A CLI import and the daemon must not clobber each other's grades."""
+    from memehound.scout import Store
+    a = Store(str(tmp_path))
+    b = Store(str(tmp_path))
+    a.graded["W1"] = {"at": 100.0, "net_sol": 1.0}
+    a.save()
+    b.graded["W2"] = {"at": 200.0, "net_sol": 2.0}
+    b.save()                                  # must not erase W1
+    fresh = Store(str(tmp_path))
+    assert set(fresh.graded) >= {"W1", "W2"}
+    # newest verdict per wallet wins
+    a.graded["W2"] = {"at": 50.0, "net_sol": -9.0}   # stale copy of W2
+    a.save()
+    assert Store(str(tmp_path)).graded["W2"]["at"] == 200.0
