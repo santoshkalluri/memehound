@@ -89,3 +89,21 @@ def test_graduation_nominates_early_buyers(cfg):
     dead.buyers = {"early": {"tok": 1.0, "sol": 0.8, "t": 5.0}}
     asyncio.new_event_loop().run_until_complete(lane._finalize(dead))
     assert lane.winner_buyers == []
+
+
+def test_name_waves_track_meme_stampedes(cfg):
+    from memehound.launch import LaunchLane
+
+    class T:
+        executor = None
+        positions = {}
+    lane = LaunchLane(cfg, rpc=None, trader=T(), log=lambda *_: None)
+    for i in range(4):
+        lane.on_event({"kind": "create", "mint": f"M{i}", "creator": "C",
+                       "curve": "X", "symbol": "COLLECTOOR",
+                       "dev_buy_sol": 1.0})
+    lane.on_event({"kind": "create", "mint": "M9", "creator": "C",
+                   "curve": "X", "symbol": "LONER", "dev_buy_sol": 1.0})
+    assert lane.launches["M0"].name_wave == 0.0      # first of the wave
+    assert lane.launches["M3"].name_wave >= 3.0      # 4th same-name launch
+    assert lane.launches["M9"].name_wave == 0.0      # unrelated name

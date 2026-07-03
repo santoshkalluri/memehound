@@ -158,6 +158,7 @@ class Launch:
     smart_buyers: dict = field(default_factory=dict)  # wallet -> graded tier
     smart_sol: float = 0.0
     smart_marked: bool = False
+    name_wave: float = 0.0  # same-word launches in the ~30min before this one
 
     @property
     def age_s(self) -> float:
@@ -233,6 +234,11 @@ class LaunchLane:
         self._funders: dict[str, str | None] = {}   # creator -> funder cache
         self.winner_buyers: list[str] = []   # early buyers of graduated
                                              # launches -> scout nominations
+        self._waves: dict[str, list] = {}    # word -> [weight, last_ts]:
+                                             # the create stream IS social
+                                             # data — deployers chase memes
+                                             # in minutes; sign unknown, so
+                                             # recorded into marks, not gated
 
     # ------------------------------------------------------------ intake
 
@@ -254,13 +260,37 @@ class LaunchLane:
         elif kind == "trade":
             self._intake_trade(ev)
 
+    def _wave_note(self, symbol: str) -> tuple[float, int]:
+        """Score this name against the running launch-name waves, then add
+        it. Returns (hottest matching wave weight BEFORE this launch, number
+        of matching waves) — 'wave 14' means 14 recent same-word launches
+        preceded this one: a narrative igniting, or already saturated."""
+        from .scanner import MetaRadar
+        now = time.time()
+        words = MetaRadar._tokenize(symbol)
+        hot, n = 0.0, 0
+        for w in words:
+            row = self._waves.setdefault(w, [0.0, now])
+            row[0] *= 0.977 ** ((now - row[1]) / 60)   # ~30 min half-life
+            row[1] = now
+            if row[0] >= 2.0:
+                n += 1
+                hot = max(hot, row[0])
+            row[0] += 1.0
+        if len(self._waves) > 800:
+            for w in sorted(self._waves, key=lambda k: self._waves[k][0])[:200]:
+                del self._waves[w]
+        return hot, n
+
     def _intake_create(self, ev: dict):
         if ev["mint"] in self.launches:
             return                       # duplicate create notification
+        wave, _ = self._wave_note(ev.get("symbol") or "")
         self.launches[ev["mint"]] = Launch(
             mint=ev["mint"], creator=ev["creator"], curve=ev["curve"],
             t0=time.time(), symbol=(ev.get("symbol") or "")[:12],
-            dev_buy_sol=ev["dev_buy_sol"], mayhem=bool(ev.get("mayhem")))
+            dev_buy_sol=ev["dev_buy_sol"], mayhem=bool(ev.get("mayhem")),
+            name_wave=round(wave, 1))
         self.log(f"🚀 launch: {ev.get('symbol') or ev['mint'][:8]}… "
                  f"dev buy {ev['dev_buy_sol']:.2f} SOL "
                  f"(watching {len(self.launches)})")
@@ -512,6 +542,7 @@ class LaunchLane:
             if m.get("mint") == launch.mint:      # extend the training row
                 m["f"].update({"dev_buy": round(launch.dev_buy_sol, 3),
                                "mayhem": int(launch.mayhem),
+                               "wave": launch.name_wave,
                                "smart_buyers": len(launch.smart_buyers),
                                "smart_sol": round(launch.smart_sol, 2),
                                "velocity": round(launch.velocity, 2),
