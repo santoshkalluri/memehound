@@ -233,9 +233,9 @@ class Store:
             mine = self.graded.get(w)
             if mine is None or row.get("at", 0) > mine.get("at", 0):
                 self.graded[w] = row
-        if len(self.graded) > 2000:            # keep the freshest verdicts
+        if len(self.graded) > 5000:            # keep the freshest verdicts
             keep = dict(sorted(self.graded.items(),
-                               key=lambda kv: kv[1].get("at", 0))[-2000:])
+                               key=lambda kv: kv[1].get("at", 0))[-5000:])
             # in place: TraderDB holds a live reference to this dict — a
             # rebind would freeze its tiers on the orphaned copy forever
             self.graded.clear()
