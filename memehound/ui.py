@@ -299,6 +299,37 @@ def header_bar(*, mode, daemon, ws_live, pushes, sol, scan_n, scan_age,
                  padding=0)
 
 
+def campaign_bar(trader) -> Text:
+    """Where we are: the P&L arc and each experiment's distance to a
+    verdict (n=30 scored per bucket is the bar the analyst holds)."""
+    f = Text(" where we are: ", style="bold bright_black")
+    try:
+        closed = list(getattr(trader, "closed", []) or [])
+        pnl = sum(getattr(c, "realized_usd", 0) or 0 for c in closed)
+        last20 = [getattr(c, "realized_usd", 0) or 0 for c in closed[-20:]]
+        f.append(f"paper ${pnl:+.0f} lifetime", style="red" if pnl < 0 else "green")
+        if last20:
+            s20 = sum(last20)
+            f.append(f" · last {len(last20)} ", style="bright_black")
+            f.append(f"${s20:+.0f}", style="green" if s20 >= 0 else "red")
+    except Exception:
+        pass
+    try:
+        marks = getattr(trader.shadow, "marks", [])
+        scored = [m for m in marks if m.get("p60") and m.get("p0")]
+        n_may = sum(1 for m in scored if m.get("f", {}).get("mayhem"))
+        n_wav = sum(1 for m in scored if m.get("f", {}).get("wave", 0) > 0)
+        n_smart = sum(1 for m in scored if m.get("kind") == "launch-smart")
+        f.append("  ·  evidence → ", style="bright_black")
+        for name, n in (("mayhem", n_may), ("wave", n_wav), ("smart", n_smart)):
+            style = "green" if n >= 30 else "yellow" if n >= 10 else "bright_black"
+            f.append(f"{name} {min(n, 99)}/30  ", style=style)
+        f.append("velocity ✔capped", style="green")
+    except Exception:
+        pass
+    return f
+
+
 def footer_bar(shadow: dict, attach_mode: bool) -> Text:
     f = Text(" signals: ", style="bright_black")
     for kind, v in shadow.items():
@@ -335,7 +366,7 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
     root = Layout()
     root.split_column(Layout(name="hdr", size=3),
                       Layout(name="body"),
-                      Layout(name="ftr", size=1))
+                      Layout(name="ftr", size=2))
     body = root["body"]
     radar_rows = max(4, min(12, height - (26 if show_charts else 18)))
     if wide:
@@ -410,5 +441,8 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
         feed_panel(feed, feed_rows, feed_w),
         title="[bold]FEED[/]", title_align="left",
         box=box.ROUNDED, border_style="bright_black"))
-    root["ftr"].update(footer_bar(s["shadow"], attach_mode))
+    ftr = campaign_bar(trader)
+    ftr.append("\n")
+    ftr.append_text(footer_bar(s["shadow"], attach_mode))
+    root["ftr"].update(ftr)
     return root
