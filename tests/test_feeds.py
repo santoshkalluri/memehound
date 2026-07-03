@@ -121,11 +121,30 @@ def test_pumpportal_create_normalizes(cfg):
     pp = PumpPortalCreates(seen.append, lambda *_: None)
     ev = pp._normalize(dict(PP_CREATE))
     assert ev == {"kind": "create", "mint": "So1Mint", "creator": "DevWallet",
-                  "curve": "CurveAddr", "symbol": "DOG", "dev_buy_sol": 1.05}
+                  "curve": "CurveAddr", "symbol": "DOG", "dev_buy_sol": 1.05,
+                  "mayhem": False}
     ln_ = lane(cfg)
     ln_.on_event(ev)
     assert "So1Mint" in ln_.launches
     assert ln_.launches["So1Mint"].dev_buy_sol == 1.05
+    assert ln_.launches["So1Mint"].mayhem is False
+
+
+def test_pumpportal_mayhem_and_thin_creates(cfg):
+    """Mayhem flag rides through to the Launch; a create with no
+    bondingCurveKey gets its curve derived from the mint PDA."""
+    real_mint = b58(MINT)
+    thin = {**PP_CREATE, "mint": real_mint, "is_mayhem_mode": True}
+    del thin["bondingCurveKey"]
+    pp = PumpPortalCreates(lambda *_: None, lambda *_: None)
+    ev = pp._normalize(thin)
+    assert ev is not None and pp.odd_shapes == 0
+    assert ev["mayhem"] is True
+    from memehound.launch import curve_address
+    assert ev["curve"] == curve_address(real_mint)
+    ln_ = lane(cfg)
+    ln_.on_event(ev)
+    assert ln_.launches[real_mint].mayhem is True
 
 
 def test_pumpportal_ignores_acks_trades_and_other_pools():

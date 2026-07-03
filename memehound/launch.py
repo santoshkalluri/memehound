@@ -153,6 +153,8 @@ class Launch:
     buyers: dict = field(default_factory=dict)  # first-100 wallets: net tok/sol/t
     dev_sold: bool = False
     trades_seen: int = 0
+    mayhem: bool = False    # pump's AI agent trades it for 24h: velocity and
+                            # volume are partly synthetic; recorded, not gated
 
     @property
     def age_s(self) -> float:
@@ -250,7 +252,7 @@ class LaunchLane:
         self.launches[ev["mint"]] = Launch(
             mint=ev["mint"], creator=ev["creator"], curve=ev["curve"],
             t0=time.time(), symbol=(ev.get("symbol") or "")[:12],
-            dev_buy_sol=ev["dev_buy_sol"])
+            dev_buy_sol=ev["dev_buy_sol"], mayhem=bool(ev.get("mayhem")))
         self.log(f"🚀 launch: {ev.get('symbol') or ev['mint'][:8]}… "
                  f"dev buy {ev['dev_buy_sol']:.2f} SOL "
                  f"(watching {len(self.launches)})")
@@ -415,6 +417,7 @@ class LaunchLane:
             m = self.trader.shadow.marks[-1]
             if m.get("mint") == launch.mint:      # extend the training row
                 m["f"].update({"dev_buy": round(launch.dev_buy_sol, 3),
+                               "mayhem": int(launch.mayhem),
                                "velocity": round(launch.velocity, 2),
                                "sol_raised": round(launch.sol_raised, 2),
                                "creator_age_d": launch.creator_age_days,

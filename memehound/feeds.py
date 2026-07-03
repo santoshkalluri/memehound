@@ -69,6 +69,12 @@ class PumpPortalCreates:
         mint = msg.get("mint")
         curve = msg.get("bondingCurveKey")
         creator = msg.get("traderPublicKey")
+        if mint and creator and not curve:
+            try:                           # thin creates: curve is a PDA of
+                from .launch import curve_address     # the mint — derive it
+                curve = curve_address(mint)
+            except Exception:
+                curve = None
         if not (mint and curve and creator):
             self.odd_shapes += 1
             if not self._warned_shape:     # one sample, not a firehose of them
@@ -78,7 +84,8 @@ class PumpPortalCreates:
             return None
         return {"kind": "create", "mint": mint, "creator": creator,
                 "curve": curve, "symbol": msg.get("symbol") or "",
-                "dev_buy_sol": float(msg.get("solAmount") or 0.0)}
+                "dev_buy_sol": float(msg.get("solAmount") or 0.0),
+                "mayhem": bool(msg.get("is_mayhem_mode"))}
 
     def stats(self) -> dict:
         return {"source": self.name, "bytes_in": self.bytes_in,
