@@ -527,6 +527,15 @@ class LaunchLane:
             if veto:
                 self.log(f"💀 veto {launch.symbol or launch.mint[:8]}…: {veto}")
                 continue
+            if launch.velocity > lcfg.max_sol_velocity:
+                # fill rate is non-monotonic: our own ledger (870 scored)
+                # shows >10 SOL/min fills are 70-79% dead within the hour —
+                # coordinated buying, and the entry is their exit. The mark
+                # above still records it; only the spend is refused.
+                self.log(f"🌡 too hot {launch.symbol or launch.mint[:8]}…: "
+                         f"{launch.velocity:.0f} SOL/min — coordinated-fill "
+                         f"zone, watching only")
+                continue
             # the lane's own shadow record governs whether it may spend:
             # a 4%-hit signal parks itself and re-arms only on evidence
             rate, n = self.trader.shadow.recent_hit_rate(
