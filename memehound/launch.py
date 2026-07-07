@@ -257,6 +257,11 @@ class LaunchLane:
         from .waves import WaveRanker
         self.waveranker = WaveRanker(cfg.data_dir, log)
         self._wave_hot = HotFeed(cfg)   # TG-ignition map (empty if flag off)
+        from .freshminer import FreshMiner
+        miner_url = getattr(cfg.launch, "miner_rpc_url", "") or ""
+        self.freshminer = FreshMiner(
+            Rpc(miner_url) if miner_url else rpc, trader, log, self.audit,
+            deep_per_hour=getattr(cfg.launch, "miner_deep_per_hour", 0))
         self.launches: dict[str, Launch] = {}
         self.book = CreatorBook(cfg.data_dir)
         self._lane_ok = False
@@ -627,6 +632,7 @@ class LaunchLane:
             if launch.complete:
                 await self._finalize(launch)      # graduation books instantly
             launch.history.append((round(launch.age_s), launch.sol_raised))
+            self.freshminer.consider(launch)     # watch-only, budget-gated
             price_usd = launch.price_sol * solp if solp else 0.0
 
             # feed held launch positions through the normal exit ladder
@@ -862,6 +868,10 @@ class LaunchLane:
                               "price_usd": price_usd},
                 )
                 await self.trader.open(tok, lcfg.base_sol, "launch", "", solp)
+        try:
+            await self.freshminer.tick(self.launches, solp)
+        except Exception:
+            pass                        # measurement never breaks the sweep
 
     async def run(self, stop: asyncio.Event):
         if self.trader.executor is not None:
