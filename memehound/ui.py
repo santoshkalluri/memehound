@@ -241,6 +241,8 @@ def move_cell(value) -> Text:
 
 def page_key(page: str | int | None) -> str:
     p = str(page or "trade").lower()
+    if p in {"5", "pulse", "brain", "mission"}:
+        return "pulse"
     if p in {"4", "diag", "diagnostics", "doctor", "health"}:
         return "diag"
     if p in {"3", "flow", "feed", "wallets", "overview"}:
@@ -252,11 +254,13 @@ def page_key(page: str | int | None) -> str:
 
 def page_label(page: str | int | None) -> str:
     page = page_key(page)
+    if page == "pulse":
+        return "page 5/5 pulse"
     if page == "diag":
-        return "page 4/4 diag"
+        return "page 4/5 diag"
     if page == "flow":
-        return "page 3/4 flow"
-    return "page 2/4 intel" if page == "intel" else "page 1/4 trade"
+        return "page 3/5 flow"
+    return "page 2/5 intel" if page == "intel" else "page 1/5 trade"
 
 
 def gmgn_cell(tok, compact: bool = False) -> Text:

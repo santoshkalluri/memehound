@@ -64,10 +64,12 @@ def test_top_keyboard_page_actions():
     assert _top_page_after_key("trade", "\x1b[C") == ("intel", False)
     assert _top_page_after_key("intel", "\x1b[C") == ("flow", False)
     assert _top_page_after_key("flow", "\x1b[C") == ("diag", False)
-    assert _top_page_after_key("diag", "\x1b[C") == ("trade", False)
+    assert _top_page_after_key("diag", "\x1b[C") == ("pulse", False)
+    assert _top_page_after_key("pulse", "\x1b[C") == ("trade", False)
+    assert _top_page_after_key("trade", "5") == ("pulse", False)
     assert _top_page_after_key("intel", "\x1b[D") == ("trade", False)
-    assert _top_page_after_key("trade", "\x1b[D") == ("diag", False)
-    assert _top_page_after_key("trade", "\x1b[A") == ("diag", False)
+    assert _top_page_after_key("trade", "\x1b[D") == ("pulse", False)
+    assert _top_page_after_key("trade", "\x1b[A") == ("pulse", False)
     assert _top_page_after_key("trade", "\x1b[B") == ("flow", False)
     assert _top_page_after_key("flow", "\x1b[A") == ("trade", False)
     assert _top_page_after_key("trade", "x") == ("trade", False)
@@ -517,11 +519,11 @@ def test_diag_page_key_and_label():
     assert ui.page_key("3") == "flow"
     assert ui.page_key("flow") == "flow"
     assert ui.page_key("feed") == "flow"
-    assert ui.page_label("flow") == "page 3/4 flow"
+    assert ui.page_label("flow") == "page 3/5 flow"
     assert ui.page_key("4") == "diag"
     assert ui.page_key("diag") == "diag"
     assert ui.page_key("diagnostics") == "diag"
-    assert ui.page_label("diag") == "page 4/4 diag"
+    assert ui.page_label("diag") == "page 4/5 diag"
 
 
 def test_gmgn_cell_summarizes_relevant_signals():
@@ -1046,7 +1048,7 @@ def test_build_renders_trade_and_intel_pages():
         )))
     diag = diag_console.export_text()
 
-    assert "page 1/4 trade" in trade
+    assert "page 1/5 trade" in trade
     assert "day pnl $-3.25" in trade
     assert "total pnl $-65.00" in trade
     assert "unrl pnl $-15.00" in trade
@@ -1057,12 +1059,12 @@ def test_build_renders_trade_and_intel_pages():
     assert "signals:" not in trade
     assert "5m" in trade and "30m" in trade and "1h" in trade
     assert "gmgn flow" not in trade
-    assert "page 2/4 intel" in intel
+    assert "page 2/5 intel" in intel
     assert "5m" in intel and "30m" in intel and "1h" in intel
     assert "SM2 $3.5k" in intel
     assert "SM buy" in intel
     assert "SMART WALLETS" not in intel
-    assert "page 4/4 diag" in diag
+    assert "page 4/5 diag" in diag
     assert "DIAGNOSTICS" in diag
     assert "main rpc" in diag
 
@@ -1113,7 +1115,7 @@ def test_diag_page_replaces_positions_with_api_diagnostic_sections():
         diagnostics=diagnostics))
     out = console.export_text()
 
-    assert "page 4/4 diag" in out
+    assert "page 4/5 diag" in out
     assert "API" in out
     assert "main rpc" in out
     assert "jupiter sol" in out
@@ -1346,7 +1348,7 @@ def test_flow_page_shows_feed_and_smart_wallets_with_room():
         page="3"))
     out = console.export_text()
 
-    assert "page 3/4 flow" in out
+    assert "page 3/5 flow" in out
     assert "FEED" in out
     assert "scan #1" in out
     assert "TRADES" in out
@@ -1401,7 +1403,7 @@ def test_intel_page_uses_source_context_at_live_terminal_width():
         attach_mode=True, roster={}, page="2"))
     out = console.export_text()
 
-    assert "page 2/4 intel" in out
+    assert "page 2/5 intel" in out
     assert "gmgn flow" in out
     assert "holders" in out
     assert "why" in out
