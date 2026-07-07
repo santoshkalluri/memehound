@@ -588,6 +588,13 @@ class LaunchLane:
                 qual = [l.mint for l in watch
                         if l.marked and l.mint not in crit]
                 self.tape.sync(sorted(crit) + young + qual, critical=crit)
+        # curve-read tiering: young/marked/position mints read every sweep;
+        # the cold tail (mostly dying launches) every other sweep — measured
+        # 2026-07-07: watched-curve reads were a top Helius HTTP line
+        self._sweep_n = getattr(self, "_sweep_n", 0) + 1
+        if self._sweep_n % 2:
+            watch = [l for l in watch if l.age_s < 600 or l.marked
+                     or l.mint in self.trader.positions]
         if not watch:
             return
         accounts = await self.rpc.get_accounts_b64([l.curve for l in watch])
