@@ -17,7 +17,7 @@ from rich.table import Table
 from rich.text import Text
 
 from . import (__version__, config, diagnostics as diag_mod,
-               scout as scout_mod, sources as S, ui)
+               scout as scout_mod, sources as S, ui, wallet_control)
 from .audit import AuditTrail, token_snapshot
 from .clusters import Clusters
 from .eventbus import set_default_bus
@@ -2199,7 +2199,67 @@ async def cmd_report(app: App):
         title="performance", border_style="dim"))
 
 
-def main(argv=None):
+def _add_wallet_control_runtime_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--env", default=wallet_control.cielo_telegram_bot.DEFAULT_ENV)
+    parser.add_argument("--session", default=wallet_control.default_cielo_session())
+    parser.add_argument("--bot", default=wallet_control.cielo_telegram_bot.DEFAULT_BOT)
+    parser.add_argument("--wait-seconds", type=float, default=2.0)
+    parser.add_argument("--limit", type=int, default=8)
+
+
+def _add_wallet_control_parser(sub) -> None:
+    parent = sub.add_parser(
+        "wallet-control",
+        help="add/remove wallets in external trackers",
+    )
+    providers = parent.add_subparsers(dest="provider", required=True)
+
+    cielo_runtime = argparse.ArgumentParser(add_help=False)
+    _add_wallet_control_runtime_args(cielo_runtime)
+    cielo = providers.add_parser(
+        "cielo",
+        help="manage Cielo's Telegram wallet tracker bot",
+    )
+    cielo_sub = cielo.add_subparsers(dest="action", required=True)
+    cielo_sub.add_parser("status", parents=[cielo_runtime],
+                         help="send /start and print tracker status")
+    cielo_sub.add_parser("list", parents=[cielo_runtime],
+                         help="send /list and print tracked wallets")
+    p = cielo_sub.add_parser("add", parents=[cielo_runtime],
+                             help="add a wallet through /add")
+    p.add_argument("wallet")
+    p.add_argument("--label", default="")
+    p.add_argument("--yes", action="store_true")
+    p = cielo_sub.add_parser("remove", parents=[cielo_runtime],
+                             help="remove a wallet through /delete")
+    p.add_argument("wallet")
+    p.add_argument("--yes", action="store_true")
+
+    gmgn_runtime = argparse.ArgumentParser(add_help=False)
+    gmgn_runtime.add_argument(
+        "--gmgn-run-root",
+        default=str(wallet_control.DEFAULT_GMGN_ANDROID_RUN_ROOT),
+    )
+    gmgn = providers.add_parser(
+        "gmgn-android",
+        aliases=["gmgn"],
+        help="manage GMGN Android app wallet tracking",
+    )
+    gmgn_sub = gmgn.add_subparsers(dest="action", required=True)
+    gmgn_sub.add_parser("status", parents=[gmgn_runtime],
+                        help="print Android app control readiness")
+    p = gmgn_sub.add_parser("add", parents=[gmgn_runtime],
+                            help="add a wallet through the Android app")
+    p.add_argument("wallet")
+    p.add_argument("--label", default="")
+    p.add_argument("--yes", action="store_true")
+    p = gmgn_sub.add_parser("remove", parents=[gmgn_runtime],
+                            help="remove a wallet through the Android app")
+    p.add_argument("wallet")
+    p.add_argument("--yes", action="store_true")
+
+
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="memehound",
         description="Solana memecoin radar, smart-wallet scout, copy-trader. "
@@ -2251,8 +2311,42 @@ def main(argv=None):
                             "feed", "wallets", "overview", "diag",
                             "diagnostics", "doctor", "health"),
                    help="dashboard page: 1/trade, 2/intel, 3/flow, or 4/diag")
+    _add_wallet_control_parser(sub)
+    return ap
 
+
+async def cmd_wallet_control(args) -> int:
+    provider = str(args.provider).replace("_", "-")
+    if provider == "cielo":
+        return await wallet_control.run_cielo_control(
+            args.action,
+            wallet=getattr(args, "wallet", None),
+            label=getattr(args, "label", None),
+            yes=bool(getattr(args, "yes", False)),
+            env=args.env,
+            session=args.session,
+            bot=args.bot,
+            wait_seconds=args.wait_seconds,
+            limit=args.limit,
+        )
+    if provider in {"gmgn", "gmgn-android"}:
+        result = wallet_control.run_gmgn_android_control(
+            args.action,
+            wallet=getattr(args, "wallet", None),
+            label=getattr(args, "label", None),
+            yes=bool(getattr(args, "yes", False)),
+            run_root=args.gmgn_run_root,
+        )
+        return result.emit()
+    raise ValueError(f"unsupported wallet-control provider: {args.provider}")
+
+
+def main(argv=None):
+    ap = build_parser()
     args = ap.parse_args(argv)
+    if args.cmd == "wallet-control":
+        raise SystemExit(asyncio.run(cmd_wallet_control(args)))
+
     cfg = config.load(args.config)
 
     async def run():
