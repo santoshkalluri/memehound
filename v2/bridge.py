@@ -34,6 +34,7 @@ FUNDER_RUGS_BLOCK = 2
 # TG alert_types -> spine kinds (REPROMOTE_KINDS members ignite the book)
 TG_KIND = {
     "fdv_surge": "fdv_surge", "smart_money": "smart_buy", "kol": "kol_buy",
+    "kol_fomo": "kol_buy", "dex_screener_social": "paid_dex_update",
     "cto": "cto_signal", "dex_paid": "paid_dex_update",
     "pump_dev_sold": "dev_sold", "pump_dev_bought": "dev_bought",
     "new_pool": "new_pool", "pump_completed": "pump_completed",
