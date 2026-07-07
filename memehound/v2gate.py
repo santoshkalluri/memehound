@@ -50,6 +50,41 @@ class BlockedGate:
         return self._map.get(mint)
 
 
+class OwnWsRoster:
+    """Seam §5 (transport tiers): the Wallet Book's own-WS tier export as
+    v1 watch-only sensors. The book chooses ≤45 wallets worth realtime
+    bandwidth; v1 subscribes the ones it doesn't already track at sensor
+    priority — copy rights stay earned through the scout bar. OFF unless
+    v2.own_ws_sensors."""
+
+    def __init__(self, cfg):
+        v2 = getattr(cfg, "v2", None)
+        self.enabled = bool(getattr(v2, "own_ws_sensors", False)) if v2 else False
+        data_dir = getattr(cfg, "data_dir", "data")
+        self.path = os.path.join(data_dir, "v2", "own-ws-wallets.txt")
+        self._set: set = set()
+        self._mtime = 0.0
+        self._checked = 0.0
+
+    def wallets(self) -> set:
+        """The book's current own-WS picks (empty when disabled/missing)."""
+        if not self.enabled:
+            return set()
+        now = time.time()
+        if now - self._checked >= RECHECK_S:
+            self._checked = now
+            try:
+                mtime = os.stat(self.path).st_mtime
+                if mtime != self._mtime:
+                    with open(self.path, encoding="utf-8") as fh:
+                        self._set = {ln.strip() for ln in fh
+                                     if ln.strip() and len(ln.strip()) > 30}
+                    self._mtime = mtime
+            except OSError:
+                self._set = set()
+        return self._set
+
+
 class HotFeed:
     """Seam #2: the Token Book's hot tier as a radar discovery source.
     Re-promoted tokens (CTO, KOL, FDV surge, source overlap...) re-enter

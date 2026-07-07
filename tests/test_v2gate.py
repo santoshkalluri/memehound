@@ -58,3 +58,21 @@ def test_hotfeed_off_by_default_and_reads_when_enabled(tmp_path):
     cfg = Section({"data_dir": str(tmp_path), "v2": {"book_radar": True}})
     on = HotFeed(cfg)
     assert on.mints() == {"MINT1": "cto_signal"}
+
+
+def test_own_ws_roster_reads_and_gates(tmp_path):
+    import os
+    from memehound.v2gate import OwnWsRoster
+    os.makedirs(tmp_path / "v2", exist_ok=True)
+    (tmp_path / "v2" / "own-ws-wallets.txt").write_text(
+        "4ET2AazzGBwZ5sRsQWoAFRFJPosRN3d4XkutTP3LZBtu\n\nshort\n"
+        "98T65wcMEjoNLDTJszBHGZEX75QRe8QaANXokv4yw3Mp\n")
+    off = OwnWsRoster(make_cfg(tmp_path, None))
+    assert off.wallets() == set()                    # no v2 section = off
+    on = OwnWsRoster(Section({"data_dir": str(tmp_path),
+                              "v2": {"own_ws_sensors": True}}))
+    got = on.wallets()
+    assert len(got) == 2 and "short" not in got      # junk lines dropped
+    missing = OwnWsRoster(Section({"data_dir": str(tmp_path / "nope"),
+                                   "v2": {"own_ws_sensors": True}}))
+    assert missing.wallets() == set()                # missing file = empty
