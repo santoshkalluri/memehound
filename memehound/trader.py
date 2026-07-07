@@ -166,6 +166,8 @@ class Trader:
         self.positions: dict[str, Position] = {}
         self.closed: list[Position] = []
         self.shadow = Shadow(os.path.join(data_dir, "shadow-scored.jsonl"))
+        from .ghost import Ghost                 # paper-on-paper A/B sidecar
+        self.ghost = Ghost(cfg, data_dir, self.log)
         self.conviction = ConvictionEngine(cfg)
         self.v2gate = BlockedGate(cfg)      # seam #1, off unless v2.blocked_gate
         self.recent_buys: dict[str, dict[str, float]] = {}   # mint -> wallet -> ts
@@ -719,6 +721,8 @@ class Trader:
                        decimals=tok.decimals, pair_address=tok.pair_address,
                        entry_liq=tok.liquidity_usd, entry_score=tok.score)
         self.positions[tok.mint] = pos
+        self.ghost.on_open(tok.mint, tok.symbol, entry, usd_in,
+                           entry_liq=tok.liquidity_usd)
         self.day_spent_sol += sol
         self.overall_spent_sol += sol
         self.overall_spent_usd += usd_in
@@ -773,6 +777,7 @@ class Trader:
             pos.exit_price = fill
             pos.exit_reason = why
             self.closed.append(self.positions.pop(mint))
+            self.ghost.on_real_close(mint, pos.exit_price)
             self.consec_losses = 0 if pos.realized_usd > 0 else self.consec_losses + 1
             self.conviction.forget(mint)
             self.conv_scores.pop(mint, None)
@@ -805,6 +810,7 @@ class Trader:
         sweep (45s) and the tick feed (~2s on pool activity)."""
         e = self.cfg.exits
         record_path(pos, now, price)
+        self.ghost.on_price(mint, price, now)
         pos.peak_price = max(pos.peak_price, price)
         pnl = pos.pnl_pct(price)
         held_min = (now - pos.opened) / 60
@@ -959,6 +965,8 @@ class Trader:
             self.equity.append([round(now, 1), round(total, 2)])
             del self.equity[:-288]
         self.shadow.fill(prices)
+        self.ghost.on_prices(prices, now)   # ghost rides the same sweep
+        self.ghost.reap(now)
 
     async def maybe_smart_inflow(self, tok: Token, sol_price: float):
         """Paper lane: ≥N wallets from the trader DATABASE — every wallet the

@@ -1225,6 +1225,13 @@ class App:
     def _price_fill_mints(self, prices: dict[str, float],
                           now: float) -> list[str]:
         open_need = [m for m in self.trader.positions if m not in prices]
+        # ghost-held mints (real bot exited, ghost still riding) price on the
+        # same sweep — a handful of extra free Jupiter lookups at most
+        ghost = getattr(self.trader, "ghost", None)
+        if ghost is not None:
+            open_need += [m for m in ghost.pending_mints()
+                          if m not in prices
+                          and m not in self.trader.positions]
         shadow_due = [m for m in self._shadow_mints_due_for_price(prices, now)
                       if m not in set(open_need)]
         pcfg = getattr(self.cfg, "pricing", object())
