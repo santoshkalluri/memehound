@@ -98,14 +98,43 @@ class CieloProvider:
         return full + [f"{p}...{s}" for p, s in dict.fromkeys(trunc)]
 
 
-class GmgnStubProvider:
-    """Journal-only until the GMGN bot/app grammar is verified."""
+class GmgnAndroidProvider:
+    """Drives run.py wallet-control gmgn-android (verified ADB UI automation).
+    UI adds are slow (~seconds each) — bulk loads must run bounded batches.
+    No list action exists yet, so resync is shadow-trusting for now."""
     name = "gmgn_tg"
     capacity = 2000
 
-    def add(self, wallet):    return False, "gmgn provider not wired (stub)"
-    def remove(self, wallet): return False, "gmgn provider not wired (stub)"
-    def list(self):           return None
+    def __init__(self, repo: str):
+        self.repo = repo
+
+    def _run(self, *args: str) -> tuple[bool, str]:
+        cmd = [os.path.join(self.repo, ".venv/bin/python"), "run.py",
+               "wallet-control", "gmgn-android", *args]
+        try:
+            p = subprocess.run(cmd, cwd=self.repo, capture_output=True,
+                               text=True, timeout=300)
+            return p.returncode == 0, (p.stdout + p.stderr)[-2000:]
+        except Exception as e:
+            return False, f"exec-error: {e}"
+
+    def add(self, wallet: str) -> tuple[bool, str]:
+        ok, out = self._run("add", wallet, "--yes")
+        low = out.lower()
+        if "maximum" in low or "limit" in low:
+            return False, "CAP-REACHED: " + out[-200:]
+        good = ok and ('"ok": true' in low or "added" in low
+                       or "followed" in low)
+        return good, out[-300:]
+
+    def remove(self, wallet: str) -> tuple[bool, str]:
+        ok, out = self._run("remove", wallet, "--yes")
+        low = out.lower()
+        return ok and ('"ok": true' in low or "remov" in low
+                       or "unfollow" in low), out[-300:]
+
+    def list(self):
+        return None      # no list surface yet: shadow is the record
 
 
 class Warden:
@@ -291,15 +320,20 @@ def main() -> None:
     ap.add_argument("--repo", default=".")
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--bootstrap", action="store_true")
+    ap.add_argument("--limit", type=int, default=0,
+                    help="cap this run's mutations (bounded bulk batches)")
     args = ap.parse_args()
 
     provider = (CieloProvider(args.repo) if args.provider == "cielo"
-                else GmgnStubProvider())
+                else GmgnAndroidProvider(args.repo))
     warden = Warden(args.state, provider, repo=args.repo)
 
     if args.cmd == "window":
         plan = warden.plan_window(bootstrap=args.bootstrap)
-        print(json.dumps({"plan": plan, "live": args.apply}, indent=1))
+        if args.limit:
+            plan = plan[:args.limit]
+        print(json.dumps({"plan": plan[:5], "planned": len(plan),
+                          "live": args.apply}, indent=1))
         if plan:
             print(json.dumps(warden.apply(plan, live=args.apply), indent=1))
     elif args.cmd == "wildcard":
