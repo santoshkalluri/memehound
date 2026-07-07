@@ -900,7 +900,9 @@ class App:
             getattr(pcfg, "sol_failure_retry_s", S.SOL_PRICE_FAIL_RETRY_S)))
         self.audit = AuditTrail(cfg)
         set_default_bus(self.audit.bus)
-        self.rpc = Rpc(cfg.rpc_url, fallback_url=(cfg.rpc_url_2 or None))
+        self.rpc = Rpc(cfg.rpc_url, fallback_url=(cfg.rpc_url_2 or None),
+                       day_call_budget=getattr(cfg, "rpc_day_call_budget", 0),
+                       say=self.log)
         self.scanner = Scanner(cfg, self.rpc, audit=self.audit)
         self.tracker = Tracker(cfg, self.rpc, audit=self.audit)
         self.store = scout_mod.Store(cfg.data_dir)
