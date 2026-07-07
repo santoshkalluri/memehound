@@ -21,6 +21,7 @@ from datetime import datetime
 from .contract import Event, make_fields
 from .spine import Spine
 from .tokenbook import TokenBook
+from .walletbook import CIELO, GMGN_TG, OWN_WS, WalletBook
 
 SNAPSHOT_EVERY_S = 60.0
 TICK_EVERY_S = 300.0
@@ -186,11 +187,54 @@ class Bridge:
         self.book = TokenBook.load(self.book_path)
         self.lineage_path = os.path.join(state_dir, "lineage.json")
         self.blocked_path = os.path.join(state_dir, "blocked.json")
+        self.walletbook_path = os.path.join(state_dir, "walletbook.jsonl")
+        self.transports_path = os.path.join(state_dir, "transports.json")
         self.lineage = self._load_lineage()
+        self.wallets = WalletBook.load(self.walletbook_path)
         self.spine.subscribe(self.book.on_event)
         self.spine.subscribe(self._on_launch)
+        self.spine.subscribe(self._on_wallet)
         self._last_snapshot = 0.0
         self._last_tick = 0.0
+
+    # -- wallet sightings from any ear (TG wallet-track, Cielo, ...) -----------
+    def _on_wallet(self, ev: Event) -> None:
+        if not ev.wallet:
+            return
+        self.wallets.see(ev.wallet, now=ev.observed_at)
+        if ev.kind in ("trade", "smart_buy", "kol_buy", "wallet_trade"):
+            self.wallets.note_trade(ev.wallet, now=ev.observed_at)
+
+    # -- seed the Wallet Book from v1's earned corpus ----------------------------
+    def seed_wallets(self) -> dict:
+        """Import graded.json/tracked.json/sensors.json (read-only) so lanes,
+        grades and transport tiers exist before external wallet feeds arrive."""
+        counts = {"graded": 0, "tracked": 0, "sensors": 0}
+        path = os.path.join(self.data_dir, "graded.json")
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as fh:
+                graded = json.load(fh)
+            for w, g in graded.items():
+                ts = g.get("graded_at") or g.get("at")
+                self.wallets.see(w, now=ts)
+                if g.get("at"):
+                    self.wallets.note_trade(w, now=float(g["at"]))
+                closed = int(g.get("closed_trades") or 0)
+                self.wallets.note_grade(
+                    w, passed=bool(g.get("passed")),
+                    net_sol=float(g.get("net_sol") or 0.0),
+                    win_rate=float(g.get("win_rate") or
+                                   ((g.get("wins") or 0) / closed if closed else 0.0)),
+                    closed=closed, now=ts)
+                counts["graded"] += 1
+        for name in ("tracked", "sensors"):
+            path = os.path.join(self.data_dir, f"{name}.json")
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as fh:
+                    for w in json.load(fh):
+                        self.wallets.see(w)
+                        counts[name] += 1
+        return counts
 
     # -- creator/funder rug lineage -> token-level blocks (the EVA fix) --------
     def _load_lineage(self) -> dict:
@@ -264,13 +308,24 @@ class Bridge:
 
     def snapshot(self) -> None:
         self.book.save(self.book_path)
+        self.wallets.save(self.walletbook_path)
         self._save_cursors()
+        assigned = self.wallets.allocate_transport()
         for path, obj in ((self.lineage_path, self.lineage),
-                          (self.blocked_path, self.blocked_map())):
+                          (self.blocked_path, self.blocked_map()),
+                          (self.transports_path, assigned)):
             tmp = path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(obj, fh, separators=(",", ":"))
             os.replace(tmp, path)
+        # plain wallet lists, ready to paste into each tracking service
+        for tier, fname in ((CIELO, "cielo-wallets.txt"),
+                            (GMGN_TG, "gmgn-track-wallets.txt"),
+                            (OWN_WS, "own-ws-wallets.txt")):
+            tmp = os.path.join(self.state_dir, fname + ".tmp")
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(assigned.get(tier, [])) + "\n")
+            os.replace(tmp, os.path.join(self.state_dir, fname))
 
     def blocked_map(self) -> dict:
         """Small {mint: reason} export the v1 gate reads (seam #1)."""
@@ -296,8 +351,18 @@ def main() -> None:
     ap.add_argument("--state", default="data/v2")
     ap.add_argument("--interval", type=float, default=5.0)
     ap.add_argument("--once", action="store_true")
+    ap.add_argument("--seed-wallets", action="store_true",
+                    help="import graded/tracked/sensors into the Wallet Book, "
+                         "export transport lists, and exit")
     args = ap.parse_args()
-    Bridge(args.data, args.state).run(interval_s=args.interval, once=args.once)
+    bridge = Bridge(args.data, args.state)
+    if args.seed_wallets:
+        counts = bridge.seed_wallets()
+        bridge.snapshot()
+        print(json.dumps({"seeded": counts, "wallets": bridge.wallets.stats()},
+                         indent=1))
+        return
+    bridge.run(interval_s=args.interval, once=args.once)
 
 
 if __name__ == "__main__":
