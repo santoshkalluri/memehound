@@ -25,6 +25,11 @@ def make(tmp_path):
 def test_tg_nomination_parses_iso_and_maps_kind():
     ev = tg_to_event(json.dumps({
         "mint": "MTG", "channel": "@gmgnsignals",
+        "feed_key": "@gmgnsignals#topic:4437216",
+        "feed_title": "KOL FOMO",
+        "feed_kind": "telegram_forum_topic",
+        "topic_id": 4437216,
+        "topic_title": "KOL FOMO",
         "alert_types": ["fdv_surge", "burned"],
         "message_at": "2026-07-04T22:29:55+00:00",
         "observed_at": "2026-07-04T22:30:45+00:00",
@@ -33,6 +38,9 @@ def test_tg_nomination_parses_iso_and_maps_kind():
     assert ev.source == "gmgn_tg"
     assert round(ev.lag_s) == 50           # the measured TG lag, preserved
     assert ev.fields["market_cap_usd"].value == 740300.0
+    assert ev.payload["feed_key"] == "@gmgnsignals#topic:4437216"
+    assert ev.payload["feed_title"] == "KOL FOMO"
+    assert ev.payload["topic_id"] == 4437216
 
 
 def test_tg_fdv_surge_repromotes_archived_token(tmp_path):

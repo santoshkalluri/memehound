@@ -154,6 +154,11 @@ def tg_to_event(line: str) -> Event | None:
                  observed_at=obs_at, source_time=msg_at, mint=mint,
                  fields=make_fields("gmgn_tg", seen_at=obs_at, **ev_fields),
                  payload={"channel": d.get("channel"),
+                          "feed_key": d.get("feed_key"),
+                          "feed_title": d.get("feed_title"),
+                          "feed_kind": d.get("feed_kind"),
+                          "topic_id": d.get("topic_id"),
+                          "topic_title": d.get("topic_title"),
                           "alert_types": d.get("alert_types")})
 
 
