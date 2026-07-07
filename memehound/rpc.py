@@ -17,7 +17,8 @@ PUBLIC_RPC = "https://api.mainnet-beta.solana.com"
 
 
 class Rpc:
-    def __init__(self, url: str, fallback_url: str | None = None):
+    def __init__(self, url: str, fallback_url: str | None = None,
+                 day_call_budget: int = 0, say=None):
         self.url = url
         # a keyed provider at its monthly cap answers EVERY call with
         # -32429 until reset — the public node is starved but alive
@@ -26,10 +27,35 @@ class Rpc:
         self._id = 0
         self._method_down: dict[str, float] = {}  # method -> retry-after ts
         self._primary_down_until = 0.0
+        # daily billed-call budget on the primary key (0 = off): past it,
+        # overflow rides the failover ladder for the rest of the UTC day.
+        # Governors, not meters, protect a credit pool (2026-07-07).
+        self.day_call_budget = int(day_call_budget or 0)
+        self.say = say or (lambda *_: None)
+        self._day = None
+        self._day_calls = 0
 
     def unavailable(self, method: str) -> bool:
         import time
         return time.time() < self._method_down.get(method, 0.0)
+
+    def _budgeted_url(self, n: int = 1) -> str:
+        """Count n billed calls against today's budget; return the URL they
+        ride (primary, or the ladder once the budget is spent)."""
+        import time
+        if not self.day_call_budget:
+            return self.url
+        d = time.gmtime().tm_yday
+        if d != self._day:
+            self._day, self._day_calls = d, 0
+        self._day_calls += n
+        if self._day_calls > self.day_call_budget and self.fallback_url:
+            if self._day_calls - n <= self.day_call_budget:   # first crossing
+                self.say(f"🌧 rpc daily call budget "
+                         f"({self.day_call_budget:,}) spent — overflow rides "
+                         f"the failover ladder until UTC midnight")
+            return self.fallback_url
+        return self.url
 
     async def call(self, method: str, params: list):
         """JSON-RPC call. Public mainnet returns per-method 429s inside a 200
@@ -44,7 +70,7 @@ class Rpc:
         import time
         if self.unavailable(method):
             return None
-        url = self.url
+        url = self._budgeted_url()
         if self.fallback_url and time.time() < self._primary_down_until:
             url = self.fallback_url
         for attempt in range(2):
@@ -97,7 +123,7 @@ class Rpc:
             if self.unavailable(method):
                 out.extend([None] * len(chunk))
                 continue
-            url = self.url
+            url = self._budgeted_url(len(chunk))   # providers bill per method
             if self.fallback_url and time.time() < self._primary_down_until:
                 url = self.fallback_url
             vals = [None] * len(chunk)
