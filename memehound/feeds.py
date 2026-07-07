@@ -51,7 +51,8 @@ class HeliusMintTape:
     name = "helius-tape"
 
     def __init__(self, rpc_url: str, on_event, say,
-                 max_subs: int = 45, mb_per_day: float = 400.0):
+                 max_subs: int = 45, mb_per_day: float = 400.0,
+                 spent_path: str | None = None):
         from .launch import parse_trade_event   # lazy: pulls solders
         self._parse_trade = parse_trade_event
         self.on_event = on_event
@@ -62,8 +63,39 @@ class HeliusMintTape:
         self.shedding = False
         self._day = None
         self._day_start_bytes = 0
+        # the day-spend must survive restarts: 8 same-day restarts on
+        # 2026-07-07 each granted a fresh daily budget and the cap never
+        # actually bound. The carry file is the fix.
+        self.spent_path = spent_path
+        self._carry_mb = 0.0
+        self._persisted = 0.0
         self.ws = WsFeed(rpc_url, lambda *_: None, say, max_subs=max_subs,
                          logs_cb=self._on_logs, name="tape feed")
+
+    def _load_carry(self, day: int) -> float:
+        if not self.spent_path:
+            return 0.0
+        try:
+            import json
+            d = json.load(open(self.spent_path, encoding="utf-8"))
+            return float(d["mb"]) if int(d.get("day", -1)) == day else 0.0
+        except (OSError, ValueError, KeyError):
+            return 0.0
+
+    def _persist_spend(self, now: float):
+        if not self.spent_path or now - self._persisted < 30:
+            return
+        self._persisted = now
+        try:
+            import json
+            tmp = self.spent_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"day": self._day,
+                           "mb": round(self.spent_today_mb(), 2)}, fh)
+            import os
+            os.replace(tmp, self.spent_path)
+        except OSError:
+            pass
 
     def _on_logs(self, _mint: str, sig: str, logs: list[str]):
         for ln in logs:
@@ -84,12 +116,15 @@ class HeliusMintTape:
         if day != self._day:
             self._day = day
             self._day_start_bytes = self.ws.bytes_in
-        return (self.ws.bytes_in - self._day_start_bytes) / 1e6
+            self._carry_mb = self._load_carry(day)
+        return (self._carry_mb
+                + (self.ws.bytes_in - self._day_start_bytes) / 1e6)
 
     def sync(self, wanted: list[str], critical: set[str] = frozenset()):
         """Reconcile subscriptions to `wanted` (priority order, critical
         first); over budget, only the critical set stays subscribed."""
         over = self.spent_today_mb() >= self.mb_per_day
+        self._persist_spend(time.time())
         if over != self.shedding:
             self.shedding = over
             self.say("🌧 tape budget spent — critical subs only until UTC "

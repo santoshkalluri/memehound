@@ -18,7 +18,9 @@ PUBLIC_RPC = "https://api.mainnet-beta.solana.com"
 
 class Rpc:
     def __init__(self, url: str, fallback_url: str | None = None,
-                 day_call_budget: int = 0, say=None):
+                 day_call_budget: int = 0, say=None,
+                 persist_path: str | None = None):
+        self.persist_path = persist_path   # day-calls survive restarts
         self.url = url
         # a keyed provider at its monthly cap answers EVERY call with
         # -32429 until reset — the public node is starved but alive
@@ -39,6 +41,27 @@ class Rpc:
         import time
         return time.time() < self._method_down.get(method, 0.0)
 
+    def _load_calls(self, day: int) -> int:
+        if not self.persist_path:
+            return 0
+        try:
+            import json
+            d = json.load(open(self.persist_path, encoding="utf-8"))
+            return int(d["calls"]) if int(d.get("day", -1)) == day else 0
+        except (OSError, ValueError, KeyError):
+            return 0
+
+    def _persist_calls(self):
+        try:
+            import json
+            import os
+            tmp = self.persist_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"day": self._day, "calls": self._day_calls}, fh)
+            os.replace(tmp, self.persist_path)
+        except OSError:
+            pass
+
     def _budgeted_url(self, n: int = 1) -> str:
         """Count n billed calls against today's budget; return the URL they
         ride (primary, or the ladder once the budget is spent)."""
@@ -47,8 +70,12 @@ class Rpc:
             return self.url
         d = time.gmtime().tm_yday
         if d != self._day:
-            self._day, self._day_calls = d, 0
+            self._day = d
+            self._day_calls = self._load_calls(d)   # restart-survivor
+        before = self._day_calls
         self._day_calls += n
+        if self.persist_path and before // 200 != self._day_calls // 200:
+            self._persist_calls()
         if self._day_calls > self.day_call_budget and self.fallback_url:
             if self._day_calls - n <= self.day_call_budget:   # first crossing
                 self.say(f"🌧 rpc daily call budget "

@@ -33,3 +33,16 @@ def test_zero_budget_disables():
     r = Rpc("https://primary", fallback_url="https://fb", day_call_budget=0)
     for _ in range(5):
         assert r._budgeted_url() == "https://primary"
+
+
+def test_day_calls_survive_restart(tmp_path):
+    p = str(tmp_path / "rpc-calls.json")
+    r1 = Rpc("https://p", fallback_url="https://fb", day_call_budget=1000,
+             persist_path=p)
+    for _ in range(400):
+        r1._budgeted_url()
+    r1._persist_calls()
+    r2 = Rpc("https://p", fallback_url="https://fb", day_call_budget=1000,
+             persist_path=p)                      # "restart"
+    r2._budgeted_url()
+    assert r2._day_calls >= 401                   # carry loaded, not reset

@@ -299,3 +299,34 @@ def test_create_tape_immediate_respects_lane_parking(cfg):
     ln_.on_event({"kind": "create", "mint": "MSHED", "creator": "DEV",
                   "curve": "C", "symbol": "DOG", "dev_buy_sol": 1.0})
     assert "MSHED" not in tape.ws.wanted       # budget shed is respected
+
+
+def test_tape_day_spend_survives_restart(tmp_path, monkeypatch):
+    """2026-07-07 burn incident: 8 restarts each granted a fresh daily
+    budget. The carry file must make spent_today_mb() restart-proof."""
+    import types
+    from memehound.feeds import HeliusMintTape
+    p = str(tmp_path / "tape-spent.json")
+
+    def make():
+        t = HeliusMintTape.__new__(HeliusMintTape)
+        t.spent_path = p
+        t._day = None
+        t._day_start_bytes = 0
+        t._carry_mb = 0.0
+        t._persisted = 0.0
+        t.ws = types.SimpleNamespace(bytes_in=0)
+        return t
+
+    t1 = make()
+    t1.ws.bytes_in = 500_000_000                  # 500 MB streamed
+    assert t1.spent_today_mb() >= 0               # sets day baseline... 
+    t1.ws.bytes_in = 900_000_000                  # +400 MB this boot
+    t1._persist_spend(1e12)                       # force write
+    assert round(t1.spent_today_mb()) == 400
+    t2 = make()                                   # "restart": counter resets
+    t2.ws.bytes_in = 100_000_000                  # fresh socket counter
+    base = t2.spent_today_mb()                    # loads carry
+    assert round(base) == 400                     # yesterday's boots counted
+    t2.ws.bytes_in = 200_000_000
+    assert round(t2.spent_today_mb()) == 500

@@ -902,7 +902,9 @@ class App:
         set_default_bus(self.audit.bus)
         self.rpc = Rpc(cfg.rpc_url, fallback_url=(cfg.rpc_url_2 or None),
                        day_call_budget=getattr(cfg, "rpc_day_call_budget", 0),
-                       say=self.log)
+                       say=self.log,
+                       persist_path=os.path.join(cfg.data_dir,
+                                                 "rpc-calls-today.json"))
         self.scanner = Scanner(cfg, self.rpc, audit=self.audit)
         self.tracker = Tracker(cfg, self.rpc, audit=self.audit)
         self.store = scout_mod.Store(cfg.data_dir)
@@ -1398,6 +1400,27 @@ class App:
             # v2 seam #3 (shadow): ears tee into a spine journal when
             # v2.spine_shadow is on; tee() is the plain callback when off
             self.spineshadow = SpineShadow(self.cfg, self.log)
+            # streamed tape for radar leaders (radar.tape_stream): trades
+            # fan out to a rolling window the enricher scores locally —
+            # replaces the gecko pull that serialized the scan (audit B1)
+            self.tapewindow = None
+            tape_sink = launchlane.on_event
+            if bool(getattr(self.cfg.radar, "tape_stream", False)):
+                from .tape import TapeWindow
+                self.tapewindow = window = TapeWindow()
+                self.scanner.enricher.tape_window = window
+                launchlane.radar_tape_wants = lambda: self.scanner.tape_wants
+                def tape_sink(ev, _ll=launchlane.on_event, _w=window):
+                    _ll(ev)
+                    if ev.get("kind") == "trade":
+                        try:
+                            _w.note(ev["mint"], ev.get("user") or "",
+                                    float(ev.get("sol") or 0.0),
+                                    bool(ev.get("is_buy")))
+                        except Exception:
+                            pass
+                self.log("🎞 streamed tape on — radar leaders score from "
+                         "the live window, gecko is fallback")
             # creates ride PumpPortal's free stream; the Helius program
             # firehose is dead money (26 GB/day ≈ 15M credits/mo at 20/MB).
             # The tape comes back per-mint, governed by a daily byte budget.
@@ -1411,10 +1434,12 @@ class App:
             self.tapefeed = HeliusMintTape(
                 getattr(self.cfg.launch, "tape_rpc_url", "")
                 or self.cfg.rpc_url_2 or self.cfg.rpc_url,
-                self.spineshadow.tee(launchlane.on_event, "helius_tape"),
+                self.spineshadow.tee(tape_sink, "helius_tape"),
                 self.log,
                 max_subs=self.cfg.launch.tape_max_subs,
-                mb_per_day=self.cfg.launch.tape_mb_per_day)
+                mb_per_day=self.cfg.launch.tape_mb_per_day,
+                spent_path=os.path.join(self.cfg.data_dir,
+                                        "tape-spent.json"))
             launchlane.tape = self.tapefeed
             self.log("🚀 launch lane armed (paper): watching pump.fun creates")
 
@@ -1617,7 +1642,19 @@ class App:
             budget = float(getattr(self.cfg.tracker, "ws_mb_per_day", 0) or 0)
             if budget <= 0:
                 return
+            spent_path = os.path.join(self.cfg.data_dir, "wallet-wss-spent.json")
+
+            def _carry(d):
+                """Day spend survives restarts (2026-07-07 burn incident)."""
+                try:
+                    with open(spent_path, encoding="utf-8") as fh:
+                        row = json.load(fh)
+                    return float(row["mb"]) if int(row.get("day", -1)) == d else 0.0
+                except (OSError, ValueError, KeyError):
+                    return 0.0
+
             day, start, shed = None, 0, False
+            carry = 0.0
             while not stop.is_set():
                 try:
                     await asyncio.wait_for(stop.wait(), timeout=300)
@@ -1627,6 +1664,7 @@ class App:
                 d = time.gmtime().tm_yday
                 if d != day:
                     day, start = d, self.ws.bytes_in
+                    carry = _carry(d)
                     if shed:
                         shed = False
                         for w, pr in self.tracker.priorities.items():
@@ -1634,7 +1672,15 @@ class App:
                                 self.ws.want(w, priority=pr)
                         self.log("☀ wallet feed budget reset — sensor tier "
                                  "resubscribed")
-                if not shed and (self.ws.bytes_in - start) / 1e6 >= budget:
+                spent = carry + (self.ws.bytes_in - start) / 1e6
+                try:
+                    tmp = spent_path + ".tmp"
+                    with open(tmp, "w", encoding="utf-8") as fh:
+                        json.dump({"day": day, "mb": round(spent, 2)}, fh)
+                    os.replace(tmp, spent_path)
+                except OSError:
+                    pass
+                if not shed and spent >= budget:
                     shed = True
                     dropped = 0
                     for w, pr in list(self.tracker.priorities.items()):
@@ -2361,6 +2407,8 @@ def _add_wallet_control_parser(sub) -> None:
     gmgn_sub = gmgn.add_subparsers(dest="action", required=True)
     gmgn_sub.add_parser("status", parents=[gmgn_runtime],
                         help="print Track -> Wallet Tracker readiness")
+    gmgn_sub.add_parser("list", parents=[gmgn_runtime],
+                        help="list wallets tracked in Track -> Wallet Tracker")
     p = gmgn_sub.add_parser("add", parents=[gmgn_runtime],
                             help="add a wallet through Track -> Wallet Tracker")
     p.add_argument("wallet")

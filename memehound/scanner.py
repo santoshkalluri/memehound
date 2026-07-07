@@ -310,7 +310,10 @@ class Scanner:
         # (radar leaders are the near-entry tier, spec §8); gecko pulls are
         # capped to the first few so the 0.45rps pacer can't serialize the
         # stage anymore (audit B1)
-        self.tape_wants = [t.mint for t in top if t.mint]
+        # hot leaders are the heaviest streams on the chain — cap the count
+        # (2026-07-07 burn incident: 74MB/min with the full top-10 streaming)
+        leader_cap = int(getattr(self.cfg.radar, "tape_stream_subs", 5))
+        self.tape_wants = [t.mint for t in top if t.mint][:leader_cap]
         if self.enricher.tape_window is not None:
             cap = int(getattr(self.cfg.radar, "gecko_tape_max_per_scan", 4))
             self.enricher.gecko_tape_allowed = {t.mint for t in top[:cap]}
