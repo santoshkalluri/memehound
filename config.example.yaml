@@ -198,3 +198,5 @@ tracked_wallets: []        # optional manual additions; `scout` fills data/track
 #   blocked_gate: true   # every buy path consults data/v2/blocked.json
 #                        # (rug-lineage token blocks from the v2 bridge)
 #   book_radar: true     # Token Book hot-tier ignitions (CTO/KOL/FDV) re-enter radar discovery
+#   spine_shadow: true   # chain ears tee normalized events to data/v2/ears-<utc-day>.jsonl
+#                        # (contract-shaped spine journal, 7-day rotation)

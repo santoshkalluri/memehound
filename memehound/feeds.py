@@ -236,6 +236,90 @@ class PumpPortalCreates:
                 await meter
 
 
+class SpineShadow:
+    """Seam #3 of the v2 integration, shadow mode: tee every normalized ear
+    event into a contract-shaped journal under data/v2/ — alongside, never
+    instead of, the v1 callback. Each line parses with v2.contract.Event
+    .from_json (source names match SOURCE_CONFIDENCE keys), so the bridge
+    can adopt the file with Spine.replay and zero translation at cutover.
+
+    OFF by default — enable with `v2: {spine_shadow: true}`. Disabled, tee()
+    hands back the original callback untouched. A write failure never
+    reaches the trading path: it is counted, and the event still flows.
+
+    Files rotate per UTC day (ears-YYYYMMDD.jsonl); days beyond keep_days
+    are deleted with a log line — a visible bound, not a silent cap (§11).
+    """
+
+    def __init__(self, cfg, say, keep_days: int = 7):
+        v2 = getattr(cfg, "v2", None)
+        self.enabled = bool(getattr(v2, "spine_shadow", False)) if v2 else False
+        self.dir = f"{getattr(cfg, 'data_dir', 'data')}/v2"
+        self.say = say
+        self.keep_days = keep_days
+        self.written = 0
+        self.write_errors = 0
+        self._day = None
+        self._fh = None
+        if self.enabled:
+            say("🧵 v2 spine shadow on — ears journal to "
+                f"{self.dir}/ears-<utc-day>.jsonl")
+
+    def tee(self, fn, source: str):
+        """Wrap an ear callback so events also land in the shadow journal.
+        `source` must be a v2 SOURCE_CONFIDENCE key (pumpportal, helius_tape)."""
+        if not self.enabled:
+            return fn
+        def teed(ev: dict):
+            try:
+                self._write(source, ev)
+                self.written += 1
+            except Exception:
+                self.write_errors += 1
+            fn(ev)
+        return teed
+
+    def _write(self, source: str, ev: dict, now: float | None = None):
+        import json
+        import os
+        now = time.time() if now is None else now
+        line = json.dumps({
+            "kind": ev.get("kind") or "?", "source": source,
+            "observed_at": now, "source_time": None,
+            "mint": ev.get("mint"),
+            "wallet": ev.get("creator") or ev.get("user"),
+            "sig": ev.get("sig"),
+            "fields": {k: {"value": v, "source": source, "seen_at": now}
+                       for k, v in ev.items()
+                       if k not in ("kind", "mint", "sig") and v is not None},
+            "payload": {},
+        }, separators=(",", ":"), default=str)
+        day = time.strftime("%Y%m%d", time.gmtime(now))
+        if day != self._day:
+            if self._fh is not None:
+                self._fh.close()
+            os.makedirs(self.dir, exist_ok=True)
+            self._day = day
+            self._fh = open(f"{self.dir}/ears-{day}.jsonl", "a",
+                            encoding="utf-8")
+            self._prune()
+        self._fh.write(line + "\n")
+        self._fh.flush()
+
+    def _prune(self):
+        import os
+        days = sorted(f for f in os.listdir(self.dir)
+                      if f.startswith("ears-") and f.endswith(".jsonl"))
+        for f in days[:-self.keep_days] if len(days) > self.keep_days else []:
+            os.remove(f"{self.dir}/{f}")
+            self.say(f"🧵 spine shadow pruned {f} (> {self.keep_days} days)")
+
+    def stats(self) -> dict:
+        return {"source": "spine-shadow", "enabled": self.enabled,
+                "written": self.written, "write_errors": self.write_errors,
+                "day": self._day}
+
+
 class HeliusFirehose:
     """Pump.fun creates + trades via Helius logsSubscribe program mentions.
 

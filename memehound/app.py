@@ -1381,22 +1381,27 @@ class App:
 
         launchlane = programfeed = None
         if self.cfg.launch.enabled and self.trader.executor is None:
-            from .feeds import HeliusMintTape, PumpPortalCreates
+            from .feeds import HeliusMintTape, PumpPortalCreates, SpineShadow
             from .launch import LaunchLane
             launchlane = LaunchLane(self.cfg, self.rpc, self.trader, self.log,
                                     tiers=self.traderdb.tier,
                                     audit=self.audit)
+            # v2 seam #3 (shadow): ears tee into a spine journal when
+            # v2.spine_shadow is on; tee() is the plain callback when off
+            self.spineshadow = SpineShadow(self.cfg, self.log)
             # creates ride PumpPortal's free stream; the Helius program
             # firehose is dead money (26 GB/day ≈ 15M credits/mo at 20/MB).
             # The tape comes back per-mint, governed by a daily byte budget.
             self.programfeed = programfeed = PumpPortalCreates(
-                launchlane.on_event, self.log,
+                self.spineshadow.tee(launchlane.on_event, "pumpportal"),
+                self.log,
                 api_key=getattr(self.cfg, "pumpportal_key", ""))
             # the tape rides the second key when one exists — its own
             # credit pool, so tape bytes never crowd out HTTP reads
             self.tapefeed = HeliusMintTape(
                 self.cfg.rpc_url_2 or self.cfg.rpc_url,
-                launchlane.on_event, self.log,
+                self.spineshadow.tee(launchlane.on_event, "helius_tape"),
+                self.log,
                 max_subs=self.cfg.launch.tape_max_subs,
                 mb_per_day=self.cfg.launch.tape_mb_per_day)
             launchlane.tape = self.tapefeed
