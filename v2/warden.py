@@ -50,20 +50,52 @@ class CieloProvider:
         except Exception as e:
             return False, f"exec-error: {e}"
 
+    @staticmethod
+    def _bot_texts(out: str) -> str:
+        """The CLI echoes our command in JSON; only the bot's reply texts
+        count as evidence (learned live: 'add' matched our own echo)."""
+        texts = []
+        try:
+            for mline in out.splitlines():
+                mline = mline.strip()
+                if not mline.startswith("{"):
+                    continue
+                d = json.loads(mline)
+                for m in d.get("messages") or []:
+                    if not m.get("out"):
+                        texts.append(m.get("text") or "")
+        except Exception:
+            pass
+        return " | ".join(texts) or out
+
     def add(self, wallet: str) -> tuple[bool, str]:
         ok, out = self._run("add", wallet, "--yes")
-        return ok and ("add" in out.lower() or "👍" in out), out
+        reply = self._bot_texts(out)
+        low = reply.lower()
+        if "maximum number of wallets" in low:
+            return False, "CAP-REACHED: " + reply[:200]
+        if "already" in low:
+            return True, "already-tracked: " + reply[:200]
+        return ok and ("added" in low or "👍" in reply), reply[:300]
 
     def remove(self, wallet: str) -> tuple[bool, str]:
         ok, out = self._run("remove", wallet, "--yes")
-        return ok and ("delet" in out.lower() or "remov" in out.lower()
-                       or "👍" in out), out
+        reply = self._bot_texts(out)
+        low = reply.lower()
+        return ok and ("delet" in low or "remov" in low or "👍" in reply), reply[:300]
 
     def list(self) -> list[str] | None:
+        """Cielo truncates addresses ('GUy4Az...beQcj'); return raw tokens —
+        full addresses where present, else (prefix, suffix) markers the
+        warden resolves against wallets it knows."""
         ok, out = self._run("list")
         if not ok:
             return None
-        return list(dict.fromkeys(B58.findall(out)))
+        reply = self._bot_texts(out)
+        full = list(dict.fromkeys(B58.findall(reply)))
+        trunc = re.findall(r"\b([1-9A-HJ-NP-Za-km-z]{4,8})\.\.\."
+                           r"([1-9A-HJ-NP-Za-km-z]{3,6})\b", reply)
+        return full + [f"{p}...{s}" for p, s in dict.fromkeys(trunc)]
 
 
 class GmgnStubProvider:
@@ -169,6 +201,12 @@ class Warden:
             ok, out = (self.provider.add(w) if op == "add"
                        else self.provider.remove(w))
             self.journal(op, w, reason, ok, out)
+            if not ok and out.startswith("CAP-REACHED"):
+                # provider is full: stop burning the window on refused adds
+                self.journal("cap-reached", w, "provider at capacity — "
+                             "remaining plan abandoned", False)
+                done["failed"] += 1
+                break
             if ok and op == "add":
                 self.state["roster"][w] = {"added_at": time.time(),
                                            "wildcard": step.get("wildcard", False)}
@@ -196,10 +234,28 @@ class Warden:
                  "reason": "wildcard: wakeup/hot event"}]
 
     # -- resync (drift detection; manual adds become pins) ------------------------------
+    def _resolve(self, tokens: list[str]) -> tuple[list[str], list[str]]:
+        """Resolve provider tokens (full or 'prefix...suffix' truncations)
+        against wallets we know (shadow roster + desired list)."""
+        known = set(self.state["roster"]) | set(self.desired())
+        resolved, unresolved = [], []
+        for tok in tokens:
+            if "..." not in tok:
+                resolved.append(tok)
+                continue
+            pre, suf = tok.split("...", 1)
+            hits = [w for w in known if w.startswith(pre) and w.endswith(suf)]
+            if len(hits) == 1:
+                resolved.append(hits[0])
+            else:
+                unresolved.append(tok)
+        return resolved, unresolved
+
     def resync(self, adopt: bool) -> dict:
-        actual = self.provider.list()
-        if actual is None:
+        tokens = self.provider.list()
+        if tokens is None:
             return {"error": "provider list unavailable"}
+        actual, unresolved = self._resolve(tokens)
         roster = self.state["roster"]
         unknown = [w for w in actual if w not in roster]
         missing = [w for w in roster if w not in actual]
@@ -213,6 +269,7 @@ class Warden:
                              "provider no longer tracks it", False)
             self.save()
         return {"actual": len(actual), "shadow": len(roster),
+                "unresolved_truncations": unresolved,
                 "unknown_adopted" if adopt else "unknown": unknown,
                 "missing" if not adopt else "missing_dropped": missing}
 

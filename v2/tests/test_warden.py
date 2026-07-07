@@ -96,3 +96,26 @@ def test_dry_run_touches_nothing(tmp_path, monkeypatch):
     wd.apply(plan, live=False)
     assert wd.provider.calls == []
     assert wd.state["roster"] == {}
+
+
+def test_cap_reached_aborts_remaining_plan(tmp_path, monkeypatch):
+    wd = make(tmp_path, [f"W{i}" for i in range(5)], monkeypatch)
+
+    def capped_add(w):
+        wd.provider.calls.append(("add", w))
+        return False, "CAP-REACHED: You have reached the maximum number of wallets"
+    wd.provider.add = capped_add
+    plan = wd.plan_window(bootstrap=True)
+    out = wd.apply(plan, live=True)
+    assert out["failed"] == 1                     # aborted, not 5 failures
+    assert len(wd.provider.calls) == 1
+
+
+def test_resync_resolves_truncated_addresses(tmp_path, monkeypatch):
+    full = "GUy4AztJKQyyMDnb8pDHGetuyA21eL7UQY3LXQfbeQcj"
+    wd = make(tmp_path, [full], monkeypatch)
+    wd.provider.list = lambda: ["GUy4Az...beQcj", "ZZxx11...yyQQ"]
+    out = wd.resync(adopt=True)
+    assert out["actual"] == 1
+    assert wd.state["roster"][full]["pinned"] is True
+    assert out["unresolved_truncations"] == ["ZZxx11...yyQQ"]
