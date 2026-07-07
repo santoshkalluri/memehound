@@ -253,6 +253,10 @@ class LaunchLane:
         self.audit = audit or NullAudit()
         self.tiers = tiers            # wallet -> graded tier, or None
         self.tape = tape              # per-mint trade feed, or None
+        from .v2gate import HotFeed
+        from .waves import WaveRanker
+        self.waveranker = WaveRanker(cfg.data_dir, log)
+        self._wave_hot = HotFeed(cfg)   # TG-ignition map (empty if flag off)
         self.launches: dict[str, Launch] = {}
         self.book = CreatorBook(cfg.data_dir)
         self._lane_ok = False
@@ -318,6 +322,12 @@ class LaunchLane:
         if ev["mint"] in self.launches:
             return                       # duplicate create notification
         wave, _ = self._wave_note(ev.get("symbol") or "")
+        try:
+            from .scanner import MetaRadar
+            self.waveranker.note(MetaRadar._tokenize(ev.get("symbol") or ""),
+                                 ev["mint"])
+        except Exception:
+            pass                         # ranking never blocks intake
         self.launches[ev["mint"]] = Launch(
             mint=ev["mint"], creator=ev["creator"], curve=ev["curve"],
             t0=time.time(), symbol=(ev.get("symbol") or "")[:12],
@@ -592,6 +602,11 @@ class LaunchLane:
         # the cold tail (mostly dying launches) every other sweep — measured
         # 2026-07-07: watched-curve reads were a top Helius HTTP line
         self._sweep_n = getattr(self, "_sweep_n", 0) + 1
+        if self._sweep_n % 3 == 0:       # ~60s: rank the living name-waves
+            try:
+                self.waveranker.rank(self.launches, self._wave_hot.mints())
+            except Exception:
+                pass
         if self._sweep_n % 2:
             watch = [l for l in watch if l.age_s < 600 or l.marked
                      or l.mint in self.trader.positions]
