@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from copy import deepcopy
 
 import yaml
 
@@ -10,12 +11,38 @@ DEFAULTS = {
     "rpc_url_2": "",   # optional second keyed RPC: failover before the
                        # public node, and carries the tape websocket
     "scan_interval_s": 45,
+    "scan_timeout_s": 120,
     "enrich_top_n": 10,
     "data_dir": "data",
+    "audit": {
+        "enabled": True,
+        "file": "decisions.jsonl",
+        "max_mb": 50,
+        "db_enabled": True,
+        "db_file": "memehound.db",
+    },
+    "event_bus": {
+        "enabled": True,
+        "subscriber_queue": 5000,
+        "db_batch_size": 100,
+        "raw_batch_size": 50,
+        "flush_interval_s": 0.25,
+        "raw_archive_enabled": True,
+        "raw_archive_dir": "raw",
+        "raw_archive_max_payload_bytes": 2_000_000,
+    },
+    "pricing": {
+        "jupiter_cache_ttl_s": 30,     # reuse route prices within one scan burst
+        "jupiter_miss_ttl_s": 15,      # brief backoff for 429/no-route mints
+        "sol_cache_ttl_s": 60,
+        "sol_failure_retry_s": 15,     # don't let wallet bursts hammer SOL price
+        "max_fill_mints_per_scan": 40, # open positions first, then due shadow marks
+    },
     "radar": {
         "min_liquidity_usd": 8000,
         "max_age_min": 720,
         "min_vol_m5_usd": 500,
+        "max_stale_s": 180,
     },
     "score": {
         "green_safety": 60,
@@ -35,12 +62,20 @@ DEFAULTS = {
         "max_tx_per_poll": 6,
         "min_sol_amount": 0.1,
     },
+    "grade": {
+        "rpc_url": "",              # optional separate RPC for offline imports
+        "wallet_timeout_s": 75,     # one slow wallet cannot stall the batch
+        "wallet_retry_timeout_s": 180,  # one bounded longer retry for slow wallets
+        "timeout_retries": 1,
+        "tx_batch_size": 5,         # jsonParsed getTransaction payloads are big
+    },
     "scout": {
         "winners_to_sample": 4,     # already-pumped tokens to pull sellers from
         "winner_min_chg_pct": 80,   # winner = +this% h24 (or half of it h1)
         "winner_min_liq_usd": 15000,
         "txs_per_winner": 15,
         "birdeye_every_min": 90,    # birdeye channel cadence (CU budget is monthly)
+        "gmgn_every_min": 45,       # GMGN smart/KOL wallet nomination cadence
         "pairs_to_sample": 3,
         "traders_per_pair": 12,
         "grade_per_run": 16,
@@ -49,6 +84,7 @@ DEFAULTS = {
         "min_win_rate": 0.55,
         "min_net_sol": 0.5,
         "max_wallets": 40,
+        "max_sensors": 20,        # watch-only near-misses; no copy entries
         "auto_every_min": 20,       # rerun scout inside `watch` this often (0 = off)
         "regrade_after_h": 24,      # don't re-grade a wallet sooner than this
         "revalidate_after_h": 6,    # tracked wallets re-earn their spot this often
@@ -59,7 +95,8 @@ DEFAULTS = {
         "base_sol": 0.1,
         "max_sol_per_trade": 0.25,
         "max_open_positions": 6,
-        "daily_sol_budget": 1.5,
+        "daily_sol_budget": 1.5,       # live-trading daily cap
+        "paper_daily_sol_budget": 25.0, # simulator cap; keep paper hunting
         "max_pct_of_m5_vol": 2.0,
         "convergence_window_min": 30,
         "convergence_boost": 1.5,
@@ -75,8 +112,10 @@ DEFAULTS = {
         "breakeven_at_pct": 50,     # once up this much, stop-out at entry, not -35%
         "fresh_green_paper": True,  # paper-only strategy: buy brand-new greens
         "fresh_green_max_age_min": 30,
+        "strategy_timeout_s": 20,   # a slow entry check must not stall radar
         "regime_min_hit": 0.35,     # autonomous lane parks below this hit rate
         "regime_lookback": 12,      # ...measured over this many recent signals
+        "min_regime_samples": 6,    # no autonomous entries before this evidence
     },
     "exits": {
         "take_profit_pct": 100,
@@ -105,8 +144,10 @@ DEFAULTS = {
                                     # dead @60m (coordinated fills)
         "regime_min_hit": 0.15,     # lane parks below this 60m hit rate…
         "regime_lookback": 30,      # …measured over its last N scored shadows
+        "min_regime_samples": 10,   # no launch probes on tiny warm-up samples
         "tape_max_subs": 45,        # per-mint trade subs (positions first)
         "tape_mb_per_day": 400,     # ~8k credits/day; governor sheds beyond
+        "tape_when_parked": False,  # don't spend tape subs on parked launches
     },
     "breakers": {
         "max_daily_loss_sol": 0.75,
@@ -114,6 +155,43 @@ DEFAULTS = {
         "cooldown_min": 90,
     },
     "birdeye_key": "",              # optional: unlocks the birdeye scout channel
+    "gmgn_key": "",                 # optional: passed to gmgn-cli as GMGN_API_KEY
+    "gmgn": {
+        "enabled": False,            # requires gmgn-cli config --check to pass
+        "cli": "gmgn-cli",
+        "rate_per_s": 4.0,           # local budget; GMGN docs say 20 but use headroom
+        "burst": 8,
+        "min_call_interval_s": 0.35,
+        "market_ttl_s": 300,
+        "market_limit": 50,
+        "trending_intervals": ["1m", "5m", "1h", "6h", "24h"],
+        "filters": ["renounced", "frozen", "not_wash_trading"],
+        "signal_groups": [
+            {"signal_type": [12]},
+            {"signal_type": [6, 7]},
+            {"signal_type": [11, 13]},
+        ],
+        "hot_intervals": ["1h", "24h"],
+        "hot_limit": 50,
+        "hot_filters": ["renounced", "frozen", "not_wash_trading"],
+        "trenches_types": ["new_creation", "near_completion", "completed"],
+        "trenches_preset": "safe",
+        "trenches_limit": 50,
+        "track_enabled": True,
+        "track_ttl_s": 60,
+        "track_limit": 100,
+        "track_min_usd": 100,
+        "deep_enabled": True,
+        "deep_max_per_scan": 2,
+        "deep_ttl_s": 600,
+        "holders_enabled": False,
+        "holders_limit": 20,
+        "traders_enabled": False,
+        "traders_limit": 20,
+        "kline_enabled": True,
+        "kline_resolution": "1m",
+        "kline_lookback_s": 3600,
+    },
     "pumpportal_key": "",           # optional: keyed data connection now;
                                     # Lightning execution option for live probes
     "live_trading": False,
@@ -122,7 +200,7 @@ DEFAULTS = {
 
 
 def _merge(base: dict, over: dict) -> dict:
-    out = dict(base)
+    out = deepcopy(base)
     for k, v in (over or {}).items():
         out[k] = _merge(base[k], v) if isinstance(v, dict) and isinstance(base.get(k), dict) else v
     return out
@@ -155,8 +233,14 @@ def load(path: str = "config.yaml") -> Section:
     elif os.environ.get("MEMEHOUND_HELIUS_KEY"):
         cfg["rpc_url"] = ("https://mainnet.helius-rpc.com/?api-key="
                           + os.environ["MEMEHOUND_HELIUS_KEY"])
+    if os.environ.get("MEMEHOUND_GRADE_RPC_URL"):
+        cfg["grade"]["rpc_url"] = os.environ["MEMEHOUND_GRADE_RPC_URL"]
     if os.environ.get("MEMEHOUND_WEBHOOK"):
         cfg["alerts"]["webhook_url"] = os.environ["MEMEHOUND_WEBHOOK"]
     if os.environ.get("MEMEHOUND_BIRDEYE_KEY"):
         cfg["birdeye_key"] = os.environ["MEMEHOUND_BIRDEYE_KEY"]
+    if os.environ.get("MEMEHOUND_GMGN_KEY"):
+        cfg["gmgn_key"] = os.environ["MEMEHOUND_GMGN_KEY"]
+    elif os.environ.get("GMGN_API_KEY"):
+        cfg["gmgn_key"] = os.environ["GMGN_API_KEY"]
     return Section(cfg)

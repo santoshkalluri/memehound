@@ -1,0 +1,325 @@
+"""Read-only health snapshots for the live dashboard."""
+from __future__ import annotations
+
+import asyncio
+import os
+import sqlite3
+import time
+from dataclasses import dataclass
+from time import perf_counter
+
+from . import sources as S
+from .eventbus import sanitize_url
+from .logdb import db_file_size
+from .rpc import Rpc
+
+STATUS_ORDER = {"OK": 0, "UNKNOWN": 1, "WARN": 2, "FAIL": 3}
+
+
+@dataclass(frozen=True)
+class DiagnosticRow:
+    group: str
+    name: str
+    status: str
+    detail: str
+    latency_ms: float | None = None
+
+
+@dataclass(frozen=True)
+class DiagnosticSnapshot:
+    generated_at: float
+    rows: list[DiagnosticRow]
+    active_at: float = 0.0
+
+    @property
+    def worst_status(self) -> str:
+        if not self.rows:
+            return "UNKNOWN"
+        return max(self.rows, key=lambda r: STATUS_ORDER.get(r.status, 1)).status
+
+
+def redact_url(url: str) -> str:
+    return sanitize_url(url or "")
+
+
+def _section(obj, name: str):
+    try:
+        return getattr(obj, name)
+    except AttributeError:
+        return None
+
+
+def _read_json_count(path: str) -> tuple[str, str]:
+    import json
+
+    if not os.path.exists(path):
+        return "UNKNOWN", "missing"
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError) as e:
+        return "FAIL", f"unreadable: {type(e).__name__}"
+    if isinstance(data, dict):
+        return "OK", str(len(data))
+    if isinstance(data, list):
+        return "OK", str(len(data))
+    return "WARN", type(data).__name__
+
+
+def _dir_size(path: str) -> int:
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                pass
+    return total
+
+
+def _fmt_bytes(n: float) -> str:
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if abs(n) < 1024 or unit == "TB":
+            return f"{n:.1f} {unit}" if unit != "B" else f"{n:.0f} B"
+        n /= 1024
+    return f"{n:.1f} TB"
+
+
+def _disk_row(data_dir: str) -> DiagnosticRow:
+    path = data_dir if os.path.exists(data_dir) else os.path.dirname(data_dir)
+    try:
+        st = os.statvfs(path or ".")
+    except OSError as e:
+        return DiagnosticRow("data", "disk", "UNKNOWN",
+                             f"stat failed: {type(e).__name__}")
+    free = st.f_bavail * st.f_frsize
+    total = st.f_blocks * st.f_frsize
+    used_pct = 0.0 if total <= 0 else 100 * (1 - free / total)
+    status = "FAIL" if free < 1 * 1024 ** 3 else "WARN" if used_pct > 90 else "OK"
+    return DiagnosticRow("data", "disk", status,
+                         f"{_fmt_bytes(free)} free ({used_pct:.0f}% used)")
+
+
+def _memory_row() -> DiagnosticRow:
+    vals: dict[str, int] = {}
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            for line in f:
+                key, rest = line.split(":", 1)
+                vals[key] = int(rest.split()[0]) * 1024
+    except (OSError, ValueError):
+        return DiagnosticRow("host", "memory", "UNKNOWN", "no /proc/meminfo")
+    avail = vals.get("MemAvailable", 0)
+    total = vals.get("MemTotal", 0)
+    swap_total = vals.get("SwapTotal", 0)
+    swap_free = vals.get("SwapFree", 0)
+    swap_used = max(0, swap_total - swap_free)
+    swap_pct = 0 if swap_total <= 0 else 100 * swap_used / swap_total
+    status = "WARN" if swap_total and swap_pct > 90 else "OK"
+    return DiagnosticRow(
+        "host", "memory", status,
+        f"mem {_fmt_bytes(avail)} available"
+        + (f", swap {swap_pct:.0f}% used" if swap_total else ", no swap"),
+    )
+
+
+def _event_bus_rows(app) -> list[DiagnosticRow]:
+    bus = getattr(app, "bus", None)
+    if bus is None:
+        audit = getattr(app, "audit", None)
+        bus = getattr(audit, "bus", None)
+    if bus is None:
+        return [DiagnosticRow("runtime", "event bus", "UNKNOWN", "not attached")]
+    try:
+        stats = bus.stats()
+    except Exception as e:
+        return [DiagnosticRow("runtime", "event bus", "FAIL",
+                              f"stats failed: {type(e).__name__}")]
+    if not stats:
+        return [DiagnosticRow("runtime", "event bus", "UNKNOWN", "no subscribers")]
+    parts = []
+    status = "OK"
+    for name, row in sorted(stats.items()):
+        dropped = int(row.get("dropped") or 0)
+        errors = int(row.get("errors") or 0)
+        queued = int(row.get("queued") or 0)
+        if dropped or errors:
+            status = "FAIL"
+        parts.append(f"{name} q{queued} d{dropped} e{errors}")
+    return [DiagnosticRow("runtime", "event bus", status, " | ".join(parts))]
+
+
+def _logdb_row(cfg) -> DiagnosticRow:
+    acfg = _section(cfg, "audit")
+    if acfg is not None and not getattr(acfg, "db_enabled", True):
+        return DiagnosticRow("data", "sqlite", "UNKNOWN", "disabled")
+    name = (getattr(acfg, "db_file", "memehound.db")
+            if acfg is not None else "memehound.db")
+    path = os.path.join(cfg.data_dir, name)
+    if not os.path.exists(path):
+        return DiagnosticRow("data", "sqlite", "UNKNOWN", "missing")
+    try:
+        with sqlite3.connect(f"file:{path}?mode=ro", uri=True,
+                             timeout=1.0) as con:
+            rows = int(con.execute("select count(*) from events").fetchone()[0])
+        size = db_file_size(path)
+    except (OSError, sqlite3.Error) as e:
+        return DiagnosticRow("data", "sqlite", "FAIL",
+                             f"read failed: {type(e).__name__}")
+    return DiagnosticRow("data", "sqlite", "OK",
+                         f"{rows:,} events, {_fmt_bytes(size)}")
+
+
+def passive_snapshot(cfg, app, radar_meta: dict | None, *,
+                     now: float | None = None,
+                     active_rows: list[DiagnosticRow] | None = None,
+                     active_at: float = 0.0) -> DiagnosticSnapshot:
+    now = time.time() if now is None else now
+    rows: list[DiagnosticRow] = []
+    meta = radar_meta or {}
+    scan_t = float(meta.get("t") or 0.0)
+    if scan_t <= 0:
+        rows.append(DiagnosticRow("runtime", "radar", "FAIL", "no radar"))
+    else:
+        age = max(0.0, now - scan_t)
+        stale_after = 3 * float(getattr(cfg, "scan_interval_s", 45)) + 60
+        status = "WARN" if age > stale_after else "OK"
+        rows.append(DiagnosticRow(
+            "runtime", "radar", status,
+            f"scan #{meta.get('scans', 0)}, age {age:.0f}s, "
+            f"{float(meta.get('scan_s') or 0):.1f}s scan",
+        ))
+
+    tracker = getattr(getattr(app, "tracker", None), "wallets", {}) or {}
+    rows.append(DiagnosticRow(
+        "runtime", "tracker", "OK" if tracker else "WARN",
+        f"subscribed {len(tracker)}",
+    ))
+
+    data_dir = cfg.data_dir
+    tracked_s, tracked = _read_json_count(os.path.join(data_dir, "tracked.json"))
+    sensors_s, sensors = _read_json_count(os.path.join(data_dir, "sensors.json"))
+    graded_s, graded = _read_json_count(os.path.join(data_dir, "graded.json"))
+    file_status = max((tracked_s, sensors_s, graded_s),
+                      key=lambda s: STATUS_ORDER.get(s, 1))
+    rows.append(DiagnosticRow(
+        "data", "wallet files", file_status,
+        f"copy {tracked}, sensors {sensors}, graded {graded}",
+    ))
+    if os.path.isdir(data_dir):
+        rows.append(DiagnosticRow("data", "data dir", "OK",
+                                  _fmt_bytes(_dir_size(data_dir))))
+    else:
+        rows.append(DiagnosticRow("data", "data dir", "WARN", "missing"))
+    rows.append(_logdb_row(cfg))
+    rows.extend(_event_bus_rows(app))
+    rows.append(_disk_row(data_dir))
+    rows.append(_memory_row())
+
+    gcfg = _section(cfg, "grade")
+    rows.append(DiagnosticRow(
+        "config", "grade rpc",
+        "OK" if getattr(gcfg, "rpc_url", "") else "UNKNOWN",
+        redact_url(getattr(gcfg, "rpc_url", "")) if getattr(gcfg, "rpc_url", "")
+        else "not configured",
+    ))
+
+    if active_rows:
+        rows.extend(active_rows)
+    else:
+        rows.append(DiagnosticRow("providers", "active probes", "UNKNOWN",
+                                  "not refreshed yet"))
+    return DiagnosticSnapshot(generated_at=now, rows=rows, active_at=active_at)
+
+
+async def _timed_row(group: str, name: str, timeout_s: float, coro,
+                     ok_detail) -> DiagnosticRow:
+    start = perf_counter()
+    try:
+        value = await asyncio.wait_for(coro, timeout=timeout_s)
+    except asyncio.TimeoutError:
+        return DiagnosticRow(group, name, "FAIL", "timeout",
+                             (perf_counter() - start) * 1000)
+    except Exception as e:
+        return DiagnosticRow(group, name, "FAIL", type(e).__name__,
+                             (perf_counter() - start) * 1000)
+    latency = (perf_counter() - start) * 1000
+    return ok_detail(value, latency)
+
+
+class DiagnosticProbeCache:
+    def __init__(self, ttl_s: float = 90.0, timeout_s: float = 3.0):
+        self.ttl_s = max(1.0, float(ttl_s))
+        self.timeout_s = max(0.05, float(timeout_s))
+        self.at = 0.0
+        self.rows: list[DiagnosticRow] = []
+
+    def needs_refresh(self, now: float | None = None, force: bool = False) -> bool:
+        now = time.time() if now is None else now
+        return force or not self.rows or now - self.at >= self.ttl_s
+
+    async def refresh(self, cfg, app, *, force: bool = False,
+                      now: float | None = None) -> list[DiagnosticRow]:
+        now = time.time() if now is None else now
+        if not self.needs_refresh(now, force=force):
+            return self.rows
+        rows: list[DiagnosticRow] = []
+        rpc = getattr(app, "rpc", None)
+        if rpc is not None:
+            rows.append(await _probe_rpc("main rpc", rpc, self.timeout_s))
+        else:
+            rows.append(DiagnosticRow("providers", "main rpc", "UNKNOWN",
+                                      "not attached"))
+        gcfg = _section(cfg, "grade")
+        grade_url = getattr(gcfg, "rpc_url", "") if gcfg is not None else ""
+        if grade_url:
+            rows.append(await _probe_rpc("grade rpc", Rpc(grade_url, None),
+                                         self.timeout_s))
+        else:
+            rows.append(DiagnosticRow("providers", "grade rpc", "UNKNOWN",
+                                      "not configured"))
+        rows.append(await _probe_sol_price(self.timeout_s))
+        rows.append(await _probe_gmgn(cfg, self.timeout_s, now))
+        self.rows = rows
+        self.at = now
+        return self.rows
+
+
+async def _probe_rpc(name: str, rpc, timeout_s: float) -> DiagnosticRow:
+    def done(slot, latency):
+        if slot is None:
+            return DiagnosticRow("providers", name, "FAIL", "no slot", latency)
+        return DiagnosticRow("providers", name, "OK", f"slot {slot}", latency)
+
+    return await _timed_row("providers", name, timeout_s,
+                            rpc.call("getSlot", []), done)
+
+
+async def _probe_sol_price(timeout_s: float) -> DiagnosticRow:
+    def done(price, latency):
+        if price:
+            return DiagnosticRow("providers", "jupiter sol", "OK",
+                                 f"${float(price):,.2f}", latency)
+        return DiagnosticRow("providers", "jupiter sol", "WARN",
+                             "no price", latency)
+
+    return await _timed_row("providers", "jupiter sol", timeout_s,
+                            S.sol_price(), done)
+
+
+async def _probe_gmgn(cfg, timeout_s: float, now: float) -> DiagnosticRow:
+    gcfg = _section(cfg, "gmgn")
+    if not getattr(gcfg, "enabled", False):
+        return DiagnosticRow("providers", "gmgn", "UNKNOWN", "disabled")
+    backoff_until = float(getattr(S, "_gmgn_backoff_until", 0.0) or 0.0)
+    if backoff_until > now:
+        return DiagnosticRow("providers", "gmgn", "WARN",
+                             f"backoff {backoff_until - now:.0f}s")
+
+    def done(ok, latency):
+        return DiagnosticRow("providers", "gmgn", "OK" if ok else "WARN",
+                             "config ok" if ok else "config check failed",
+                             latency)
+
+    return await _timed_row("providers", "gmgn", timeout_s,
+                            S._gmgn_config_ok(), done)

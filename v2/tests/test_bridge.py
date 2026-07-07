@@ -1,0 +1,80 @@
+import json
+import os
+
+from v2.bridge import Bridge
+
+T0 = 1_783_400_000.0
+
+
+def write_rows(path, rows):
+    with open(path, "a", encoding="utf-8") as fh:
+        for r in rows:
+            fh.write(json.dumps(r) + "\n")
+
+
+def make(tmp_path):
+    data = tmp_path / "data"
+    data.mkdir(exist_ok=True)
+    (data / "decisions.jsonl").touch()
+    (data / "launches.jsonl").touch()
+    return data, Bridge(str(data), str(tmp_path / "state"))
+
+
+def test_ingests_decisions_and_launches(tmp_path):
+    data, bridge = make(tmp_path)
+    write_rows(data / "decisions.jsonl",
+               [{"mint": "M1", "ts": T0, "kind": "candidate",
+                 "decision": "reject", "score": 55.0}])
+    write_rows(data / "launches.jsonl",
+               [{"mint": "M2", "t": T0, "dev_buy": 1.5, "outcome": "faded"}])
+    n = bridge.drain_once()
+    assert n == 2
+    assert bridge.book.get("M1")["tier"] == "warm"
+    assert bridge.book.field("M1", "score") == 55.0
+    assert bridge.book.field("M2", "dev_buy") == 1.5
+    assert bridge.book.get("M2")["first_seen"] == T0
+
+
+def test_cursor_resume_no_duplicates(tmp_path):
+    data, bridge = make(tmp_path)
+    write_rows(data / "decisions.jsonl", [{"mint": "M1", "ts": T0, "kind": "x"}])
+    bridge.drain_once()
+    bridge.book.save(bridge.book_path)
+    bridge._save_cursors()
+
+    # new process resumes from cursor; only new rows ingest
+    bridge2 = Bridge(str(data), str(tmp_path / "state"))
+    write_rows(data / "decisions.jsonl", [{"mint": "M2", "ts": T0 + 1, "kind": "x"}])
+    n = bridge2.drain_once()
+    assert n == 1
+    assert bridge2.book.get("M1") is not None    # survived via snapshot
+    assert bridge2.book.get("M2") is not None
+
+
+def test_rotation_rereads_and_dedup_absorbs(tmp_path):
+    data, bridge = make(tmp_path)
+    path = data / "decisions.jsonl"
+    write_rows(path, [{"mint": "M1", "ts": T0, "kind": "x"}])
+    bridge.drain_once()
+    sightings_before = bridge.book.get("M1")["sightings"]
+
+    # daily rotation: file replaced with a fresh one
+    os.rename(path, data / "decisions.jsonl.old")
+    write_rows(path, [{"mint": "M1", "ts": T0, "kind": "x"},   # replayed row
+                      {"mint": "M3", "ts": T0 + 2, "kind": "x"}])
+    bridge.drain_once()
+    assert bridge.book.get("M3") is not None
+    # replayed duplicate was deduped by the spine, not double-counted
+    assert bridge.book.get("M1")["sightings"] == sightings_before
+
+
+def test_torn_tail_line_retried_next_pass(tmp_path):
+    data, bridge = make(tmp_path)
+    path = data / "decisions.jsonl"
+    with open(path, "a") as fh:                   # writer mid-append, no newline
+        fh.write('{"mint": "M1", "ts": %f, "kind": "x"}' % T0)
+    assert bridge.drain_once() == 0
+    with open(path, "a") as fh:                   # writer finishes the line
+        fh.write("\n")
+    assert bridge.drain_once() == 1
+    assert bridge.book.get("M1") is not None

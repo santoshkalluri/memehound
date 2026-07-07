@@ -1,0 +1,129 @@
+import asyncio
+import json
+import os
+from types import SimpleNamespace
+
+
+def run(coro):
+    return asyncio.new_event_loop().run_until_complete(coro)
+
+
+def by_name(snapshot):
+    return {row.name: row for row in snapshot.rows}
+
+
+def test_redact_url_hides_query_and_path_secrets():
+    from memehound.diagnostics import redact_url
+
+    helius = redact_url("https://mainnet.helius-rpc.com/?api-key=SECRET123")
+    alchemy = redact_url("https://solana-mainnet.g.alchemy.com/v2/SECRET123")
+
+    assert "SECRET123" not in helius
+    assert "SECRET123" not in alchemy
+    assert "api-key=REDACTED" in helius
+    assert alchemy.endswith("/v2/REDACTED")
+
+
+def test_passive_snapshot_reports_stale_radar_and_local_files(cfg):
+    from memehound.diagnostics import passive_snapshot
+
+    os.makedirs(cfg.data_dir, exist_ok=True)
+    with open(os.path.join(cfg.data_dir, "tracked.json"), "w",
+              encoding="utf-8") as f:
+        json.dump({"W1": {}, "W2": {}}, f)
+    with open(os.path.join(cfg.data_dir, "sensors.json"), "w",
+              encoding="utf-8") as f:
+        json.dump({"S1": {}}, f)
+    with open(os.path.join(cfg.data_dir, "graded.json"), "w",
+              encoding="utf-8") as f:
+        json.dump({"G1": {}, "G2": {}, "G3": {}}, f)
+
+    app = SimpleNamespace(tracker=SimpleNamespace(wallets={"W1": "copy"}))
+    snapshot = passive_snapshot(
+        cfg, app, {"t": 100.0, "scans": 7, "scan_s": 12.5}, now=400.0)
+    rows = by_name(snapshot)
+
+    assert rows["radar"].status == "WARN"
+    assert "age 300s" in rows["radar"].detail
+    assert rows["wallet files"].status == "OK"
+    assert "copy 2" in rows["wallet files"].detail
+    assert "sensors 1" in rows["wallet files"].detail
+    assert "graded 3" in rows["wallet files"].detail
+    assert rows["tracker"].status == "OK"
+    assert "subscribed 1" in rows["tracker"].detail
+    assert rows["disk"].status in {"OK", "WARN", "FAIL", "UNKNOWN"}
+
+
+def test_active_probe_cache_respects_ttl_and_force(cfg, monkeypatch):
+    from memehound.diagnostics import DiagnosticProbeCache
+
+    calls = {"rpc": 0, "sol": 0}
+
+    class FakeRpc:
+        async def call(self, method, params):
+            calls["rpc"] += 1
+            assert method == "getSlot"
+            assert params == []
+            return 123
+
+    async def sol_price():
+        calls["sol"] += 1
+        return 150.0
+
+    monkeypatch.setattr("memehound.diagnostics.S.sol_price", sol_price)
+    app = SimpleNamespace(rpc=FakeRpc())
+    cache = DiagnosticProbeCache(ttl_s=60, timeout_s=0.05)
+
+    first = run(cache.refresh(cfg, app, now=100.0))
+    second = run(cache.refresh(cfg, app, now=120.0))
+    third = run(cache.refresh(cfg, app, now=121.0, force=True))
+
+    assert first is second
+    assert calls == {"rpc": 2, "sol": 2}
+    assert third is cache.rows
+
+
+def test_active_probe_timeout_is_reported_as_fail(cfg, monkeypatch):
+    from memehound.diagnostics import DiagnosticProbeCache
+
+    class SlowRpc:
+        async def call(self, method, params):
+            await asyncio.sleep(0.05)
+            return 123
+
+    async def sol_price():
+        return 0.0
+
+    monkeypatch.setattr("memehound.diagnostics.S.sol_price", sol_price)
+    app = SimpleNamespace(rpc=SlowRpc())
+    cache = DiagnosticProbeCache(ttl_s=60, timeout_s=0.001)
+
+    rows = run(cache.refresh(cfg, app, now=100.0))
+    by_probe = {row.name: row for row in rows}
+
+    assert by_probe["main rpc"].status == "FAIL"
+    assert "timeout" in by_probe["main rpc"].detail
+
+
+def test_diagnostics_panel_renders_rows():
+    from rich.console import Console
+
+    from memehound import ui
+    from memehound.diagnostics import DiagnosticRow, DiagnosticSnapshot
+
+    snapshot = DiagnosticSnapshot(
+        generated_at=100.0,
+        rows=[
+            DiagnosticRow("providers", "main rpc", "OK", "slot 123", 12.4),
+            DiagnosticRow("runtime", "radar", "WARN", "age 300s"),
+        ],
+    )
+    console = Console(record=True, width=120)
+
+    console.print(ui.diagnostics_panel(snapshot, wide=True))
+    out = console.export_text()
+
+    assert "main rpc" in out
+    assert "slot 123" in out
+    assert "radar" in out
+    assert "WARN" in out

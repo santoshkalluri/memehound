@@ -25,6 +25,7 @@ import time
 from dataclasses import dataclass, field
 
 from . import sources as S
+from .audit import NullAudit
 from .forensics import CreatorBook, classify_outcome, funding_source
 from .models import Token
 from .rpc import Rpc, parse_swaps
@@ -180,6 +181,33 @@ def qualifies(launch: Launch, lcfg) -> bool:
             and launch.velocity >= lcfg.min_sol_velocity)
 
 
+def qualification_blocks(launch: Launch, lcfg) -> list[str]:
+    reasons: list[str] = []
+    if launch.age_s < SETTLE_S:
+        reasons.append("too-fresh")
+    if launch.age_s > lcfg.watch_min * 60:
+        reasons.append("too-old")
+    if launch.complete:
+        reasons.append("graduated")
+    if launch.dev_buy_sol < lcfg.min_dev_buy_sol:
+        reasons.append("dev-buy-too-low")
+    if launch.dev_buy_sol > lcfg.max_dev_buy_sol:
+        reasons.append("dev-buy-too-high")
+    if launch.sol_raised < lcfg.min_sol_raised:
+        reasons.append("low-sol-raised")
+    if launch.velocity < lcfg.min_sol_velocity:
+        reasons.append("low-velocity")
+    return reasons
+
+
+def regime_allows(rate: float, n: int, lcfg, was_ok: bool) -> bool:
+    min_samples = int(getattr(lcfg, "min_regime_samples", 10))
+    if n < min_samples:
+        return False
+    bar = lcfg.regime_min_hit + (0.0 if was_ok else 0.05)
+    return rate >= bar
+
+
 SNIPE_WINDOW_S = 3.0
 BUNDLE_BUCKET_S = 0.5           # ~one slot; same-bucket buys = orchestrated
 TOTAL_SUPPLY = 1_000_000_000.0
@@ -216,16 +244,18 @@ def intel_veto(intel: dict) -> str | None:
 
 
 class LaunchLane:
-    def __init__(self, cfg, rpc: Rpc, trader, log, tiers=None, tape=None):
+    def __init__(self, cfg, rpc: Rpc, trader, log, tiers=None, tape=None,
+                 audit=None):
         self.cfg = cfg
         self.rpc = rpc
         self.trader = trader
         self.log = log
+        self.audit = audit or NullAudit()
         self.tiers = tiers            # wallet -> graded tier, or None
         self.tape = tape              # per-mint trade feed, or None
         self.launches: dict[str, Launch] = {}
         self.book = CreatorBook(cfg.data_dir)
-        self._lane_ok = True
+        self._lane_ok = False
         self._lane_flip_at = 0.0
         self.createq: asyncio.Queue = asyncio.Queue(maxsize=50)
         self.seen_creates = 0
@@ -293,11 +323,24 @@ class LaunchLane:
             t0=time.time(), symbol=(ev.get("symbol") or "")[:12],
             dev_buy_sol=ev["dev_buy_sol"], mayhem=bool(ev.get("mayhem")),
             name_wave=round(wave, 1))
-        if self.tape is not None and not self.tape.shedding:
+        self.audit.write(
+            "launch", "create",
+            mint=ev["mint"],
+            creator=ev["creator"],
+            decision="watch",
+            reason="new-launch",
+            evidence={"symbol": ev.get("symbol") or "",
+                      "dev_buy_sol": ev["dev_buy_sol"],
+                      "name_wave": round(wave, 1),
+                      "mayhem": bool(ev.get("mayhem"))},
+        )
+        lcfg = self.cfg.launch
+        if (self.tape is not None and not self.tape.shedding
+                and (self._lane_ok or getattr(lcfg, "tape_when_parked", False))):
             # close the first-100 gap: subscribe the tape NOW — the very
             # first trades are where snipers/bundles show; sync reconciles
             self.tape.ws.want(ev["mint"])
-        self.log(f"🚀 launch: {ev.get('symbol') or ev['mint'][:8]}… "
+        self.log(f"🚀 launch: {ev.get('symbol') or ev['mint']} "
                  f"dev buy {ev['dev_buy_sol']:.2f} SOL "
                  f"(watching {len(self.launches)})")
 
@@ -328,9 +371,19 @@ class LaunchLane:
                     if tier in ("proven", "promising"):
                         l.smart_buyers[tr["user"]] = tier
                         self._smartq.append((l.mint, tr["user"]))
-                        self.log(f"🧲 {tier} wallet {tr['user'][:6]}… bought "
-                                 f"{l.symbol or l.mint[:8]}… {tr['sol']:.2f} "
+                        self.log(f"🧲 {tier} wallet {tr['user']} bought "
+                                 f"{l.symbol or l.mint} {tr['sol']:.2f} "
                                  f"SOL ({len(l.smart_buyers)} smart)")
+                        self.audit.write(
+                            "launch", "smart-buyer",
+                            mint=l.mint,
+                            wallet=tr["user"],
+                            decision="note",
+                            reason=tier,
+                            evidence={"symbol": l.symbol,
+                                      "sol": tr["sol"],
+                                      "smart_buyers": len(l.smart_buyers)},
+                        )
                     else:
                         tier = None
                 if tier and tier != "insider":
@@ -384,7 +437,15 @@ class LaunchLane:
         self.launches[mint] = Launch(
             mint=mint, creator=creator, curve=curve,
             t0=float(tx.get("blockTime") or time.time()), dev_buy_sol=dev_buy)
-        self.log(f"🚀 launch: {mint[:8]}… dev buy {dev_buy:.2f} SOL "
+        self.audit.write(
+            "launch", "create",
+            mint=mint,
+            creator=creator,
+            decision="watch",
+            reason="create-sig-fallback",
+            evidence={"dev_buy_sol": round(dev_buy, 3), "sig": sig},
+        )
+        self.log(f"🚀 launch: {mint} dev buy {dev_buy:.2f} SOL "
                  f"(watching {len(self.launches)})")
 
     async def _creator_snapshot(self, launch: Launch) -> list:
@@ -454,6 +515,16 @@ class LaunchLane:
             with open(os.path.join(self.cfg.data_dir, "launches.jsonl"),
                       "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(row) + "\n")
+            self.audit.write(
+                "launch", "outcome",
+                mint=launch.mint,
+                creator=launch.creator,
+                decision=outcome,
+                reason=("qualified" if launch.marked else
+                        ",".join(qualification_blocks(launch, self.cfg.launch))
+                        or "not-qualified"),
+                evidence=row,
+            )
         except Exception:
             pass                     # the book must never die for the log
 
@@ -479,9 +550,17 @@ class LaunchLane:
             linked.discard(None)
             if wallet == l.creator or (funder and funder in linked):
                 l.smart_buyers[wallet] = "insider"
-                self.log(f"🕵 not smart, insider: {wallet[:6]}… shares "
-                         f"funding lineage with {l.symbol or l.mint[:8]}… "
+                self.log(f"🕵 not smart, insider: {wallet} shares "
+                         f"funding lineage with {l.symbol or l.mint} "
                          f"— 🧲 revoked")
+                self.audit.write(
+                    "launch", "smart-buyer",
+                    mint=mint,
+                    wallet=wallet,
+                    decision="revoke",
+                    reason="shared-funding-lineage",
+                    evidence={"funder": funder, "linked": sorted(linked)},
+                )
 
     async def _sweep(self):
         """Read every watched curve in one RPC call; decide on qualifiers."""
@@ -500,11 +579,15 @@ class LaunchLane:
             # unmarked launches (the first-100-buyer window is where
             # sniper/bundle intel forms, BEFORE qualification) > qualifiers
             crit = {l.mint for l in watch if l.mint in self.trader.positions}
-            young = [l.mint for l in sorted(watch, key=lambda l: l.age_s)
-                     if not l.marked and l.mint not in crit]
-            qual = [l.mint for l in watch
-                    if l.marked and l.mint not in crit]
-            self.tape.sync(sorted(crit) + young + qual, critical=crit)
+            if (not self._lane_ok
+                    and not getattr(lcfg, "tape_when_parked", False)):
+                self.tape.sync(sorted(crit), critical=crit)
+            else:
+                young = [l.mint for l in sorted(watch, key=lambda l: l.age_s)
+                         if not l.marked and l.mint not in crit]
+                qual = [l.mint for l in watch
+                        if l.marked and l.mint not in crit]
+                self.tape.sync(sorted(crit) + young + qual, critical=crit)
         if not watch:
             return
         accounts = await self.rpc.get_accounts_b64([l.curve for l in watch])
@@ -527,7 +610,7 @@ class LaunchLane:
             # feed held launch positions through the normal exit ladder
             if launch.mint in self.trader.positions and price_usd:
                 if launch.dev_sold:
-                    self.log(f"💀 dev sold {launch.symbol or launch.mint[:8]}… "
+                    self.log(f"💀 dev sold {launch.symbol or launch.mint} "
                              f"— exiting now")
                     await self.trader.close(launch.mint, price_usd,
                                             "dev-sold", solp)
@@ -567,13 +650,56 @@ class LaunchLane:
                     kinds=("launch-smart",), lookback=lcfg.regime_lookback)
                 open_launch = sum(1 for p in self.trader.positions.values()
                                   if p.reason.startswith("launch"))
-                if (lcfg.enabled
-                        and (sn < 10 or srate >= lcfg.regime_min_hit)
-                        and "proven" in launch.smart_buyers.values()
-                        and open_launch < lcfg.max_positions
-                        and not self.trader.breaker(solp)
-                        and not self.book.blocked(launch.creator,
-                                                  launch.funder)):
+                self.audit.write(
+                    "launch", "smart-probe",
+                    mint=launch.mint,
+                    creator=launch.creator,
+                    decision="measure",
+                    reason="smart-buyers",
+                    evidence={"symbol": launch.symbol,
+                              "smart_buyers": len(launch.smart_buyers),
+                              "smart_proven": sum(
+                                  1 for t in launch.smart_buyers.values()
+                                  if t == "proven"),
+                              "smart_sol": round(launch.smart_sol, 2),
+                              "hit_rate": round(srate, 3),
+                              "samples": sn},
+                )
+                smart_block = None
+                if not lcfg.enabled:
+                    smart_block = "disabled"
+                elif not regime_allows(srate, sn, lcfg, was_ok=True):
+                    smart_block = "launch-smart-regime-parked"
+                elif "proven" not in launch.smart_buyers.values():
+                    smart_block = "no-proven-smart-buyer"
+                elif open_launch >= lcfg.max_positions:
+                    smart_block = "max-launch-positions"
+                else:
+                    breaker = self.trader.breaker(solp)
+                    blocked = self.book.blocked(launch.creator, launch.funder)
+                    smart_block = breaker or blocked
+                if smart_block:
+                    self.audit.write(
+                        "launch", "smart-probe",
+                        mint=launch.mint,
+                        creator=launch.creator,
+                        decision="skip",
+                        reason=smart_block,
+                        evidence={"hit_rate": round(srate, 3),
+                                  "samples": sn,
+                                  "open_launch": open_launch},
+                    )
+                else:
+                    self.audit.write(
+                        "launch", "smart-probe",
+                        mint=launch.mint,
+                        creator=launch.creator,
+                        decision="enter",
+                        reason="proven-smart-buyer",
+                        evidence={"hit_rate": round(srate, 3),
+                                  "samples": sn,
+                                  "smart_sol": round(launch.smart_sol, 2)},
+                    )
                     await self.trader.open(stok, lcfg.base_sol,
                                            "launch-smart", "", solp)
 
@@ -619,32 +745,62 @@ class LaunchLane:
                                "creator_txs": launch.creator_txs,
                                **{f"taint_{k}": v for k, v in taint.items()},
                                **intel})
-            self.log(f"🚀 qualifier: {launch.mint[:8]}… "
+            self.log(f"🚀 qualifier: {launch.symbol or launch.mint} "
                      f"{launch.velocity:.1f} SOL/min, "
                      f"{launch.sol_raised:.1f} raised, "
                      f"dev {launch.dev_buy_sol:.2f}")
+            self.audit.write(
+                "launch", "qualifier",
+                mint=launch.mint,
+                creator=launch.creator,
+                decision="qualify",
+                reason="launch-bar-met",
+                evidence={"symbol": launch.symbol,
+                          "velocity": round(launch.velocity, 2),
+                          "sol_raised": round(launch.sol_raised, 2),
+                          "dev_buy_sol": round(launch.dev_buy_sol, 3),
+                          "wave": launch.name_wave,
+                          **intel},
+            )
             if veto:
-                self.log(f"💀 veto {launch.symbol or launch.mint[:8]}…: {veto}")
+                self.log(f"💀 veto {launch.symbol or launch.mint}: {veto}")
+                self.audit.write(
+                    "launch", "probe",
+                    mint=launch.mint,
+                    creator=launch.creator,
+                    decision="reject",
+                    reason=veto,
+                    evidence={"symbol": launch.symbol, **intel},
+                )
                 continue
             if launch.velocity > lcfg.max_sol_velocity:
                 # fill rate is non-monotonic: our own ledger (870 scored)
                 # shows >10 SOL/min fills are 70-79% dead within the hour —
                 # coordinated buying, and the entry is their exit. The mark
                 # above still records it; only the spend is refused.
-                self.log(f"🌡 too hot {launch.symbol or launch.mint[:8]}…: "
+                self.log(f"🌡 too hot {launch.symbol or launch.mint}: "
                          f"{launch.velocity:.0f} SOL/min — coordinated-fill "
                          f"zone, watching only")
+                self.audit.write(
+                    "launch", "probe",
+                    mint=launch.mint,
+                    creator=launch.creator,
+                    decision="shadow-only",
+                    reason="too-hot",
+                    evidence={"velocity": round(launch.velocity, 2),
+                              "max_velocity": lcfg.max_sol_velocity},
+                )
                 continue
             # the lane's own shadow record governs whether it may spend:
             # a 4%-hit signal parks itself and re-arms only on evidence
             rate, n = self.trader.shadow.recent_hit_rate(
                 kinds=("launch",), lookback=lcfg.regime_lookback)
-            bar = lcfg.regime_min_hit + (0.0 if self._lane_ok else 0.05)
-            lane_ok = n < 10 or rate >= bar    # hysteresis: no flapping at 15%
+            lane_ok = regime_allows(rate, n, lcfg, self._lane_ok)
             # dwell: with ~20 scored samples one p60 fill moves the rate more
             # than the hysteresis gap — state changes lock for 30 minutes so
             # sampling noise can't toggle spending every few marks
-            if lane_ok != self._lane_ok and                     time.time() - self._lane_flip_at >= 1800:
+            if (lane_ok != self._lane_ok
+                    and time.time() - self._lane_flip_at >= 1800):
                 self._lane_ok = lane_ok
                 self._lane_flip_at = time.time()
                 self.log(f"🚀 {'☀ launch lane re-armed' if lane_ok else '🌧 launch lane parked'}: "
@@ -652,8 +808,37 @@ class LaunchLane:
             lane_ok = self._lane_ok
             open_launch = sum(1 for p in self.trader.positions.values()
                               if p.reason == "launch")
-            if (lcfg.enabled and lane_ok and open_launch < lcfg.max_positions
-                    and not self.trader.breaker(solp) and price_usd):
+            launch_block = None
+            if not lcfg.enabled:
+                launch_block = "disabled"
+            elif not lane_ok:
+                launch_block = "launch-regime-parked"
+            elif open_launch >= lcfg.max_positions:
+                launch_block = "max-launch-positions"
+            else:
+                breaker = self.trader.breaker(solp)
+                launch_block = breaker or (None if price_usd else "no-price")
+            if launch_block:
+                self.audit.write(
+                    "launch", "probe",
+                    mint=launch.mint,
+                    creator=launch.creator,
+                    decision="shadow-only",
+                    reason=launch_block,
+                    evidence={"hit_rate": round(rate, 3), "samples": n,
+                              "open_launch": open_launch,
+                              "price_usd": price_usd},
+                )
+            else:
+                self.audit.write(
+                    "launch", "probe",
+                    mint=launch.mint,
+                    creator=launch.creator,
+                    decision="enter",
+                    reason="launch-probe",
+                    evidence={"hit_rate": round(rate, 3), "samples": n,
+                              "price_usd": price_usd},
+                )
                 await self.trader.open(tok, lcfg.base_sol, "launch", "", solp)
 
     async def run(self, stop: asyncio.Event):

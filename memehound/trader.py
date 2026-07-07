@@ -12,6 +12,7 @@ import os
 import time
 from datetime import date
 
+from .audit import NullAudit, token_snapshot
 from . import sources as S
 from .conviction import ConvictionEngine
 from .models import Position, Token, WalletEvent
@@ -20,6 +21,14 @@ LEDGER = "ledger.jsonl"
 STATE = "trader_state.json"
 SHADOW_MAX = 1000
 REENTRY_COOLDOWN_S = 3600      # never rebuy a mint within an hour of closing it
+MAX_UNVALIDATED_EXIT_PRICE_RATIO = 20.0
+GMGN_RUG_RATIO_SOFT = 0.3
+RUGCHECK_SOFT_SCORE = 60.0
+
+
+def trade_label(symbol: str, mint: str) -> str:
+    sym = symbol or (mint[:8] if mint else "?")
+    return f"{sym}@{mint[:8]}" if mint else sym
 
 
 class Shadow:
@@ -113,12 +122,13 @@ class Shadow:
 
 class Trader:
     def __init__(self, cfg, data_dir: str, executor=None,
-                 resolve_token=None, log=None, clusters=None):
+                 resolve_token=None, log=None, clusters=None, audit=None):
         self.cfg = cfg
         self.executor = executor            # None = paper trading
         self.resolve_token = resolve_token  # async mint -> Token (deep check)
         self.log = log or (lambda *_: None)
         self.clusters = clusters            # Clusters or None
+        self.audit = audit or NullAudit()
         self.data_dir = data_dir
         self.positions: dict[str, Position] = {}
         self.closed: list[Position] = []
@@ -137,6 +147,8 @@ class Trader:
         self.day = str(date.today())
         self.day_spent_sol = 0.0
         self.day_realized_usd = 0.0
+        self.overall_spent_sol = 0.0
+        self.overall_spent_usd = 0.0
         self.consec_losses = 0
         self.cooldown_until = 0.0
         self._load()
@@ -191,6 +203,13 @@ class Trader:
         if st.get("day") == str(date.today()):
             self.day_spent_sol = st.get("day_spent_sol", 0.0)
             self.day_realized_usd = st.get("day_realized_usd", 0.0)
+        try:
+            self.overall_spent_sol = float(st["overall_spent_sol"])
+            self.overall_spent_usd = float(st["overall_spent_usd"])
+        except (KeyError, TypeError, ValueError):
+            self.overall_spent_sol, self.overall_spent_usd = (
+                self._ledger_spent_totals() or self._retained_spent_totals()
+            )
         self.consec_losses = st.get("consec_losses", 0)
         self.cooldown_until = st.get("cooldown_until", 0.0)
         self.leader_stats = st.get("leader_stats", {}) or {}
@@ -212,6 +231,8 @@ class Trader:
               "conv": self.conv_scores,
               "day": self.day, "day_spent_sol": self.day_spent_sol,
               "day_realized_usd": self.day_realized_usd,
+              "overall_spent_sol": self.overall_spent_sol,
+              "overall_spent_usd": self.overall_spent_usd,
               "consec_losses": self.consec_losses,
               "cooldown_until": self.cooldown_until,
               "leader_stats": self.leader_stats}
@@ -220,6 +241,90 @@ class Trader:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(st, f, indent=1)
         os.replace(tmp, path)
+
+    def _retained_spent_totals(self) -> tuple[float, float]:
+        positions = list(self.positions.values()) + list(self.closed)
+        sol = sum(float(getattr(p, "sol_in", 0.0) or 0.0) for p in positions)
+        usd = sum(float(getattr(p, "usd_in", 0.0) or 0.0) for p in positions)
+        return sol, usd
+
+    def _ledger_paths(self) -> list[str]:
+        paths = [os.path.join(self.data_dir, LEDGER)]
+        try:
+            for name in sorted(os.listdir(self.data_dir)):
+                prefix = LEDGER + "."
+                if name.startswith(prefix) and name[len(prefix):].isdigit():
+                    paths.append(os.path.join(self.data_dir, name))
+        except OSError:
+            pass
+        return paths
+
+    def _iter_ledger_rows(self):
+        for path in self._ledger_paths():
+            try:
+                with open(path, encoding="utf-8") as f:
+                    rows = list(f)
+            except OSError:
+                continue
+            for line in rows:
+                try:
+                    row = json.loads(line)
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    continue
+                if isinstance(row, dict):
+                    yield row
+
+    def _ledger_spent_totals(self) -> tuple[float, float] | None:
+        sol = 0.0
+        usd = 0.0
+        found = False
+        for row in self._iter_ledger_rows():
+            if row.get("kind") != "open":
+                continue
+            found = True
+            try:
+                sol += float(row.get("sol") or 0.0)
+            except (TypeError, ValueError):
+                pass
+            try:
+                usd += float(row.get("usd_in", row.get("usd")))
+            except (TypeError, ValueError):
+                try:
+                    price = float(row.get("price") or 0.0)
+                    qty = float(row.get("qty") or 0.0)
+                    usd += price * qty
+                except (TypeError, ValueError):
+                    pass
+        return (sol, usd) if found else None
+
+    def _ledger_realized_totals(self) -> tuple[float, float] | None:
+        total = 0.0
+        today_total = 0.0
+        today = date.today()
+        found = False
+        for row in self._iter_ledger_rows():
+            if row.get("kind") != "close":
+                continue
+            try:
+                pnl = float(row.get("pnl_usd"))
+            except (TypeError, ValueError):
+                continue
+            found = True
+            total += pnl
+            try:
+                ts = float(row.get("t") or 0.0)
+            except (TypeError, ValueError):
+                ts = 0.0
+            if ts and date.fromtimestamp(ts) == today:
+                today_total += pnl
+        return (total, today_total) if found else None
+
+    def recent_close_rows(self, limit: int = 500) -> list[dict]:
+        rows = [
+            row for row in self._iter_ledger_rows()
+            if row.get("kind") == "close"
+        ]
+        return rows[-max(1, int(limit or 1)):]
 
     def journal(self, kind: str, **fields):
         if not self.persist:
@@ -234,6 +339,7 @@ class Trader:
         row = {"t": round(time.time(), 1), "kind": kind, **fields}
         with open(path, "a", encoding="utf-8") as f:
             f.write(json.dumps(row) + "\n")
+        self.audit.write("trade", kind, decision=kind, **fields)
 
     # ------------------------------------------------------------ breakers
 
@@ -244,10 +350,13 @@ class Trader:
             self.day_spent_sol = 0.0
             self.day_realized_usd = 0.0
 
-    def breaker_status(self, sol_price: float) -> str | None:
-        """Pure read: why trading is halted, or None. Safe for render paths —
-        pass a REAL SOL price (a $ amount divided by 1.0 reads as SOL and
-        false-trips the daily limit)."""
+    def live_breaker_status(self, sol_price: float) -> str | None:
+        """Pure read: why live trading would be halted, or None.
+
+        Paper mode keeps this as advisory telemetry; live mode enforces it.
+        Pass a REAL SOL price (a $ amount divided by 1.0 reads as SOL and
+        false-trips the daily limit).
+        """
         self._rollover()
         b = self.cfg.breakers
         if time.time() < self.cooldown_until:
@@ -258,10 +367,18 @@ class Trader:
             return "consecutive losses"
         return None
 
+    def breaker_status(self, sol_price: float) -> str | None:
+        """Pure read: why trading is halted, or None. In paper mode, loss
+        breakers are advisory so the simulator keeps collecting evidence."""
+        why = self.live_breaker_status(sol_price)
+        return None if self.executor is None else why
+
     def breaker(self, sol_price: float) -> str | None:
         """Trade-path check: also arms the cooldown when a loss streak trips.
         Never call from a renderer — it mutates risk state."""
-        why = self.breaker_status(sol_price)
+        why = self.live_breaker_status(sol_price)
+        if self.executor is None:
+            return None
         if why == "consecutive losses":
             self.cooldown_until = time.time() + self.cfg.breakers.cooldown_min * 60
             self.consec_losses = 0
@@ -272,6 +389,8 @@ class Trader:
 
     def _size_sol(self, tok: Token, convergence: bool, sol_price: float) -> float:
         c = self.cfg.copy
+        budget = (float(getattr(c, "paper_daily_sol_budget", c.daily_sol_budget))
+                  if self.executor is None else float(c.daily_sol_budget))
         sol = c.base_sol * (0.5 + tok.score / 100.0)
         if convergence:
             sol *= c.convergence_boost
@@ -279,13 +398,60 @@ class Trader:
             vol_cap = (tok.vol_m5 * c.max_pct_of_m5_vol / 100.0) / sol_price
             sol = min(sol, vol_cap)
         sol = min(sol, c.max_sol_per_trade,
-                  max(0.0, c.daily_sol_budget - self.day_spent_sol))
+                  max(0.0, budget - self.day_spent_sol))
         return round(sol, 4)
+
+    def hard_rug_reasons(self, tok: Token | None) -> list[str]:
+        if tok is None:
+            return []
+        reasons: list[str] = []
+        if getattr(tok, "gmgn_is_honeypot", None) is True:
+            reasons.append("gmgn-honeypot")
+        trip = getattr(tok, "roundtrip_pct", None)
+        if trip is not None and trip < self.cfg.honeypot.min_roundtrip_pct:
+            reasons.append("bad-roundtrip")
+        return reasons
+
+    def soft_rug_reasons(self, tok: Token | None) -> list[str]:
+        if tok is None:
+            return []
+        reasons: list[str] = []
+        rug = getattr(tok, "gmgn_rug_ratio", None)
+        if rug is not None and rug > GMGN_RUG_RATIO_SOFT:
+            reasons.append("gmgn-rug-ratio")
+        rug_score = getattr(tok, "rug_score", None)
+        if rug_score is not None and rug_score >= RUGCHECK_SOFT_SCORE:
+            reasons.append("rugcheck-high-risk")
+        return reasons
+
+    def active_rug_reasons(self, tok: Token | None) -> list[str]:
+        return self.hard_rug_reasons(tok) + self.soft_rug_reasons(tok)
+
+    def _mark_position_risk(self, pos: Position, reasons: list[str]) -> bool:
+        if not reasons:
+            return False
+        flags = set(getattr(pos, "risk_flags", []) or [])
+        before = set(flags)
+        flags.update(reasons)
+        pos.risk_flags = sorted(flags)
+        return flags != before
 
     # ------------------------------------------------------------ entries
 
-    async def on_wallet_event(self, ev: WalletEvent, sol_price: float):
+    async def on_wallet_event(self, ev: WalletEvent, sol_price: float,
+                              copy_allowed: bool = True):
         c = self.cfg.copy
+        self.audit.write(
+            "wallet", "event",
+            wallet=ev.wallet,
+            mint=ev.mint,
+            side=ev.side,
+            decision="evaluate" if copy_allowed else "observe-only",
+            reason="copy-allowed" if copy_allowed else "sensor-watch-only",
+            evidence={"sol_amount": ev.sol_amount,
+                      "token_amount": ev.token_amount,
+                      "sig": ev.sig},
+        )
         if ev.mint in self.positions:
             # every tracked wallet's move in a held mint feeds conviction —
             # not just the leader's
@@ -303,6 +469,10 @@ class Trader:
                 await self.close(ev.mint, price, "leader-sold", sol_price)
             # soft mode: the flow note above is enough — the conviction ladder
             # reacts on the next refresh with full context, not a knee jerk
+            return
+        if not copy_allowed:
+            self.audit.write("copy", "skip", wallet=ev.wallet, mint=ev.mint,
+                             decision="skip", reason="sensor-watch-only")
             return
 
         # BUY: convergence bookkeeping (cluster-aware — N wallets run by one
@@ -328,18 +498,33 @@ class Trader:
                      f"— convergence discounted")
 
         if not c.enabled:
+            self.audit.write("copy", "skip", wallet=ev.wallet, mint=ev.mint,
+                             decision="skip", reason="copy-disabled")
             return
         why = self.breaker(sol_price)
         if why:
             self.log(f"⛔ skip {ev.mint[:6]}…: {why}")
+            self.audit.write("copy", "skip", wallet=ev.wallet, mint=ev.mint,
+                             decision="skip", reason=why)
             return
         if ev.mint in self.positions or len(self.positions) >= c.max_open_positions:
+            self.audit.write(
+                "copy", "skip",
+                wallet=ev.wallet,
+                mint=ev.mint,
+                decision="skip",
+                reason=("already-held" if ev.mint in self.positions
+                        else "max-open-positions"),
+                evidence={"open_positions": len(self.positions)},
+            )
             return
 
         tok = None
         if self.resolve_token:
             tok = await self.resolve_token(ev.mint)
         if tok is None:
+            self.audit.write("copy", "skip", wallet=ev.wallet, mint=ev.mint,
+                             decision="skip", reason="no-token-data")
             return
         if convergence:
             tok.smart_buyers |= set(buys)
@@ -351,6 +536,17 @@ class Trader:
                      f"verdict {tok.verdict}")
             self.journal("copy_rejected", mint=ev.mint, symbol=tok.symbol,
                          safety=tok.safety, wallet=ev.wallet)
+            self.audit.write(
+                "copy", "skip",
+                wallet=ev.wallet,
+                mint=ev.mint,
+                decision="reject",
+                reason=("bad-roundtrip" if tok.roundtrip_pct is not None
+                        and tok.roundtrip_pct < trip_min else "safety"),
+                evidence={"require_safety": c.require_safety,
+                          "min_roundtrip_pct": trip_min,
+                          "token": token_snapshot(tok)},
+            )
             return
 
         # ---- copyability guards: their PnL is not our PnL ----
@@ -367,6 +563,17 @@ class Trader:
                 self.journal("copy_slip_skip", mint=ev.mint, wallet=ev.wallet,
                              slip_pct=round(slip, 1))
                 self.shadow.mark("copy-skipped", tok)
+                self.audit.write(
+                    "copy", "skip",
+                    wallet=ev.wallet,
+                    mint=ev.mint,
+                    decision="skip",
+                    reason="entry-slip",
+                    evidence={"slip_pct": round(slip, 1),
+                              "max_entry_slip_pct": c.max_entry_slip_pct,
+                              "leader_price": lead_px,
+                              "token": token_snapshot(tok)},
+                )
                 return
         if not convergence and tok.chg_m5 > c.max_chase_m5_pct:
             self.log(f"🐢 {ev.wallet[:6]}… is chasing {tok.symbol} "
@@ -374,23 +581,43 @@ class Trader:
             self.journal("copy_chase_skip", mint=ev.mint, wallet=ev.wallet,
                          chg_m5=round(tok.chg_m5, 1))
             self.shadow.mark("copy-skipped", tok)
+            self.audit.write(
+                "copy", "skip",
+                wallet=ev.wallet,
+                mint=ev.mint,
+                decision="skip",
+                reason="chasing-candle",
+                evidence={"chg_m5": round(tok.chg_m5, 1),
+                          "max_chase_m5_pct": c.max_chase_m5_pct,
+                          "token": token_snapshot(tok)},
+            )
             return
         if not convergence:
             muted = self._leader_muted(ev.wallet)
             if muted:
                 self.log(f"🔇 {ev.wallet[:6]}… muted ({muted}) — shadow only")
                 self.shadow.mark("copy-muted", tok)
+                self.audit.write("copy", "skip", wallet=ev.wallet,
+                                 mint=ev.mint, decision="shadow-only",
+                                 reason="leader-muted",
+                                 evidence={"muted": muted,
+                                           "token": token_snapshot(tok)})
                 return
         self.shadow.mark("copy-taken", tok)   # same phantom basis as skips
 
         sol = self._size_sol(tok, convergence, sol_price)
         if sol < 0.01:
+            self.audit.write("copy", "skip", wallet=ev.wallet, mint=ev.mint,
+                             decision="skip", reason="size-too-small",
+                             evidence={"size_sol": sol,
+                                       "token": token_snapshot(tok)})
             return
         reason = "convergence" if convergence else f"copy:{ev.wallet[:6]}"
         await self.open(tok, sol, reason, ev.wallet, sol_price)
 
     async def open(self, tok: Token, sol: float, reason: str,
                    leader: str, sol_price: float):
+        self._rollover()
         # re-check the gate here: an await ran between the caller's check and
         # now, and two workers can race the same mint
         if (tok.mint in self.positions or tok.mint in self._inflight
@@ -415,6 +642,15 @@ class Trader:
                          f"feed ${price:.8f} vs jupiter ${jup:.8f}")
                 self.journal("entry_price_rejected", mint=tok.mint,
                              feed=price, jup=jup, reason=reason)
+                self.audit.write(
+                    "trade", "entry_price_rejected",
+                    mint=tok.mint,
+                    decision="reject",
+                    reason="jupiter-divergence",
+                    evidence={"feed": price, "jup": jup,
+                              "reason": reason,
+                              "token": token_snapshot(tok)},
+                )
                 return
         qty = None
         if self.executor is not None:
@@ -440,8 +676,11 @@ class Trader:
                        entry_liq=tok.liquidity_usd, entry_score=tok.score)
         self.positions[tok.mint] = pos
         self.day_spent_sol += sol
+        self.overall_spent_sol += sol
+        self.overall_spent_usd += usd_in
         mode = "LIVE" if self.executor else "PAPER"
-        self.log(f"🟩 {mode} BUY {tok.symbol} {sol:.3f} SOL @ ${entry:.8f} ({reason})")
+        self.log(f"🟩 {mode} BUY {trade_label(tok.symbol, tok.mint)} "
+                 f"{sol:.3f} SOL @ ${entry:.8f} ({reason})")
         self.journal("open", mint=tok.mint, symbol=tok.symbol, sol=sol,
                      price=entry, qty=qty, reason=reason, mode=mode)
         self.save()
@@ -466,6 +705,7 @@ class Trader:
         pos = self.positions.get(mint)
         if not pos:
             return False
+        self._rollover()
         # unknown price books at ENTRY — never at peak, which would flatter
         # every leader-sold exit with its best-case number
         price = pos.entry_price if price is None else price
@@ -503,10 +743,15 @@ class Trader:
                 del self.recently_closed[oldest]
         mode = "LIVE" if self.executor else "PAPER"
         pct = (fill / pos.entry_price - 1) * 100 if pos.entry_price else 0
-        self.log(f"🟥 {mode} SELL {pos.symbol} {fraction:.0%} @ ${fill:.8f} "
+        sell_part = f"{fraction:.0%}"
+        if fraction < 1.0:
+            sell_part += " of remaining"
+        self.log(f"🟥 {mode} SELL {trade_label(pos.symbol, mint)} "
+                 f"{sell_part} @ ${fill:.8f} "
                  f"({pct:+.0f}%, {why}) pnl ${realized:+.2f}")
         self.journal("close", mint=mint, symbol=pos.symbol, fraction=fraction,
-                     price=fill, pnl_usd=round(realized, 2), reason=why, mode=mode)
+                     price=fill, pnl_usd=round(realized, 2), reason=why,
+                     mode=mode, risk_flags=getattr(pos, "risk_flags", []) or [])
         self.save()
         return True
 
@@ -529,7 +774,35 @@ class Trader:
             if v.action != "hold":
                 self.log(f"🛰 {pos.symbol} conviction {v.score:.0f} — {v.why}")
 
-        if pnl <= e.stop_loss_pct:
+        soft_rug = self.soft_rug_reasons(tok)
+        hard_rug = self.hard_rug_reasons(tok)
+        if self._mark_position_risk(pos, hard_rug + soft_rug):
+            self.audit.write(
+                "trade", "rug-risk-mark",
+                mint=mint,
+                symbol=pos.symbol,
+                decision="mark",
+                reason="rug-risk",
+                evidence={"risk_flags": pos.risk_flags,
+                          "hard": hard_rug,
+                          "soft": soft_rug,
+                          "token": token_snapshot(tok)},
+            )
+            self.save()
+
+        if hard_rug:
+            self.audit.write(
+                "trade", "rug-risk-exit",
+                mint=mint,
+                symbol=pos.symbol,
+                decision="close",
+                reason="rug-risk",
+                evidence={"risk_flags": pos.risk_flags,
+                          "hard": hard_rug,
+                          "token": token_snapshot(tok)},
+            )
+            await self.close(mint, price, "rug-risk", sol_price)
+        elif pnl <= e.stop_loss_pct:
             await self.close(mint, price, "stop-loss", sol_price)
         elif v is not None and v.action == "rug-exit":
             await self.close(mint, price, "liquidity-rug", sol_price)
@@ -537,6 +810,7 @@ class Trader:
             if await self.close(mint, price, "take-profit-half",
                                 sol_price, 0.5):
                 pos.took_profit = True           # only after a booked fill
+                self.save()
         elif (pos.took_profit
               and price <= pos.peak_price * (1 - e.trail_pct / 100)):
             await self.close(mint, price, "trailing-stop", sol_price)
@@ -549,17 +823,44 @@ class Trader:
                                 sol_price, 0.5):
                 if mint in self.positions:
                     self.positions[mint].conv_half = True
+                    self.save()
         elif v is not None and v.action == "trim":
             if await self.close(mint, price, "conviction-trim",
                                 sol_price, 0.25):
                 if mint in self.positions:
                     self.positions[mint].conv_trim = True
+                    self.save()
         elif held_min >= e.max_hold_min:
             await self.close(mint, price, "max-hold", sol_price)
         elif (e.momentum_fade_exit and tok and pnl < 0
               and tok.sells_m5 > tok.buys_m5 * 1.5
               and tok.buys_m5 + tok.sells_m5 >= 10):
             await self.close(mint, price, "momentum-fade", sol_price)
+
+    def _fresh_feed_exit_price(self, pos: Position, tok: Token | None,
+                               now: float) -> float:
+        if (not tok or not tok.price_usd
+                or now - getattr(tok, "seen_at", 0) >= 120):
+            return 0.0
+        price = float(tok.price_usd)
+        if pos.entry_price:
+            ratio = max(price / pos.entry_price, pos.entry_price / price)
+            if ratio > MAX_UNVALIDATED_EXIT_PRICE_RATIO:
+                self.audit.write(
+                    "trade", "exit_price_rejected",
+                    mint=pos.mint,
+                    decision="reject",
+                    reason="unvalidated-feed-spike",
+                    evidence={
+                        "feed": price,
+                        "entry": pos.entry_price,
+                        "ratio": round(ratio, 2),
+                        "max_ratio": MAX_UNVALIDATED_EXIT_PRICE_RATIO,
+                        "token": token_snapshot(tok),
+                    },
+                )
+                return 0.0
+        return price
 
     async def tick(self, mint: str, price: float, tok: Token | None,
                    sol_price: float):
@@ -581,10 +882,8 @@ class Trader:
             pos = self.positions[mint]
             tok = tokens.get(mint)
             price = prices.get(mint) or 0.0
-            if not price and tok and now - getattr(tok, "seen_at", 0) < 120:
-                price = tok.price_usd     # fresh feed only — a stale scanner
-                                          # price would freeze stops AND blind
-                                          # the dead-token reaper forever
+            if not price:
+                price = self._fresh_feed_exit_price(pos, tok, now)
             if not price:
                 # dead-token reaper: no price/route for too long = the exit is
                 # gone. Book the loss so breakers see reality, don't sit in limbo.
@@ -622,29 +921,98 @@ class Trader:
         token inside the current tape window. The discovery flagship: the
         database's live opinion, traded at full size. Never runs live."""
         c = self.cfg.copy
-        if self.executor is not None or not c.smart_inflow_paper                 or tok.mint in self.positions:
+        if (self.executor is not None or not c.smart_inflow_paper
+                or tok.mint in self.positions):
+            self.audit.write(
+                "strategy", "smart-inflow",
+                mint=tok.mint,
+                decision="skip",
+                reason=("live-mode" if self.executor is not None
+                        else "disabled" if not c.smart_inflow_paper
+                        else "already-held"),
+                evidence=token_snapshot(tok),
+            )
             return
         if (len(tok.inflow_proven) >= 1
                 and len(tok.inflow_proven) + tok.inflow_promising >= 3):
             self.shadow.mark("inflow-lite", tok)   # looser quorum: measure only
         if len(tok.inflow_proven) < c.min_inflow_proven:
+            self.audit.write(
+                "strategy", "smart-inflow",
+                mint=tok.mint,
+                decision="shadow-only",
+                reason="below-proven-quorum",
+                evidence=token_snapshot(tok),
+            )
             return
         self.shadow.mark("smart-inflow", tok)   # measure the signal regardless
         if tok.verdict == "🔴" or tok.safety < c.require_safety:
+            self.audit.write(
+                "strategy", "smart-inflow",
+                mint=tok.mint,
+                decision="reject",
+                reason="safety",
+                evidence=token_snapshot(tok),
+            )
             return
         if (tok.tape_organic is not None
                 and tok.tape_organic < self.cfg.score.min_organic_green):
+            self.audit.write(
+                "strategy", "smart-inflow",
+                mint=tok.mint,
+                decision="reject",
+                reason="manufactured-tape",
+                evidence=token_snapshot(tok),
+            )
             return
-        if tok.roundtrip_pct is not None and                 tok.roundtrip_pct < self.cfg.honeypot.min_roundtrip_pct:
+        if (tok.roundtrip_pct is not None
+                and tok.roundtrip_pct < self.cfg.honeypot.min_roundtrip_pct):
+            self.audit.write(
+                "strategy", "smart-inflow",
+                mint=tok.mint,
+                decision="reject",
+                reason="bad-roundtrip",
+                evidence=token_snapshot(tok),
+            )
             return
         if time.time() - self.recently_closed.get(tok.mint, 0) < REENTRY_COOLDOWN_S:
+            self.audit.write(
+                "strategy", "smart-inflow",
+                mint=tok.mint,
+                decision="skip",
+                reason="reentry-cooldown",
+                evidence=token_snapshot(tok),
+            )
             return
         if len(self.positions) >= c.max_open_positions or self.breaker(sol_price):
+            self.audit.write(
+                "strategy", "smart-inflow",
+                mint=tok.mint,
+                decision="skip",
+                reason=("max-open-positions" if len(self.positions) >= c.max_open_positions
+                        else "breaker"),
+                evidence={"open_positions": len(self.positions),
+                          "token": token_snapshot(tok)},
+            )
             return
         sol = self._size_sol(tok, False, sol_price)
         if sol < 0.01:
+            self.audit.write(
+                "strategy", "smart-inflow",
+                mint=tok.mint,
+                decision="skip",
+                reason="size-too-small",
+                evidence={"size_sol": sol, "token": token_snapshot(tok)},
+            )
             return
         who = "+".join(w[:4] for w in list(tok.inflow_proven)[:3])
+        self.audit.write(
+            "strategy", "smart-inflow",
+            mint=tok.mint,
+            decision="enter",
+            reason="proven-inflow",
+            evidence={"size_sol": sol, "token": token_snapshot(tok)},
+        )
         await self.open(tok, sol, f"inflow:{who}", "", sol_price)
 
     async def maybe_fresh_green(self, tok: Token, sol_price: float):
@@ -653,13 +1021,31 @@ class Trader:
         c = self.cfg.copy
         if (self.executor is not None or not c.fresh_green_paper
                 or tok.verdict != "🟢" or tok.mint in self.positions):
+            self.audit.write(
+                "strategy", "fresh-green",
+                mint=tok.mint,
+                decision="skip",
+                reason=("live-mode" if self.executor is not None
+                        else "disabled" if not c.fresh_green_paper
+                        else "not-green" if tok.verdict != "🟢"
+                        else "already-held"),
+                evidence=token_snapshot(tok),
+            )
             return
         if time.time() - self.recently_closed.get(tok.mint, 0) < REENTRY_COOLDOWN_S:
+            self.audit.write(
+                "strategy", "fresh-green",
+                mint=tok.mint,
+                decision="skip",
+                reason="reentry-cooldown",
+                evidence=token_snapshot(tok),
+            )
             return                    # no martingale re-buys of a fresh loser
         # regime gate: the shadow ledger's own recent hit rate decides whether
         # the autonomous lane is allowed to hunt. Bad tape -> it parks itself.
         rate, n = self.shadow.recent_hit_rate(lookback=c.regime_lookback)
-        regime_ok = n < 6 or rate >= c.regime_min_hit
+        min_samples = int(getattr(c, "min_regime_samples", 6))
+        regime_ok = n >= min_samples and rate >= c.regime_min_hit
         if regime_ok != self._regime_ok:
             self._regime_ok = regime_ok
             self.log(f"{'☀️ regime clear' if regime_ok else '🌧 regime gate'}: "
@@ -667,36 +1053,100 @@ class Trader:
                      f"{'hunting' if regime_ok else 'parked'}")
         if not regime_ok:
             self.shadow.mark("fresh-green", tok)   # keep measuring while parked
+            self.audit.write(
+                "strategy", "fresh-green",
+                mint=tok.mint,
+                decision="shadow-only",
+                reason="regime-parked",
+                evidence={"hit_rate": round(rate, 3), "samples": n,
+                          "min_samples": min_samples,
+                          "token": token_snapshot(tok)},
+            )
             return
         age = tok.age_min
         if age is None or age > c.fresh_green_max_age_min:
+            self.audit.write(
+                "strategy", "fresh-green",
+                mint=tok.mint,
+                decision="skip",
+                reason="age",
+                evidence={"age_min": age,
+                          "max_age_min": c.fresh_green_max_age_min,
+                          "token": token_snapshot(tok)},
+            )
             return
         if tok.shakeout == "dipping":
             # first-leg snipers are actively exiting — the doctrine entry is
             # the reclaim, never the falling knife. pre/reclaiming both pass.
             self.journal("fresh_green_dip_skip", mint=tok.mint,
                          symbol=tok.symbol)
+            self.audit.write(
+                "strategy", "fresh-green",
+                mint=tok.mint,
+                decision="skip",
+                reason="shakeout-dipping",
+                evidence={"token": token_snapshot(tok)},
+            )
             return
         if len(self.positions) >= c.max_open_positions or self.breaker(sol_price):
+            self.audit.write(
+                "strategy", "fresh-green",
+                mint=tok.mint,
+                decision="skip",
+                reason=("max-open-positions" if len(self.positions) >= c.max_open_positions
+                        else "breaker"),
+                evidence={"open_positions": len(self.positions),
+                          "token": token_snapshot(tok)},
+            )
             return
         self.shadow.mark("fresh-green", tok)
         sol = round(self._size_sol(tok, False, sol_price) * 0.5, 4)
         if sol >= 0.01:
+            self.audit.write(
+                "strategy", "fresh-green",
+                mint=tok.mint,
+                decision="enter",
+                reason="fresh-green",
+                evidence={"size_sol": sol, "hit_rate": round(rate, 3),
+                          "samples": n, "token": token_snapshot(tok)},
+            )
             await self.open(tok, sol, "fresh-green", "", sol_price)
+        else:
+            self.audit.write(
+                "strategy", "fresh-green",
+                mint=tok.mint,
+                decision="skip",
+                reason="size-too-small",
+                evidence={"size_sol": sol, "token": token_snapshot(tok)},
+            )
 
     # ------------------------------------------------------------ reporting
 
     def pnl_summary(self, prices: dict[str, float]) -> dict:
+        self._rollover()
         open_unreal = sum(p.unrealized_usd(prices.get(m, p.entry_price))
                           for m, p in self.positions.items())
+        open_banked = sum(p.realized_usd for p in self.positions.values())
         # banked profit on still-open positions (post take-profit-half) counts
-        realized = (sum(p.realized_usd for p in self.closed)
-                    + sum(p.realized_usd for p in self.positions.values()))
+        retained_realized = (sum(p.realized_usd for p in self.closed)
+                             + open_banked)
+        ledger_realized = self._ledger_realized_totals()
+        if ledger_realized:
+            realized, day_realized = ledger_realized
+        else:
+            realized = retained_realized
+            day_realized = self.day_realized_usd
         wins = sum(1 for p in self.closed if p.realized_usd > 0)
         return {"open": len(self.positions),
                 "closed": len(self.closed),
                 "win_rate": round(wins / len(self.closed), 2) if self.closed else None,
                 "realized_usd": round(realized, 2),
                 "unrealized_usd": round(open_unreal, 2),
+                "open_banked_usd": round(open_banked, 2),
+                "open_total_usd": round(open_banked + open_unreal, 2),
+                "total_pnl_usd": round(realized + open_unreal, 2),
+                "day_realized_usd": round(day_realized, 2),
+                "overall_spent_sol": round(self.overall_spent_sol, 4),
+                "overall_spent_usd": round(self.overall_spent_usd, 2),
                 "day_spent_sol": round(self.day_spent_sol, 3),
                 "shadow": self.shadow.stats()}

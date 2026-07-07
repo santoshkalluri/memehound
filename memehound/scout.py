@@ -20,12 +20,14 @@ import statistics
 import time
 
 from . import sources as S
+from .audit import NullAudit, wallet_grade_snapshot
 from .models import Token, WalletEvent, WalletGrade
 from .rpc import Rpc, parse_swaps
-from .tracker import wallet_history
+from .tracker import transactions_for_signatures, wallet_history
 
 TRACKED_FILE = "tracked.json"
 GRADED_FILE = "graded.json"
+SENSORS_FILE = "sensors.json"
 GRADE_PARALLEL = 4
 MIN_TAKE_SOL = 0.05          # smaller sells are dust/bot noise, not profit-taking
 MIN_WINNER_TAPE = 35         # wash-traded "winners" only yield the operator's wallets
@@ -33,6 +35,7 @@ MAX_WINNER_CHG_PCT = 2000    # beyond ~20x the "gain" is a launch-tick artifact 
                              # tape is all snipers (measured: 3/3 tokens >2700% gave zero
                              # profit-takers; 3/3 in 110-470% gave 4-7)
 _last_birdeye = 0.0          # module-level cadence guard (CU budget is monthly)
+_last_gmgn = 0.0             # GMGN smart/KOL nomination cadence
 BLEED_SOL = -1.0             # re-grade this deep in the red = demoted on the spot
 
 
@@ -54,8 +57,7 @@ async def discover(rpc: Rpc, pair_addrs: list[str], per_pair: int = 12,
         good = [r["signature"] for r in sigs if r.get("err") is None][:per_pair]
         if progress:
             progress(f"pair {pair[:8]}…: sampling {len(good)} txs")
-        for sig in good:
-            tx = await rpc.transaction(sig)
+        for tx in await transactions_for_signatures(rpc, good):
             signer = _tx_signer(tx)
             if signer:
                 seen[signer] = seen.get(signer, 0) + 1
@@ -92,18 +94,12 @@ async def discover_sellers(rpc: Rpc, winners: list[Token],
     say = progress or (lambda *_: None)
     solp = await S.sol_price()
     taken: dict[str, float] = {}                    # wallet -> SOL realized
-    sem = asyncio.Semaphore(GRADE_PARALLEL)
-
-    async def fetch(sig: str):
-        async with sem:
-            return await rpc.transaction(sig)
-
     for tok in winners:
         sigs = await rpc.signatures(tok.pair_address, limit=50)
         good = [r["signature"] for r in sigs
                 if r.get("err") is None][:txs_per_winner]
         found = 0
-        for tx in await asyncio.gather(*(fetch(s) for s in good)):
+        for tx in await transactions_for_signatures(rpc, good):
             signer = _tx_signer(tx)
             if not signer:
                 continue
@@ -194,13 +190,26 @@ def near_miss(g: WalletGrade, scfg) -> bool:
     return met == 2
 
 
+def sensor_candidate(g: WalletGrade, scfg) -> bool:
+    """Watch-only roster: useful signal, not copy-worthy yet."""
+    if passes(g, scfg) or looks_farmed(g):
+        return False
+    return (near_miss(g, scfg)
+            or (g.closed_trades >= 2 and g.net_sol > 0 and g.win_rate >= 0.5))
+
+
 def label_for(g: WalletGrade, via: str = "") -> str:
     tier = ("S" if g.net_sol >= 10 and g.win_rate >= 0.7 else
             "A" if g.net_sol >= 3 and g.win_rate >= 0.6 else "B")
     tag = {"winner": "💰", "birdeye": "🐦", "launchwin": "🎓",
-           "position": "🐳"}.get(via, "")
+           "position": "🐳", "gmgn-smartmoney": "🧠",
+           "gmgn-kol": "📣"}.get(via, "")
     return (f"scout:{tier}{tag} {g.win_rate:.0%} wr, {g.net_sol:+.1f} SOL, "
             f"{g.closed_trades} trades")
+
+
+def sensor_label_for(g: WalletGrade, via: str = "") -> str:
+    return "watch:" + label_for(g, via)
 
 
 class Store:
@@ -210,8 +219,11 @@ class Store:
     def __init__(self, data_dir: str):
         self.path = os.path.join(data_dir, TRACKED_FILE)
         self.graded_path = os.path.join(data_dir, GRADED_FILE)
+        self.sensors_path = os.path.join(data_dir, SENSORS_FILE)
         self.wallets: dict[str, dict] = self._read(self.path)
         self.graded: dict[str, dict] = self._read(self.graded_path)
+        self.sensors: dict[str, dict] = self._read(self.sensors_path)
+        self._sensor_cap: int | None = None
 
     @staticmethod
     def _read(path) -> dict:
@@ -233,6 +245,21 @@ class Store:
             mine = self.graded.get(w)
             if mine is None or row.get("at", 0) > mine.get("at", 0):
                 self.graded[w] = row
+        for w, row in self._read(self.sensors_path).items():
+            if w in self.wallets:
+                continue
+            mine = self.sensors.get(w)
+            if mine is None or row.get("at", 0) > mine.get("at", 0):
+                self.sensors[w] = row
+        for w in list(self.sensors):
+            if w in self.wallets:
+                del self.sensors[w]
+        if self._sensor_cap is not None and len(self.sensors) > self._sensor_cap:
+            ranked = sorted(self.sensors.items(),
+                            key=lambda kv: (kv[1].get("net_sol", 0),
+                                            kv[1].get("closed_trades", 0)),
+                            reverse=True)
+            self.sensors = dict(ranked[:self._sensor_cap])
         if len(self.graded) > 5000:            # keep the freshest verdicts
             keep = dict(sorted(self.graded.items(),
                                key=lambda kv: kv[1].get("at", 0))[-5000:])
@@ -241,7 +268,8 @@ class Store:
             self.graded.clear()
             self.graded.update(keep)
         for path, payload in ((self.path, self.wallets),
-                              (self.graded_path, self.graded)):
+                              (self.graded_path, self.graded),
+                              (self.sensors_path, self.sensors)):
             tmp = path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(payload, f, indent=1)
@@ -261,12 +289,28 @@ class Store:
                                  "via": via, "near": near, **g.as_dict()}
 
     def add(self, g: WalletGrade, max_wallets: int, via: str = ""):
+        self.sensors.pop(g.wallet, None)
         self.wallets[g.wallet] = {**g.as_dict(), "via": via,
                                   "label": label_for(g, via)}
         if len(self.wallets) > max_wallets:      # keep the best, drop the rest
             ranked = sorted(self.wallets.items(),
                             key=lambda kv: kv[1].get("net_sol", 0), reverse=True)
             self.wallets = dict(ranked[:max_wallets])
+        self.save()
+
+    def add_sensor(self, g: WalletGrade, max_sensors: int, via: str = ""):
+        if g.wallet in self.wallets:
+            return
+        self._sensor_cap = max_sensors
+        self.sensors[g.wallet] = {**g.as_dict(), "via": via,
+                                  "label": sensor_label_for(g, via),
+                                  "at": time.time()}
+        if len(self.sensors) > max_sensors:
+            ranked = sorted(self.sensors.items(),
+                            key=lambda kv: (kv[1].get("net_sol", 0),
+                                            kv[1].get("closed_trades", 0)),
+                            reverse=True)
+            self.sensors = dict(ranked[:max_sensors])
         self.save()
 
 
@@ -290,13 +334,14 @@ def apply_revalidation(row: dict, g: WalletGrade, scfg) -> str:
 
 
 async def revalidate(cfg, rpc: Rpc, store: Store,
-                     progress=None) -> list[tuple[str, str, str]]:
+                     progress=None, audit=None) -> list[tuple[str, str, str]]:
     """Tracked wallets must KEEP earning their spot: re-grade everyone past
     the revalidation age at winner-channel depth. Wallet performance decays
     in hours (measured: an A-tier pass went cold within 4h) and a stale list
     feeds the copy engine losses. Returns [(wallet, action, label)]."""
     scfg = cfg.scout
     say = progress or (lambda *_: None)
+    audit = audit or NullAudit()
     now = time.time()
     due = [w for w, row in store.wallets.items()
            if now - row.get("revalidated_at", row.get("graded_at", 0))
@@ -309,6 +354,13 @@ async def revalidate(cfg, rpc: Rpc, store: Store,
         row = store.wallets[w]
         action = apply_revalidation(row, g, scfg)
         out.append((w, action, row["label"]))
+        audit.write(
+            "scout", "revalidate",
+            wallet=w,
+            decision=action,
+            reason=row.get("via", ""),
+            evidence=wallet_grade_snapshot(g),
+        )
         say(f"revalidate {w[:6]}…: {g.closed_trades}cl {g.win_rate:.0%} "
             f"{g.net_sol:+.2f} SOL → {action}")
         if action == "demoted":
@@ -322,13 +374,15 @@ async def revalidate(cfg, rpc: Rpc, store: Store,
 async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
                     progress=None,
                     winners: list[Token] | None = None,
-                    launch_buyers: list[str] | None = None
+                    launch_buyers: list[str] | None = None,
+                    audit=None
                     ) -> list[WalletGrade]:
     """Discover (winner-sellers first, hot-pair signers as padding) -> grade
     (parallel) -> persist. Known wallets inside the regrade TTL are skipped,
     so every run spends its budget on new blood."""
     scfg = cfg.scout
     say = progress or (lambda *_: None)
+    audit = audit or NullAudit()
     via: dict[str, str] = {}
     cands: list[str] = []
     if winners:
@@ -362,6 +416,18 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
             # it). They get the 30-day ruler and grade-only status instead.
             via[w] = "position"
             cands.append(w)
+    global _last_gmgn
+    gcfg = getattr(cfg, "gmgn", None)
+    if (getattr(gcfg, "enabled", False) and len(cands) < scfg.grade_per_run
+            and time.time() - _last_gmgn > scfg.gmgn_every_min * 60):
+        _last_gmgn = time.time()
+        rows = await S.gmgn_track_wallets(gcfg)
+        fresh = [(w, src) for w, src in rows if w not in via]
+        say(f"gmgn nominates {len(fresh)} smart/KOL wallet(s) — "
+            "chain grader decides")
+        for w, src in fresh:
+            via[w] = src
+            cands.append(w)
     if pair_addrs and len(cands) < scfg.grade_per_run:
         say(f"padding with traders on {len(pair_addrs)} hot pairs…")
         for w in await discover(rpc, pair_addrs, scfg.traders_per_pair,
@@ -369,8 +435,19 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
             if w not in via:
                 via[w] = "hot-pair"
                 cands.append(w)
-    skipped = sum(1 for w in cands if w in store.wallets
-                  or store.graded_recently(w, scfg.regrade_after_h))
+    skipped = 0
+    for w in cands:
+        known = w in store.wallets or store.graded_recently(
+            w, scfg.regrade_after_h)
+        skipped += int(known)
+        audit.write(
+            "scout", "nomination",
+            wallet=w,
+            decision="skip" if known else "grade",
+            reason="already-known" if known else via.get(w, ""),
+            evidence={"via": via.get(w, ""),
+                      "already_tracked": w in store.wallets},
+        )
     cands = [w for w in cands
              if w not in store.wallets
              and not store.graded_recently(w, scfg.regrade_after_h)
@@ -401,11 +478,28 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
         store.record(g, ok, via.get(w, ""), near=near_miss(g, scfg))
         if ok:
             store.add(g, scfg.max_wallets, via.get(w, ""))
+        elif sensor_candidate(g, scfg) or (slow and passes(g, scfg)):
+            store.add_sensor(g, scfg.max_sensors, via.get(w, ""))
+        decision = ("track" if ok else
+                    "sensor" if g.wallet in store.sensors else
+                    "reject")
+        reason = ("passed" if ok else
+                  "position-grade-only" if slow and passes(g, scfg) else
+                  "near-miss" if g.wallet in store.sensors else
+                  "below-bar")
+        audit.write(
+            "scout", "grade",
+            wallet=w,
+            decision=decision,
+            reason=reason,
+            evidence={"via": via.get(w, ""),
+                      **wallet_grade_snapshot(g)},
+        )
         done += 1
         say(f"[{done}/{len(cands)}] {w[:6]}… ({via.get(w, '?')}) "
             f"{g.closed_trades} closed, "
             f"{g.win_rate:.0%} wr, {g.net_sol:+.2f} SOL "
-            f"{'→ TRACKING 🧠' if ok else ''}")
+            f"{'→ TRACKING 🧠' if ok else '→ SENSOR 👁' if g.wallet in store.sensors else ''}")
         return g
 
     grades = list(await asyncio.gather(*(grade_one(w) for w in cands)))

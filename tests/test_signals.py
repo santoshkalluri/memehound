@@ -39,12 +39,18 @@ def test_launch_progress_in_intel():
 
 def test_fresh_green_skips_the_falling_knife(cfg):
     import asyncio
+    import time
     from memehound.trader import Trader
     tok = Token(mint="M", symbol="X", price_usd=0.001, liquidity_usd=60_000,
                 vol_m5=8000, score=80.0, safety=80, momentum=70, verdict="🟢",
                 roundtrip_pct=98.0, decimals=6, shakeout="dipping",
-                pair_created_ms=int((__import__("time").time() - 300) * 1000))
+                pair_created_ms=int((time.time() - 300) * 1000))
     t = Trader(cfg, cfg.data_dir)
+    now = time.time()
+    for i in range(cfg.copy.min_regime_samples):
+        t.shadow.marks.append({"mint": f"regime{i}", "symbol": "s",
+                               "kind": "green", "t0": now - i, "p0": 1.0,
+                               "p15": 1.0, "p60": 2.0, "p240": 2.0})
     run = asyncio.get_event_loop_policy().new_event_loop().run_until_complete
     run(t.maybe_fresh_green(tok, 80.0))
     assert not t.positions                    # dipping = no entry

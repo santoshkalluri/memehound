@@ -7,25 +7,73 @@ Design rules:
 """
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 import time
 
 from rich import box
 from rich.align import Align
+from rich.cells import cell_len, set_cell_size
+from rich.console import Group
 from rich.layout import Layout
 from rich.panel import Panel
+from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
+from .diagnostics import STATUS_ORDER
+
 SUB = "₀₁₂₃₄₅₆₇₈₉"
 WIDE_AT = 118          # columns needed for the two-pane layout + full table
+INTEL_CONTEXT_AT = 140  # columns needed for dense intel + source context
+INTEL_VERBOSE_AT = 202  # columns needed for page-2 source-context columns
 LINE_RE = re.compile(r"^(\d\d:\d\d:\d\d)\s+(.*)$")
+TRADE_FEED_RE = re.compile(
+    r"(?:\b(?:PAPER|LIVE)\s+(?:BUY|SELL|SOLD)\b|👁.*\b(?:BUY|SELL|SOLD)\b)"
+)
+MEMEHOUND_TRADE_RE = re.compile(r"\b(?:PAPER|LIVE)\s+(?:BUY|SELL|SOLD)\b")
+MEMEHOUND_MODE_RE = re.compile(
+    r"^(\d\d:\d\d:\d\d\s+\S+\s+)(?:PAPER|LIVE)\s+"
+)
+MEMEHOUND_BUY_ROW_RE = re.compile(
+    r"^(\d\d:\d\d:\d\d)\s+(\S+)\s+(?:(?:PAPER|LIVE)\s+)?"
+    r"BUY\s+(\S+)\s+([0-9.]+)\s+SOL\b"
+    r"(?:\s+@\s+(\S+))?(?:\s+\(([^)]*)\))?"
+)
+MEMEHOUND_SELL_ROW_RE = re.compile(
+    r"^(\d\d:\d\d:\d\d)\s+(\S+)\s+(?:(?:PAPER|LIVE)\s+)?"
+    r"(SELL|SOLD)\s+(\S+)\s+(\d+%)\s+@\s+(\S+)"
+    r"(?:\s+\(([^)]*)\))?(?:\s+pnl(?:\s+(\S+))?)?"
+)
+SMART_WALLET_TRADE_RE = re.compile(r"👁.*\b(?:BUY|SELL|SOLD)\b")
+MEMEHOUND_REASON_CODES = {
+    "take-profit-half": "profit",
+    "trailing-stop": "trail",
+    "conviction-trim": "trim",
+    "conviction-fade": "fade",
+    "momentum-fade": "fade",
+    "break-even-stop": "BE",
+    "stop-loss": "stop",
+    "rug-risk": "rug",
+    "hard-rug": "rug",
+    "no-sell-route": "route",
+}
+SPARK_LEVELS = {ch: i for i, ch in enumerate("▁▂▃▄▅▆▇█")}
 FEED_STYLES = (("🟩", "bold green"), ("🟥", "bold red"), ("🟢", "green"),
                ("👁", "cyan"), ("⛔", "yellow"), ("🕸", "yellow"),
                ("💀", "red"), ("🧠", "magenta"), ("🛡", "blue"),
                ("🔭", "magenta"), ("📡", "bright_black"),
                ("⚡", "bright_black"))
+SIG_MAP = {6: "UP", 7: "ATH", 11: "CTO", 12: "SM", 13: "CALL"}
+NICK_LEFT = (
+    "Apex", "Nova", "Pulse", "Neon", "Orbit", "Vector", "Cipher", "Atlas",
+    "Signal", "Prism", "Cobalt", "Zenith", "Vertex", "Echo", "Flux", "Ion",
+)
+NICK_RIGHT = (
+    "Blade", "Grid", "Lens", "Stack", "Vault", "Spark", "Drift", "Rail",
+    "Forge", "Quanta", "Index", "Beacon", "Trace", "Loop", "Arc", "Node",
+)
 
 
 # braille dots: row-in-cell (0..3) -> (left-column bit, right-column bit)
@@ -93,11 +141,33 @@ def fmt_price(p: float) -> str:
 
 
 def fmt_usd(v: float) -> str:
+    if v >= 1_000_000_000:
+        return f"{v / 1e9:.1f}B"
     if v >= 1_000_000:
         return f"{v / 1e6:.1f}M"
     if v >= 1_000:
         return f"{v / 1e3:.1f}k"
     return f"{v:.0f}"
+
+
+def fmt_fdv(v: float) -> str:
+    if v >= 10_000_000_000:
+        return f"{v / 1e9:.0f}B"
+    if v >= 1_000_000_000:
+        return f"{v / 1e9:.1f}B"
+    if v >= 100_000_000:
+        return f"{v / 1e6:.0f}M"
+    if v >= 10_000_000:
+        return f"{v / 1e6:.1f}M"
+    return fmt_usd(v)
+
+
+def fmt_mcap(tok: Token) -> str:
+    cap = getattr(tok, "market_cap_usd", 0.0) or 0.0
+    if cap > 0:
+        return fmt_usd(cap)
+    fdv = getattr(tok, "fdv", 0.0) or 0.0
+    return f"fdv {fmt_fdv(fdv)}" if fdv > 0 else "n/a"
 
 
 def fmt_age(minutes: float | None) -> str:
@@ -106,7 +176,14 @@ def fmt_age(minutes: float | None) -> str:
     if minutes < 60:
         return f"{minutes:.0f}m"
     if minutes < 1440:
-        return f"{minutes / 60:.0f}h{minutes % 60:.0f}m"
+        hours = int(minutes // 60)
+        mins = int(round(minutes % 60))
+        if mins == 60:
+            hours += 1
+            mins = 0
+        if hours >= 10:
+            return f"{hours}h"
+        return f"{hours}h{mins}m"
     return f"{minutes / 1440:.1f}d"
 
 
@@ -120,12 +197,580 @@ def trend_cell(tok) -> Text:
     arrow = "↑" if t > 5 else "↗" if t > 1 else "→" if t > -1 else \
             "↘" if t > -5 else "↓"
     style = "green" if t > 1 else "red" if t < -1 else "dim"
-    return Text(f"{tok.spark}{arrow}" if tok.spark else arrow, style=style)
+    spark = spark_trace(str(getattr(tok, "spark", "") or ""), 6)
+    return Text(f"{spark}{arrow}" if spark else arrow, style=style)
+
+
+def spark_trace(spark: str, width: int = 6) -> str:
+    chars = [ch for ch in str(spark or "") if ch in SPARK_LEVELS]
+    return "".join(chars[-width:])
+
+
+def verdict_cell(tok) -> Text:
+    verdict = str(getattr(tok, "verdict", "") or "")
+    if "🟢" in verdict:
+        return Text("●", style="green")
+    if "🟡" in verdict:
+        return Text("●", style="yellow")
+    return Text("●", style="red")
+
+
+def score_delta_cell(tok) -> Text:
+    t = float(getattr(tok, "trend", 0.0) or 0.0)
+    style = "green" if t > 1 else "red" if t < -1 else "dim"
+    return Text(f"{t:+.0f}", style=style)
+
+
+def move_cell(value) -> Text:
+    if value is None:
+        return Text("·", style="dim")
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return Text("·", style="dim")
+    arrow = "↑" if v >= 5 else "↗" if v > 0.5 else "→" if v > -0.5 else \
+            "↘" if v > -5 else "↓"
+    style = "green" if v > 0.5 else "red" if v < -0.5 else "dim"
+    mag = abs(v)
+    if mag >= 1000:
+        body = f"{mag / 1000:.1f}".rstrip("0").rstrip(".") + "k"
+    else:
+        body = f"{mag:.0f}%"
+    return Text(f"{arrow}{body}", style=style)
+
+
+def page_key(page: str | int | None) -> str:
+    p = str(page or "trade").lower()
+    if p in {"4", "diag", "diagnostics", "doctor", "health"}:
+        return "diag"
+    if p in {"3", "flow", "feed", "wallets", "overview"}:
+        return "flow"
+    if p in {"2", "intel", "intelligence", "signals", "gmgn"}:
+        return "intel"
+    return "trade"
+
+
+def page_label(page: str | int | None) -> str:
+    page = page_key(page)
+    if page == "diag":
+        return "page 4/4 diag"
+    if page == "flow":
+        return "page 3/4 flow"
+    return "page 2/4 intel" if page == "intel" else "page 1/4 trade"
+
+
+def gmgn_cell(tok, compact: bool = False) -> Text:
+    sig_map = {6: "UP", 7: "ATH", 11: "CTO", 12: "SM", 13: "CALL"}
+    sigs = [sig_map.get(int(s), str(s)) for s in
+            sorted(set(getattr(tok, "gmgn_signal_types", []) or []))]
+    risk = []
+    if getattr(tok, "gmgn_is_honeypot", None) is True:
+        risk.append("HP")
+    if getattr(tok, "gmgn_is_wash_trading", None) is True:
+        risk.append("WASH")
+    rug = getattr(tok, "gmgn_rug_ratio", None)
+    if rug is not None and rug > 0.3:
+        risk.append(f"R{rug:.1f}")
+    bundler = getattr(tok, "gmgn_bundler_rate", None)
+    insider = getattr(tok, "gmgn_insider_rate", None)
+    if bundler is not None and bundler > 0.3:
+        risk.append(f"B{bundler:.1f}")
+    if insider is not None and insider > 0.3:
+        risk.append(f"I{insider:.1f}")
+
+    sm = int(getattr(tok, "gmgn_smart_degen_count", 0) or 0)
+    kol = int(getattr(tok, "gmgn_renowned_count", 0) or 0)
+    sm_buyers = int(getattr(tok, "gmgn_smart_buyers", 0) or 0)
+    kol_buyers = int(getattr(tok, "gmgn_kol_buyers", 0) or 0)
+    sm_buys = int(getattr(tok, "gmgn_smart_buy_count", 0) or 0)
+    kol_buys = int(getattr(tok, "gmgn_kol_buy_count", 0) or 0)
+    sm_usd = float(getattr(tok, "gmgn_smart_buy_usd", 0.0) or 0.0)
+    kol_usd = float(getattr(tok, "gmgn_kol_buy_usd", 0.0) or 0.0)
+    hot = int(getattr(tok, "gmgn_hot_level", 0) or 0)
+    visits = int(getattr(tok, "gmgn_visiting_count", 0) or 0)
+    kline = getattr(tok, "gmgn_kline_trend_pct", None)
+    has_buys = sm_buyers or kol_buyers or sm_buys or kol_buys or sm_usd or kol_usd
+    has_gmgn = (has_buys or sm or kol or hot or visits or sigs or risk or
+                kline is not None or any(str(s).startswith("gmgn")
+                                         for s in getattr(tok, "sources", set())))
+    if not has_gmgn:
+        return Text("·", style="dim")
+
+    out = Text()
+    if compact:
+        out.append(" G", style="magenta")
+        if has_buys:
+            out.append(f"${sm_buyers or sm_buys}/{kol_buyers or kol_buys}",
+                       style="magenta")
+        elif sm or kol:
+            out.append(f"{sm}/{kol}", style="magenta")
+        elif sigs:
+            out.append(sigs[0][:3], style="cyan")
+        elif hot:
+            out.append(f"H{hot}", style="yellow")
+        if risk:
+            out.append("!", style="bold red")
+        return out
+
+    parts: list[tuple[str, str]] = []
+    if sm_buyers or sm_buys or sm_usd:
+        n = sm_buyers or sm_buys
+        parts.append((f"SM{n} ${fmt_usd(sm_usd)}", "bold magenta"))
+    if kol_buyers or kol_buys or kol_usd:
+        n = kol_buyers or kol_buys
+        parts.append((f"K{n} ${fmt_usd(kol_usd)}", "cyan"))
+    if parts:
+        if risk:
+            parts.append(("/".join(risk[:2]), "bold red"))
+        for i, (text, style) in enumerate(parts[:3]):
+            if i:
+                out.append(" ", style="dim")
+            out.append(text, style=style)
+        return out
+    if not has_buys and (sm or kol):
+        parts.append((f"hold SM{sm}/K{kol}", "magenta"))
+        if risk:
+            parts.append(("/".join(risk[:2]), "bold red"))
+        for i, (text, style) in enumerate(parts[:2]):
+            if i:
+                out.append(" ", style="dim")
+            out.append(text, style=style)
+        return out
+    if hot:
+        parts.append((f"heat H{hot}", "yellow"))
+    elif visits:
+        parts.append((f"heat V{fmt_usd(visits)}", "yellow"))
+    if sigs:
+        parts.append(("sig:" + "/".join(sigs[:2]), "cyan"))
+    if kline is not None:
+        parts.append((f"K{float(kline):+.0f}%", "green" if kline >= 0 else "red"))
+    if risk:
+        parts.append(("/".join(risk[:2]), "bold red"))
+    for i, (text, style) in enumerate(parts[:5]):
+        if i:
+            out.append(" ", style="dim")
+        out.append(text, style=style)
+    return out or Text("gmgn", style="magenta")
+
+
+def risk_cell(tok) -> Text:
+    bits: list[tuple[str, str]] = []
+    auth = "".join({True: "✓", False: "✗", None: "·"}[x]
+                   for x in (tok.mint_renounced, tok.freeze_renounced))
+    if auth != "✓✓":
+        bits.append((f"auth{auth}", "yellow" if "✗" not in auth else "red"))
+    if tok.rug_score is not None and tok.rug_score >= 35:
+        bits.append((f"rug{tok.rug_score:.0f}", "red" if tok.rug_score >= 60
+                     else "yellow"))
+    if tok.tape_organic is not None and tok.tape_organic < 55:
+        bits.append((f"tape{tok.tape_organic:.0f}",
+                     "red" if tok.tape_organic < 40 else "yellow"))
+    if getattr(tok, "gmgn_is_honeypot", None) is True:
+        bits.append(("HP", "bold red"))
+    if getattr(tok, "gmgn_is_wash_trading", None) is True:
+        bits.append(("wash", "yellow"))
+    rug = getattr(tok, "gmgn_rug_ratio", None)
+    if rug is not None and rug > 0.3:
+        bits.append((f"gR{rug:.1f}", "red"))
+    if not bits:
+        return Text("clean", style="green")
+    out = Text()
+    for i, (text, style) in enumerate(bits[:3]):
+        if i:
+            out.append(" ", style="dim")
+        out.append(text, style=style)
+    return out
+
+
+def source_cell(tok) -> Text:
+    labels = []
+    for src in sorted(getattr(tok, "sources", set()) or []):
+        s = str(src)
+        if s.startswith("gmgn-smartmoney"):
+            label = "SM buy"
+        elif s.startswith("gmgn-kol"):
+            label = "KOL buy"
+        elif s.startswith("gmgn-trending"):
+            label = "trend"
+        elif s.startswith("gmgn-hot"):
+            label = "hot"
+        elif s.startswith("gmgn-signal"):
+            label = "signal"
+        elif s.startswith("gmgn-trenches"):
+            label = "trench"
+        elif s.startswith("gecko-new"):
+            label = "new"
+        elif s.startswith("gecko-trend"):
+            label = "gecko"
+        elif "dex" in s:
+            label = "dex"
+        elif "pump" in s:
+            label = "launch"
+        else:
+            label = s[:8]
+        if label not in labels:
+            labels.append(label)
+    return Text(", ".join(labels[:4]) or "·", style="dim")
+
+
+def gmgn_holders_cell(tok) -> Text:
+    sm = int(getattr(tok, "gmgn_smart_degen_count", 0) or 0)
+    kol = int(getattr(tok, "gmgn_renowned_count", 0) or 0)
+    holders = int(getattr(tok, "gmgn_holder_count", 0) or 0)
+    out = Text()
+    if sm or kol:
+        out.append(f"SM{sm}/K{kol}", style="magenta")
+    if holders:
+        if out:
+            out.append(" ", style="dim")
+        out.append(f"H{fmt_usd(holders)}", style="cyan")
+    return out or Text("·", style="dim")
+
+
+def gmgn_heat_cell(tok) -> Text:
+    sig_map = {6: "UP", 7: "ATH", 11: "CTO", 12: "SM", 13: "CALL"}
+    hot = int(getattr(tok, "gmgn_hot_level", 0) or 0)
+    visits = int(getattr(tok, "gmgn_visiting_count", 0) or 0)
+    sigs = [sig_map.get(int(s), str(s)) for s in
+            sorted(set(getattr(tok, "gmgn_signal_types", []) or []))]
+    kline = getattr(tok, "gmgn_kline_trend_pct", None)
+    out = Text()
+    if hot:
+        out.append(f"H{hot}", style="yellow")
+    elif visits:
+        out.append(f"V{fmt_usd(visits)}", style="yellow")
+    if sigs:
+        if out:
+            out.append(" ", style="dim")
+        out.append("/".join(sigs[:2]), style="cyan")
+    if kline is not None:
+        if out:
+            out.append(" ", style="dim")
+        out.append(f"K{float(kline):+.0f}%",
+                   style="green" if float(kline) >= 0 else "red")
+    return out or Text("·", style="dim")
+
+
+def compact_usd(v: float) -> str:
+    return fmt_usd(v).replace(".0B", "B").replace(".0M", "M").replace(".0k", "k")
+
+
+def compact_flow_usd(v: float, coarse: bool = False) -> str:
+    if not coarse:
+        return compact_usd(v)
+    if v >= 1_000_000_000:
+        return f"{v / 1e9:.0f}B"
+    if v >= 1_000_000:
+        return f"{v / 1e6:.0f}M"
+    if v >= 1_000:
+        return f"{v / 1e3:.0f}k"
+    return f"{v:.0f}"
+
+
+def compact_moves_cell(tok) -> Text:
+    vals = []
+    for value in (tok.chg_m5, tok.chg_m30, tok.chg_h1):
+        if value is None:
+            vals.append("·")
+            continue
+        try:
+            vals.append(f"{float(value):+.0f}")
+        except (TypeError, ValueError):
+            vals.append("·")
+    nums = [float(v) for v in (tok.chg_m5, tok.chg_m30, tok.chg_h1)
+            if v is not None]
+    style = "green" if nums and sum(nums) > 0 else "red" if nums else "dim"
+    return Text("/".join(vals), style=style)
+
+
+def compact_gmgn_flow_cell(tok) -> Text:
+    sm_buyers = int(getattr(tok, "gmgn_smart_buyers", 0) or 0)
+    kol_buyers = int(getattr(tok, "gmgn_kol_buyers", 0) or 0)
+    sm_buys = int(getattr(tok, "gmgn_smart_buy_count", 0) or 0)
+    kol_buys = int(getattr(tok, "gmgn_kol_buy_count", 0) or 0)
+    sm_usd = float(getattr(tok, "gmgn_smart_buy_usd", 0.0) or 0.0)
+    kol_usd = float(getattr(tok, "gmgn_kol_buy_usd", 0.0) or 0.0)
+    sm = int(getattr(tok, "gmgn_smart_degen_count", 0) or 0)
+    kol = int(getattr(tok, "gmgn_renowned_count", 0) or 0)
+    parts = []
+    if sm_buyers or sm_buys or sm_usd:
+        parts.append(f"S{sm_buyers or sm_buys}:{compact_flow_usd(sm_usd)}")
+    if kol_buyers or kol_buys or kol_usd:
+        parts.append(f"K{kol_buyers or kol_buys}:{compact_flow_usd(kol_usd)}")
+    if parts:
+        text = " ".join(parts)
+        if len(text) > 13:
+            coarse = []
+            if sm_buyers or sm_buys or sm_usd:
+                coarse.append(
+                    f"S{sm_buyers or sm_buys}:{compact_flow_usd(sm_usd, True)}")
+            if kol_buyers or kol_buys or kol_usd:
+                coarse.append(
+                    f"K{kol_buyers or kol_buys}:{compact_flow_usd(kol_usd, True)}")
+            text = " ".join(coarse)
+        if len(text) > 13:
+            text = f"S{fmt_usd(sm_buyers or sm_buys)}/K{fmt_usd(kol_buyers or kol_buys)}"
+        return Text(text, style="magenta")
+    if sm or kol:
+        return Text(f"hold S{sm}/K{kol}", style="magenta")
+    sigs = [SIG_MAP.get(int(s), str(s)) for s in
+            sorted(set(getattr(tok, "gmgn_signal_types", []) or []))]
+    if sigs:
+        return Text("sig " + "/".join(sigs[:2]), style="cyan")
+    hot = int(getattr(tok, "gmgn_hot_level", 0) or 0)
+    return Text(f"H{hot}" if hot else "·", style="yellow" if hot else "dim")
+
+
+def compact_holders_cell(tok) -> Text:
+    sm = int(getattr(tok, "gmgn_smart_degen_count", 0) or 0)
+    kol = int(getattr(tok, "gmgn_renowned_count", 0) or 0)
+    holders = int(getattr(tok, "gmgn_holder_count", 0) or 0)
+    parts = []
+    if sm or kol:
+        parts.append(f"S{sm}/K{kol}")
+    if holders:
+        parts.append(f"H{compact_usd(holders)}")
+    return Text(" ".join(parts) if parts else "·",
+                style="magenta" if sm or kol else "cyan" if holders else "dim")
+
+
+def compact_heat_cell(tok) -> Text:
+    hot = int(getattr(tok, "gmgn_hot_level", 0) or 0)
+    visits = int(getattr(tok, "gmgn_visiting_count", 0) or 0)
+    sigs = [SIG_MAP.get(int(s), str(s)) for s in
+            sorted(set(getattr(tok, "gmgn_signal_types", []) or []))]
+    head = f"H{hot}" if hot else f"V{compact_usd(visits)}" if visits else ""
+    tail = "/".join(sigs[:2])
+    text = f"{head} {tail}".strip() if head or tail else "·"
+    return Text(text, style="yellow" if head else "cyan" if tail else "dim")
+
+
+def compact_risk_cell(tok) -> Text:
+    if getattr(tok, "gmgn_is_honeypot", None) is True:
+        return Text("HP", style="bold red")
+    if getattr(tok, "gmgn_is_wash_trading", None) is True:
+        return Text("wash", style="yellow")
+    if tok.rug_score is not None and tok.rug_score >= 35:
+        return Text(f"rug{tok.rug_score:.0f}",
+                    style="red" if tok.rug_score >= 60 else "yellow")
+    rug = getattr(tok, "gmgn_rug_ratio", None)
+    if rug is not None and rug > 0.3:
+        return Text(f"gR{rug:.1f}", style="red")
+    if tok.mint_renounced is False or tok.freeze_renounced is False:
+        return Text("auth!", style="red")
+    return Text("ok", style="green")
+
+
+def ellipsize_cells(text: str, max_cells: int) -> str:
+    text = str(text or "")
+    if cell_len(text) <= max_cells:
+        return text
+    if max_cells <= 1:
+        return set_cell_size(text, max(0, max_cells))
+    return set_cell_size(text, max_cells - 1) + "…"
 
 
 def pnl_cell(pct: float) -> Text:
-    return Text(f"{'▲' if pct >= 0 else '▼'}{abs(pct):.0f}%",
+    return Text(f"{'▲' if pct >= 0 else '▼'} {abs(pct):.0f}%",
                 style="bold green" if pct >= 0 else "bold red")
+
+
+def position_source_wallet(reason: str) -> str:
+    reason = str(reason or "")
+    if reason.startswith("copy:"):
+        return reason[5:].split("+", 1)[0]
+    if reason.startswith("inflow:"):
+        return reason[7:].split("+", 1)[0]
+    return ""
+
+
+def roster_wallet_for_source(source: str, roster: dict | None = None) -> str:
+    if not source or not roster:
+        return ""
+    if source in roster:
+        return source
+    matches = [addr for addr in roster if str(addr).startswith(source)]
+    return matches[0] if len(matches) == 1 else ""
+
+
+def position_via(reason: str, roster: dict | None = None) -> str:
+    reason = str(reason or "")
+    source = position_source_wallet(reason)
+    if source:
+        wallet = roster_wallet_for_source(source, roster)
+        return wallet_nickname(wallet) if wallet else source[:6]
+    if reason == "fresh-green":
+        return "fresh"
+    return reason[:10]
+
+
+def position_via_text(reason: str, roster: dict | None = None) -> Text:
+    source = position_source_wallet(reason)
+    wallet = roster_wallet_for_source(source, roster)
+    label = position_via(reason, roster)
+    if wallet:
+        return Text(label, style=Style(color="cyan",
+                                       link=f"https://gmgn.ai/sol/address/{wallet}"))
+    return Text(label, style="cyan")
+
+
+def position_meter(score) -> Text:
+    if score is None:
+        return Text("▱▱▱▱ ·", style="dim")
+    try:
+        value = float(score)
+    except (TypeError, ValueError):
+        return Text("▱▱▱▱ ·", style="dim")
+    filled = max(0, min(4, int(round(value / 25.0))))
+    style = "green" if value >= 65 else "yellow" if value >= 40 else "red"
+    return Text("▰" * filled + "▱" * (4 - filled) + f" {value:.0f}",
+                style=style)
+
+
+def position_risk_cell(pos, score) -> Text:
+    if getattr(pos, "risk_flags", None):
+        return Text("RUG", style="bold red")
+    return position_meter(score)
+
+
+def position_sell_buttons() -> Text:
+    actions = Text()
+    actions.append("[25]", style="yellow")
+    actions.append("  ")
+    actions.append("[50]", style="yellow")
+    actions.append("  ")
+    actions.append("[100]", style="bold red")
+    actions.append("  ")
+    actions.append("[ALL]", style="bold red")
+    return actions
+
+
+def position_action_buttons() -> Text:
+    actions = Text("BUY ", style="bold green")
+    actions.append("[BUY]", style="bold green")
+    actions.append("  ")
+    actions.append("SELL ", style="bold red")
+    actions.append_text(position_sell_buttons())
+    return actions
+
+
+def position_pnl_values(pos, prices: dict) -> tuple[float, float]:
+    current = prices.get(pos.mint, pos.entry_price)
+    pct = pos.pnl_pct(current)
+    upnl = pos.unrealized_usd(current)
+    row_pnl = float(getattr(pos, "realized_usd", 0.0) or 0.0) + upnl
+    return float(pct), float(row_pnl)
+
+
+def position_remaining_fraction(pos) -> float:
+    try:
+        realized = abs(float(getattr(pos, "realized_usd", 0.0) or 0.0))
+    except (TypeError, ValueError):
+        realized = 0.0
+    if realized < 1e-9:
+        return 1.0
+    try:
+        entry_price = float(getattr(pos, "entry_price", 0.0) or 0.0)
+        qty = float(getattr(pos, "qty", 0.0) or 0.0)
+        usd_in = float(getattr(pos, "usd_in", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return 1.0
+    if entry_price <= 0 or usd_in <= 0:
+        return 1.0
+    return max(0.0, min(1.0, qty * entry_price / usd_in))
+
+
+def position_remaining_sol(pos) -> float:
+    try:
+        return float(getattr(pos, "sol_in", 0.0) or 0.0) * (
+            position_remaining_fraction(pos))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def ordered_positions_by_pnl(positions, prices: dict) -> list:
+    rows = list(positions.values())
+    return sorted(
+        rows,
+        key=lambda pos: (*position_pnl_values(pos, prices), str(pos.symbol)),
+        reverse=True,
+    )
+
+
+def selected_position_for_panel(positions, selected_mint: str | None,
+                                prices: dict | None = None):
+    rows = (ordered_positions_by_pnl(positions, prices or {})
+            if prices is not None else list(positions.values()))
+    if selected_mint:
+        for pos in rows:
+            if pos.mint == selected_mint:
+                return pos
+    return rows[0] if rows else None
+
+
+def position_window(rows: list, selected_mint: str | None,
+                    max_rows: int | None = None,
+                    scroll: int = 0) -> tuple[list, int, int]:
+    total = len(rows)
+    if not max_rows or max_rows <= 0 or total <= max_rows:
+        return rows, 0, total
+    max_rows = max(1, int(max_rows))
+    scroll = max(0, min(int(scroll or 0), total - max_rows))
+    if selected_mint:
+        for i, pos in enumerate(rows):
+            if pos.mint == selected_mint:
+                if i < scroll:
+                    scroll = i
+                elif i >= scroll + max_rows:
+                    scroll = i - max_rows + 1
+                break
+    return rows[scroll:scroll + max_rows], scroll, total
+
+
+def selected_position_summary(selected_pos, prices: dict,
+                              scroll: int = 0, visible: int = 0,
+                              total: int = 0) -> Text:
+    out = Text("selected ", style="bright_black")
+    if selected_pos is None:
+        out.append("none", style="dim")
+        return out
+    current = prices.get(selected_pos.mint, selected_pos.entry_price)
+    pct = selected_pos.pnl_pct(current)
+    upnl = selected_pos.unrealized_usd(current)
+    row_pnl = float(getattr(selected_pos, "realized_usd", 0.0) or 0.0) + upnl
+    out.append(str(selected_pos.symbol)[:18], style="bold")
+    out.append("  profit ", style="bright_black")
+    out.append_text(pnl_cell(pct))
+    out.append(" net ", style="bright_black")
+    out.append(f"{row_pnl:+.2f}", style="green" if row_pnl >= 0 else "red")
+    remaining = position_remaining_fraction(selected_pos)
+    if remaining < 0.999:
+        out.append(f"  left {remaining:.0%}", style="yellow")
+    if total and visible and total > visible:
+        end = min(total, scroll + visible)
+        out.append(f"  rows {scroll + 1}-{end}/{total}",
+                   style="bright_black")
+    return out
+
+
+def position_trade_controls(selected_pos, prices: dict, *, scroll: int = 0,
+                            visible: int = 0, total: int = 0) -> Table:
+    t = Table.grid(expand=True, padding=(0, 1))
+    t.add_column(ratio=1, overflow="ellipsis")
+    t.add_column(justify="right", no_wrap=True)
+    t.add_row(selected_position_summary(selected_pos, prices, scroll,
+                                        visible, total),
+              position_action_buttons())
+    return t
+
+
+def trade_position_max_rows(width: int, height: int) -> int:
+    if width >= WIDE_AT:
+        radar_rows = max(5, min(12, height - 18))
+        lower_rows = max(5, height - radar_rows - 8)
+    else:
+        lower_rows = max(3, height // 4)
+    return max(1, lower_rows - 5)
 
 
 # ----------------------------------------------------------------- panels
@@ -133,96 +778,206 @@ def pnl_cell(pct: float) -> Text:
 def radar_table(tokens, wide: bool, max_rows: int = 12) -> Table:
     t = Table(box=box.SIMPLE_HEAD, expand=True, pad_edge=False,
               padding=(0, 1), header_style="bold bright_black")
-    cols = [("", 2), ("token", 16 if wide else 13), ("score", 5),
-            ("trend", 12), ("liq", 7), ("vol5m", 7), ("age", 6), ("exit%", 5),
-            ("tape", 4), ("auth", 4), ("rug", 4)]
+    token_width = 15 if wide else 13
+    cols = [("", 2), ("token", token_width)]
     if wide:
-        cols[3:3] = [("safe", 4), ("mom", 4)]
-        cols.append(("sources", None))
+        cols.append(("spark", 8))
+    cols.extend([("scr", 5),
+                 ("5m", 7), ("30m", 7), ("1h", 7)])
+    if wide:
+        cols.append(("Δscr", 5))
+        cols.append(("S/M", 7))
+    cols.extend([("liq", 7 if wide else 8), ("mcap", 8),
+                 ("vol5", 7 if wide else 8), ("age", 6),
+                 ("exit", 4 if wide else 5), ("risk", 10 if wide else 9)])
     for name, w in cols:
         t.add_column(name, width=w, no_wrap=True,
-                     justify="right" if name in ("score", "safe", "mom", "liq",
-                                                 "vol5m", "age", "exit%",
-                                                 "tape", "rug")
-                     else "left")
+                     justify="right" if name in ("scr", "5m", "30m", "1h",
+                                                 "Δscr", "S/M", "liq", "mcap",
+                                                 "vol5", "age", "exit")
+                     else "left",
+                     overflow="crop" if name in ("", "spark") else "ellipsis")
     for tok in tokens[:max_rows]:
         trip = (f"{tok.roundtrip_pct:.0f}" if tok.roundtrip_pct is not None
                 else "·")
-        auth = "".join({True: "✓", False: "✗", None: "·"}[x]
-                       for x in (tok.mint_renounced, tok.freeze_renounced))
-        rug = f"{tok.rug_score:.0f}" if tok.rug_score is not None else "·"
         name = tok.symbol if any(ch.isalnum() for ch in tok.symbol) \
             else tok.mint[:6] + "…"
-        sym = Text(name[:12], style="bold")
-        if tok.smart_buyers:
-            sym.append(f" 🧠{len(tok.smart_buyers)}", style="magenta")
-        org = (Text(f"{tok.tape_organic:.0f}",
-                    style="red" if tok.tape_organic < 40 else
-                          "green" if tok.tape_organic >= 70 else "dim")
-               if tok.tape_organic is not None else Text("·", style="dim"))
-        row = [tok.verdict, sym, score_cell(tok.score), trend_cell(tok),
-               fmt_usd(tok.liquidity_usd), fmt_usd(tok.vol_m5),
-               fmt_age(tok.age_min), trip, org,
-               Text(auth, style="green" if auth == "✓✓" else "yellow"),
-               Text(rug, style="red" if (tok.rug_score or 0) >= 50 else "dim")]
+        smart_count = len(tok.smart_buyers)
+        compact_gmgn = gmgn_cell(tok, compact=True) if not wide else Text()
+        include_compact = not smart_count or compact_gmgn.plain != "·"
+        smart_badge = f" 🧠 {smart_count}" if smart_count else ""
+        suffix_width = cell_len(smart_badge)
+        if include_compact:
+            suffix_width += cell_len(compact_gmgn.plain)
+        if smart_count and include_compact and suffix_width >= token_width:
+            include_compact = False
+            suffix_width = cell_len(smart_badge)
+        name_width = max(1, token_width - suffix_width)
+        sym = Text(ellipsize_cells(name, name_width), style="bold")
+        if smart_badge:
+            sym.append(smart_badge, style="magenta")
+        if not wide and include_compact:
+            sym.append_text(compact_gmgn)
+        row = [verdict_cell(tok), sym]
         if wide:
-            row[3:3] = [Text(f"{tok.safety:.0f}", style="dim"),
-                        Text(f"{tok.momentum:.0f}", style="dim")]
-            row.append(Text(",".join(sorted(tok.sources))[:24], style="dim"))
+            row.append(trend_cell(tok))
+        row.extend([score_cell(tok.score),
+               move_cell(tok.chg_m5), move_cell(tok.chg_m30),
+               move_cell(tok.chg_h1)])
+        if wide:
+            row.append(score_delta_cell(tok))
+            row.append(Text(f"{tok.safety:.0f}/{tok.momentum:.0f}",
+                            style="dim"))
+        row.extend([fmt_usd(tok.liquidity_usd), fmt_mcap(tok),
+                    fmt_usd(tok.vol_m5), fmt_age(tok.age_min), trip,
+                    risk_cell(tok)])
         t.add_row(*row)
     if not tokens:
         t.add_row(*[""] * (len(cols) - 1), Text("scanning…", style="dim"))
     return t
 
 
-def positions_panel(trader, prices: dict) -> Table:
+def intel_table(tokens, wide: bool, max_rows: int = 12,
+                source_context: bool = False) -> Table:
     t = Table(box=box.SIMPLE_HEAD, expand=True, pad_edge=False,
-              padding=(0, 1), header_style="bold bright_black")
-    for name, j in (("token", "left"), ("via", "left"), ("conviction", "left"),
-                    ("SOL", "right"), ("entry", "right"), ("now", "right"),
-                    ("pnl", "right"), ("usd", "right"), ("held", "right")):
-        t.add_column(name, justify=j, no_wrap=True)
-    conv = getattr(trader, "conv_scores", {}) or {}
-    for pos in trader.positions.values():
-        now = prices.get(pos.mint, pos.entry_price)
-        pct = pos.pnl_pct(now)
-        upnl = pos.unrealized_usd(now)
-        c = conv.get(pos.mint)
-        t.add_row(Text(pos.symbol[:10], style="bold"),
-                  Text(pos.reason[:12], style="cyan"),
-                  meter(c) if c is not None else Text("▱▱▱▱▱ ·", style="dim"),
-                  f"{pos.sol_in:.2f}", fmt_price(pos.entry_price),
-                  fmt_price(now), pnl_cell(pct),
-                  Text(f"{upnl:+.2f}",
-                       style="green" if upnl >= 0 else "red"),
-                  fmt_age((time.time() - pos.opened) / 60))
-    for pos in trader.closed[-3:]:
-        style = "green" if pos.realized_usd > 0 else "red"
-        t.add_row(Text(pos.symbol[:10], style="dim"),
-                  Text(pos.exit_reason[:12], style="dim"),
-                  Text("", style="dim"),
-                  Text(f"{pos.sol_in:.2f}", style="dim"),
-                  Text(fmt_price(pos.entry_price), style="dim"),
-                  Text(fmt_price(pos.exit_price), style="dim"),
-                  Text("closed", style="dim"),
-                  Text(f"{pos.realized_usd:+.2f}", style=style),
-                  Text("—", style="dim"))
-    if not trader.positions and not trader.closed:
-        t.add_row("", Text("no positions — hunting", style="dim"),
-                  "", "", "", "", "", "", "")
+              padding=(0, 1 if wide else 0),
+              header_style="bold bright_black")
+    if not wide:
+        if source_context:
+            cols = [("token", "left", 10), ("scr", "right", 3),
+                    ("mcap", "right", 8), ("5m", "right", 7),
+                    ("30m", "right", 7), ("1h", "right", 7),
+                    ("gmgn flow", "left", 20), ("holders", "left", 13),
+                    ("heat", "left", 18), ("risk", "left", 7)]
+            for name, justify, width in cols:
+                t.add_column(name, width=width, no_wrap=True, justify=justify,
+                             overflow="crop")
+            t.add_column("why", no_wrap=True, overflow="ellipsis", ratio=1)
+            for tok in tokens[:max_rows]:
+                name = tok.symbol if any(ch.isalnum() for ch in tok.symbol) \
+                    else tok.mint[:6]
+                row = [Text(name[:10], style="bold"), score_cell(tok.score),
+                       fmt_mcap(tok), move_cell(tok.chg_m5),
+                       move_cell(tok.chg_m30), move_cell(tok.chg_h1),
+                       gmgn_cell(tok), gmgn_holders_cell(tok),
+                       gmgn_heat_cell(tok), compact_risk_cell(tok)]
+                row.append(source_cell(tok))
+                t.add_row(*row)
+            if not tokens:
+                t.add_row(*[""] * len(cols), Text("scanning", style="dim"))
+            return t
+
+        cols = [("token", "left", 10), ("scr", "right", 3),
+                ("cap", "right", 8), ("5/30/1h", "right", 13),
+                ("flow", "left", 13), ("hold", "left", 11),
+                ("heat", "left", 12), ("risk", "left", 5)]
+        for name, justify, width in cols:
+            t.add_column(name, width=width, no_wrap=True, justify=justify,
+                         overflow="crop")
+        for tok in tokens[:max_rows]:
+            name = tok.symbol if any(ch.isalnum() for ch in tok.symbol) \
+                else tok.mint[:6]
+            t.add_row(Text(name[:10], style="bold"), score_cell(tok.score),
+                      fmt_mcap(tok), compact_moves_cell(tok),
+                      compact_gmgn_flow_cell(tok), compact_holders_cell(tok),
+                      compact_heat_cell(tok), compact_risk_cell(tok))
+        if not tokens:
+            t.add_row(*[""] * (len(cols) - 1), Text("scanning", style="dim"))
+        return t
+
+    cols = [("", 2), ("token", 17 if wide else 13), ("scr", 5),
+            ("mcap", 8), ("5m", 7), ("30m", 7), ("1h", 7),
+            ("gmgn flow", 24 if wide else 16), ("holders", 13),
+            ("heat", 16 if wide else 10), ("risk", 13 if wide else 9)]
+    if wide:
+        cols.append(("why", None))
+    for name, w in cols:
+        t.add_column(name, width=w, no_wrap=True,
+                     justify="right" if name in ("scr", "mcap", "5m", "30m",
+                                                 "1h")
+                     else "left")
+    for tok in tokens[:max_rows]:
+        name = tok.symbol if any(ch.isalnum() for ch in tok.symbol) \
+            else tok.mint[:6] + "…"
+        sym = Text(name[:12], style="bold")
+        row = [tok.verdict, sym, score_cell(tok.score), fmt_mcap(tok),
+               move_cell(tok.chg_m5), move_cell(tok.chg_m30),
+               move_cell(tok.chg_h1), gmgn_cell(tok),
+               gmgn_holders_cell(tok), gmgn_heat_cell(tok), risk_cell(tok)]
+        if wide:
+            row.append(source_cell(tok))
+        t.add_row(*row)
+    if not tokens:
+        t.add_row(*[""] * (len(cols) - 1), Text("scanning…", style="dim"))
     return t
+
+
+def positions_panel(trader, prices: dict, now: float | None = None,
+                    roster: dict | None = None,
+                    selected_mint: str | None = None,
+                    max_rows: int | None = None,
+                    scroll: int = 0) -> Group:
+    t = Table(box=box.SIMPLE_HEAD, expand=True, pad_edge=False,
+              padding=(0, 0), header_style="bold bright_black")
+    via_width = 14 if roster else 6
+    cols = (("token", "left", 10), ("via", "left", via_width),
+            ("conv", "left", 8), ("SOL", "right", 5),
+            ("left", "right", 5),
+            ("entry", "right", 9), ("now", "right", 9),
+            ("pnl", "right", 6), ("net$", "right", 8),
+            ("held", "right", 6))
+    for name, j, width in cols:
+        t.add_column(name, justify=j, no_wrap=True, width=width,
+                     overflow="crop")
+    conv = getattr(trader, "conv_scores", {}) or {}
+    ts = time.time() if now is None else now
+    selected_pos = selected_position_for_panel(
+        trader.positions, selected_mint, prices)
+    selected_mint = selected_pos.mint if selected_pos is not None else None
+    all_positions = ordered_positions_by_pnl(trader.positions, prices)
+    visible_positions, scroll, total_positions = position_window(
+        all_positions, selected_mint, max_rows, scroll)
+    for pos in visible_positions:
+        current = prices.get(pos.mint, pos.entry_price)
+        pct = pos.pnl_pct(current)
+        upnl = pos.unrealized_usd(current)
+        row_pnl = float(getattr(pos, "realized_usd", 0.0) or 0.0) + upnl
+        c = conv.get(pos.mint)
+        risk_flags = getattr(pos, "risk_flags", []) or []
+        pnl_style = "red" if risk_flags else (
+            "green" if row_pnl >= 0 else "red")
+        symbol = f">{pos.symbol}" if pos.mint == selected_mint else pos.symbol
+        remaining = position_remaining_fraction(pos)
+        left_label = f"{remaining:.0%}" if remaining < 0.999 else ""
+        t.add_row(Text(symbol[:10], style="bold"),
+                  position_via_text(pos.reason, roster),
+                  position_risk_cell(pos, c),
+                  f"{position_remaining_sol(pos):.2f}",
+                  Text(left_label, style="yellow"),
+                  fmt_price(pos.entry_price),
+                  fmt_price(current), pnl_cell(pct),
+                  Text(f"{row_pnl:+.2f}", style=pnl_style),
+                  fmt_age((ts - pos.opened) / 60))
+    if not trader.positions:
+        t.add_row(Text("no open", style="dim"),
+                  Text("positions", style="dim"),
+                  Text("hunting", style="dim"),
+                  "", "", "", "", "", "", "")
+    return Group(position_trade_controls(
+        selected_pos, prices, scroll=scroll, visible=len(visible_positions),
+        total=total_positions), t)
 
 
 def wallets_panel(wallets: dict, max_rows: int = 8) -> Table:
     """The earned roster — the product's core state, on the board."""
     t = Table(box=None, expand=True, pad_edge=False, padding=(0, 1),
               show_header=False)
-    t.add_column("w", no_wrap=True)
+    t.add_column("w", no_wrap=True, overflow="ellipsis", ratio=1)
     for addr, meta in list(wallets.items())[:max_rows]:
         strikes = int(meta.get("strikes") or 0)
         row = Text()
         row.append(f"{addr[:4]}…{addr[-4:]} ", style="bold")
-        row.append(meta.get("label", "")[:34], style="magenta")
+        row.append(meta.get("label", ""), style="magenta")
         if strikes:
             row.append(f"  ⚠{strikes}", style="yellow")
         t.add_row(row)
@@ -231,25 +986,357 @@ def wallets_panel(wallets: dict, max_rows: int = 8) -> Table:
     return t
 
 
-def feed_panel(lines: list[str], max_rows: int, width: int = 100) -> Text:
+def wallet_nickname(addr: str) -> str:
+    digest = hashlib.blake2b(str(addr).encode("utf-8"), digest_size=4).digest()
+    n = int.from_bytes(digest, "big")
+    left = NICK_LEFT[n % len(NICK_LEFT)]
+    right = NICK_RIGHT[(n // len(NICK_LEFT)) % len(NICK_RIGHT)]
+    suffix = n % 100
+    return f"{left}-{right}{suffix:02d}"
+
+
+def _wallet_label(meta) -> str:
+    if isinstance(meta, dict):
+        return str(meta.get("label", "") or "")
+    return str(meta or "")
+
+
+def _wallet_strikes(meta) -> int:
+    if isinstance(meta, dict):
+        return int(meta.get("strikes") or 0)
+    return 0
+
+
+def _wallet_float(meta, key: str) -> float | None:
+    if not isinstance(meta, dict):
+        return None
+    val = meta.get(key)
+    if val is None:
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _wallet_int(meta, key: str) -> int | None:
+    if not isinstance(meta, dict):
+        return None
+    val = meta.get(key)
+    if val is None:
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _wallet_tier_text(tier: str) -> str:
+    tier = str(tier or "").strip()
+    if len(tier) > 1 and tier[0].isalnum() and " " not in tier:
+        return f"{tier[0]} {tier[1:]}"
+    return tier or "·"
+
+
+def _wallet_rank_row(addr: str, meta) -> dict:
+    label = _wallet_label(meta)
+    tier_m = re.search(r"scout:([^,\s]+)", label)
+    wr_m = re.search(r"(\d+)%\s*wr", label)
+    pnl_m = re.search(r"([+-]\d+(?:\.\d+)?)\s*SOL", label)
+    trades_m = re.search(r"(\d+)\s*trades", label)
+    wr_val = _wallet_float(meta, "win_rate")
+    if wr_val is None and wr_m:
+        wr_val = float(wr_m.group(1)) / 100.0
+    pnl_val = _wallet_float(meta, "net_sol")
+    if pnl_val is None and pnl_m:
+        pnl_val = float(pnl_m.group(1))
+    trades_val = _wallet_int(meta, "closed_trades")
+    if trades_val is None and trades_m:
+        trades_val = int(trades_m.group(1))
+    wr = "·"
+    if wr_val is not None:
+        pct = round(wr_val * 100)
+        wr = "100" if pct >= 100 else f"{pct:.0f}%"
+    return {
+        "addr": addr,
+        "nick": wallet_nickname(addr),
+        "tier": _wallet_tier_text(tier_m.group(1) if tier_m else label[:5]),
+        "wr": wr,
+        "wr_val": wr_val,
+        "pnl": f"{pnl_val:+.1f}" if pnl_val is not None else "·",
+        "pnl_val": pnl_val,
+        "trades": str(trades_val) if trades_val is not None else "·",
+        "trades_val": trades_val,
+        "strikes": _wallet_strikes(meta),
+    }
+
+
+def ranked_wallet_rows(wallets: dict, max_rows: int = 10) -> list[dict]:
+    rows = [_wallet_rank_row(addr, meta) for addr, meta in wallets.items()]
+    rows.sort(key=lambda r: (
+        r["pnl_val"] is not None,
+        r["pnl_val"] if r["pnl_val"] is not None else -999999.0,
+        r["wr_val"] if r["wr_val"] is not None else -1.0,
+        r["trades_val"] if r["trades_val"] is not None else -1,
+    ), reverse=True)
+    return rows[:max_rows]
+
+
+def wallets_intel_panel(wallets: dict, max_rows: int = 10,
+                        scroll: int = 0) -> Table:
+    t = Table(box=box.SIMPLE_HEAD, expand=True, pad_edge=False,
+              padding=(0, 0), header_style="bold bright_black")
+    cols = (("wallet", "left", 14), ("tier", "left", 4),
+            ("WR", "right", 3), ("SOL", "right", 5),
+            ("tx", "right", 2), ("!", "left", 2))
+    for name, justify, width in cols:
+        t.add_column(name, justify=justify, no_wrap=True, width=width,
+                     overflow="crop")
+    max_rows = max(1, int(max_rows or 1))
+    rows = ranked_wallet_rows(wallets, max(1, len(wallets)))
+    start = min(max(0, int(scroll or 0)), max(0, len(rows) - max_rows))
+    for row in rows[start:start + max_rows]:
+        pnl_style = "green" if row["pnl"].startswith("+") else (
+            "red" if row["pnl"].startswith("-") else "dim")
+        strikes = int(row["strikes"] or 0)
+        flags = str(strikes) if strikes else ""
+        t.add_row(Text(row["nick"], style="bold"),
+                  Text(row["tier"], style="magenta"),
+                  Text(row["wr"], style="cyan"),
+                  Text(row["pnl"], style=pnl_style),
+                  Text(row["trades"], style="white"),
+                  Text(flags, style="yellow" if strikes else "dim"))
+    if not wallets:
+        t.add_row(Text("none earned yet", style="dim"), "", "", "", "", "")
+    return t
+
+
+def trade_feed_lines(lines: list[str]) -> list[str]:
+    return [ln for ln in lines if TRADE_FEED_RE.search(ln)]
+
+
+def memehound_trade_lines(lines: list[str]) -> list[str]:
+    return [ln for ln in lines if MEMEHOUND_TRADE_RE.search(ln)]
+
+
+def compact_memehound_prefix(time_part: str, badge: str) -> str:
+    return f"{time_part} {badge} "
+
+
+def compact_memehound_reason(reason: str) -> str:
+    reason = reason.strip()
+    return MEMEHOUND_REASON_CODES.get(reason, reason)
+
+
+def _memehound_price_text(raw: str | None) -> str:
+    if not raw:
+        return ""
+    cleaned = raw.strip().removeprefix("$").replace(",", "")
+    try:
+        return fmt_price(float(cleaned))
+    except ValueError:
+        return raw.strip()
+
+
+def _memehound_float(raw) -> float | None:
+    try:
+        return float(str(raw).strip().removeprefix("$").replace(",", ""))
+    except (TypeError, ValueError):
+        return None
+
+
+def _memehound_fraction(size: str) -> float | None:
+    try:
+        if str(size).endswith("%"):
+            return float(str(size).removesuffix("%")) / 100.0
+        return None
+    except (TypeError, ValueError):
+        return None
+
+
+def _memehound_pnl_text(raw) -> str:
+    val = _memehound_float(raw)
+    return "" if val is None else f"${val:+.2f}"
+
+
+def _memehound_ledger_pnl(ledger_closes, *, token: str, size: str,
+                          price: str, reason: str) -> str:
+    fraction = _memehound_fraction(size)
+    px = _memehound_float(price)
+    symbol = str(token or "").split("@", 1)[0].lower()
+    if fraction is None or px is None or not symbol:
+        return ""
+    for row in reversed(list(ledger_closes or [])):
+        if row.get("kind") != "close":
+            continue
+        row_symbol = str(row.get("symbol") or "").lower()
+        if row_symbol and row_symbol != symbol:
+            continue
+        row_fraction = _memehound_float(row.get("fraction"))
+        if row_fraction is None or abs(row_fraction - fraction) > 0.001:
+            continue
+        if reason and str(row.get("reason") or "") != reason:
+            continue
+        row_px = _memehound_float(row.get("price"))
+        if row_px is None or f"{row_px:.8f}" != f"{px:.8f}":
+            continue
+        return _memehound_pnl_text(row.get("pnl_usd"))
+    return ""
+
+
+def memehound_tape_rows(lines: list[str],
+                        ledger_closes=None) -> list[dict[str, str]]:
+    rows = []
+    for line in memehound_trade_lines(lines):
+        if m := MEMEHOUND_BUY_ROW_RE.match(line):
+            rows.append({
+                "time": m.group(1),
+                "badge": m.group(2),
+                "side": "BUY",
+                "token": m.group(3),
+                "size": m.group(4),
+                "price": _memehound_price_text(m.group(5)),
+                "move": "",
+                "why": (m.group(6) or "").strip(),
+                "pnl": "",
+            })
+            continue
+        if m := MEMEHOUND_SELL_ROW_RE.match(line):
+            move = ""
+            reason = ""
+            raw_reason = ""
+            if m.group(7):
+                details = [part.strip() for part in m.group(7).split(",")
+                           if part.strip()]
+                if details:
+                    move = details[0]
+                if len(details) > 1:
+                    raw_reason = details[1]
+                    reason = compact_memehound_reason(raw_reason)
+            pnl = m.group(8) or ""
+            if not pnl:
+                pnl = _memehound_ledger_pnl(
+                    ledger_closes,
+                    token=m.group(4),
+                    size=m.group(5),
+                    price=m.group(6),
+                    reason=raw_reason,
+                )
+            rows.append({
+                "time": m.group(1),
+                "badge": m.group(2),
+                "side": m.group(3),
+                "token": m.group(4),
+                "size": m.group(5),
+                "price": _memehound_price_text(m.group(6)),
+                "move": move,
+                "why": reason,
+                "pnl": pnl,
+            })
+    return rows
+
+
+def compact_memehound_trade_line(line: str) -> str:
+    if m := MEMEHOUND_BUY_ROW_RE.match(line):
+        return (f"{compact_memehound_prefix(m.group(1), m.group(2))}"
+                f"{m.group(3)} buy {m.group(4)}")
+    if m := MEMEHOUND_SELL_ROW_RE.match(line):
+        move = ""
+        reason = ""
+        if m.group(7):
+            details = [part.strip() for part in m.group(7).split(",")
+                       if part.strip()]
+            if details:
+                move = details[0].removesuffix("%")
+            if len(details) > 1:
+                reason = compact_memehound_reason(details[1])
+        tail = " ".join(
+            part for part in (move, reason, m.group(8) or "") if part
+        )
+        tail = f" {tail}" if tail else ""
+        return (f"{compact_memehound_prefix(m.group(1), m.group(2))}"
+                f"{m.group(4)} sell{m.group(5).removesuffix('%')}{tail}")
+    compact = MEMEHOUND_MODE_RE.sub(r"\1", line, count=1)
+    return compact.replace(": ", " ", 1) if compact[:2].isdigit() else compact
+
+
+def compact_memehound_trade_lines(lines: list[str]) -> list[str]:
+    return [
+        compact_memehound_trade_line(ln)
+        for ln in memehound_trade_lines(lines)
+    ]
+
+
+def memehound_tape_panel(lines: list[str], max_rows: int,
+                         scroll: int = 0, ledger_closes=None) -> Table:
+    t = Table(box=box.SIMPLE_HEAD, expand=True, pad_edge=False,
+              padding=(0, 1), header_style="bold bright_black")
+    cols = (
+        ("time", "left", 8),
+        ("side", "left", 4),
+        ("token", "left", 8),
+        ("size", "right", 6),
+        ("px", "right", 9),
+        ("move", "right", 6),
+        ("why", "left", 10),
+        ("pnl", "right", 8),
+    )
+    for name, justify, width in cols:
+        t.add_column(name, justify=justify, no_wrap=True, width=width,
+                     overflow="crop")
+    rows = memehound_tape_rows(lines, ledger_closes=ledger_closes)
+    max_rows = max(1, int(max_rows or 1))
+    scroll = max(0, int(scroll or 0))
+    start = max(0, len(rows) - max_rows - scroll)
+    for row in rows[start:start + max_rows]:
+        side_style = "green" if row["side"] == "BUY" else "red"
+        move_style = "green" if row["move"].startswith("+") else (
+            "red" if row["move"].startswith("-") else "dim")
+        pnl_style = "green" if row["pnl"].startswith("+") else (
+            "red" if row["pnl"].startswith("-") else "dim")
+        t.add_row(
+            Text(row["time"], style="bright_black"),
+            Text(row["side"], style=side_style),
+            Text(row["token"], style="bold"),
+            Text(row["size"], style="white"),
+            Text(row["price"] or "·", style="cyan" if row["price"] else "dim"),
+            Text(row["move"], style=move_style),
+            Text(row["why"] or "·", style="yellow" if row["why"] else "dim"),
+            Text(row["pnl"] or "·", style=pnl_style),
+        )
+    if not rows:
+        t.add_row(Text("no bot trades", style="dim"), "", "", "", "", "", "", "")
+    return t
+
+
+def smart_wallet_trade_lines(lines: list[str]) -> list[str]:
+    return [ln for ln in lines if SMART_WALLET_TRADE_RE.search(ln)]
+
+
+def feed_panel(lines: list[str], max_rows: int, width: int = 100,
+               scroll: int = 0) -> Text:
     # collapse runs of the same message: bot storms read as one line ×N
     rows: list[tuple[str, str, int]] = []
     for ln in lines:
         m = LINE_RE.match(ln.rstrip())
+        if not m and rows:
+            stamp, msg, n = rows[-1]
+            rows[-1] = (stamp, f"{msg} {ln.strip()}", n)
+            continue
         stamp, msg = (m.group(1), m.group(2)) if m else ("", ln.rstrip())
         if rows and rows[-1][1] == msg:
             rows[-1] = (stamp, msg, rows[-1][2] + 1)
         else:
             rows.append((stamp, msg, 1))
-    txt = Text(no_wrap=True, overflow="ellipsis")
-    room = max(20, width - 12)              # stamp + padding + emoji slack
-    for stamp, msg, n in rows[-max_rows:]:
+    txt = Text(no_wrap=True, overflow="crop")
+    scroll = max(0, int(scroll or 0))
+    max_rows = max(1, int(max_rows or 1))
+    start = max(0, len(rows) - max_rows - scroll)
+    for stamp, msg, n in rows[start:start + max_rows]:
         if stamp:
             txt.append(stamp + " ", style="bright_black")
         style = next((s for emoji, s in FEED_STYLES if emoji in msg[:8]),
                      "white")
-        if len(msg) > room:
-            msg = msg[: room - 1] + "…"
         txt.append(msg, style=style)
         if n > 1:
             txt.append(f"  ×{n}", style="bold bright_black")
@@ -261,10 +1348,11 @@ def feed_panel(lines: list[str], max_rows: int, width: int = 100) -> Text:
 
 
 def header_bar(*, mode, daemon, ws_live, pushes, sol, scan_n, scan_age,
-               n_radar, n_wallets, breaker, day_pnl_usd, regime,
-               db=None) -> Panel:
+               n_radar, n_wallets, breaker, day_pnl_usd, total_pnl_usd,
+               overall_spent_sol, regime, unrealized_pnl_usd=0.0,
+               db=None, page=None, compact: bool = False) -> Panel:
     h = Text()
-    h.append(" 🐕 memehound ", style="bold white on dark_green")
+    h.append(" memehound ", style="bold white on dark_green")
     if mode:
         h.append(f" {mode} ",
                  style="bold white on red" if mode == "LIVE"
@@ -281,82 +1369,151 @@ def header_bar(*, mode, daemon, ws_live, pushes, sol, scan_n, scan_age,
     if breaker:
         h.append(f" ⛔ {breaker} ", style="black on yellow")
     if ws_live is not None:
-        h.append(" ⚡" if ws_live else " ○", style="yellow")
+        h.append(" ws" if ws_live else " ws-", style="yellow")
         h.append(f"{pushes} ", style="bright_black")
     h.append(f"  SOL ${sol:,.0f}", style="bold")
-    h.append(f"  ·  scan #{scan_n}", style="white")
+    h.append(f" | #{scan_n}", style="white")
     if scan_age is not None:
-        h.append(f" ({scan_age:.0f}s)", style="bright_black")
-    h.append(f"  ·  radar {n_radar}  ·  copy roster {n_wallets}", style="white")
-    if db:
-        h.append(f"  ·  sensors {db.get('proven', 0)}✓ {db.get('promising', 0)}≈ "
+        h.append(f" {scan_age:.0f}s", style="bright_black")
+    h.append(f" | {page_label(page)}", style="cyan")
+    if compact:
+        h.append(f" | r{n_radar}", style="white")
+    else:
+        h.append(f" | r{n_radar} | c{n_wallets}", style="white")
+    if not compact:
+        h.append(" | day pnl ", style="white")
+        h.append(f"${day_pnl_usd:+.2f}",
+                 style="bold green" if day_pnl_usd >= 0 else "bold red")
+        h.append(" | total pnl ", style="white")
+        h.append(f"${total_pnl_usd:+.2f}",
+                 style="bold green" if total_pnl_usd >= 0 else "bold red")
+        h.append(" | unrl pnl ", style="white")
+        h.append(f"${unrealized_pnl_usd:+.2f}",
+                 style="green" if unrealized_pnl_usd >= 0 else "red")
+        h.append(" | invested ", style="white")
+        h.append(f"{overall_spent_sol:.2f} SOL", style="bold cyan")
+    if db and not compact:
+        h.append(f"  | sensors {db.get('proven', 0)}✓ {db.get('promising', 0)}≈ "
                  f"of {db.get('graded', 0)}", style="magenta")
-    h.append("  ·  day ", style="white")
-    h.append(f"${day_pnl_usd:+.2f}",
-             style="bold green" if day_pnl_usd >= 0 else "bold red")
-    h.append(f"  ·  {time.strftime('%H:%M:%S')}", style="bright_black")
-    return Panel(Align.center(h), box=box.HEAVY, border_style="dark_green",
+    if not compact:
+        h.append(f"  | {time.strftime('%H:%M:%S')}", style="bright_black")
+    return Panel(Align.left(h), box=box.HEAVY, border_style="dark_green",
                  padding=0)
 
 
-def campaign_bar(trader) -> Text:
-    """Where we are: the P&L arc and each experiment's distance to a
-    verdict (n=30 scored per bucket is the bar the analyst holds)."""
-    f = Text(" where we are: ", style="bold bright_black")
-    try:
-        closed = list(getattr(trader, "closed", []) or [])
-        pnl = sum(getattr(c, "realized_usd", 0) or 0 for c in closed)
-        last20 = [getattr(c, "realized_usd", 0) or 0 for c in closed[-20:]]
-        f.append(f"paper ${pnl:+.0f} lifetime", style="red" if pnl < 0 else "green")
-        if last20:
-            s20 = sum(last20)
-            f.append(f" · last {len(last20)} ", style="bright_black")
-            f.append(f"${s20:+.0f}", style="green" if s20 >= 0 else "red")
-    except Exception:
-        pass
-    try:
-        marks = getattr(trader.shadow, "marks", [])
-        scored = [m for m in marks if m.get("p60") and m.get("p0")]
-        n_may = sum(1 for m in scored if m.get("f", {}).get("mayhem"))
-        n_wav = sum(1 for m in scored if m.get("f", {}).get("wave", 0) > 0)
-        n_smart = sum(1 for m in scored if m.get("kind") == "launch-smart")
-        f.append("  ·  evidence → ", style="bright_black")
-        for name, n in (("mayhem", n_may), ("wave", n_wav), ("smart", n_smart)):
-            style = "green" if n >= 30 else "yellow" if n >= 10 else "bright_black"
-            f.append(f"{name} {min(n, 99)}/30  ", style=style)
-        f.append("velocity ✔capped", style="green")
-    except Exception:
-        pass
-    return f
+def _diagnostic_rows(snapshot, *, groups: set[str] | None = None,
+                     exclude_groups: set[str] | None = None):
+    rows = list(getattr(snapshot, "rows", []) or [])
+    if groups is not None:
+        rows = [row for row in rows if str(row.group) in groups]
+    if exclude_groups is not None:
+        rows = [row for row in rows if str(row.group) not in exclude_groups]
+    return rows
 
 
-def footer_bar(shadow: dict, attach_mode: bool) -> Text:
-    f = Text(" signals: ", style="bright_black")
-    for kind, v in shadow.items():
-        n = v.get("n", 0)
-        f.append(f"{kind} ", style="bold bright_black")
-        if n:
-            hit = v["hit_rate_60m"]
-            f.append(f"n={n} hit {hit:.0%} med {v['median_60m_pct']:+.1f}%  ",
-                     style="green" if hit >= 0.5 else "red")
-        else:
-            f.append(f"n={n}  ", style="bright_black")
-    f.append(" │ ", style="bright_black")
-    f.append("Ctrl-C detaches — daemon keeps hunting" if attach_mode
-             else "Ctrl-C quits and saves state", style="bright_black")
-    return f
+def diagnostics_summary_panel(snapshot, wide: bool) -> Table:
+    t = Table(expand=True, show_edge=False, box=None, padding=(0, 1),
+              header_style="bold bright_black")
+    t.add_column("section", no_wrap=True)
+    t.add_column("state", no_wrap=True)
+    t.add_column("checks", justify="right", no_wrap=True)
+    t.add_column("attention", overflow="fold")
+    rows = _diagnostic_rows(snapshot)
+    if not rows:
+        t.add_row("runtime", "[bright_black]UNKNOWN[/]", "0",
+                  "waiting for first snapshot")
+        return t
+    style = {
+        "OK": "green",
+        "WARN": "yellow",
+        "FAIL": "red",
+        "UNKNOWN": "bright_black",
+    }
+    groups = []
+    for row in rows:
+        if row.group not in groups:
+            groups.append(row.group)
+    for group in groups:
+        group_rows = [row for row in rows if row.group == group]
+        worst = max(group_rows, key=lambda r: STATUS_ORDER.get(r.status, 1))
+        issues = [f"{row.name}: {row.detail}" for row in group_rows
+                  if row.status != "OK"]
+        if not issues:
+            issues = [f"{group_rows[0].name}: {group_rows[0].detail}"]
+        t.add_row(str(group).upper(),
+                  f"[{style.get(worst.status, 'white')}]{worst.status}[/]",
+                  str(len(group_rows)),
+                  " · ".join(issues[:3]))
+    return t
+
+
+def diagnostics_panel(snapshot, wide: bool, max_rows: int = 24,
+                      *, groups: set[str] | None = None,
+                      exclude_groups: set[str] | None = None) -> Table:
+    t = Table(expand=True, show_edge=False, box=None, padding=(0, 1))
+    t.add_column("area", style="bright_black", no_wrap=True)
+    t.add_column("state", no_wrap=True)
+    t.add_column("check", style="bold", no_wrap=True)
+    t.add_column("detail", overflow="fold")
+    if wide:
+        t.add_column("lat", justify="right", no_wrap=True)
+    style = {
+        "OK": "green",
+        "WARN": "yellow",
+        "FAIL": "red",
+        "UNKNOWN": "bright_black",
+    }
+    rows = _diagnostic_rows(snapshot, groups=groups,
+                            exclude_groups=exclude_groups)[:max_rows]
+    for row in rows:
+        vals = [
+            str(row.group),
+            f"[{style.get(row.status, 'white')}]{row.status}[/]",
+            str(row.name),
+            str(row.detail),
+        ]
+        if wide:
+            vals.append("" if row.latency_ms is None else f"{row.latency_ms:.0f}ms")
+        t.add_row(*vals)
+    if not rows:
+        vals = ["runtime", "[bright_black]UNKNOWN[/]", "diagnostics",
+                "waiting for first snapshot"]
+        if wide:
+            vals.append("")
+        t.add_row(*vals)
+    return t
 
 
 def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
           scan_age, tokens, trader, prices, feed, n_wallets, breaker,
-          attach_mode, charts=None, db=None, roster=None) -> Layout:
+          attach_mode, charts=None, db=None, roster=None, diagnostics=None,
+          page: str | int | None = "trade", feed_scroll: int = 0,
+          trades_scroll: int = 0, memehound_scroll: int | None = None,
+          wallets_scroll: int = 0,
+          ledger_closes=None,
+          selected_position_mint: str | None = None,
+          position_scroll: int = 0) -> Layout:
+    page = page_key(page)
+    feed_scroll = max(0, int(feed_scroll or 0))
+    trades_scroll = max(0, int(trades_scroll or 0))
+    memehound_scroll = (
+        0 if memehound_scroll is None
+        else max(0, int(memehound_scroll or 0))
+    )
+    wallets_scroll = max(0, int(wallets_scroll or 0))
     wide = console.width >= WIDE_AT
+    intel_verbose = wide and console.width >= INTEL_VERBOSE_AT
+    intel_context = (wide and not intel_verbose and
+                     console.width >= INTEL_CONTEXT_AT)
     height = console.height
     s = trader.pnl_summary(prices)
-    day_pnl = s["realized_usd"] + s["unrealized_usd"]
-    equity = list(getattr(trader, "equity", []) or [])
-    token_series = (charts or {}).get("token")          # (symbol, [prices])
-    show_charts = wide and height >= 38 and (len(equity) >= 2 or token_series)
+    realized_pnl = s["realized_usd"]
+    unrealized_pnl = s["unrealized_usd"]
+    open_banked = s.get("open_banked_usd", 0.0)
+    open_pnl = s.get("open_total_usd", unrealized_pnl)
+    total_pnl = s.get("total_pnl_usd", realized_pnl + unrealized_pnl)
+    day_pnl = s.get("day_realized_usd", 0.0)
+    overall_spent_sol = s.get("overall_spent_sol", 0.0)
     regime = None
     try:
         regime = trader.shadow.recent_hit_rate()
@@ -365,84 +1522,152 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
 
     root = Layout()
     root.split_column(Layout(name="hdr", size=3),
-                      Layout(name="body"),
-                      Layout(name="ftr", size=2))
+                      Layout(name="body"))
     body = root["body"]
-    radar_rows = max(4, min(12, height - (26 if show_charts else 18)))
+    radar_rows = max(5, min(12, height - 18))
     if wide:
-        rows = [Layout(name="radar", size=radar_rows + 4)]
-        if show_charts:
-            rows.append(Layout(name="charts", size=8))
-        rows.append(Layout(name="lower"))
-        body.split_column(*rows)
-        body["lower"].split_row(Layout(name="feed", ratio=2),
-                                Layout(name="pos", ratio=3))
-        feed_rows = max(4, height - radar_rows - (18 if show_charts else 10))
-        if show_charts:
-            body["charts"].split_row(Layout(name="equity"),
-                                     Layout(name="tokchart"))
-            w = console.width // 2 - 6
-            eq_vals = ([v for _, v in equity] if equity and isinstance(
-                equity[0], (list, tuple)) else equity)[-240:]
-            last_eq = (eq_vals or [0.0])[-1]
-            body["charts"]["equity"].update(Panel(
-                chart_text(eq_vals or [0, 0], w, 5, "paper equity",
-                           style="green" if last_eq >= 0 else "red",
-                           value=f"${last_eq:+.2f}"),
-                title="[b]EQUITY[/]", title_align="left",
-                box=box.ROUNDED, border_style="bright_black"))
-            if roster is not None:
-                body["charts"]["tokchart"].update(Panel(
-                    wallets_panel(roster, 6),
-                    title=f"[b]SMART WALLETS[/] [bright_black]{len(roster)} "
-                          f"earned[/]", title_align="left",
-                    box=box.ROUNDED, border_style="bright_black"))
+        if page == "flow":
+            body.split_column(Layout(name="upper", ratio=3),
+                              Layout(name="lower", ratio=2))
+            body["upper"].split_row(Layout(name="feed", ratio=3),
+                                    Layout(name="trades", ratio=2))
+            body["lower"].split_row(Layout(name="memehound", ratio=1),
+                                    Layout(name="wallets", ratio=1))
+            feed_rows = max(5, (height - 7) * 3 // 5)
+            lower_rows = max(4, height - feed_rows - 8)
+        elif page == "intel":
+            body.split_column(Layout(name="radar"))
+            feed_rows = max(5, height - 7)
+            lower_rows = feed_rows
+        else:
+            rows = [Layout(name="radar", size=radar_rows + 4),
+                    Layout(name="lower")]
+            body.split_column(*rows)
+            if page == "diag":
+                body["lower"].split_row(Layout(name="api", ratio=2),
+                                        Layout(name="diag_detail", ratio=3))
             else:
-                sym, series = token_series or ("—", [])
-                body["charts"]["tokchart"].update(Panel(
-                    chart_text(series or [0, 0], w, 5,
-                               sym if series else "waiting for scans…",
-                               value=fmt_price(series[-1]) if series else ""),
-                    title="[b]TOP TOKEN[/]", title_align="left",
-                    box=box.ROUNDED, border_style="bright_black"))
+                body["lower"].split_row(Layout(name="pos", ratio=1))
+            feed_rows = max(5, height - radar_rows - 10)
+            lower_rows = feed_rows
     else:
-        rows = [Layout(name="radar", ratio=3), Layout(name="pos", ratio=2)]
-        if roster:
-            rows.append(Layout(name="wallets",
-                               size=min(len(roster), 6) + 2))
-        rows.append(Layout(name="feed", ratio=2))
-        body.split_column(*rows)
-        if roster:
-            body["wallets"].update(Panel(
-                wallets_panel(roster, 6),
-                title=f"[b]SMART WALLETS[/] [bright_black]{len(roster)} "
-                      f"earned[/]", title_align="left",
-                box=box.ROUNDED, border_style="bright_black"))
-        radar_rows = max(4, height // 3)
-        feed_rows = max(3, height // 4)
+        if page == "flow":
+            body.split_column(Layout(name="feed", ratio=2),
+                              Layout(name="trades", ratio=1),
+                              Layout(name="memehound", ratio=1),
+                              Layout(name="wallets", ratio=2))
+            feed_rows = max(3, height // 2)
+            lower_rows = max(3, height // 6)
+        elif page == "intel":
+            body.split_column(Layout(name="radar"))
+            radar_rows = max(4, height - 7)
+            feed_rows = max(3, height // 4)
+            lower_rows = feed_rows
+        else:
+            rows = [Layout(name="radar", ratio=3)]
+            if page == "diag":
+                rows.extend([Layout(name="api", ratio=2),
+                             Layout(name="diag_detail", ratio=2)])
+            else:
+                rows.append(Layout(name="pos", ratio=2))
+            body.split_column(*rows)
+            radar_rows = max(4, height // 3)
+            feed_rows = max(3, height // 4)
+            lower_rows = feed_rows
 
     root["hdr"].update(header_bar(
         mode=mode, daemon=daemon, ws_live=ws_live, pushes=pushes, sol=sol,
         scan_n=scan_n, scan_age=scan_age, n_radar=len(tokens),
         n_wallets=n_wallets, breaker=breaker, day_pnl_usd=day_pnl,
-        regime=regime, db=db))
-    body["radar"].update(Panel(
-        radar_table(tokens, wide, radar_rows),
-        title=f"[bold]RADAR[/] [bright_black]{scan_s:.0f}s scan[/]",
-        title_align="left", box=box.ROUNDED, border_style="bright_black"))
-    body["pos"].update(Panel(
-        positions_panel(trader, prices),
-        title=f"[bold]POSITIONS[/] [bright_black]open {s['open']} · "
-              f"closed {s['closed']} · real ${s['realized_usd']:+.2f} · "
-              f"unreal ${s['unrealized_usd']:+.2f}[/]",
-        title_align="left", box=box.ROUNDED, border_style="bright_black"))
-    feed_w = (console.width * 2 // 5 if wide else console.width) - 6
-    body["feed"].update(Panel(
-        feed_panel(feed, feed_rows, feed_w),
-        title="[bold]FEED[/]", title_align="left",
-        box=box.ROUNDED, border_style="bright_black"))
-    ftr = campaign_bar(trader)
-    ftr.append("\n")
-    ftr.append_text(footer_bar(s["shadow"], attach_mode))
-    root["ftr"].update(ftr)
+        total_pnl_usd=total_pnl, unrealized_pnl_usd=unrealized_pnl,
+        overall_spent_sol=overall_spent_sol,
+        regime=regime, db=db, page=page, compact=not wide))
+    if page != "flow":
+        radar_title = (f"[bold]DIAGNOSTICS[/] [bright_black]"
+                       f"{getattr(diagnostics, 'worst_status', 'UNKNOWN')}[/]"
+                       if page == "diag"
+                       else f"[bold]INTELLIGENCE[/] [bright_black]{scan_s:.0f}s scan · "
+                       f"{'GMGN flow + source context' if intel_context or intel_verbose else 'GMGN flow'}[/]"
+                       if page == "intel"
+                       else f"[bold]RADAR[/] [bright_black]{scan_s:.0f}s scan · "
+                       "5m / 30m / 1h[/]")
+        body["radar"].update(Panel(
+            diagnostics_summary_panel(diagnostics, wide) if page == "diag"
+            else intel_table(tokens, intel_verbose, radar_rows,
+                             source_context=intel_context)
+            if page == "intel"
+            else radar_table(tokens, wide, radar_rows),
+            title=radar_title,
+            title_align="left", box=box.ROUNDED, border_style="bright_black"))
+    feed_w = ((console.width * 3 // 5 if page == "flow" and wide
+               else console.width // 2 if page == "intel" and wide
+               else console.width * 2 // 5 if wide
+               else console.width) - 6)
+    trade_feed_w = (console.width * 2 // 5 - 6
+                    if page == "flow" and wide else feed_w)
+    lower_feed_w = (console.width // 2 - 6
+                    if page == "flow" and wide else feed_w)
+    if page == "diag":
+        body["api"].update(Panel(
+            diagnostics_panel(diagnostics, wide, feed_rows,
+                              groups={"providers"}),
+            title="[bold]API[/] [bright_black]providers[/]",
+            title_align="left", box=box.ROUNDED,
+            border_style="bright_black"))
+        body["diag_detail"].update(Panel(
+            diagnostics_panel(diagnostics, wide, feed_rows,
+                              exclude_groups={"providers"}),
+            title="[bold]SYSTEM[/] [bright_black]runtime · data · config[/]",
+            title_align="left", box=box.ROUNDED,
+            border_style="bright_black"))
+    elif page == "flow":
+        wallet_title = f"[bold]SMART WALLETS[/] [bright_black]ranked {len(roster or {})}"
+        if wallets_scroll:
+            wallet_title += f" · ↓{wallets_scroll}"
+        wallet_title += "[/]"
+        body["wallets"].update(Panel(
+            wallets_intel_panel(roster or {}, lower_rows,
+                                scroll=wallets_scroll),
+            title=wallet_title,
+            title_align="left", box=box.ROUNDED, border_style="bright_black"))
+    elif page == "trade":
+        body["pos"].update(Panel(
+            positions_panel(trader, prices, roster=roster or {},
+                            selected_mint=selected_position_mint,
+                            max_rows=trade_position_max_rows(
+                                console.width, console.height),
+                            scroll=position_scroll),
+            title=f"[bold]POSITIONS[/] [bright_black]open {s['open']} · "
+                  f"closed {s['closed']} · unrl pnl ${unrealized_pnl:+.2f} · "
+                  f"banked ${open_banked:+.2f}[/]",
+            title_align="left", box=box.ROUNDED, border_style="bright_black"))
+    if page == "flow":
+        visible_feed = feed
+        feed_title = "[bold]FEED[/] [bright_black]radar/event stream"
+        if feed_scroll:
+            feed_title += f" · ↑{feed_scroll}"
+        feed_title += "[/]"
+        body["feed"].update(Panel(
+            feed_panel(visible_feed, feed_rows, feed_w, feed_scroll),
+            title=feed_title, title_align="left",
+            box=box.ROUNDED, border_style="bright_black"))
+        trades_title = "[bold]TRADES[/] [bright_black]external buy/sell only"
+        if trades_scroll:
+            trades_title += f" · ↑{trades_scroll}"
+        trades_title += "[/]"
+        body["trades"].update(Panel(
+            feed_panel(trade_feed_lines(feed), feed_rows, trade_feed_w,
+                       trades_scroll),
+            title=trades_title, title_align="left",
+            box=box.ROUNDED, border_style="bright_black"))
+        memehound_title = "[bold]MEMEHOUND[/] [bright_black]bot tape: buy/sell% move reason"
+        if memehound_scroll:
+            memehound_title += f" · ↑{memehound_scroll}"
+        memehound_title += "[/]"
+        body["memehound"].update(Panel(
+            memehound_tape_panel(feed, lower_rows, memehound_scroll,
+                                 ledger_closes=ledger_closes),
+            title=memehound_title,
+            title_align="left", box=box.ROUNDED,
+            border_style="bright_black"))
     return root

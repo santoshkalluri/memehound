@@ -1,0 +1,14 @@
+[Unit]
+Description=memehound v2 shadow bridge (v1 files -> spine -> token book)
+After=default.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/user/f2/memehound
+ExecStart=/home/user/f2/memehound/.venv/bin/python -m v2.bridge --data data --state data/v2 --interval 5
+Restart=on-failure
+RestartSec=10
+Nice=10
+
+[Install]
+WantedBy=default.target

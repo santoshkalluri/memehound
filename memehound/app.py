@@ -5,42 +5,76 @@ import argparse
 import asyncio
 import json
 import os
+import re
+import sqlite3
+import textwrap
 import time
-from collections import deque
+from collections import Counter, deque
 
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from . import __version__, config, scout as scout_mod, sources as S, ui
+from . import (__version__, config, diagnostics as diag_mod,
+               scout as scout_mod, sources as S, ui)
+from .audit import AuditTrail, token_snapshot
 from .clusters import Clusters
+from .eventbus import set_default_bus
 from .http import HTTP
 from .live import LiveExecutor
+from .logdb import db_file_size
 from .models import Token
 from .rpc import Rpc
-from .scanner import Scanner
+from .scanner import Scanner, price_values
 from .traderdb import TraderDB
 from .tracker import Tracker, wallet_history
-from .trader import Trader
+from .trader import Trader, trade_label
 from .ws import WsFeed
 
 console = Console()
 
 # lines with these prefixes are pushed to the webhook (if configured)
 ALERT_PREFIXES = ("🟩", "🟥", "💀", "🕸", "🛡", "🧠", "🟢", "⚡", "⛔")
+TOP_REFRESH_PER_SECOND = 10
+FEED_SCROLL_MAX = 500
+FEED_SCROLL_PAGE = 10
+TOP_INTEL_TAIL_BASE = 5000
+TOP_INTEL_TAIL_MAX = 15000
+MOUSE_ON = "\x1b[?1007s\x1b[?1007l\x1b[?1000h\x1b[?1002h\x1b[?1006h"
+MOUSE_OFF = "\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1007r"
+MOUSE_SGR_RE = re.compile(r"^\x1b\[<(\d+);(\d+);(\d+)([Mm])$")
 
 RADAR_FILE = "radar.json"
-RADAR_KEYS = ("mint", "symbol", "score", "trend", "spark", "safety", "momentum",
-              "liquidity_usd", "vol_m5", "pair_created_ms", "roundtrip_pct",
+UI_COMMANDS_FILE = "ui_commands.jsonl"
+RADAR_KEYS = ("mint", "symbol", "price_usd", "score", "trend", "spark",
+              "safety", "momentum", "liquidity_usd", "fdv",
+              "market_cap_usd",
+              "vol_m5", "vol_h1",
+              "chg_m5", "chg_m30", "chg_h1", "chg_h24",
+              "pair_created_ms", "pair_address", "dex", "seen_at",
+              "roundtrip_pct",
               "mint_renounced", "freeze_renounced", "rug_score", "verdict",
-              "boosts", "tape_organic", "inflow_dumb")
+              "boosts", "tape_organic", "inflow_dumb", "gmgn_rank",
+              "gmgn_hot_level", "gmgn_visiting_count",
+              "gmgn_smart_degen_count", "gmgn_renowned_count",
+              "gmgn_smart_buyers", "gmgn_kol_buyers",
+              "gmgn_smart_buy_count", "gmgn_kol_buy_count",
+              "gmgn_smart_buy_usd", "gmgn_kol_buy_usd",
+              "gmgn_last_buy_at", "gmgn_holder_count",
+              "gmgn_signal_count", "gmgn_rug_ratio",
+              "gmgn_top10_holder_rate", "gmgn_bundler_rate",
+              "gmgn_insider_rate", "gmgn_sniper_count",
+              "gmgn_is_wash_trading", "gmgn_is_honeypot",
+              "gmgn_creator_token_status", "gmgn_launchpad",
+              "gmgn_kline_trend_pct", "gmgn_kline_volume_usd")
 def dump_radar(path: str, ranked: list[Token], scans: int, scan_s: float,
                top_series=None, ws_mb: float = 0.0):
     """Publish the board so `top` can render it without running an engine."""
     rows = []
-    for t in ranked[:15]:
+    for t in ranked:
         row = {k: getattr(t, k) for k in RADAR_KEYS}
+        row["gmgn_signal_types"] = sorted(t.gmgn_signal_types)
         row["sources"] = sorted(t.sources)
         row["smart"] = len(t.smart_buyers)
         rows.append(row)
@@ -65,11 +99,31 @@ def load_radar(path: str) -> tuple[list[Token], dict]:
     for row in blob.get("rows", []):
         smart = row.pop("smart", 0)
         srcs = row.pop("sources", [])
+        sigs = row.pop("gmgn_signal_types", [])
         tok = Token(**{k: v for k, v in row.items() if k in RADAR_KEYS})
         tok.sources = set(srcs)
+        tok.gmgn_signal_types = set(sigs)
         tok.smart_buyers = set(range(smart))   # only the count is displayed
         toks.append(tok)
     return toks, blob
+
+
+def _watch_cmdline(argv: list[str]) -> bool:
+    if not argv or "python" not in os.path.basename(argv[0]):
+        return False
+    for i, arg in enumerate(argv[:-1]):
+        if os.path.basename(arg) == "run.py" and argv[i + 1] == "watch":
+            return True
+    return False
+
+
+def _pid_is_watch(pid: int) -> bool:
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            argv = [p.decode("utf-8", "ignore") for p in f.read().split(b"\0") if p]
+    except OSError:
+        return False
+    return _watch_cmdline(argv)
 
 
 def daemon_pid(data_dir: str) -> int | None:
@@ -78,19 +132,739 @@ def daemon_pid(data_dir: str) -> int | None:
     try:
         with open(os.path.join(data_dir, "watch.pid"), encoding="utf-8") as f:
             pid = int(f.read().split()[0])
-        os.kill(pid, 0)
-        return pid
+        if _pid_is_watch(pid):
+            return pid
     except (OSError, ValueError):
         pass
     import subprocess
     try:
-        out = subprocess.run(["pgrep", "-f", "run.py watch"],
+        out = subprocess.run(["pgrep", "-f", "[p]ython.*run.py watch"],
                              capture_output=True, text=True, timeout=5)
         pids = [int(p) for p in out.stdout.split() if p.strip()]
-        pids = [p for p in pids if p != os.getpid()]
+        pids = [p for p in pids if p != os.getpid() and _pid_is_watch(p)]
         return pids[0] if pids else None
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
+
+
+def activity_summary(data_dir: str) -> dict[str, int]:
+    out = {
+        "scans": 0,
+        "launches": 0,
+        "qualifiers": 0,
+        "vetoes": 0,
+        "wallet_events": 0,
+        "paper_buys": 0,
+        "paper_sells": 0,
+        "scout_sweeps": 0,
+        "new_wallets": 0,
+        "new_sensors": 0,
+    }
+    try:
+        with open(os.path.join(data_dir, "watch.log"), encoding="utf-8") as f:
+            lines = f.readlines()
+    except OSError:
+        return out
+    start = 0
+    for i, line in enumerate(lines):
+        if "state saved. bye." in line:
+            start = i + 1
+    for line in lines[start:]:
+        out["scans"] += int("📡 scan #" in line)
+        out["launches"] += int("🚀 launch:" in line)
+        out["qualifiers"] += int("🚀 qualifier:" in line)
+        out["vetoes"] += int("💀 veto " in line)
+        out["wallet_events"] += int("👁" in line
+                                    and (" BUY " in line or " SELL " in line))
+        out["paper_buys"] += int("PAPER BUY" in line)
+        out["paper_sells"] += int("PAPER SELL" in line)
+        out["scout_sweeps"] += int("auto-scout sweep" in line)
+        out["new_wallets"] += int("new smart wallet earned tracking" in line)
+        out["new_sensors"] += int("sensor wallet added" in line)
+    return out
+
+
+def tail_file_lines(path: str, n: int, block_size: int = 8192) -> list[str]:
+    if n <= 0:
+        return []
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            pos = f.tell()
+            chunks: list[bytes] = []
+            lines = 0
+            while pos > 0 and lines <= n:
+                step = min(block_size, pos)
+                pos -= step
+                f.seek(pos)
+                chunk = f.read(step)
+                chunks.append(chunk)
+                lines += chunk.count(b"\n")
+    except OSError:
+        return []
+    data = b"".join(reversed(chunks))
+    return [ln.decode("utf-8", "replace").rstrip()
+            for ln in data.splitlines()[-n:]]
+
+
+def audit_status(cfg) -> tuple[str, str | None]:
+    acfg = getattr(cfg, "audit", None)
+    if acfg is not None and not getattr(acfg, "enabled", True):
+        return "audit      - disabled", None
+    path = os.path.join(cfg.data_dir, getattr(acfg, "file", "decisions.jsonl")
+                        if acfg is not None else "decisions.jsonl")
+    try:
+        st = os.stat(path)
+    except OSError:
+        return "audit      ✗ no decisions.jsonl yet", "no audit"
+    age = time.time() - st.st_mtime
+    stale = age > 3 * float(cfg.scan_interval_s) + 60
+    return (f"audit      {'✗' if stale else '✓'} decisions "
+            f"({age:.0f}s ago, {st.st_size / 2**20:.1f} MB)",
+            "audit stale" if stale else None)
+
+
+def logdb_status(cfg) -> tuple[str, str | None]:
+    acfg = getattr(cfg, "audit", None)
+    if acfg is not None and not getattr(acfg, "db_enabled", True):
+        return "log db     - disabled", None
+    name = (getattr(acfg, "db_file", "memehound.db")
+            if acfg is not None else "memehound.db")
+    path = os.path.join(cfg.data_dir, name)
+    try:
+        size = db_file_size(path)
+        with sqlite3.connect(f"file:{path}?mode=ro", uri=True,
+                             timeout=2.0) as con:
+            events = int(con.execute(
+                "select count(*) from events").fetchone()[0])
+    except (OSError, sqlite3.Error):
+        return "log db     ✗ no memehound.db yet", "no log db"
+    return f"log db     ✓ {events:,} events ({size / 2**20:.1f} MB)", None
+
+
+def event_bus_status(bus) -> tuple[str, str | None]:
+    if bus is None:
+        return "event bus  - disabled", None
+    stats = bus.stats()
+    if not stats:
+        return "event bus  - no subscribers", None
+    issues = []
+    parts = []
+    for name, row in sorted(stats.items()):
+        dropped = int(row.get("dropped") or 0)
+        errors = int(row.get("errors") or 0)
+        queued = int(row.get("queued") or 0)
+        parts.append(f"{name} q{queued} d{dropped} e{errors}")
+        if dropped or errors:
+            issues.append(name)
+    prefix = "✗" if issues else "✓"
+    return (f"event bus  {prefix} " + " · ".join(parts),
+            "event bus issues" if issues else None)
+
+
+def _repo_root() -> str:
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _top_page_after_key(page: str | int | None,
+                        key: str) -> tuple[str, bool]:
+    """Return (page, quit_viewer) after one top-viewer keypress."""
+    current = ui.page_key(page)
+    pages = ("trade", "intel", "flow", "diag")
+    idx = pages.index(current)
+    if key in ("q", "Q"):
+        return current, True
+    if key in ("1", "t", "T"):
+        return "trade", False
+    if key in ("2", "i", "I"):
+        return "intel", False
+    if key in ("3", "f", "F"):
+        return "flow", False
+    if key in ("4", "d", "D"):
+        return "diag", False
+    if key == "\x1b[C":
+        return pages[(idx + 1) % len(pages)], False
+    if key == "\x1b[D":
+        return pages[(idx - 1) % len(pages)], False
+    if key == "\x1b[B":
+        if current == "trade":
+            return "flow", False
+        return pages[(idx + 1) % len(pages)], False
+    if key == "\x1b[A":
+        if current == "flow":
+            return "trade", False
+        return pages[(idx - 1) % len(pages)], False
+    if key == "\t":
+        return ("intel" if current == "trade" else "trade"), False
+    return current, False
+
+
+def _watch_trade_action_after_key(page: str | int | None, sell_pending: bool,
+                                  key: str):
+    """Return ((action, fraction, label), pending, handled) for trade controls.
+
+    In page 1, `b` buys the best current radar candidate. `s` arms sell mode;
+    the next fraction key sells the selected open position. Keeping sell as a
+    two-key action makes accidental exits much harder than a single stray key.
+    """
+    if ui.page_key(page) != "trade":
+        return None, sell_pending, False
+    k = str(key or "")
+    low = k.lower()
+    if sell_pending:
+        fractions = {
+            "1": (0.25, "25"),
+            "2": (0.50, "50"),
+            "3": (1.0, "100"),
+            "0": (1.0, "100"),
+            "a": (1.0, "ALL"),
+        }
+        if low in fractions:
+            fraction, label = fractions[low]
+            return ("sell", fraction, label), False, True
+        if low in {"s", "q", "\x1b"}:
+            return None, False, True
+        return None, True, True
+    if low == "b":
+        return ("buy", None, ""), False, True
+    if low == "s":
+        return None, True, True
+    return None, sell_pending, False
+
+
+def _top_feed_scroll_after_key(page: str | int | None, scroll: int,
+                               key: str) -> tuple[int, bool]:
+    """Return (scroll_offset, handled) for tape/feed page scrolling."""
+    if ui.page_key(page) != "flow":
+        return scroll, False
+    if key in ("\x1b[A", "\x1b[B"):
+        return scroll, False
+    delta = _top_scroll_delta_after_key(key)
+    if delta is None:
+        return scroll, False
+    return _scroll_offset(scroll, delta), True
+
+
+def _top_tail_line_count(page: str | int | None, *scrolls: int) -> int:
+    if ui.page_key(page) != "flow":
+        return 40
+    depth = max([0] + [int(s or 0) for s in scrolls])
+    return min(TOP_INTEL_TAIL_MAX, TOP_INTEL_TAIL_BASE + depth * 40)
+
+
+def _flow_panel_at_mouse(x: int, y: int, width: int,
+                         height: int) -> str | None:
+    """Map SGR mouse coordinates to the page-3 panel under the cursor."""
+    if width <= 0 or height <= 0:
+        return None
+    if x < 1 or y < 1 or x > width:
+        return None
+    body_top = 4
+    body_bottom = max(body_top, height - 2)
+    if y < body_top or y > body_bottom:
+        return None
+    body_h = max(1, body_bottom - body_top + 1)
+    upper_bottom = body_top + (body_h * 3 // 5)
+    if y <= upper_bottom:
+        return "feed" if x <= (width * 3 // 5) else "trades"
+    return "memehound" if x <= (width // 2) else "wallets"
+
+
+def _normal_flow_scrolls(scrolls) -> tuple[int, int, int, int]:
+    vals = list(scrolls or ())
+    vals = (vals + [0, 0, 0, 0])[:4]
+    return tuple(max(0, int(v or 0)) for v in vals)
+
+
+def _top_flow_scrolls_after_key(page: str | int | None, scrolls, key: str,
+                                width: int,
+                                height: int) -> tuple[tuple[int, int, int, int],
+                                                      bool]:
+    """Return page-3 panel scroll offsets after one key or mouse event."""
+    feed_scroll, trades_scroll, memehound_scroll, wallets_scroll = (
+        _normal_flow_scrolls(scrolls)
+    )
+    if ui.page_key(page) != "flow":
+        return (feed_scroll, trades_scroll, memehound_scroll,
+                wallets_scroll), False
+
+    wheel = _mouse_wheel_event(key)
+    if wheel is not None:
+        delta, x, y = wheel
+        panel = _flow_panel_at_mouse(x, y, width, height)
+        if panel == "feed":
+            feed_scroll = _scroll_offset(feed_scroll, delta)
+        elif panel == "trades":
+            trades_scroll = _scroll_offset(trades_scroll, delta)
+        elif panel == "memehound":
+            memehound_scroll = _scroll_offset(memehound_scroll, delta)
+        elif panel == "wallets":
+            wallets_scroll = _scroll_offset(wallets_scroll, delta)
+        else:
+            return (feed_scroll, trades_scroll, memehound_scroll,
+                    wallets_scroll), False
+        return (feed_scroll, trades_scroll, memehound_scroll,
+                wallets_scroll), True
+
+    if key in ("\x1b[A", "\x1b[B"):
+        return (feed_scroll, trades_scroll, memehound_scroll,
+                wallets_scroll), False
+    delta = _top_scroll_delta_after_key(key)
+    if delta is None:
+        return (feed_scroll, trades_scroll, memehound_scroll,
+                wallets_scroll), False
+    return (_scroll_offset(feed_scroll, delta), trades_scroll,
+            memehound_scroll, wallets_scroll), True
+
+
+def _top_scroll_delta_after_key(key: str) -> int | None:
+    wheel = _mouse_wheel_delta(key)
+    if wheel == 1:
+        return 1
+    if wheel == -1:
+        return -1
+    if key in ("\x1b[A", "k", "K"):
+        return 1
+    if key in ("\x1b[B", "j", "J"):
+        return -1
+    if key == "\x1b[5~":
+        return FEED_SCROLL_PAGE
+    if key == "\x1b[6~":
+        return -FEED_SCROLL_PAGE
+    return None
+
+
+def _scroll_offset(scroll: int, delta: int) -> int:
+    return max(0, min(FEED_SCROLL_MAX, scroll + delta))
+
+
+def _mouse_wheel_event(key: str) -> tuple[int, int, int] | None:
+    m = MOUSE_SGR_RE.match(key or "")
+    if not m:
+        return None
+    code = int(m.group(1))
+    if code == 64:
+        delta = 1
+    elif code == 65:
+        delta = -1
+    else:
+        return None
+    return delta, int(m.group(2)), int(m.group(3))
+
+
+def _mouse_click_event(key: str) -> tuple[int, int] | None:
+    m = MOUSE_SGR_RE.match(key or "")
+    if not m:
+        return None
+    code = int(m.group(1))
+    final = m.group(4)
+    if final != "M" or code != 0:
+        return None
+    return int(m.group(2)), int(m.group(3))
+
+
+def _mouse_wheel_delta(key: str) -> int | None:
+    event = _mouse_wheel_event(key)
+    return event[0] if event is not None else None
+
+
+def _trade_panel_top(width: int, height: int) -> int | None:
+    if width <= 0 or height <= 0:
+        return None
+    body_top = 4
+    body_bottom = max(body_top, height - 2)
+    if width >= ui.WIDE_AT:
+        radar_rows = max(5, min(12, height - 18))
+        return body_top + radar_rows + 4
+    body_h = max(1, body_bottom - body_top + 1)
+    return body_top + max(1, body_h * 3 // 5) + 1
+
+
+def _trade_sell_fraction_at_x(x: int) -> tuple[float, str]:
+    rel = max(0, x)
+    if rel < 8:
+        return 0.25, "25"
+    if rel < 16:
+        return 0.50, "50"
+    if rel < 23:
+        return 1.0, "100"
+    return 1.0, "ALL"
+
+
+def _trade_control_action_at_x(x: int, width: int):
+    start = max(9, int(width or 0) - 45)
+    rel = x - start
+    if rel < 0:
+        return None
+    if rel < 12:
+        return ("buy", None, "")
+    if rel < 16:
+        return None
+    fraction, label = _trade_sell_fraction_at_x(rel - 16)
+    return ("sell", fraction, label)
+
+
+def _trade_mouse_action_after_key(page: str | int | None, key: str,
+                                  width: int, height: int,
+                                  position_count: int,
+                                  position_scroll: int = 0):
+    if ui.page_key(page) != "trade":
+        return None, False
+    click = _mouse_click_event(key)
+    if click is None:
+        return None, False
+    x, y = click
+    top = _trade_panel_top(width, height)
+    if top is None:
+        return None, False
+    rel_y = y - top
+    if rel_y == 1:
+        action = _trade_control_action_at_x(x, width)
+        if action is not None:
+            return action, True
+    row_offset = 6 if width < 100 else 5
+    row_index = int(position_scroll or 0) + rel_y - row_offset
+    if (int(position_scroll or 0) <= row_index
+            < max(0, int(position_count or 0))):
+        return ("select", row_index, ""), True
+    return None, False
+
+
+def _normalize_ui_command(command) -> dict | None:
+    if not isinstance(command, dict):
+        return None
+    kind = str(command.get("kind") or command.get("action") or "").lower()
+    if kind == "buy":
+        return {"kind": "buy"}
+    if kind != "sell":
+        return None
+    mint = str(command.get("mint") or "").strip()
+    try:
+        fraction = float(command.get("fraction"))
+    except (TypeError, ValueError):
+        return None
+    if not mint or fraction <= 0 or fraction > 1:
+        return None
+    label = str(command.get("label") or f"{fraction * 100:.0f}")
+    return {
+        "kind": "sell",
+        "mint": mint,
+        "fraction": fraction,
+        "label": label,
+    }
+
+
+def _ui_command_for_trade_action(action, selected_mint: str | None):
+    if not action:
+        return None
+    kind, value, label = action
+    if kind == "buy":
+        return {"kind": "buy"}
+    if kind == "sell" and selected_mint:
+        return {
+            "kind": "sell",
+            "mint": selected_mint,
+            "fraction": float(value),
+            "label": str(label),
+        }
+    return None
+
+
+def _ui_commands_path(data_dir: str) -> str:
+    return os.path.join(data_dir, UI_COMMANDS_FILE)
+
+
+def append_ui_command(data_dir: str, command, now: float | None = None) -> bool:
+    payload = _normalize_ui_command(command)
+    if payload is None:
+        return False
+    now = time.time() if now is None else now
+    row = {
+        "t": now,
+        "id": f"{int(now * 1_000_000_000)}-{os.getpid()}",
+        **payload,
+    }
+    try:
+        os.makedirs(data_dir, exist_ok=True)
+        with open(_ui_commands_path(data_dir), "a", encoding="utf-8") as f:
+            f.write(json.dumps(row, sort_keys=True) + "\n")
+        return True
+    except OSError:
+        return False
+
+
+def _read_ui_commands_since(path: str, offset: int) -> tuple[int, list[dict]]:
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return max(0, int(offset or 0)), []
+    offset = max(0, int(offset or 0))
+    if offset > size:
+        offset = 0
+    commands = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            f.seek(offset)
+            for line in f:
+                try:
+                    command = _normalize_ui_command(json.loads(line))
+                except (TypeError, json.JSONDecodeError):
+                    continue
+                if command is not None:
+                    commands.append(command)
+            return f.tell(), commands
+    except OSError:
+        return offset, commands
+
+
+def _set_mouse_reporting(out, enabled: bool):
+    out.write(MOUSE_ON if enabled else MOUSE_OFF)
+    out.flush()
+
+
+class _TopKeyboard:
+    """Best-effort nonblocking single-key reader for the read-only viewer."""
+
+    def __init__(self, stream=None):
+        self.stream = stream
+        self.fd: int | None = None
+        self._output = None
+        self._old_attrs = None
+        self._mouse_enabled = False
+
+    def __enter__(self):
+        import sys
+        import termios
+        import tty
+
+        self._output = sys.stdout
+        self.stream = self.stream or sys.stdin
+        if not getattr(self.stream, "isatty", lambda: False)():
+            return self
+        self.fd = self.stream.fileno()
+        self._old_attrs = termios.tcgetattr(self.fd)
+        tty.setcbreak(self.fd)
+        return self
+
+    def enable_mouse(self):
+        import sys
+
+        out = self._output or sys.stdout
+        if getattr(out, "isatty", lambda: False)():
+            _set_mouse_reporting(out, True)
+            self._mouse_enabled = True
+
+    def __exit__(self, *_exc):
+        if self._mouse_enabled:
+            import sys
+            _set_mouse_reporting(self._output or sys.stdout, False)
+        if self.fd is None or self._old_attrs is None:
+            return
+        import termios
+
+        termios.tcsetattr(self.fd, termios.TCSADRAIN, self._old_attrs)
+
+    def read_key(self) -> str:
+        if self.fd is None:
+            return ""
+        import select
+
+        ready, _, _ = select.select([self.fd], [], [], 0)
+        if not ready:
+            return ""
+        data = os.read(self.fd, 1)
+        if data == b"\x1b":
+            for _ in range(31):
+                ready, _, _ = select.select([self.fd], [], [], 0.01)
+                if not ready:
+                    break
+                nxt = os.read(self.fd, 1)
+                data += nxt
+                if data.startswith(b"\x1b[<") and nxt in (b"M", b"m"):
+                    break
+                if data.startswith(b"\x1b[") and nxt in b"ABCD~":
+                    break
+                if len(data) >= 2 and not data.startswith(b"\x1b["):
+                    break
+        return data.decode("utf-8", "ignore")
+
+
+def _jsonl_since(path: str, since: float):
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    row = json.loads(line)
+                    ts = float(row.get("t") or 0)
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    continue
+                if ts >= since:
+                    yield row
+    except OSError:
+        return
+
+
+def _recent_audit_rows(cfg, since: float) -> list[dict]:
+    acfg = getattr(cfg, "audit", None)
+    name = (getattr(acfg, "file", "decisions.jsonl")
+            if acfg is not None else "decisions.jsonl")
+    paths = []
+    for path in (os.path.join(cfg.data_dir, name + ".old"),
+                 os.path.join(cfg.data_dir, name)):
+        try:
+            if path.endswith(".old") and os.path.getmtime(path) < since:
+                continue
+        except OSError:
+            continue
+        paths.append(path)
+    return [row for path in paths for row in _jsonl_since(path, since)]
+
+
+def _recent_trade_opens(cfg, since: float) -> list[dict]:
+    opens = {}
+    ledger = os.path.join(cfg.data_dir, "ledger.jsonl")
+    for row in _jsonl_since(ledger, since):
+        if row.get("kind") == "open":
+            key = (round(float(row.get("t") or 0), 1), row.get("mint"),
+                   row.get("reason"))
+            opens[key] = {**row, "source": "ledger"}
+    for row in _recent_audit_rows(cfg, since):
+        if row.get("stage") == "trade" and row.get("action") == "open":
+            key = (round(float(row.get("t") or 0), 1), row.get("mint"),
+                   row.get("reason"))
+            opens.setdefault(key, {**row, "source": "audit"})
+    return sorted(opens.values(), key=lambda r: float(r.get("t") or 0))
+
+
+def trade_watchdog_report(cfg, interval_min: float = 15.0,
+                          now: float | None = None) -> dict:
+    """Read-only check: did the engine place any buys in the last window?"""
+    now = time.time() if now is None else now
+    since = now - interval_min * 60
+    audit_rows = _recent_audit_rows(cfg, since)
+    opens = _recent_trade_opens(cfg, since)
+    reasons: Counter[str] = Counter()
+    wallet_buys = wallet_sells = greens = launches = 0
+    for row in audit_rows:
+        stage = row.get("stage") or "?"
+        action = row.get("action") or ""
+        decision = row.get("decision") or ""
+        reason = row.get("reason") or decision or action or "unknown"
+        if stage == "wallet" and action == "event":
+            wallet_buys += int(row.get("side") == "BUY")
+            wallet_sells += int(row.get("side") == "SELL")
+        if stage == "radar" and decision == "green":
+            greens += 1
+        if stage == "launch":
+            launches += 1
+        if decision in {"skip", "reject", "shadow-only"}:
+            reasons[f"{stage}:{reason}"] += 1
+
+    state = {}
+    try:
+        with open(os.path.join(cfg.data_dir, "trader_state.json"),
+                  encoding="utf-8") as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        pass
+    open_positions = len(state.get("positions") or {})
+    day_spent = float(state.get("day_spent_sol") or 0.0)
+    daily_budget = float(
+        getattr(cfg.copy, "paper_daily_sol_budget", None)
+        if not getattr(cfg, "live_trading", False)
+        else getattr(cfg.copy, "daily_sol_budget", 0.0)
+    )
+    flags = []
+    if daily_budget and day_spent >= daily_budget:
+        flags.append("daily-budget-exhausted")
+    max_open = int(getattr(cfg.copy, "max_open_positions", 0) or 0)
+    if max_open and open_positions >= max_open:
+        flags.append("max-open-positions")
+    live_mode = bool(getattr(cfg, "live_trading", False))
+    if any(k.endswith(":daily loss limit hit") for k in reasons):
+        flags.append("daily-loss-breaker" if live_mode
+                     else "paper-live-risk-daily-loss")
+    if any(k.endswith(":breaker") for k in reasons):
+        flags.append("entry-breaker-skips")
+    if daemon_pid(cfg.data_dir) is None:
+        flags.append("daemon-not-running")
+    audit_line, audit_problem = audit_status(cfg)
+    if audit_problem:
+        flags.append(audit_problem.replace(" ", "-"))
+
+    return {
+        "now": now,
+        "since": since,
+        "interval_min": interval_min,
+        "opens": opens,
+        "open_count": len(opens),
+        "audit_rows": len(audit_rows),
+        "wallet_buys": wallet_buys,
+        "wallet_sells": wallet_sells,
+        "greens": greens,
+        "launches": launches,
+        "skip_reasons": reasons,
+        "flags": flags,
+        "open_positions": open_positions,
+        "day_spent_sol": day_spent,
+        "daily_sol_budget": daily_budget,
+        "audit_line": audit_line,
+    }
+
+
+def format_trade_watchdog_note(report: dict) -> str:
+    start = time.strftime("%H:%M", time.localtime(report["since"]))
+    end = time.strftime("%H:%M", time.localtime(report["now"]))
+    top = ", ".join(f"{reason} x{n}"
+                    for reason, n in report["skip_reasons"].most_common(5))
+    blockers = ", ".join(report["flags"]) or "none obvious"
+    return (
+        f"Trade watchdog {start}-{end}: no new PAPER/LIVE buys in the last "
+        f"{report['interval_min']:.0f}m. Open positions "
+        f"{report['open_positions']}; day spent "
+        f"{report['day_spent_sol']:.3f}/"
+        f"{report['daily_sol_budget']:.3f} SOL; audit rows "
+        f"{report['audit_rows']}; wallet buys {report['wallet_buys']}; "
+        f"green radar rows {report['greens']}; launch rows "
+        f"{report['launches']}. Blockers: {blockers}. Top no-entry reasons: "
+        f"{top or 'none recorded'}."
+    )
+
+
+def append_changelog_note(note: str, root: str | None = None,
+                          now: float | None = None) -> bool:
+    root = root or _repo_root()
+    now = time.time() if now is None else now
+    day = time.strftime("%F", time.localtime(now))
+    path = os.path.join(root, "CHANGELOG.md")
+    bullet = textwrap.fill("- " + note, width=78,
+                           subsequent_indent="  ") + "\n"
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        text = "# Changelog\n\n"
+    if bullet.strip() in text:
+        return False
+    header = f"## {day}\n"
+    lines = text.splitlines(keepends=True)
+    for i, line in enumerate(lines):
+        if line == header:
+            insert = i + 1
+            if insert < len(lines) and not lines[insert].strip():
+                insert += 1
+            lines.insert(insert, bullet)
+            break
+    else:
+        if lines and not lines[-1].endswith("\n"):
+            lines[-1] += "\n"
+        insert = 2 if len(lines) >= 2 and lines[0].startswith("# ") else 0
+        lines[insert:insert] = [header, "\n", bullet]
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("".join(lines))
+    os.replace(tmp, path)
+    return True
 
 
 # ------------------------------------------------------------------ rendering
@@ -103,13 +877,32 @@ def grade_line(meta: dict) -> str:
 
 class App:
     def __init__(self, cfg, live_flag: bool = False, extra_wallets=(),
-                 headless: bool = False):
+                 headless: bool = False, page: str = "trade"):
         self.cfg = cfg
         self.headless = headless
+        self.page = page
         S.BIRDEYE_KEY = getattr(cfg, "birdeye_key", "") or ""
+        S.GMGN_KEY = getattr(cfg, "gmgn_key", "") or ""
+        gcfg = getattr(cfg, "gmgn", object())
+        S.GMGN_CLI = getattr(gcfg, "cli", "gmgn-cli")
+        S.GMGN_RATE_PER_S = float(getattr(gcfg, "rate_per_s", 4.0))
+        S.GMGN_BURST = float(getattr(gcfg, "burst", 8.0))
+        S.GMGN_MIN_CALL_INTERVAL_S = float(
+            getattr(gcfg, "min_call_interval_s", 0.35))
+        pcfg = getattr(cfg, "pricing", object())
+        S.JUP_PRICE_TTL_S = max(0.0, float(
+            getattr(pcfg, "jupiter_cache_ttl_s", S.JUP_PRICE_TTL_S)))
+        S.JUP_PRICE_MISS_TTL_S = max(0.0, float(
+            getattr(pcfg, "jupiter_miss_ttl_s", S.JUP_PRICE_MISS_TTL_S)))
+        S.SOL_PRICE_TTL_S = max(0.0, float(
+            getattr(pcfg, "sol_cache_ttl_s", S.SOL_PRICE_TTL_S)))
+        S.SOL_PRICE_FAIL_RETRY_S = max(0.0, float(
+            getattr(pcfg, "sol_failure_retry_s", S.SOL_PRICE_FAIL_RETRY_S)))
+        self.audit = AuditTrail(cfg)
+        set_default_bus(self.audit.bus)
         self.rpc = Rpc(cfg.rpc_url, fallback_url=(cfg.rpc_url_2 or None))
-        self.scanner = Scanner(cfg, self.rpc)
-        self.tracker = Tracker(cfg, self.rpc)
+        self.scanner = Scanner(cfg, self.rpc, audit=self.audit)
+        self.tracker = Tracker(cfg, self.rpc, audit=self.audit)
         self.store = scout_mod.Store(cfg.data_dir)
         self.traderdb = TraderDB(self.store.graded)
         self.scanner.enricher.traderdb = self.traderdb
@@ -117,13 +910,16 @@ class App:
         executor = LiveExecutor.create(cfg, self.rpc, live_flag, console.print)
         self.trader = Trader(cfg, cfg.data_dir, executor,
                              self.resolve_token, self.alert,
-                             clusters=self.clusters)
+                             clusters=self.clusters, audit=self.audit)
         # tiny sells of mints we HOLD must never be dust-filtered
         self.tracker.hold_check = lambda mint: mint in self.trader.positions
         self.loglines: deque[str] = deque(maxlen=30)
         self.ranked: list[Token] = []
         self.prices: dict[str, float] = {}
         self.sol: float = 0.0
+        self.position_cursor: int = 0
+        self.position_scroll: int = 0
+        self._ui_command_offset: int = 0
         self.ws: WsFeed | None = None
         self.poolfeed: WsFeed | None = None     # tick-level exit subscriptions
         self.pair_to_mint: dict[str, str] = {}
@@ -131,12 +927,17 @@ class App:
         self._pool_last: dict[str, float] = {}
         self._alerted: set[str] = set()
         self._inflow_alerted: set[str] = set()
+        self.sensor_wallets: set[str] = set()
         for w in cfg.tracked_wallets or []:
-            self.tracker.track(w, "config")
+            self.tracker.track(w, "config", priority=0)
         for w in extra_wallets:
-            self.tracker.track(w, "cli")
+            self.tracker.track(w, "cli", priority=0)
         for w, meta in self.store.wallets.items():
-            self.tracker.track(w, grade_line(meta))
+            self.tracker.track(w, grade_line(meta), priority=0)
+        for w, meta in self.store.sensors.items():
+            if w not in self.store.wallets:
+                self.sensor_wallets.add(w)
+                self.tracker.track(w, grade_line(meta), priority=50)
         self.tracker.listeners.append(self.on_event)
 
     def log(self, msg: str):
@@ -158,6 +959,11 @@ class App:
                 f.write(json.dumps({"t": round(time.time(), 1),
                                     "msg": msg}) + "\n")
         except OSError:
+            pass
+        try:
+            self.audit.write("alert", "message", decision="alert",
+                             reason=msg[:80], message=msg)
+        except Exception:
             pass
         url = self.cfg.alerts.webhook_url
         if url and msg.startswith(ALERT_PREFIXES):
@@ -212,19 +1018,256 @@ class App:
             if pair not in want:
                 self.poolfeed.unwant(pair)
 
+    def selected_position_mint(self) -> str | None:
+        mints = self.ordered_position_mints()
+        if not mints:
+            self.position_cursor = 0
+            return None
+        self.position_cursor %= len(mints)
+        return mints[self.position_cursor]
+
+    def move_position_cursor(self, delta: int):
+        mints = self.ordered_position_mints()
+        if not mints:
+            self.position_cursor = 0
+            self.position_scroll = 0
+            return
+        self.position_cursor = (self.position_cursor + delta) % len(mints)
+
+    def select_position_index(self, index: int):
+        mints = self.ordered_position_mints()
+        if not mints:
+            self.position_cursor = 0
+            self.position_scroll = 0
+            return
+        self.position_cursor = max(0, min(len(mints) - 1, int(index)))
+
+    def clamp_position_scroll(self, max_rows: int | None = None):
+        mints = self.ordered_position_mints()
+        if not mints:
+            self.position_cursor = 0
+            self.position_scroll = 0
+            return
+        self.position_cursor %= len(mints)
+        max_rows = max(1, int(max_rows or len(mints)))
+        self.position_scroll = max(
+            0, min(int(self.position_scroll or 0), max(0, len(mints) - max_rows)))
+        if self.position_cursor < self.position_scroll:
+            self.position_scroll = self.position_cursor
+        elif self.position_cursor >= self.position_scroll + max_rows:
+            self.position_scroll = self.position_cursor - max_rows + 1
+
+    def ordered_position_mints(self) -> list[str]:
+        return [pos.mint for pos in ui.ordered_positions_by_pnl(
+            self.trader.positions, self.prices)]
+
+    async def manual_buy_top(self) -> bool:
+        """Paper-safe dashboard action: buy the best current radar candidate."""
+        if self.trader.executor is not None:
+            self.log("manual BUY disabled in LIVE mode")
+            return False
+        tok = next((t for t in self.ranked
+                    if t.price_usd and t.mint not in self.trader.positions),
+                   None)
+        if tok is None:
+            self.log("manual BUY: no buyable radar token")
+            return False
+        sol_price = self.sol or await S.sol_price()
+        sol = min(float(self.cfg.copy.base_sol),
+                  float(self.cfg.copy.max_sol_per_trade))
+        await self.trader.open(tok, sol, "manual-ui", "", sol_price)
+        self._sync_pool_subs()
+        return tok.mint in self.trader.positions
+
+    async def manual_sell_selected(self, fraction: float, label: str) -> bool:
+        """Paper-safe dashboard action: sell a fraction of the selected row."""
+        return await self.manual_sell_mint(
+            self.selected_position_mint(), fraction, label)
+
+    async def manual_sell_mint(self, mint: str | None, fraction: float,
+                               label: str) -> bool:
+        """Paper-safe dashboard action: sell a fraction of a specific mint."""
+        if self.trader.executor is not None:
+            self.log("manual SELL disabled in LIVE mode")
+            return False
+        if not mint or mint not in self.trader.positions:
+            self.log(f"manual SELL {label}: no open position")
+            return False
+        price = self.prices.get(mint)
+        if not price:
+            try:
+                price = (await S.jup_prices([mint])).get(mint)
+            except Exception:
+                price = None
+        sol_price = self.sol or await S.sol_price()
+        ok = await self.trader.close(
+            mint, price, f"manual-{label}", sol_price, fraction, force=False)
+        self._sync_pool_subs()
+        return ok
+
+    def _prime_ui_command_offset(self):
+        try:
+            self._ui_command_offset = os.path.getsize(
+                _ui_commands_path(self.cfg.data_dir))
+        except OSError:
+            self._ui_command_offset = 0
+
+    def poll_ui_commands(self) -> list[dict]:
+        self._ui_command_offset, commands = _read_ui_commands_since(
+            _ui_commands_path(self.cfg.data_dir), self._ui_command_offset)
+        return commands
+
+    async def handle_ui_command(self, command) -> bool:
+        command = _normalize_ui_command(command)
+        if command is None:
+            return False
+        if command["kind"] == "buy":
+            return await self.manual_buy_top()
+        if command["kind"] == "sell":
+            return await self.manual_sell_mint(
+                command["mint"], command["fraction"], command["label"])
+        return False
+
+    def _publish_radar(self):
+        if not self.trader.persist:
+            return
+        top_series = None
+        if self.ranked:
+            lead = self.ranked[0]
+            series = price_values(self.scanner.price_hist.get(lead.mint, []))
+            if len(series) >= 2:
+                top_series = [lead.symbol, series]
+        ws_mb = sum(f.bytes_in for f in
+                    (self.ws, getattr(self, "poolfeed", None),
+                     getattr(self, "programfeed", None),
+                     getattr(self, "tapefeed", None)) if f) / 1e6
+        dump_radar(os.path.join(self.cfg.data_dir, RADAR_FILE),
+                   self.ranked, self.scanner.scans,
+                   self.scanner.last_scan_s, top_series,
+                   ws_mb=round(ws_mb, 1))
+
+    async def _strategy_call(self, label: str, tok: Token, coro):
+        timeout = max(0.1, float(getattr(self.cfg.copy,
+                                         "strategy_timeout_s", 20.0)))
+        try:
+            await asyncio.wait_for(coro, timeout=timeout)
+        except asyncio.TimeoutError:
+            self.log(f"⏱ {label} timed out for {tok.symbol} after "
+                     f"{timeout:.0f}s")
+            self.audit.write(
+                "strategy", label,
+                mint=tok.mint,
+                decision="skip",
+                reason="entry-timeout",
+                evidence={"timeout_s": timeout, "token": token_snapshot(tok)},
+            )
+
+    def _scan_stage_start(self, name: str) -> float:
+        self.audit.write(
+            "runtime", "scan-stage",
+            decision="start",
+            reason=name,
+            evidence={"scan": self.scanner.scans + 1},
+        )
+        return time.time()
+
+    def _scan_stage_done(self, name: str, started: float) -> None:
+        elapsed = time.time() - started
+        if elapsed < 5.0:
+            return
+        self.log(f"🐢 scan stage {name} took {elapsed:.0f}s")
+        self.audit.write(
+            "runtime", "scan-stage",
+            decision="slow",
+            reason=name,
+            evidence={"scan": self.scanner.scans,
+                      "elapsed_s": round(elapsed, 1)},
+        )
+
+    def _shadow_mints_due_for_price(self, prices: dict[str, float],
+                                    now: float) -> list[str]:
+        """Shadow marks only need Jupiter when a scoring checkpoint is due."""
+        shadow = getattr(self.trader, "shadow", None)
+        marks = getattr(shadow, "marks", None)
+        if isinstance(marks, list):
+            due: dict[str, tuple[float, int]] = {}
+            priced = set(prices)
+            for idx, mark in enumerate(marks):
+                if not isinstance(mark, dict):
+                    continue
+                mint = mark.get("mint")
+                if not mint or mint in priced:
+                    continue
+                try:
+                    t0 = float(mark.get("t0") or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                due_at = None
+                for delay, key in ((900, "p15"), (3600, "p60"),
+                                   (14400, "p240")):
+                    if mark.get(key) is None and now >= t0 + delay:
+                        due_at = t0 + delay
+                        break
+                if due_at is None:
+                    continue
+                prev = due.get(mint)
+                if prev is None or (due_at, idx) < prev:
+                    due[mint] = (due_at, idx)
+            return [mint for mint, _meta in
+                    sorted(due.items(), key=lambda item: item[1])]
+        if shadow is None:
+            return []
+        try:
+            return sorted(set(shadow.pending_mints()) - set(prices))
+        except AttributeError:
+            return []
+
+    def _price_fill_mints(self, prices: dict[str, float],
+                          now: float) -> list[str]:
+        open_need = [m for m in self.trader.positions if m not in prices]
+        shadow_due = [m for m in self._shadow_mints_due_for_price(prices, now)
+                      if m not in set(open_need)]
+        pcfg = getattr(self.cfg, "pricing", object())
+        try:
+            limit = int(getattr(pcfg, "max_fill_mints_per_scan", 40))
+        except (TypeError, ValueError):
+            limit = 40
+        shadow_slots = max(0, limit - len(open_need))
+        shadow_take = shadow_due[:shadow_slots]
+        skipped = len(shadow_due) - len(shadow_take)
+        if skipped > 0:
+            self.audit.write(
+                "runtime", "price-fill",
+                decision="cap",
+                reason="shadow-backlog",
+                evidence={"open": len(open_need), "shadow_due": len(shadow_due),
+                          "requested": len(open_need) + len(shadow_take),
+                          "skipped": skipped, "limit": limit},
+            )
+        return open_need + shadow_take
+
     async def on_event(self, ev):
         tok = self.scanner.tokens.get(ev.mint)
-        sym = tok.symbol if tok else ev.mint[:6] + "…"
-        label = self.tracker.wallets.get(ev.wallet, "")[:10]
-        self.log(f"👁 [{label}] {ev.wallet[:6]}… {ev.side} {sym} "
+        sym = (tok.symbol if tok and tok.symbol else ev.mint)
+        label = (self.tracker.wallets.get(ev.wallet, "") or "").split(" ", 1)[0]
+        label_part = f" {label}" if label else ""
+        self.log(f"👁{label_part} {ev.wallet} {ev.side} {sym} "
                  f"{ev.sol_amount:.2f} SOL")
-        await self.trader.on_wallet_event(ev, await S.sol_price())
+        await self.trader.on_wallet_event(
+            ev, await S.sol_price(),
+            copy_allowed=ev.wallet not in self.sensor_wallets)
         self._sync_pool_subs()
 
     async def scan_cycle(self):
+        stage_t = self._scan_stage_start("scanner")
         self.ranked = await self.scanner.scan()
+        self._scan_stage_done("scanner", stage_t)
+        stage_t = self._scan_stage_start("sol-price")
         solp = await S.sol_price()
         self.sol = solp
+        self._scan_stage_done("sol-price", stage_t)
+        self._publish_radar()
+        stage_t = self._scan_stage_start("strategy")
         for tok in self.ranked:
             if tok.verdict == "🟢":
                 self.trader.shadow.mark("green", tok)
@@ -234,7 +1277,9 @@ class App:
                                f"(trend {tok.trend:+.0f}) "
                                f"liq ${tok.liquidity_usd:,.0f} "
                                f"age {tok.age_min:.0f}m  {tok.mint}")
-                await self.trader.maybe_fresh_green(tok, solp)
+                await self._strategy_call(
+                    "fresh-green", tok,
+                    self.trader.maybe_fresh_green(tok, solp))
         for tok in self.ranked:
             if len(tok.inflow_proven) >= self.cfg.copy.min_inflow_proven:
                 if tok.mint not in self._inflow_alerted:
@@ -243,17 +1288,22 @@ class App:
                                f"proven trader(s) bought {tok.symbol} "
                                f"(${sum(tok.inflow_proven.values()):,.0f})  "
                                f"{tok.mint}")
-                await self.trader.maybe_smart_inflow(tok, solp)
+                await self._strategy_call(
+                    "smart-inflow", tok,
+                    self.trader.maybe_smart_inflow(tok, solp))
+        self._scan_stage_done("strategy", stage_t)
         # ranked tokens count as priced only if a feed refreshed them THIS
         # scan — a token that left the feeds keeps a frozen price_usd, and
         # exiting on frozen prices is how stops silently stop working
+        stage_t = self._scan_stage_start("price-fill")
         now = time.time()
+        open_mints = set(self.trader.positions)
         prices = {t.mint: t.price_usd for t in self.ranked
-                  if t.price_usd and now - t.seen_at < 120}
-        need = ((set(self.trader.positions) | self.trader.shadow.pending_mints())
-                - set(prices))
+                  if (t.price_usd and t.mint not in open_mints
+                      and now - t.seen_at < 120)}
+        need = self._price_fill_mints(prices, now)
         if need:
-            for m, p in (await S.jup_prices(list(need))).items():
+            for m, p in (await S.jup_prices(need)).items():
                 known = self.scanner.tokens.get(m)
                 # a quote 99.9% below last-known on a FRESHLY-SEEN token with
                 # live liquidity is index lag / pool migration, not a fill
@@ -263,29 +1313,20 @@ class App:
                         and p < known.price_usd * 0.001):
                     continue
                 prices[m] = p
+        self._scan_stage_done("price-fill", stage_t)
+        stage_t = self._scan_stage_start("position-refresh")
         self.prices = prices
-        await self.trader.refresh(prices, self.scanner.tokens, await S.sol_price())
+        await self.trader.refresh(prices, self.scanner.tokens, solp)
+        self._scan_stage_done("position-refresh", stage_t)
         self.trader.save()
-        top_series = None
-        if self.ranked:
-            lead = self.ranked[0]
-            series = list(self.scanner.price_hist.get(lead.mint, []))
-            if len(series) >= 2:
-                top_series = [lead.symbol, series]
-        if self.trader.persist:
-            ws_mb = sum(f.bytes_in for f in
-                        (self.ws, getattr(self, "poolfeed", None),
-                         getattr(self, "programfeed", None),
-                         getattr(self, "tapefeed", None)) if f) / 1e6
-            dump_radar(os.path.join(self.cfg.data_dir, RADAR_FILE),
-                       self.ranked, self.scanner.scans,
-                       self.scanner.last_scan_s, top_series,
-                       ws_mb=round(ws_mb, 1))
+        self._publish_radar()
         self._sync_pool_subs()
 
     # ---- dashboard
 
     def render(self):
+        self.clamp_position_scroll(
+            ui.trade_position_max_rows(console.width, console.height))
         return ui.build(
             console,
             mode="LIVE" if self.trader.executor else "PAPER",
@@ -307,8 +1348,13 @@ class App:
             attach_mode=False,
             charts={"token": (
                 (self.ranked[0].symbol,
-                 list(self.scanner.price_hist.get(self.ranked[0].mint, [])))
+                 price_values(self.scanner.price_hist.get(self.ranked[0].mint,
+                                                          [])))
                 if self.ranked else None)},
+            page=self.page,
+            ledger_closes=self.trader.recent_close_rows(),
+            selected_position_mint=self.selected_position_mint(),
+            position_scroll=self.position_scroll,
         )
 
     async def watch(self, minutes: float | None = None):
@@ -323,12 +1369,14 @@ class App:
             pass
         if self.cfg.tracker.websocket:
             self.ws = WsFeed(self.cfg.rpc_url, self.tracker.enqueue_sig,
-                             self.log, self.cfg.tracker.ws_max_subs)
+                             self.log, self.cfg.tracker.ws_max_subs,
+                             name="wallet feed")
             self.tracker.ws = self.ws
             for w in self.tracker.wallets:
-                self.ws.want(w)
+                self.ws.want(w, priority=self.tracker.priorities.get(w, 100))
             self.poolfeed = WsFeed(self.cfg.rpc_url, self._on_pool_activity,
-                                   lambda *_: None, max_subs=12)
+                                   lambda *_: None, max_subs=12,
+                                   name="pool feed")
             self._sync_pool_subs()              # restored positions subscribe now
 
         launchlane = programfeed = None
@@ -336,7 +1384,8 @@ class App:
             from .feeds import HeliusMintTape, PumpPortalCreates
             from .launch import LaunchLane
             launchlane = LaunchLane(self.cfg, self.rpc, self.trader, self.log,
-                                    tiers=self.traderdb.tier)
+                                    tiers=self.traderdb.tier,
+                                    audit=self.audit)
             # creates ride PumpPortal's free stream; the Helius program
             # firehose is dead money (26 GB/day ≈ 15M credits/mo at 20/MB).
             # The tape comes back per-mint, governed by a daily byte budget.
@@ -372,6 +1421,16 @@ class App:
                 except Exception:
                     pass
 
+        async def ui_command_loop():
+            self._prime_ui_command_offset()
+            while not stop.is_set():
+                for command in self.poll_ui_commands():
+                    await self.handle_ui_command(command)
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=0.5)
+                except asyncio.TimeoutError:
+                    pass
+
         async def scout_loop():
             every = float(self.cfg.scout.auto_every_min or 0) * 60
             if every <= 0:
@@ -393,7 +1452,8 @@ class App:
                     continue
                 try:
                     for w, action, label in await scout_mod.revalidate(
-                            self.cfg, self.rpc, self.store):
+                            self.cfg, self.rpc, self.store,
+                            audit=self.audit):
                         if action == "demoted":
                             self.tracker.untrack(w)
                             self.alert(f"🧊 demoted {w}  {label} — "
@@ -406,6 +1466,7 @@ class App:
                     self.log(f"revalidate error: {e!r}")
                 try:
                     before = set(self.store.wallets)
+                    before_sensors = set(self.store.sensors)
                     self.log("🔭 auto-scout sweep… winners: " + (", ".join(
                         f"{t.symbol}+{max(t.chg_h1, t.chg_h24):.0f}%"
                         for t in winners) or "none"))
@@ -415,12 +1476,28 @@ class App:
                         launchlane.winner_buyers.clear()
                     await scout_mod.run_scout(self.cfg, self.rpc, hot,
                                               self.store, winners=winners,
-                                              launch_buyers=lb)
+                                              launch_buyers=lb,
+                                              audit=self.audit)
                     new = set(self.store.wallets) - before
+                    sensors = set(self.store.sensors) - set(self.store.wallets)
+                    new_sensors = sensors - before_sensors
+                    removed_sensors = before_sensors - sensors - set(self.store.wallets)
                     for w in new:
-                        self.tracker.track(w, grade_line(self.store.wallets[w]))
+                        self.sensor_wallets.discard(w)
+                        self.tracker.track(w, grade_line(self.store.wallets[w]),
+                                           priority=0)
                         self.alert(f"🧠 new smart wallet earned tracking: {w}  "
                                    f"{self.store.wallets[w].get('label', '')}")
+                    for w in new_sensors:
+                        self.sensor_wallets.add(w)
+                        self.tracker.track(w, grade_line(self.store.sensors[w]),
+                                           priority=50)
+                        self.log(f"👁 sensor wallet added (watch only): {w}  "
+                                 f"{self.store.sensors[w].get('label', '')}")
+                    for w in removed_sensors:
+                        if w in self.sensor_wallets:
+                            self.sensor_wallets.discard(w)
+                            self.tracker.untrack(w)
                     if not new:
                         self.log(f"🔭 auto-scout: none passed the bar "
                                  f"({len(self.store.graded)} wallets graded all-time)")
@@ -431,12 +1508,23 @@ class App:
             while not stop.is_set():
                 t0 = time.time()
                 try:
-                    await self.scan_cycle()
+                    timeout = max(10.0, float(getattr(
+                        self.cfg, "scan_timeout_s",
+                        max(120.0, float(self.cfg.scan_interval_s) * 3))))
+                    await asyncio.wait_for(self.scan_cycle(), timeout=timeout)
                     if self.headless:
                         g = sum(1 for t in self.ranked if t.verdict == "🟢")
                         self.log(f"📡 scan #{self.scanner.scans}: "
                                  f"{len(self.ranked)} on radar, {g} green, "
                                  f"{self.scanner.last_scan_s:.0f}s")
+                except asyncio.TimeoutError:
+                    self.log(f"⏱ scan timeout after {timeout:.0f}s")
+                    self.audit.write(
+                        "runtime", "scan-timeout",
+                        decision="timeout",
+                        reason="scan-cycle",
+                        evidence={"timeout_s": timeout},
+                    )
                 except Exception as e:
                     import traceback
                     self.log(f"scan error: {e!r}")
@@ -457,7 +1545,8 @@ class App:
         tasks = [asyncio.create_task(scan_loop()),
                  asyncio.create_task(self.tracker.run(stop)),
                  asyncio.create_task(scout_loop()),
-                 asyncio.create_task(tick_loop())]
+                 asyncio.create_task(tick_loop()),
+                 asyncio.create_task(ui_command_loop())]
         if self.ws is not None:
             tasks.append(asyncio.create_task(self.ws.run(stop)))
         if self.poolfeed is not None:
@@ -475,11 +1564,64 @@ class App:
                     await asyncio.sleep(1)
             else:
                 from rich.live import Live
-                with Live(self.render(), console=console, screen=True,
-                          refresh_per_second=2) as live:
+                sell_pending = False
+                with _TopKeyboard() as keys, Live(
+                        self.render(), console=console, screen=True,
+                        refresh_per_second=2) as live:
+                    keys.enable_mouse()
                     while not stop.is_set():
                         if deadline and time.time() >= deadline:
                             break
+                        key = keys.read_key()
+                        while key:
+                            max_pos_rows = ui.trade_position_max_rows(
+                                console.width, console.height)
+                            action, handled = _trade_mouse_action_after_key(
+                                self.page, key, console.width,
+                                console.height, len(self.trader.positions),
+                                position_scroll=self.position_scroll)
+                            if handled:
+                                sell_pending = False
+                            else:
+                                wheel = _mouse_wheel_delta(key)
+                                if (ui.page_key(self.page) == "trade"
+                                        and wheel is not None):
+                                    self.move_position_cursor(-wheel)
+                                    self.clamp_position_scroll(max_pos_rows)
+                                    action, handled = None, True
+                                else:
+                                    action, sell_pending, handled = (
+                                        _watch_trade_action_after_key(
+                                            self.page, sell_pending, key))
+                            if handled:
+                                if action:
+                                    kind, value, label = action
+                                    if kind == "buy":
+                                        await self.manual_buy_top()
+                                    elif kind == "sell":
+                                        await self.manual_sell_selected(
+                                            value, label)
+                                    elif kind == "select":
+                                        self.select_position_index(value)
+                                        self.clamp_position_scroll(max_pos_rows)
+                            elif (ui.page_key(self.page) == "trade"
+                                  and key in ("j", "J")):
+                                self.move_position_cursor(1)
+                                self.clamp_position_scroll(max_pos_rows)
+                            elif (ui.page_key(self.page) == "trade"
+                                  and key in ("k", "K")):
+                                self.move_position_cursor(-1)
+                                self.clamp_position_scroll(max_pos_rows)
+                            else:
+                                old_page = self.page
+                                self.page, quit_viewer = _top_page_after_key(
+                                    self.page, key)
+                                if self.page != old_page:
+                                    sell_pending = False
+                                if quit_viewer:
+                                    stop.set()
+                                    break
+                            key = keys.read_key()
                         live.update(self.render())
                         await asyncio.sleep(1)
         except KeyboardInterrupt:
@@ -491,6 +1633,7 @@ class App:
             await asyncio.gather(*tasks, return_exceptions=True)
             self.trader.save()
             self.clusters.save(force=True)
+            self.audit.close()
             self.log("state saved. bye.")
 
 
@@ -521,18 +1664,66 @@ async def cmd_top(app: App):
     logpath = os.path.join(data, "watch.log")
     prices: dict[str, float] = {}
     solp = 0.0
+    last_px = 0.0
+    diag_cache = diag_mod.DiagnosticProbeCache()
+    diag_force = False
+    feed_scroll = 0
+    trades_scroll = 0
+    memehound_scroll = 0
+    wallets_scroll = 0
+    position_cursor = 0
+    position_scroll = 0
+
+    async def refresh_prices():
+        """Prime/read mark prices for open positions in the passive viewer."""
+        nonlocal solp, last_px
+        try:
+            solp = await S.sol_price()
+        except Exception:
+            pass
+        mints = list(_Trader(app.cfg, data).positions)
+        if mints:
+            try:
+                prices.update(await S.jup_prices(mints))
+            except Exception:
+                pass
+        last_px = time.time()
 
     def daemon_alive() -> bool:
         return daemon_pid(data) is not None
 
+    def selected_mint_for(trader) -> str | None:
+        nonlocal position_cursor, position_scroll
+        mints = [pos.mint for pos in ui.ordered_positions_by_pnl(
+            trader.positions, prices)]
+        if not mints:
+            position_cursor = 0
+            position_scroll = 0
+            return None
+        position_cursor %= len(mints)
+        max_rows = ui.trade_position_max_rows(console.width, console.height)
+        position_scroll = max(
+            0, min(position_scroll, max(0, len(mints) - max_rows)))
+        if position_cursor < position_scroll:
+            position_scroll = position_cursor
+        elif position_cursor >= position_scroll + max_rows:
+            position_scroll = position_cursor - max_rows + 1
+        return mints[position_cursor]
+
     def render():
         t = _Trader(app.cfg, data)             # fresh read of state files
+        selected_mint = selected_mint_for(t)
         ranked, meta = load_radar(os.path.join(data, RADAR_FILE))
         try:
-            with open(logpath, encoding="utf-8") as f:
-                tail = [ln.rstrip() for ln in f.readlines()[-40:]]
+            tail_n = _top_tail_line_count(app.page, feed_scroll,
+                                          trades_scroll,
+                                          memehound_scroll)
+            tail = tail_file_lines(logpath, tail_n)
         except OSError:
             tail = []
+        diagnostics = diag_mod.passive_snapshot(
+            app.cfg, app, meta, active_rows=diag_cache.rows,
+            active_at=diag_cache.at)
         return ui.build(
             console,
             mode=None,
@@ -550,24 +1741,106 @@ async def cmd_top(app: App):
             n_wallets=len(app.tracker.wallets),
             db=app.traderdb.counts(),
             roster=scout_mod.Store(app.cfg.data_dir).wallets,
+            diagnostics=diagnostics,
             breaker=t.breaker_status(solp),
             attach_mode=True,
             charts={"token": tuple(meta["top_series"])
                     if meta.get("top_series") else None},
+            page=app.page,
+            feed_scroll=feed_scroll,
+            trades_scroll=trades_scroll,
+            memehound_scroll=memehound_scroll,
+            wallets_scroll=wallets_scroll,
+            ledger_closes=t.recent_close_rows(),
+            selected_position_mint=selected_mint,
+            position_scroll=position_scroll,
         )
 
-    solp = await S.sol_price()
-    last_px = time.time()
+    await refresh_prices()
     try:
-        with Live(render(), console=console, screen=True,
-                  refresh_per_second=2) as live:
+        with _TopKeyboard() as keys, Live(render(), console=console,
+                                          screen=True,
+                                          refresh_per_second=TOP_REFRESH_PER_SECOND) as live:
+            keys.enable_mouse()
+            running = True
             while True:
+                diag_force = False
+                key = keys.read_key()
+                while key:
+                    if key in ("r", "R"):
+                        app.page = "diag"
+                        diag_force = True
+                        feed_scroll = 0
+                        trades_scroll = 0
+                        memehound_scroll = 0
+                        wallets_scroll = 0
+                    elif ui.page_key(app.page) == "trade" and key in ("j", "J"):
+                        mints = [pos.mint for pos in ui.ordered_positions_by_pnl(
+                            _Trader(app.cfg, data).positions, prices)]
+                        if mints:
+                            position_cursor = (position_cursor + 1) % len(mints)
+                            selected_mint_for(_Trader(app.cfg, data))
+                    elif ui.page_key(app.page) == "trade" and key in ("k", "K"):
+                        mints = [pos.mint for pos in ui.ordered_positions_by_pnl(
+                            _Trader(app.cfg, data).positions, prices)]
+                        if mints:
+                            position_cursor = (position_cursor - 1) % len(mints)
+                            selected_mint_for(_Trader(app.cfg, data))
+                    else:
+                        top_trader = _Trader(app.cfg, data)
+                        action, mouse_handled = _trade_mouse_action_after_key(
+                            app.page, key, console.width, console.height,
+                            len(top_trader.positions),
+                            position_scroll=position_scroll)
+                        if mouse_handled:
+                            if action and action[0] == "select":
+                                position_cursor = int(action[1])
+                                selected_mint_for(top_trader)
+                            else:
+                                command = _ui_command_for_trade_action(
+                                    action, selected_mint_for(top_trader))
+                                if command and daemon_alive():
+                                    append_ui_command(data, command)
+                            key = keys.read_key()
+                            continue
+                        wheel = _mouse_wheel_delta(key)
+                        if (ui.page_key(app.page) == "trade"
+                                and wheel is not None):
+                            mints = [pos.mint for pos in
+                                     ui.ordered_positions_by_pnl(
+                                         top_trader.positions, prices)]
+                            if mints:
+                                position_cursor = (
+                                    position_cursor - wheel) % len(mints)
+                                selected_mint_for(top_trader)
+                            key = keys.read_key()
+                            continue
+                        scrolls, handled = _top_flow_scrolls_after_key(
+                            app.page, (feed_scroll, trades_scroll,
+                                       memehound_scroll, wallets_scroll),
+                            key, console.width, console.height)
+                        (feed_scroll, trades_scroll, memehound_scroll,
+                         wallets_scroll) = scrolls
+                        if not handled:
+                            old_page = app.page
+                            app.page, quit_viewer = _top_page_after_key(
+                                app.page, key)
+                            if app.page != old_page:
+                                feed_scroll = 0
+                                trades_scroll = 0
+                                memehound_scroll = 0
+                                wallets_scroll = 0
+                            if quit_viewer:
+                                running = False
+                                break
+                    key = keys.read_key()
+                if not running:
+                    break
+                if (ui.page_key(app.page) == "diag"
+                        and diag_cache.needs_refresh(force=diag_force)):
+                    await diag_cache.refresh(app.cfg, app, force=diag_force)
                 if time.time() - last_px > 10:
-                    solp = await S.sol_price()
-                    mints = list(_Trader(app.cfg, data).positions)
-                    if mints:
-                        prices.update(await S.jup_prices(mints))
-                    last_px = time.time()
+                    await refresh_prices()
                 live.update(render())
                 await asyncio.sleep(1)
     except KeyboardInterrupt:
@@ -625,6 +1898,81 @@ async def cmd_wallet(app: App, addr: str):
         title=f"grade: {addr[:10]}…", border_style="dim"))
 
 
+async def grade_wallets(app, wallets: list[str], *, rpc=None, progress=None):
+    """Grade wallet imports defensively: bounded, resumable, grade-only."""
+    rpc = rpc or app.rpc
+    scfg = app.cfg.scout
+    gcfg = getattr(app.cfg, "grade", object())
+    timeout_s = max(0.001, float(getattr(gcfg, "wallet_timeout_s", 75)))
+    retry_timeout_s = max(timeout_s, float(
+        getattr(gcfg, "wallet_retry_timeout_s", timeout_s)))
+    timeout_retries = max(0, int(getattr(gcfg, "timeout_retries", 1)))
+    tx_chunk_size = max(1, int(getattr(gcfg, "tx_batch_size", 5)))
+    fresh = [w for w in wallets
+             if not app.store.graded_recently(w, scfg.regrade_after_h)]
+    stats = {
+        "requested": len(wallets),
+        "fresh": len(fresh),
+        "skipped_recent": len(wallets) - len(fresh),
+        "graded": 0,
+        "positive": 0,
+        "passed": 0,
+        "timeout": 0,
+        "retried": 0,
+        "failed": 0,
+        "keepers": [],
+        "failures": [],
+    }
+    say = progress or (lambda *_: None)
+
+    for w in fresh:
+        depth = scfg.swaps_per_wallet * 2
+        try:
+            events = None
+            for attempt in range(timeout_retries + 1):
+                cap = timeout_s if attempt == 0 else retry_timeout_s
+                try:
+                    events = await asyncio.wait_for(
+                        wallet_history(rpc, w, depth, max_tx=depth + 10,
+                                       max_age_s=30 * 86400,
+                                       tx_chunk_size=tx_chunk_size),
+                        timeout=cap,
+                    )
+                    break
+                except asyncio.TimeoutError:
+                    if attempt >= timeout_retries:
+                        raise
+                    stats["retried"] += 1
+                    say(f"  retry {w[:6]}... after {cap:.0f}s timeout "
+                        f"(cap {retry_timeout_s:.0f}s)")
+            if events is None:
+                continue
+            g = scout_mod.grade(events, w)
+            ok = scout_mod.passes(g, scfg)
+            app.store.record(g, ok, "import",
+                             near=scout_mod.near_miss(g, scfg))
+            app.store.save()
+            stats["graded"] += 1
+            stats["positive"] += int(g.net_sol > 0 and g.closed_trades)
+            stats["passed"] += int(ok)
+            if g.net_sol > 0 and g.closed_trades:
+                stats["keepers"].append(g)
+            say(f"  {stats['graded']}/{len(fresh)} {w[:6]}… "
+                f"{g.closed_trades} closed, {g.win_rate:.0%} wr, "
+                f"{g.net_sol:+.2f} SOL")
+        except asyncio.TimeoutError:
+            stats["timeout"] += 1
+            stats["failures"].append((w, "timeout"))
+            final_cap = retry_timeout_s if timeout_retries else timeout_s
+            say(f"  timeout {w[:6]}... after {final_cap:.0f}s")
+        except Exception as e:
+            stats["failed"] += 1
+            stats["failures"].append((w, f"{type(e).__name__}: {e}"))
+            say(f"  error {w[:6]}… {type(e).__name__}: {e}")
+    stats["keepers"].sort(key=lambda g: g.net_sol, reverse=True)
+    return stats
+
+
 async def cmd_grade(app: App, path: str):
     """Batch-grade a file of wallet addresses on the 30-day position ruler.
 
@@ -640,38 +1988,24 @@ async def cmd_grade(app: App, path: str):
         console.print(f"[red]cannot read {path}: {e}[/]")
         return
     wallets = [w for w in dict.fromkeys(rows) if w and not w.startswith("#")]
-    scfg = app.cfg.scout
-    fresh = [w for w in wallets
-             if not app.store.graded_recently(w, scfg.regrade_after_h)]
-    console.print(f"grading {len(fresh)} of {len(wallets)} wallet(s) on the "
-                  f"30-day ruler ({len(wallets) - len(fresh)} recently graded)…")
-    from .tracker import wallet_history
-    sem = asyncio.Semaphore(4)
-    done = 0
-    graded: list = []
-
-    async def one(w: str):
-        nonlocal done
-        depth = scfg.swaps_per_wallet * 2
-        async with sem:
-            events = await wallet_history(app.rpc, w, depth,
-                                          max_tx=depth + 10,
-                                          max_age_s=30 * 86400)
-        g = scout_mod.grade(events, w)
-        ok = scout_mod.passes(g, scfg)
-        app.store.record(g, ok, "import", near=scout_mod.near_miss(g, scfg))
-        graded.append(g)
-        done += 1
-        if done % 25 == 0:
-            console.print(f"  …{done}/{len(fresh)}")
-
-    await asyncio.gather(*(one(w) for w in fresh))
-    app.store.save()
-    keepers = sorted((g for g in graded if g.net_sol > 0 and g.closed_trades),
-                     key=lambda g: g.net_sol, reverse=True)
-    console.print(f"\n[b]{len(keepers)}[/] of {len(graded)} showed positive "
+    gcfg = getattr(app.cfg, "grade", object())
+    grade_url = getattr(gcfg, "rpc_url", "") or ""
+    rpc = Rpc(grade_url, fallback_url=None) if grade_url else app.rpc
+    source = "separate grade RPC" if grade_url else "main app RPC"
+    console.print(f"grading wallet import through {source}")
+    console.print(f"grading {len(wallets)} wallet(s) on the 30-day ruler…")
+    stats = await grade_wallets(app, wallets, rpc=rpc, progress=console.print)
+    keepers = stats["keepers"]
+    console.print(f"\n[b]{len(keepers)}[/] of {stats['graded']} showed positive "
                   f"realized PnL over 30d — tiered into the smart-money "
                   f"signals (graded.json), not the copy roster")
+    if stats["skipped_recent"]:
+        console.print(f"[dim]{stats['skipped_recent']} skipped: recently graded[/]")
+    if stats["retried"]:
+        console.print(f"[dim]{stats['retried']} timeout retry attempt(s) used[/]")
+    if stats["timeout"] or stats["failed"]:
+        console.print(f"[yellow]{stats['timeout']} timeout, "
+                      f"{stats['failed']} failed; rerun safely resumes[/]")
     for g in keepers[:15]:
         console.print(f"  {g.wallet}  [dim]{scout_mod.label_for(g, 'import')}[/]")
 
@@ -681,7 +2015,8 @@ async def cmd_scout(app: App):
         app.make_passive()
     await app.scan_cycle()
     for w, action, label in await scout_mod.revalidate(
-            app.cfg, app.rpc, app.store, progress=console.print):
+            app.cfg, app.rpc, app.store, progress=console.print,
+            audit=app.audit):
         if action == "demoted":
             console.print(f"🧊 demoted {w}  [dim]{label}[/]")
             app.tracker.untrack(w)
@@ -697,10 +2032,13 @@ async def cmd_scout(app: App):
     grades = await scout_mod.run_scout(app.cfg, app.rpc,
                                        [t.pair_address for t in hot],
                                        app.store, progress=console.print,
-                                       winners=winners)
-    kept = [g for g in grades if scout_mod.passes(g, app.cfg.scout)]
+                                       winners=winners,
+                                       audit=app.audit)
+    kept = [g for g in grades if g.wallet in app.store.wallets]
+    sensors = [g for g in grades if g.wallet in app.store.sensors]
     console.print(f"\n[b]{len(kept)}[/] wallet(s) earned tracking "
-                  f"({len(app.store.wallets)} total in data/tracked.json)")
+                  f"({len(app.store.wallets)} total in data/tracked.json); "
+                  f"[b]{len(sensors)}[/] added as watch-only sensors")
     for w, meta in app.store.wallets.items():
         console.print(f"  {w}  [dim]{grade_line(meta)}[/]")
 
@@ -730,19 +2068,53 @@ async def cmd_status(app: App) -> int:
         problems.append("no radar")
     s = app.trader.pnl_summary({})
     rate, n = app.trader.shadow.recent_hit_rate()
+    min_regime = int(getattr(app.cfg.copy, "min_regime_samples", 6))
+    sensors = len([w for w in app.store.sensors if w not in app.store.wallets])
+    activity = activity_summary(data)
+    audit_line, audit_problem = audit_status(app.cfg)
+    if audit_problem:
+        problems.append(audit_problem)
+    logdb_line, logdb_problem = logdb_status(app.cfg)
+    if logdb_problem:
+        problems.append(logdb_problem)
+    bus_line, bus_problem = event_bus_status(app.audit.bus)
+    if bus_problem:
+        problems.append(bus_problem)
+    gcfg = getattr(app.cfg, "gmgn", None)
+    rows = meta.get("rows") or []
+    gmgn_rows = sum(1 for r in rows
+                    if any(str(s).startswith("gmgn")
+                           for s in (r.get("sources") or [])))
+    gmgn_line = (
+        "gmgn       ✓ enabled · "
+        f"budget {float(getattr(gcfg, 'rate_per_s', 0)):.1f}/s "
+        f"burst {int(getattr(gcfg, 'burst', 0))} · "
+        f"deep {int(getattr(gcfg, 'deep_max_per_scan', 0))}/scan · "
+        f"radar {gmgn_rows}/{len(rows)}"
+        if getattr(gcfg, "enabled", False)
+        else "gmgn       - disabled"
+    )
     du = sum(os.path.getsize(os.path.join(data, f))
              for f in os.listdir(data)
              if os.path.isfile(os.path.join(data, f))) if os.path.isdir(data) else 0
     console.print(Panel("\n".join([
         f"daemon     {daemon}",
         f"radar      {scan_line}",
-        f"wallets    {len(app.tracker.wallets)} tracked · "
+        f"wallets    {len(app.store.wallets)} copy · {sensors} sensors · "
         f"{len(app.store.graded)} graded all-time · "
-        f"{len(app.store.wallets)} smart",
+        f"{len(app.tracker.wallets)} subscribed",
+        f"activity   scans {activity['scans']} · "
+        f"launches {activity['launches']}/{activity['qualifiers']}/{activity['vetoes']} "
+        f"(seen/qual/veto) · wallet events {activity['wallet_events']} · "
+        f"paper {activity['paper_buys']}/{activity['paper_sells']} buy/sell",
         f"book       open {s['open']} · closed {s['closed']} · "
         f"realized ${s['realized_usd']:+.2f}",
         f"regime     {rate:.0%} hit over last {n} signals"
-        + ("" if n >= 6 else " (warming up)"),
+        + ("" if n >= min_regime else " (warming up)"),
+        gmgn_line,
+        audit_line,
+        logdb_line,
+        bus_line,
         f"data dir   {du / 2**20:.1f} MB in {data}/",
         f"ws stream  {meta.get('ws_mb', 0):.0f} MB since daemon start "
         f"(~{meta.get('ws_mb', 0) * 20:,.0f} credits)",
@@ -751,6 +2123,37 @@ async def cmd_status(app: App) -> int:
               f"{'🟢' if not problems else '🔴 ' + ', '.join(problems)}",
         border_style="green" if not problems else "red"))
     return 1 if problems else 0
+
+
+async def cmd_trade_watchdog(app: App, interval_min: float, loop: bool,
+                             write_changelog: bool,
+                             delay_first: bool = False) -> int:
+    """Check recent entry placement and write no-trade windows to changelog."""
+    first = True
+    while True:
+        if loop and delay_first and first:
+            await asyncio.sleep(max(60.0, interval_min * 60))
+        first = False
+        report = trade_watchdog_report(app.cfg, interval_min)
+        if report["open_count"]:
+            latest = report["opens"][-1]
+            console.print(
+                f"trade-watchdog: {report['open_count']} buy/buys in last "
+                f"{interval_min:.0f}m; latest {latest.get('symbol') or latest.get('mint')} "
+                f"{latest.get('mode', '')} {latest.get('reason', '')}"
+            )
+        else:
+            note = format_trade_watchdog_note(report)
+            wrote = append_changelog_note(note) if write_changelog else False
+            console.print(
+                "trade-watchdog: no new buys in last "
+                f"{interval_min:.0f}m"
+                + ("; CHANGELOG.md updated" if wrote
+                   else "; changelog unchanged")
+            )
+        if not loop:
+            return 0
+        await asyncio.sleep(max(60.0, interval_min * 60))
 
 
 async def cmd_report(app: App):
@@ -769,15 +2172,26 @@ async def cmd_report(app: App):
     for pos in app.trader.positions.values():
         now = app.prices.get(pos.mint, 0.0)
         if now:
-            console.print(f"  open: {pos.symbol} {pos.sol_in} SOL @ "
+            banked = float(getattr(pos, "realized_usd", 0.0) or 0.0)
+            unrl = pos.unrealized_usd(now)
+            net = banked + unrl
+            console.print(f"  open: {trade_label(pos.symbol, pos.mint)} "
+                          f"{pos.sol_in} SOL @ "
                           f"${pos.entry_price:.8f} → ${now:.8f} "
-                          f"({pos.pnl_pct(now):+.1f}%, "
-                          f"${pos.unrealized_usd(now):+.2f})")
+                          f"({pos.pnl_pct(now):+.1f}%, net ${net:+.2f}, "
+                          f"unrl ${unrl:+.2f}, banked ${banked:+.2f})")
+    open_net = s.get("open_total_usd", s.get("unrealized_usd", 0.0))
+    open_banked = s.get("open_banked_usd", 0.0)
+    total_pnl = s.get("total_pnl_usd",
+                      s["realized_usd"] + s["unrealized_usd"])
     console.print(Panel(
         f"open {s['open']} · closed {s['closed']} · "
         f"win rate {s['win_rate'] if s['win_rate'] is not None else '—'}\n"
         f"realized ${s['realized_usd']:+.2f} · "
         f"unrealized ${s['unrealized_usd']:+.2f} · "
+        f"open banked ${open_banked:+.2f} · "
+        f"open net ${open_net:+.2f} · "
+        f"total pnl ${total_pnl:+.2f} · "
         f"deployed today {s['day_spent_sol']} SOL\n"
         f"shadow ledger: {s['shadow']}\n"
         f"scout channels: {scout_line}\n"
@@ -810,10 +2224,33 @@ def main(argv=None):
                    help="stop after N minutes (default: run until Ctrl-C)")
     p.add_argument("--headless", action="store_true",
                    help="log lines instead of the dashboard")
+    p.add_argument("--page", default="trade",
+                   choices=("1", "2", "3", "4", "trade", "intel",
+                            "intelligence", "signals", "gmgn", "flow",
+                            "feed", "wallets", "overview", "diag",
+                            "diagnostics", "doctor", "health"),
+                   help="dashboard page: 1/trade, 2/intel, 3/flow, or 4/diag")
     sub.add_parser("report", help="PnL + shadow-ledger signal quality")
     sub.add_parser("status", help="health check (exit 0 healthy, 1 attention)")
-    sub.add_parser("top", help="live dashboard attached to the watch daemon "
-                               "(read-only, Ctrl-C to detach)")
+    p = sub.add_parser("trade-watchdog",
+                       help="check whether entries were placed recently; "
+                            "append no-trade windows to CHANGELOG.md")
+    p.add_argument("--interval-min", type=float, default=15.0,
+                   help="lookback window and loop cadence")
+    p.add_argument("--loop", action="store_true",
+                   help="keep checking every interval")
+    p.add_argument("--delay-first", action="store_true",
+                   help="with --loop, wait one interval before first check")
+    p.add_argument("--no-changelog", action="store_true",
+                   help="report only; do not append no-trade windows")
+    p = sub.add_parser("top", help="live dashboard attached to the watch daemon "
+                                   "(read-only, Ctrl-C to detach)")
+    p.add_argument("--page", default="trade",
+                   choices=("1", "2", "3", "4", "trade", "intel",
+                            "intelligence", "signals", "gmgn", "flow",
+                            "feed", "wallets", "overview", "diag",
+                            "diagnostics", "doctor", "health"),
+                   help="dashboard page: 1/trade, 2/intel, 3/flow, or 4/diag")
 
     args = ap.parse_args(argv)
     cfg = config.load(args.config)
@@ -822,7 +2259,8 @@ def main(argv=None):
         app = App(cfg,
                   live_flag=getattr(args, "live", False),
                   extra_wallets=getattr(args, "track", []),
-                  headless=getattr(args, "headless", False))
+                  headless=getattr(args, "headless", False),
+                  page=getattr(args, "page", "trade"))
         try:
             if args.cmd == "scan":
                 await cmd_scan(app)
@@ -840,9 +2278,15 @@ def main(argv=None):
                 await cmd_report(app)
             elif args.cmd == "status":
                 raise SystemExit(await cmd_status(app))
+            elif args.cmd == "trade-watchdog":
+                raise SystemExit(await cmd_trade_watchdog(
+                    app, args.interval_min, args.loop, not args.no_changelog,
+                    args.delay_first))
             elif args.cmd == "top":
                 await cmd_top(app)
         finally:
+            app.audit.close()
+            set_default_bus(None)
             await HTTP.close()
 
     asyncio.run(run())

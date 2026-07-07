@@ -13,14 +13,16 @@ import json
 
 class WsFeed:
     def __init__(self, rpc_url: str, enqueue, say, max_subs: int = 25,
-                 logs_cb=None):
+                 logs_cb=None, name: str = "realtime feed"):
         self.url = (rpc_url.replace("https://", "wss://")
                     .replace("http://", "ws://"))
         self.enqueue = enqueue          # (wallet, signature) -> None, non-blocking
         self.logs_cb = logs_cb          # optional (addr, sig, logs) -> None
         self.say = say
+        self.name = name
         self.max_subs = max_subs
         self.wanted: set[str] = set()
+        self.priority: dict[str, int] = {}
         self.subscribed: set[str] = set()
         self.sub_wallet: dict[int, str] = {}   # subscription id -> wallet
         self.req_wallet: dict[int, str] = {}   # request id -> wallet
@@ -29,13 +31,18 @@ class WsFeed:
         self.bytes_in = 0            # streamed volume is metered (20 cr/MB)
         self._req_id = 0
 
-    def want(self, wallet: str):
+    def want(self, wallet: str, priority: int = 100):
         """Register an address; the top-up loop subscribes it when connected."""
         self.wanted.add(wallet)
+        self.priority[wallet] = priority
 
     def unwant(self, wallet: str):
         """Deregister; the top-up loop unsubscribes it on its next pass."""
         self.wanted.discard(wallet)
+        self.priority.pop(wallet, None)
+
+    def _ordered(self, wallets) -> list[str]:
+        return sorted(wallets, key=lambda w: (self.priority.get(w, 100), w))
 
     async def _subscribe(self, ws, wallet: str):
         self._req_id += 1
@@ -48,19 +55,22 @@ class WsFeed:
 
     async def _topup(self, ws, stop: asyncio.Event):
         while not stop.is_set():
+            desired = set(self._ordered(self.wanted)[: self.max_subs])
             # drop subscriptions that are no longer wanted (closed positions)
+            # or no longer fit the priority window (copy wallets outrank
+            # watch-only sensors when the feed is full)
             for sub_id, w in list(self.sub_wallet.items()):
-                if w not in self.wanted:
+                if w not in self.wanted or w not in desired:
                     self._req_id += 1
                     await ws.send(json.dumps({
                         "jsonrpc": "2.0", "id": self._req_id,
                         "method": "logsUnsubscribe", "params": [sub_id]}))
                     del self.sub_wallet[sub_id]
                     self.subscribed.discard(w)
-            todo = (self.wanted - self.subscribed
+            todo = (desired - self.subscribed
                     - set(self.req_wallet.values()))
             room = self.max_subs - len(self.subscribed) - len(self.req_wallet)
-            for w in list(todo)[: max(0, min(room, 5))]:
+            for w in self._ordered(todo)[: max(0, min(room, 5))]:
                 await self._subscribe(ws, w)
             await asyncio.sleep(3)
 
@@ -82,7 +92,7 @@ class WsFeed:
                 elif w is not None and "error" in msg:
                     # a leaked pending entry would block this wallet's slot
                     # forever; popped above, _topup retries it later
-                    self.say(f"⚡ sub rejected for {w[:6]}… "
+                    self.say(f"⚡ {self.name} sub rejected for {w[:6]}… "
                              f"({(msg.get('error') or {}).get('message', '?')})")
                 continue
             if msg.get("method") != "logsNotification":
@@ -102,7 +112,8 @@ class WsFeed:
         try:
             import websockets
         except ImportError:
-            self.say("⚡ websockets not installed — falling back to polling")
+            self.say(f"⚡ {self.name}: websockets not installed — "
+                     "falling back to polling")
             return
         self._backoff = 1.0
         while not stop.is_set():
@@ -117,7 +128,8 @@ class WsFeed:
                     self.req_wallet.clear()
                     # backoff resets on first CONFIRMED subscription, not on
                     # connect — accept-then-drop servers must not cause a storm
-                    self.say(f"⚡ realtime feed up ({len(self.wanted)} wallets)")
+                    unit = "wallets" if "wallet" in self.name else "subscriptions"
+                    self.say(f"⚡ {self.name} up ({len(self.wanted)} {unit})")
                     recv = asyncio.create_task(self._recv(ws, stop))
                     top = asyncio.create_task(self._topup(ws, stop))
                     stopper = asyncio.create_task(stop.wait())
@@ -141,7 +153,7 @@ class WsFeed:
                 cap = (900.0 if type(e).__name__.startswith("InvalidStatus")
                        else 60.0)
                 if not stop.is_set():
-                    self.say(f"⚡ feed dropped ({type(e).__name__}), "
+                    self.say(f"⚡ {self.name} dropped ({type(e).__name__}), "
                              f"retry in {self._backoff:.0f}s — polling covers the gap")
             else:
                 cap = 60.0

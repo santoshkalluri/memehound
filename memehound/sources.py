@@ -6,11 +6,17 @@ as a bonus source.
 """
 from __future__ import annotations
 
+import asyncio
+import json
+import os
+import re
+import shutil
 import time
+from contextlib import suppress
 from datetime import datetime
 
 from .http import HTTP
-from .models import SOL_MINT
+from .models import QUOTE_MINTS, SOL_MINT
 
 DEX = "https://api.dexscreener.com"
 GECKO = "https://api.geckoterminal.com/api/v2"
@@ -18,7 +24,121 @@ RUG = "https://api.rugcheck.xyz/v1"
 JUP = "https://lite-api.jup.ag"
 PUMP = "https://frontend-api.pump.fun"
 
+JUP_PRICE_TTL_S = 30.0
+JUP_PRICE_MISS_TTL_S = 15.0
+SOL_PRICE_TTL_S = 60.0
+SOL_PRICE_FAIL_RETRY_S = 15.0
+JUP_PRICE_CACHE_MAX = 5000
+_jup_price_cache: dict[str, tuple[float, float]] = {}
+_jup_price_miss_cache: dict[str, float] = {}
 _sol_price_cache: tuple[float, float] = (0.0, 0.0)  # (price, fetched_at)
+_sol_price_retry_at = 0.0
+GMGN_CLI = "gmgn-cli"
+GMGN_KEY = ""       # optional; gmgn-cli config also works when already applied
+GMGN_RATE_PER_S = 4.0
+GMGN_BURST = 8.0
+GMGN_MIN_CALL_INTERVAL_S = 0.35
+_gmgn_ready: tuple[float, bool] = (0.0, False)
+_gmgn_market_cache: tuple[float, dict[str, dict]] = (0.0, {})
+_gmgn_track_cache: tuple[float, list[dict]] = (0.0, [])
+_gmgn_backoff_until = 0.0
+_gmgn_cli_sem = asyncio.Semaphore(1)
+_gmgn_tokens = GMGN_BURST
+_gmgn_budget_at = time.time()
+_gmgn_last_call = 0.0
+
+
+async def _communicate_or_kill(proc, timeout: float):
+    try:
+        return await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        with suppress(ProcessLookupError):
+            proc.kill()
+        with suppress(ProcessLookupError):
+            await proc.wait()
+        raise
+    except asyncio.CancelledError:
+        with suppress(ProcessLookupError):
+            proc.kill()
+        with suppress(ProcessLookupError):
+            await proc.wait()
+        raise
+
+
+def _gmgn_backoff_active() -> bool:
+    return time.time() < _gmgn_backoff_until
+
+
+def _gmgn_note_rate_limit(stderr: str) -> None:
+    global _gmgn_backoff_until
+    upper = stderr.upper()
+    if "429" not in upper and "RATE_LIMIT" not in upper:
+        return
+    seconds = 300
+    reset = re.search(r'"?reset_at"?\s*[:=]\s*(\d+)', stderr)
+    if reset:
+        seconds = int(reset.group(1)) - int(time.time()) + 5
+    m = re.search(r"~?(\d+)s remaining", stderr)
+    if m:
+        seconds = int(m.group(1)) + 5
+    _gmgn_backoff_until = max(_gmgn_backoff_until,
+                              time.time() + max(5, min(seconds, 600)))
+
+
+def _gmgn_weight(args: list[str]) -> int:
+    """GMGN route weights from the CLI docs. Keep this conservative because the
+    CLI is a separate process and cannot share its own leaky-bucket state with us."""
+    if len(args) < 2:
+        return 1
+    family, cmd = args[0], args[1]
+    if family == "market":
+        return {
+            "kline": 2,
+            "trending": 1,
+            "trenches": 3,
+            "signal": 3,
+            "hot-searches": 3,
+        }.get(cmd, 1)
+    if family == "track":
+        return {
+            "follow-tokens": 3,
+            "follow-token-groups": 1,
+            "follow-wallet": 3,
+            "kol": 1,
+            "smartmoney": 1,
+        }.get(cmd, 1)
+    if family == "token":
+        return {
+            "info": 1,
+            "security": 1,
+            "pool": 1,
+            "holders": 5,
+            "traders": 5,
+        }.get(cmd, 1)
+    return 1
+
+
+async def _gmgn_wait_for_budget(weight: int) -> None:
+    """Local throttle in front of gmgn-cli. GMGN's documented bucket is 20/20;
+    live use stays below that to avoid ban-extension cascades."""
+    global _gmgn_tokens, _gmgn_budget_at, _gmgn_last_call
+    weight = max(1, int(weight))
+    rate = max(0.1, float(GMGN_RATE_PER_S or 0.1))
+    burst = max(float(weight), float(GMGN_BURST or weight))
+    now = time.time()
+    _gmgn_tokens = min(burst, _gmgn_tokens + (now - _gmgn_budget_at) * rate)
+    _gmgn_budget_at = now
+    if _gmgn_tokens < weight:
+        await asyncio.sleep((weight - _gmgn_tokens) / rate)
+        now = time.time()
+        _gmgn_tokens = min(burst, _gmgn_tokens + (now - _gmgn_budget_at) * rate)
+        _gmgn_budget_at = now
+    gap = max(0.0, float(GMGN_MIN_CALL_INTERVAL_S or 0.0))
+    pause = gap - (time.time() - _gmgn_last_call)
+    if pause > 0:
+        await asyncio.sleep(pause)
+    _gmgn_tokens = max(0.0, _gmgn_tokens - weight)
+    _gmgn_last_call = time.time()
 
 
 def _f(x, default=0.0) -> float:
@@ -26,6 +146,61 @@ def _f(x, default=0.0) -> float:
         return float(x)
     except (TypeError, ValueError):
         return default
+
+
+def _maybe_f(x) -> float | None:
+    if x in (None, ""):
+        return None
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return None
+
+
+def _b(x) -> bool | None:
+    if x in (None, ""):
+        return None
+    if isinstance(x, bool):
+        return x
+    if isinstance(x, (int, float)):
+        return bool(x)
+    s = str(x).strip().lower()
+    if s in {"1", "true", "yes", "y"}:
+        return True
+    if s in {"0", "false", "no", "n"}:
+        return False
+    return None
+
+
+def _cfg(obj, name: str, default=None):
+    try:
+        return getattr(obj, name)
+    except AttributeError:
+        return default
+
+
+def _first(*values):
+    for value in values:
+        if value not in (None, ""):
+            return value
+    return None
+
+
+def _json_from_stdout(text: str):
+    text = (text or "").strip()
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
+    starts = [i for i, ch in enumerate(text) if ch in "[{"]
+    for i in starts:
+        try:
+            return json.loads(text[i:])
+        except ValueError:
+            continue
+    return None
 
 
 # ---------------------------------------------------------------- DexScreener
@@ -53,6 +228,22 @@ def _best_pair(pairs: list[dict]) -> dict | None:
     return max(sol_pairs, key=lambda p: _f((p.get("liquidity") or {}).get("usd")))
 
 
+def _pair_labels(p: dict) -> set[str]:
+    return {str(x).lower() for x in (p.get("labels") or [])}
+
+
+def _is_virtual_curve_pair(p: dict) -> bool:
+    labels = _pair_labels(p)
+    dex = str(p.get("dexId") or "").lower()
+    return dex == "meteoradbc" or bool(labels & {"dyn", "dyn2"})
+
+
+def _pair_market_cap(p: dict) -> float:
+    if _is_virtual_curve_pair(p):
+        return 0.0
+    return _f(p.get("marketCap") or p.get("market_cap"))
+
+
 def pair_to_fields(p: dict) -> dict:
     """Map a DexScreener pair object onto Token kwargs."""
     info = p.get("info") or {}
@@ -65,6 +256,7 @@ def pair_to_fields(p: dict) -> dict:
         "price_usd": _f(p.get("priceUsd")),
         "liquidity_usd": _f((p.get("liquidity") or {}).get("usd")),
         "fdv": _f(p.get("fdv")),
+        "market_cap_usd": _pair_market_cap(p),
         "vol_m5": _f(vol.get("m5")), "vol_h1": _f(vol.get("h1")),
         "vol_h24": _f(vol.get("h24")),
         "buys_m5": int(_f((txns.get("m5") or {}).get("buys"))),
@@ -85,9 +277,10 @@ def pair_to_fields(p: dict) -> dict:
 async def dex_token_pairs(mints: list[str]) -> dict[str, dict]:
     """mint -> best (deepest) pair fields, batched 20 mints per request."""
     out: dict[str, dict] = {}
-    for i in range(0, len(mints), 20):
-        batch = mints[i:i + 20]
-        res = await HTTP.get_json(f"{DEX}/latest/dex/tokens/{','.join(batch)}")
+    batches = [mints[i:i + 20] for i in range(0, len(mints), 20)]
+    urls = [f"{DEX}/latest/dex/tokens/{','.join(batch)}"
+            for batch in batches if batch]
+    for res in await asyncio.gather(*(HTTP.get_json(url) for url in urls)):
         for p in (res or {}).get("pairs") or []:
             mint = (p.get("baseToken") or {}).get("address")
             if not mint:
@@ -129,6 +322,7 @@ async def gecko_pools(kind: str = "new_pools") -> dict[str, dict]:
             "price_usd": _f(a.get("base_token_price_usd")),
             "liquidity_usd": _f(a.get("reserve_in_usd")),
             "fdv": _f(a.get("fdv_usd")),
+            "market_cap_usd": _f(a.get("market_cap_usd")),
             "vol_m5": _f(vol.get("m5")), "vol_h1": _f(vol.get("h1")),
             "vol_h24": _f(vol.get("h24")),
             "buys_m5": int(_f((tx.get("m5") or {}).get("buys"))),
@@ -157,6 +351,661 @@ async def gecko_trades(pool: str) -> list[dict]:
                     "amt": _f(a.get("from_token_amount")),
                     "ts": _iso_ms(a.get("block_timestamp")) / 1000.0})
     return out
+
+
+# ----------------------------------------------------------------------- GMGN
+
+async def _gmgn_config_ok() -> bool:
+    """Check gmgn-cli once per process window. Missing/unauthenticated GMGN is
+    a disabled feed, not a runtime error for the rest of memehound."""
+    global _gmgn_ready
+    if _gmgn_backoff_active():
+        return False
+    at, ok = _gmgn_ready
+    if time.time() - at < 300:
+        return ok
+    if not shutil.which(GMGN_CLI):
+        _gmgn_ready = (time.time(), False)
+        return False
+    env = os.environ.copy()
+    if GMGN_KEY:
+        env["GMGN_API_KEY"] = GMGN_KEY
+    try:
+        async with _gmgn_cli_sem:
+            if _gmgn_backoff_active():
+                return False
+            proc = await asyncio.create_subprocess_exec(
+                GMGN_CLI, "config", "--check",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+            )
+            _out, err = await _communicate_or_kill(proc, 8.0)
+    except (OSError, asyncio.TimeoutError):
+        _gmgn_ready = (time.time(), False)
+        return False
+    _gmgn_note_rate_limit(err.decode("utf-8", "replace"))
+    _gmgn_ready = (time.time(), proc.returncode == 0)
+    return _gmgn_ready[1]
+
+
+async def _gmgn_json(args: list[str], timeout: float = 25.0):
+    if not await _gmgn_config_ok():
+        return None
+    cmd = [GMGN_CLI, *args]
+    if "--raw" not in cmd:
+        cmd.append("--raw")
+    env = os.environ.copy()
+    if GMGN_KEY:
+        env["GMGN_API_KEY"] = GMGN_KEY
+    try:
+        async with _gmgn_cli_sem:
+            if _gmgn_backoff_active():
+                return None
+            await _gmgn_wait_for_budget(_gmgn_weight(args))
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+            )
+            out, err = await _communicate_or_kill(proc, timeout)
+    except (OSError, asyncio.TimeoutError):
+        return None
+    if proc.returncode != 0:
+        msg = (err + b"\n" + out).decode("utf-8", "replace")
+        _gmgn_note_rate_limit(msg)
+        return None
+    return _json_from_stdout(out.decode("utf-8", "replace"))
+
+
+def _gmgn_on(gcfg) -> bool:
+    return bool(gcfg and _cfg(gcfg, "enabled", False))
+
+
+def _data_list(res) -> list:
+    if isinstance(res, list):
+        return res
+    if not isinstance(res, dict):
+        return []
+    data = res.get("data", res)
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        for key in ("rank", "list", "items", "tokens"):
+            rows = data.get(key)
+            if isinstance(rows, list):
+                return rows
+    for key in ("rank", "list", "items", "tokens"):
+        rows = res.get(key)
+        if isinstance(rows, list):
+            return rows
+    return []
+
+
+def _set_max(dst: dict, key: str, value) -> None:
+    if value in (None, "", 0):
+        return
+    if isinstance(value, (int, float)):
+        dst[key] = max(_f(dst.get(key)), value)
+    elif not dst.get(key):
+        dst[key] = value
+
+
+def _update_present(dst: dict, src: dict) -> None:
+    """Update without letting absent fields erase earlier evidence."""
+    for key, value in src.items():
+        if value in (None, ""):
+            continue
+        dst[key] = value
+
+
+def _merge_gmgn(out: dict[str, dict], mint: str, fields: dict,
+                source: str) -> None:
+    if not mint or mint == SOL_MINT:
+        return
+    cur = out.setdefault(mint, {})
+    cur.setdefault("_sources", set()).add(source)
+    for k, v in fields.items():
+        if v in (None, "", set()):
+            continue
+        if k == "gmgn_signal_types":
+            cur.setdefault(k, set()).update(v)
+        elif k in {
+            "gmgn_hot_level", "gmgn_visiting_count",
+            "gmgn_smart_degen_count", "gmgn_renowned_count",
+            "gmgn_smart_buyers", "gmgn_kol_buyers",
+            "gmgn_smart_buy_count", "gmgn_kol_buy_count",
+            "gmgn_smart_buy_usd", "gmgn_kol_buy_usd",
+            "gmgn_last_buy_at", "gmgn_holder_count", "gmgn_signal_count",
+            "gmgn_sniper_count",
+            "boosts", "socials", "websites", "vol_m5", "vol_h1", "vol_h24",
+            "buys_m5", "sells_m5", "buys_h1", "sells_h1",
+        }:
+            _set_max(cur, k, v)
+        elif k == "gmgn_rank":
+            old = int(_f(cur.get(k)))
+            cur[k] = int(v) if not old else min(old, int(v))
+        elif k in ("price_usd", "liquidity_usd", "fdv", "market_cap_usd"):
+            if _f(v) > 0:
+                cur[k] = v
+        elif k in ("chg_m5", "chg_m30", "chg_h1", "chg_h24"):
+            cur[k] = v
+        elif not cur.get(k):
+            cur[k] = v
+
+
+def _gmgn_virtual_curve(row: dict) -> bool:
+    launchpad = str(row.get("launchpad_platform")
+                    or row.get("launchpad") or "").lower()
+    exchange = str(row.get("exchange") or "").lower()
+    return "virtual_curve" in launchpad or exchange == "meteoradbc"
+
+
+def _gmgn_market_cap(row: dict) -> float:
+    if _gmgn_virtual_curve(row):
+        return 0.0
+    return _f(row.get("market_cap") or row.get("usd_market_cap"))
+
+
+def _rank_fields(row: dict, source: str, interval: str = "") -> dict:
+    price = row.get("price")
+    if isinstance(price, dict):
+        price = price.get("price")
+    created = (_maybe_f(row.get("open_timestamp"))
+               or _maybe_f(row.get("creation_timestamp"))
+               or _maybe_f(row.get("created_timestamp"))
+               or _maybe_f(row.get("token_open_time"))
+               or _maybe_f(row.get("token_create_time")))
+    fields = {
+        "symbol": row.get("symbol") or "?",
+        "name": row.get("name") or "",
+        "price_usd": _f(price),
+        "liquidity_usd": _f(row.get("liquidity")),
+        "fdv": _f(row.get("market_cap") or row.get("usd_market_cap")),
+        "market_cap_usd": _gmgn_market_cap(row),
+        "pair_created_ms": int(created * 1000) if created else 0,
+        "pair_address": (row.get("biggest_pool_address")
+                         or row.get("pool_address")
+                         or row.get("migrated_pool")
+                         or ""),
+        "dex": row.get("exchange") or "",
+        "socials": int(bool(row.get("twitter_username") or row.get("twitter")
+                            or row.get("telegram") or row.get("website"))),
+        "websites": int(bool(row.get("website"))),
+        "boosts": int(_f(row.get("dexscr_boost_fee") or row.get("dexscr_ad"))),
+        "gmgn_rank": int(_f(row.get("rank"))),
+        "gmgn_hot_level": int(_f(row.get("hot_level"))),
+        "gmgn_visiting_count": int(_f(row.get("visiting_count"))),
+        "gmgn_smart_degen_count": int(_f(_first(row.get("smart_degen_count"),
+                                                row.get("smart_wallets")))),
+        "gmgn_renowned_count": int(_f(_first(row.get("renowned_count"),
+                                             row.get("renowned_wallets")))),
+        "gmgn_holder_count": int(_f(row.get("holder_count"))),
+        "gmgn_rug_ratio": _maybe_f(row.get("rug_ratio")),
+        "gmgn_top10_holder_rate": _maybe_f(_first(row.get("top_10_holder_rate"),
+                                                  row.get("top10_holder_rate"))),
+        "gmgn_bundler_rate": _maybe_f(_first(row.get("bundler_rate"),
+                                             row.get("bundler_trader_amount_rate"))),
+        "gmgn_insider_rate": _maybe_f(_first(row.get("rat_trader_amount_rate"),
+                                             row.get("insider_ratio"))),
+        "gmgn_sniper_count": int(_f(row.get("sniper_count"))),
+        "gmgn_is_wash_trading": _b(row.get("is_wash_trading")),
+        "gmgn_is_honeypot": _b(row.get("is_honeypot")),
+        "gmgn_creator_token_status": row.get("creator_token_status") or "",
+        "gmgn_launchpad": (row.get("launchpad_platform")
+                           or row.get("launchpad") or ""),
+        "gmgn_pool_exchange": row.get("exchange") or "",
+    }
+    volume = _f(row.get("volume") or row.get("volume_usd"))
+    buys = int(_f(row.get("buys")))
+    sells = int(_f(row.get("sells")))
+    chg = _f(row.get("price_change_percent"))
+    if interval in {"1m", "5m"}:
+        fields["vol_m5"] = volume
+        fields["buys_m5"] = buys
+        fields["sells_m5"] = sells
+        fields["chg_m5"] = _f(row.get("price_change_percent5m"), chg)
+    elif interval == "1h":
+        fields["vol_h1"] = volume
+        fields["buys_h1"] = buys
+        fields["sells_h1"] = sells
+        fields["chg_h1"] = _f(row.get("price_change_percent1h"), chg)
+    elif interval == "24h":
+        fields["vol_h24"] = volume
+        fields["chg_h24"] = chg
+    elif interval == "6h":
+        fields["vol_h1"] = max(_f(fields.get("vol_h1")), volume / 6)
+    fields["chg_m5"] = _f(row.get("price_change_percent5m"),
+                          fields.get("chg_m5", 0.0))
+    fields["chg_h1"] = _f(row.get("price_change_percent1h"),
+                          fields.get("chg_h1", 0.0))
+    fields["vol_h1"] = _f(row.get("volume_1h"), fields.get("vol_h1", 0.0))
+    fields["vol_h24"] = _f(row.get("volume_24h"), fields.get("vol_h24", 0.0))
+    fields["buys_h1"] = int(_f(row.get("buys_1h"), fields.get("buys_h1", 0)))
+    fields["sells_h1"] = int(_f(row.get("sells_1h"), fields.get("sells_h1", 0)))
+    return fields
+
+
+async def _gmgn_trending(gcfg) -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    intervals = list(_cfg(gcfg, "trending_intervals",
+                          ["1m", "5m", "1h", "6h", "24h"]) or [])
+    filters = list(_cfg(gcfg, "filters",
+                        ["renounced", "frozen", "not_wash_trading"]) or [])
+    limit = int(_cfg(gcfg, "market_limit", 50))
+    for interval in intervals:
+        args = ["market", "trending", "--chain", "sol", "--interval", interval,
+                "--order-by", "volume", "--limit", str(limit)]
+        for f in filters:
+            args += ["--filter", str(f)]
+        res = await _gmgn_json(args)
+        for row in _data_list(res):
+            if isinstance(row, dict):
+                _merge_gmgn(out, row.get("address"), _rank_fields(
+                    row, "gmgn-trending", interval), f"gmgn-trending-{interval}")
+    return out
+
+
+async def _gmgn_hot_searches(gcfg) -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    intervals = list(_cfg(gcfg, "hot_intervals", ["1h", "24h"]) or [])
+    filters = list(_cfg(gcfg, "hot_filters",
+                        ["renounced", "frozen", "not_wash_trading"]) or [])
+    limit = int(_cfg(gcfg, "hot_limit", 50))
+    if not intervals:
+        return out
+    params = [{"label": f"hot-{interval}", "chain": "sol",
+               "interval": interval, "limit": limit, "filters": filters}
+              for interval in intervals]
+    args = ["market", "hot-searches", "--params",
+            json.dumps(params, separators=(",", ":"))]
+    res = await _gmgn_json(args)
+    blocks = res.get("data") if isinstance(res, dict) else res
+    if isinstance(blocks, dict):
+        blocks = [blocks]
+    for block in blocks or []:
+        if not isinstance(block, dict):
+            continue
+        interval = block.get("interval") or ""
+        for row in block.get("tokens") or []:
+            if isinstance(row, dict):
+                _merge_gmgn(out, row.get("address"), _rank_fields(
+                    row, "gmgn-hot", interval), f"gmgn-hot-{interval}")
+    return out
+
+
+async def _gmgn_trenches(gcfg) -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    types = list(_cfg(gcfg, "trenches_types",
+                      ["new_creation", "near_completion", "completed"]) or [])
+    args = ["market", "trenches", "--chain", "sol",
+            "--filter-preset", str(_cfg(gcfg, "trenches_preset", "safe")),
+            "--sort-by", "smart_degen_count",
+            "--limit", str(int(_cfg(gcfg, "trenches_limit", 50)))]
+    for typ in types:
+        args += ["--type", typ]
+    res = await _gmgn_json(args, timeout=35.0)
+    data = res.get("data") if isinstance(res, dict) else {}
+    for key, src in (("new_creation", "gmgn-trenches-new"),
+                     ("pump", "gmgn-trenches-near"),
+                     ("near_completion", "gmgn-trenches-near"),
+                     ("completed", "gmgn-trenches-completed")):
+        for row in (data or {}).get(key) or []:
+            if isinstance(row, dict):
+                _merge_gmgn(out, row.get("address"), _rank_fields(
+                    row, src, ""), src)
+    return out
+
+
+async def _gmgn_signals(gcfg) -> dict[str, dict]:
+    groups = _cfg(gcfg, "signal_groups", [
+        {"signal_type": [12]},
+        {"signal_type": [6, 7]},
+        {"signal_type": [11, 13]},
+    ])
+    args = ["market", "signal", "--chain", "sol",
+            "--groups", json.dumps(groups, separators=(",", ":"))]
+    res = await _gmgn_json(args, timeout=35.0)
+    out: dict[str, dict] = {}
+    for row in _data_list(res):
+        if not isinstance(row, dict):
+            continue
+        data = row.get("data") or {}
+        data = data if isinstance(data, dict) else {}
+        mint = row.get("token_address") or data.get("address")
+        cur = row.get("cur_data") or {}
+        sig_type = int(_f(row.get("signal_type")))
+        fields = _rank_fields(data, "gmgn-signal", "") if data else {}
+        _update_present(fields, {
+            "fdv": _f(row.get("market_cap") or row.get("trigger_mc")),
+            "liquidity_usd": _f(cur.get("liquidity")),
+            "gmgn_signal_count": int(_f(row.get("signal_times"), 1)),
+            "gmgn_signal_types": {sig_type} if sig_type else set(),
+            "gmgn_last_signal_at": _f(row.get("trigger_at")),
+            "gmgn_top10_holder_rate": _maybe_f(cur.get("top_10_holder_rate")),
+            "gmgn_holder_count": int(_f(cur.get("holder_count"))),
+        })
+        _merge_gmgn(out, mint, fields, "gmgn-signal")
+    return out
+
+
+async def gmgn_track_trades(gcfg) -> list[dict]:
+    global _gmgn_track_cache
+    if not _gmgn_on(gcfg) or not _cfg(gcfg, "track_enabled", True):
+        return []
+    at, cached = _gmgn_track_cache
+    ttl = float(_cfg(gcfg, "track_ttl_s", 60))
+    if time.time() - at < ttl:
+        return cached
+    rows: list[dict] = []
+    limit = int(_cfg(gcfg, "track_limit", 100))
+    for cmd, src in (("smartmoney", "gmgn-smartmoney"),
+                     ("kol", "gmgn-kol")):
+        res = await _gmgn_json(["track", cmd, "--chain", "sol", "--side",
+                                "buy", "--limit", str(limit)], timeout=25.0)
+        for row in _data_list(res):
+            if isinstance(row, dict):
+                rows.append({**row, "_source": src})
+    _gmgn_track_cache = (time.time(), rows)
+    return rows
+
+
+async def gmgn_track_wallets(gcfg) -> list[tuple[str, str]]:
+    min_usd = float(_cfg(gcfg, "track_min_usd", 100.0))
+    out: list[tuple[str, str]] = []
+    seen = set()
+    for row in await gmgn_track_trades(gcfg):
+        maker = (row.get("maker") or row.get("wallet") or row.get("wallet_address")
+                 or row.get("trader") or row.get("trader_address")
+                 or row.get("owner") or "")
+        base = row.get("base_address") or row.get("token_address") or ""
+        amount_usd = _f(_first(row.get("amount_usd"), row.get("usd_amount"),
+                               row.get("quote_amount_usd"), row.get("cost_usd"),
+                               row.get("total_usd"), row.get("value_usd")))
+        if (not maker or maker in seen or base in QUOTE_MINTS
+                or amount_usd < min_usd):
+            continue
+        seen.add(maker)
+        out.append((maker, row.get("_source") or "gmgn"))
+    return out
+
+
+async def _gmgn_track_tokens(gcfg) -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    grouped: dict[str, dict] = {}
+    for row in await gmgn_track_trades(gcfg):
+        mint = row.get("base_address") or row.get("token_address") or ""
+        if not mint or mint in QUOTE_MINTS:
+            continue
+        base = row.get("base_token") or {}
+        src = row.get("_source") or "gmgn-track"
+        bag = grouped.setdefault(mint, {
+            "_sources": set(),
+            "_smart_makers": set(),
+            "_kol_makers": set(),
+            "symbol": base.get("symbol") or "?",
+            "price_usd": 0.0,
+            "gmgn_signal_count": 0,
+            "gmgn_signal_types": set(),
+            "gmgn_last_signal_at": 0.0,
+            "gmgn_last_buy_at": 0.0,
+            "gmgn_smart_buy_count": 0,
+            "gmgn_kol_buy_count": 0,
+            "gmgn_smart_buy_usd": 0.0,
+            "gmgn_kol_buy_usd": 0.0,
+            "gmgn_hot_level": 0,
+            "gmgn_launchpad": "",
+        })
+        bag["_sources"].add(src)
+        if base.get("symbol") and bag["symbol"] == "?":
+            bag["symbol"] = base.get("symbol")
+        price = _f(row.get("price_usd") or row.get("price_now"))
+        if price > 0:
+            bag["price_usd"] = price
+        bag["gmgn_hot_level"] = max(bag["gmgn_hot_level"],
+                                    int(_f(base.get("hot_level"))))
+        if base.get("launchpad") and not bag["gmgn_launchpad"]:
+            bag["gmgn_launchpad"] = base.get("launchpad")
+        amount_usd = _f(_first(row.get("amount_usd"), row.get("usd_amount"),
+                               row.get("quote_amount_usd"), row.get("cost_usd"),
+                               row.get("total_usd"), row.get("value_usd")))
+        maker = (row.get("maker") or row.get("wallet") or row.get("wallet_address")
+                 or row.get("trader") or row.get("trader_address")
+                 or row.get("owner") or "")
+        ts = _f(_first(row.get("timestamp"), row.get("time"), row.get("ts"),
+                       row.get("created_at")))
+        if ts:
+            bag["gmgn_last_signal_at"] = max(bag["gmgn_last_signal_at"], ts)
+            bag["gmgn_last_buy_at"] = max(bag["gmgn_last_buy_at"], ts)
+        bag["gmgn_signal_count"] += 1
+        if src == "gmgn-smartmoney":
+            if maker:
+                bag["_smart_makers"].add(maker)
+            bag["gmgn_smart_buy_count"] += 1
+            bag["gmgn_smart_buy_usd"] += amount_usd
+            bag["gmgn_signal_types"].add(12)
+        elif src == "gmgn-kol":
+            if maker:
+                bag["_kol_makers"].add(maker)
+            bag["gmgn_kol_buy_count"] += 1
+            bag["gmgn_kol_buy_usd"] += amount_usd
+            bag["gmgn_signal_types"].add(13)
+    for mint, bag in grouped.items():
+        fields = {k: v for k, v in bag.items()
+                  if not k.startswith("_") and v not in (None, "", set())}
+        smart_buyers = len(bag["_smart_makers"])
+        kol_buyers = len(bag["_kol_makers"])
+        if smart_buyers:
+            fields["gmgn_smart_buyers"] = smart_buyers
+            fields["gmgn_smart_degen_count"] = max(
+                int(_f(fields.get("gmgn_smart_degen_count"))), smart_buyers)
+        if kol_buyers:
+            fields["gmgn_kol_buyers"] = kol_buyers
+            fields["gmgn_renowned_count"] = max(
+                int(_f(fields.get("gmgn_renowned_count"))), kol_buyers)
+        fields["gmgn_smart_buy_usd"] = round(_f(fields.get("gmgn_smart_buy_usd")), 2)
+        fields["gmgn_kol_buy_usd"] = round(_f(fields.get("gmgn_kol_buy_usd")), 2)
+        for src in bag["_sources"] or {"gmgn-track"}:
+            _merge_gmgn(out, mint, fields, src)
+    return out
+
+
+async def gmgn_market_tokens(gcfg) -> dict[str, dict]:
+    """GMGN discovery feed: trending, signals, hot searches, trenches and
+    platform smart/KOL buys. Returns mint -> normalized Token fields."""
+    global _gmgn_market_cache
+    if not _gmgn_on(gcfg):
+        return {}
+    at, cached = _gmgn_market_cache
+    ttl = float(_cfg(gcfg, "market_ttl_s", 120))
+    if time.time() - at < ttl:
+        return cached
+    out: dict[str, dict] = {}
+    parts = await asyncio.gather(
+        _gmgn_trending(gcfg),
+        _gmgn_signals(gcfg),
+        _gmgn_hot_searches(gcfg),
+        _gmgn_trenches(gcfg),
+        _gmgn_track_tokens(gcfg),
+    )
+    for part in parts:
+        for mint, fields in part.items():
+            srcs = fields.get("_sources") or set()
+            for src in srcs:
+                _merge_gmgn(out, mint, {k: v for k, v in fields.items()
+                                        if k != "_sources"}, src)
+    _gmgn_market_cache = (time.time(), out)
+    return out
+
+
+def _apply_info_fields(row: dict) -> dict:
+    price = row.get("price") or {}
+    if not isinstance(price, dict):
+        price = {"price": price}
+    stat = row.get("stat") or {}
+    tags = row.get("wallet_tags_stat") or {}
+    link = row.get("link") or {}
+    pool = row.get("pool") or {}
+    dev = row.get("dev") or {}
+    stat = stat if isinstance(stat, dict) else {}
+    tags = tags if isinstance(tags, dict) else {}
+    link = link if isinstance(link, dict) else {}
+    pool = pool if isinstance(pool, dict) else {}
+    dev = dev if isinstance(dev, dict) else {}
+    created = _maybe_f(row.get("open_timestamp")
+                       or row.get("creation_timestamp"))
+    market_cap = _f(price.get("price")) * _f(row.get("circulating_supply"))
+    display_market_cap = 0.0 if _gmgn_virtual_curve(row) else market_cap
+    return {
+        "symbol": row.get("symbol") or "?",
+        "name": row.get("name") or "",
+        "price_usd": _f(price.get("price")),
+        "liquidity_usd": _f(_first(row.get("liquidity"), pool.get("liquidity"))),
+        "fdv": market_cap,
+        "market_cap_usd": display_market_cap,
+        "vol_m5": _f(price.get("volume_5m")),
+        "vol_h1": _f(price.get("volume_1h")),
+        "vol_h24": _f(price.get("volume_24h")),
+        "buys_m5": int(_f(price.get("buys_5m"))),
+        "sells_m5": int(_f(price.get("sells_5m"))),
+        "buys_h1": int(_f(price.get("buys_1h"))),
+        "sells_h1": int(_f(price.get("sells_1h"))),
+        "pair_created_ms": int(created * 1000) if created else 0,
+        "pair_address": (row.get("biggest_pool_address")
+                         or pool.get("pool_address") or ""),
+        "dex": pool.get("exchange") or "",
+        "socials": sum(bool(link.get(k)) for k in
+                       ("twitter_username", "telegram", "discord")),
+        "websites": int(bool(link.get("website"))),
+        "gmgn_hot_level": int(_f(price.get("hot_level"))),
+        "gmgn_smart_degen_count": int(_f(tags.get("smart_wallets"))),
+        "gmgn_renowned_count": int(_f(tags.get("renowned_wallets"))),
+        "gmgn_holder_count": int(_f(_first(row.get("holder_count"),
+                                           stat.get("holder_count")))),
+        "gmgn_top10_holder_rate": _maybe_f(_first(stat.get("top_10_holder_rate"),
+                                                  dev.get("top_10_holder_rate"))),
+        "gmgn_bundler_rate": _maybe_f(stat.get("top_bundler_trader_percentage")),
+        "gmgn_insider_rate": _maybe_f(stat.get("top_rat_trader_percentage")),
+        "gmgn_sniper_count": int(_f(tags.get("sniper_wallets"))),
+        "gmgn_creator_token_status": (dev.get("creator_token_status")
+                                      or row.get("creator_token_status") or ""),
+        "gmgn_launchpad": (row.get("launchpad_platform")
+                           or row.get("launchpad") or ""),
+        "gmgn_pool_exchange": pool.get("exchange") or "",
+    }
+
+
+def _apply_security_fields(row: dict) -> dict:
+    return {
+        "mint_renounced": _b(row.get("renounced_mint")),
+        "freeze_renounced": _b(row.get("renounced_freeze_account")),
+        "gmgn_rug_ratio": _maybe_f(row.get("rug_ratio")),
+        "gmgn_top10_holder_rate": _maybe_f(_first(row.get("top_10_holder_rate"),
+                                                  row.get("top10_holder_rate"))),
+        "gmgn_bundler_rate": _maybe_f(_first(
+            row.get("bundler_trader_amount_rate"), row.get("bundler_rate"),
+            row.get("top_bundler_trader_percentage"))),
+        "gmgn_insider_rate": _maybe_f(_first(
+            row.get("rat_trader_amount_rate"), row.get("suspected_insider_hold_rate"),
+            row.get("top_rat_trader_percentage"))),
+        "gmgn_sniper_count": int(_f(row.get("sniper_count"))),
+        "gmgn_is_wash_trading": _b(row.get("is_wash_trading")
+                                   if row.get("is_wash_trading") is not None
+                                   else row.get("wash_trading")),
+        "gmgn_is_honeypot": _b(row.get("is_honeypot")
+                               if row.get("is_honeypot") is not None
+                               else row.get("honeypot")),
+        "gmgn_creator_token_status": row.get("creator_token_status") or "",
+    }
+
+
+def _apply_pool_fields(row: dict) -> dict:
+    pool_addr = row.get("pool_address") or ""
+    addr = row.get("address") or ""
+    base = row.get("base_address") or row.get("token_address") or ""
+    if not pool_addr and addr and addr != base:
+        pool_addr = addr
+    return {
+        "pair_address": pool_addr,
+        "liquidity_usd": _f(row.get("liquidity")),
+        "price_usd": _f(row.get("price")),
+        "dex": row.get("exchange") or "",
+        "gmgn_pool_exchange": row.get("exchange") or "",
+    }
+
+
+def _kline_fields(res) -> dict:
+    candles = res.get("list") if isinstance(res, dict) else res
+    if not isinstance(candles, list):
+        return {}
+    rows = [c for c in candles if isinstance(c, dict)
+            and _f(c.get("open")) > 0 and _f(c.get("close")) > 0]
+    if len(rows) < 2:
+        return {}
+    first, last = rows[0], rows[-1]
+    open_px = _f(first.get("open"))
+    close_px = _f(last.get("close"))
+    lows = [_f(r.get("low")) for r in rows if _f(r.get("low")) > 0]
+    highs = [_f(r.get("high")) for r in rows if _f(r.get("high")) > 0]
+    volume = sum(_f(r.get("volume")) for r in rows)
+    return {
+        "gmgn_kline_trend_pct": round((close_px / open_px - 1) * 100, 2),
+        "gmgn_kline_volume_usd": round(volume, 2),
+        "gmgn_kline_volatility_pct": round(
+            ((max(highs) / min(lows) - 1) * 100) if highs and lows else 0.0, 2),
+    }
+
+
+async def gmgn_token_deep(mint: str, gcfg) -> dict:
+    if not _gmgn_on(gcfg) or not _cfg(gcfg, "deep_enabled", True):
+        return {}
+    fields: dict = {}
+    info = await _gmgn_json(["token", "info", "--chain", "sol",
+                             "--address", mint], timeout=20.0)
+    if isinstance(info, dict):
+        _merge_gmgn({mint: fields}, mint, _apply_info_fields(
+            info.get("data") if isinstance(info.get("data"), dict) else info),
+            "gmgn-token-info")
+    sec = await _gmgn_json(["token", "security", "--chain", "sol",
+                            "--address", mint], timeout=20.0)
+    if isinstance(sec, dict):
+        _update_present(fields, _apply_security_fields(
+            sec.get("data") if isinstance(sec.get("data"), dict) else sec))
+    pool = await _gmgn_json(["token", "pool", "--chain", "sol",
+                             "--address", mint], timeout=20.0)
+    if isinstance(pool, dict):
+        _update_present(fields, _apply_pool_fields(
+            pool.get("data") if isinstance(pool.get("data"), dict) else pool))
+    if _cfg(gcfg, "holders_enabled", True):
+        for tag, key in (("smart_degen", "gmgn_smart_degen_count"),
+                         ("renowned", "gmgn_renowned_count")):
+            res = await _gmgn_json(
+                ["token", "holders", "--chain", "sol", "--address", mint,
+                 "--limit", str(int(_cfg(gcfg, "holders_limit", 20))),
+                 "--tag", tag, "--order-by", "amount_percentage",
+                 "--direction", "desc"], timeout=25.0)
+            fields[key] = max(int(_f(fields.get(key))), len(_data_list(res)))
+    if _cfg(gcfg, "traders_enabled", True):
+        for tag, key in (("smart_degen", "gmgn_smart_degen_count"),
+                         ("renowned", "gmgn_renowned_count")):
+            res = await _gmgn_json(
+                ["token", "traders", "--chain", "sol", "--address", mint,
+                 "--limit", str(int(_cfg(gcfg, "traders_limit", 20))),
+                 "--tag", tag, "--order-by", "buy_volume_cur",
+                 "--direction", "desc"], timeout=25.0)
+            fields[key] = max(int(_f(fields.get(key))), len(_data_list(res)))
+    if _cfg(gcfg, "kline_enabled", True):
+        now = int(time.time())
+        lookback = int(_cfg(gcfg, "kline_lookback_s", 3600))
+        res = await _gmgn_json(
+            ["market", "kline", "--chain", "sol", "--address", mint,
+             "--resolution", str(_cfg(gcfg, "kline_resolution", "1m")),
+             "--from", str(now - lookback), "--to", str(now)],
+            timeout=25.0)
+        fields.update(_kline_fields(res))
+    fields.pop("_sources", None)
+    return fields
 
 
 # -------------------------------------------------------------------- Birdeye
@@ -236,25 +1085,69 @@ async def rug_summary(mint: str) -> dict | None:
 
 # -------------------------------------------------------------------- Jupiter
 
+def _trim_jup_price_cache() -> None:
+    extra = len(_jup_price_cache) - JUP_PRICE_CACHE_MAX
+    if extra > 0:
+        for mint, _row in sorted(_jup_price_cache.items(),
+                                 key=lambda item: item[1][1])[:extra]:
+            _jup_price_cache.pop(mint, None)
+    extra = len(_jup_price_miss_cache) - JUP_PRICE_CACHE_MAX
+    if extra > 0:
+        for mint, _at in sorted(_jup_price_miss_cache.items(),
+                                key=lambda item: item[1])[:extra]:
+            _jup_price_miss_cache.pop(mint, None)
+
+
 async def jup_prices(mints: list[str]) -> dict[str, float]:
     out: dict[str, float] = {}
-    for i in range(0, len(mints), 50):
-        batch = mints[i:i + 50]
+    now = time.time()
+    missing: list[str] = []
+    for mint in dict.fromkeys(m for m in mints if m):
+        cached = _jup_price_cache.get(mint)
+        if (cached and JUP_PRICE_TTL_S > 0
+                and now - cached[1] <= JUP_PRICE_TTL_S):
+            out[mint] = cached[0]
+        elif (JUP_PRICE_MISS_TTL_S > 0
+              and now - _jup_price_miss_cache.get(mint, 0.0)
+              <= JUP_PRICE_MISS_TTL_S):
+            continue
+        else:
+            _jup_price_miss_cache.pop(mint, None)
+            missing.append(mint)
+    for i in range(0, len(missing), 50):
+        batch = missing[i:i + 50]
         res = await HTTP.get_json(f"{JUP}/price/v3?ids={','.join(batch)}")
+        seen = set()
         for mint, row in (res or {}).items():
             if isinstance(row, dict):
-                out[mint] = _f(row.get("usdPrice"))
+                price = _f(row.get("usdPrice"))
+                if price:
+                    out[mint] = price
+                    _jup_price_cache[mint] = (price, time.time())
+                    _jup_price_miss_cache.pop(mint, None)
+                    seen.add(mint)
+        at = time.time()
+        for mint in batch:
+            if mint not in seen:
+                _jup_price_miss_cache[mint] = at
+    _trim_jup_price_cache()
     return out
 
 
 async def sol_price() -> float:
-    global _sol_price_cache
+    global _sol_price_cache, _sol_price_retry_at
+    now = time.time()
     price, at = _sol_price_cache
-    if time.time() - at < 60 and price:
+    if now - at < SOL_PRICE_TTL_S and price:
+        return price
+    if now < _sol_price_retry_at:
         return price
     p = (await jup_prices([SOL_MINT])).get(SOL_MINT, 0.0)
     if p:
         _sol_price_cache = (p, time.time())
+        _sol_price_retry_at = 0.0
+    else:
+        _sol_price_retry_at = time.time() + max(0.0, SOL_PRICE_FAIL_RETRY_S)
     return p or price
 
 

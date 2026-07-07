@@ -7,6 +7,8 @@ import time
 
 import httpx
 
+from .eventbus import publish_api_failure, publish_api_response
+
 # polite requests-per-second per host; public APIs ban the greedy
 HOST_RPS = {
     "api.dexscreener.com": 4.0,
@@ -24,7 +26,11 @@ UA = {"User-Agent": "memehound/0.1 (research tool)"}
 
 # hosts whose 429s don't recover quickly: fail fast instead of honoring
 # 20-second retry-after headers (callers have their own fallbacks)
-FAST_FAIL_429 = {"api.mainnet-beta.solana.com": 2.5}
+FAST_FAIL_429 = {
+    "api.mainnet-beta.solana.com": 2.5,
+    "lite-api.jup.ag": 1.0,
+    "api.geckoterminal.com": 0.5,
+}
 
 
 class _Pacer:
@@ -75,20 +81,31 @@ class Http:
             try:
                 r = await client.request(method, url, **kw)
                 if r.status_code == 429:
+                    publish_api_failure(method, url, r.status_code, "rate-limit")
                     cap = FAST_FAIL_429.get(host, 20.0)
                     retry = float(r.headers.get("retry-after") or 2 ** attempt)
-                    if retry > cap and host in FAST_FAIL_429 and attempt:
+                    if retry > cap and host in FAST_FAIL_429:
                         break  # not recovering in useful time; caller falls back
                     await asyncio.sleep(min(retry, cap) + random.random())
                     continue
                 if r.status_code >= 500:
+                    publish_api_failure(method, url, r.status_code, "server-error")
                     await asyncio.sleep(0.7 * 2 ** attempt)
                     continue
                 if r.status_code == 404:
+                    publish_api_failure(method, url, r.status_code, "not-found")
                     return None
                 r.raise_for_status()
-                return r.json()
+                try:
+                    payload = r.json()
+                except ValueError as e:
+                    publish_api_failure(method, url, r.status_code,
+                                        f"bad-json:{e}")
+                    raise
+                publish_api_response(method, url, r.status_code, payload)
+                return payload
             except (httpx.HTTPError, ValueError):
+                publish_api_failure(method, url, None, "request-error")
                 await asyncio.sleep(0.7 * 2 ** attempt + random.random() * 0.3)
         self.errors[host] = self.errors.get(host, 0) + 1
         return None

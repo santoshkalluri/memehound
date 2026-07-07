@@ -4,7 +4,7 @@ import struct
 import time
 
 from memehound.launch import (Launch, LaunchLane, curve_address, parse_curve,
-                              qualifies)
+                              qualifies, regime_allows)
 
 
 def pack_curve(v_tok, v_sol, r_tok, r_sol, supply, complete):
@@ -52,6 +52,46 @@ def test_qualifies_matrix(cfg):
     assert not qualifies(make_launch(complete=True), lcfg)       # graduated
     slow = make_launch(t0=time.time() - 9 * 60, sol_raised=3.5)
     assert not qualifies(slow, lcfg)                             # ~0.4 SOL/min
+
+
+def test_launch_regime_requires_minimum_samples(cfg):
+    lcfg = cfg.launch
+    min_n = lcfg.min_regime_samples
+    assert not regime_allows(1.0, min_n - 1, lcfg, was_ok=True)
+    assert regime_allows(lcfg.regime_min_hit, min_n, lcfg, was_ok=True)
+    assert not regime_allows(lcfg.regime_min_hit, min_n, lcfg, was_ok=False)
+    assert regime_allows(lcfg.regime_min_hit + 0.05, min_n, lcfg, was_ok=False)
+
+
+def test_parked_launch_tape_keeps_only_positions(cfg, monkeypatch):
+    import asyncio
+
+    class Trader:
+        executor = None
+        positions = {"HELD": object()}
+
+    class Rpc:
+        async def get_accounts_b64(self, _curves):
+            return []
+
+    class Tape:
+        def __init__(self):
+            self.calls = []
+
+        def sync(self, wanted, critical=frozenset()):
+            self.calls.append((wanted, set(critical)))
+
+    async def solp():
+        return 80.0
+
+    monkeypatch.setattr("memehound.launch.S.sol_price", solp)
+    lane = LaunchLane(cfg, rpc=Rpc(), trader=Trader(), log=lambda *_: None)
+    lane.tape = Tape()
+    lane.launches["YOUNG"] = make_launch(mint="YOUNG", curve="C1")
+    lane.launches["HELD"] = make_launch(mint="HELD", curve="C2")
+    lane._lane_ok = False
+    asyncio.new_event_loop().run_until_complete(lane._sweep())
+    assert lane.tape.calls[-1] == (["HELD"], {"HELD"})
 
 
 def test_firehose_filters_creates_only(cfg):

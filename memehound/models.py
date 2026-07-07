@@ -19,6 +19,7 @@ class Token:
     price_usd: float = 0.0
     liquidity_usd: float = 0.0
     fdv: float = 0.0
+    market_cap_usd: float = 0.0
     vol_m5: float = 0.0
     vol_h1: float = 0.0
     vol_h24: float = 0.0
@@ -27,6 +28,7 @@ class Token:
     buys_h1: int = 0
     sells_h1: int = 0
     chg_m5: float = 0.0
+    chg_m30: float | None = None
     chg_h1: float = 0.0
     chg_h24: float = 0.0
     pair_created_ms: int = 0
@@ -59,6 +61,38 @@ class Token:
     whale_buy: float = 0.0    # largest single buy (USD) in the tape window
     shakeout: str = "unknown" # pre | dipping | reclaiming — first-dip state
     meta_heat: int = 0        # name matches the running winner narrative
+
+    # GMGN enrichment. These are normalized signals only; raw provider payloads
+    # stay out of the model and the audit trail.
+    gmgn_rank: int = 0
+    gmgn_hot_level: int = 0
+    gmgn_visiting_count: int = 0
+    gmgn_smart_degen_count: int = 0
+    gmgn_renowned_count: int = 0
+    gmgn_smart_buyers: int = 0
+    gmgn_kol_buyers: int = 0
+    gmgn_smart_buy_count: int = 0
+    gmgn_kol_buy_count: int = 0
+    gmgn_smart_buy_usd: float = 0.0
+    gmgn_kol_buy_usd: float = 0.0
+    gmgn_last_buy_at: float = 0.0
+    gmgn_holder_count: int = 0
+    gmgn_signal_count: int = 0
+    gmgn_signal_types: set = field(default_factory=set)
+    gmgn_last_signal_at: float = 0.0
+    gmgn_rug_ratio: float | None = None
+    gmgn_top10_holder_rate: float | None = None
+    gmgn_bundler_rate: float | None = None
+    gmgn_insider_rate: float | None = None
+    gmgn_sniper_count: int = 0
+    gmgn_is_wash_trading: bool | None = None
+    gmgn_is_honeypot: bool | None = None
+    gmgn_creator_token_status: str = ""
+    gmgn_launchpad: str = ""
+    gmgn_pool_exchange: str = ""
+    gmgn_kline_trend_pct: float | None = None
+    gmgn_kline_volume_usd: float | None = None
+    gmgn_kline_volatility_pct: float | None = None
 
     # scoring output
     safety: float = 0.0
@@ -143,6 +177,7 @@ class Position:
     exit_price: float = 0.0
     exit_reason: str = ""
     realized_usd: float = 0.0    # cumulative realized PnL in USD
+    risk_flags: list = field(default_factory=list)
 
     @property
     def is_open(self) -> bool:

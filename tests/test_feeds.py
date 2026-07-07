@@ -1,11 +1,13 @@
 """The ingest seam: transport payloads become normalized events, and the
 lane ends up in the same state whichever intake path delivered them."""
 import base64
+import json
 import struct
 
 from memehound.feeds import (HeliusFirehose, HeliusMintTape,
                              PumpPortalCreates)
 from memehound.launch import (CREATE_EVENT_DISC, TRADE_EVENT_DISC, LaunchLane)
+from memehound.ws import WsFeed
 
 MINT = bytes(range(32))
 CURVE = bytes(range(1, 33))
@@ -46,6 +48,45 @@ class T:
 
 def lane(cfg):
     return LaunchLane(cfg, rpc=None, trader=T(), log=lambda *_: None)
+
+
+def test_ws_feed_orders_copy_wallets_before_sensors():
+    ws = WsFeed("https://x", lambda *_: None, lambda *_: None, max_subs=2)
+    ws.want("sensorB", priority=50)
+    ws.want("copyZ", priority=0)
+    ws.want("copyA", priority=0)
+    assert ws._ordered(ws.wanted) == ["copyA", "copyZ", "sensorB"]
+
+
+def test_ws_feed_preempts_sensor_when_copy_wallet_arrives_at_cap():
+    import asyncio
+
+    sent = []
+
+    class FakeWs:
+        async def send(self, msg):
+            sent.append(json.loads(msg))
+
+    async def run():
+        ws = WsFeed("https://x", lambda *_: None, lambda *_: None, max_subs=1)
+        ws.want("sensor", priority=50)
+        ws.sub_wallet[9] = "sensor"
+        ws.subscribed.add("sensor")
+        ws.want("copy", priority=0)
+        stop = asyncio.Event()
+        task = asyncio.create_task(ws._topup(FakeWs(), stop))
+        while len(sent) < 2:
+            await asyncio.sleep(0)
+        stop.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        return ws
+
+    ws = asyncio.new_event_loop().run_until_complete(run())
+    assert [m["method"] for m in sent[:2]] == ["logsUnsubscribe", "logsSubscribe"]
+    assert sent[1]["params"][0]["mentions"] == ["copy"]
+    assert "sensor" not in ws.subscribed
+    assert ws.req_wallet[2] == "copy"
 
 
 def test_create_logs_normalize_to_create_event():
@@ -243,13 +284,17 @@ def test_insider_smart_buyer_loses_magnet(cfg, monkeypatch):
     assert ln_.launches["M1"].smart_sol == before
 
 
-def test_create_subscribes_tape_immediately(cfg):
+def test_create_tape_immediate_respects_lane_parking(cfg):
     ln_ = lane(cfg)
     tape = HeliusMintTape("https://x", ln_.on_event, lambda *_: None)
     ln_.tape = tape
     ln_.on_event({"kind": "create", "mint": "MFAST", "creator": "DEV",
                   "curve": "C", "symbol": "DOG", "dev_buy_sol": 1.0})
-    assert "MFAST" in tape.ws.wanted           # no waiting for the sweep
+    assert "MFAST" not in tape.ws.wanted       # parked lane saves tape spend
+    cfg.launch.as_dict()["tape_when_parked"] = True
+    ln_.on_event({"kind": "create", "mint": "MWATCH", "creator": "DEV",
+                  "curve": "C", "symbol": "DOG", "dev_buy_sol": 1.0})
+    assert "MWATCH" in tape.ws.wanted          # explicit override keeps tape hot
     tape.shedding = True
     ln_.on_event({"kind": "create", "mint": "MSHED", "creator": "DEV",
                   "curve": "C", "symbol": "DOG", "dev_buy_sol": 1.0})

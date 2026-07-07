@@ -123,6 +123,31 @@ def test_parasite_pool_cannot_downgrade_pair(cfg):
     assert tok.liquidity_usd == 5_000.0 and tok.price_usd == 0.0001
 
 
+def test_parasite_pool_cannot_upgrade_with_fantasy_price(cfg):
+    from memehound.scanner import merge_pair_fields
+    tok = make_tok(price=0.000257201)
+    tok.pair_address = "77WQKX8D7e89LZXLk3qus2Xmqn4tNQjJrL6kwjDpj91L"
+    tok.liquidity_usd = 43_465.79
+    tok.fdv = 276_900.0
+    tok.market_cap_usd = 276_900.0
+    tok.dex = "pumpswap"
+
+    applied = merge_pair_fields(tok, {
+        "pair_address": "EizwovHgAM4oXGpGyyapGp8gMaKE7STcbxYoM6aqMty5",
+        "dex": "meteora",
+        "price_usd": 1.5,
+        "liquidity_usd": 329_998.79,
+        "fdv": 1_500_685_786.0,
+        "market_cap_usd": 1_500_685_786.0,
+        "chg_m5": 562_479.0,
+    })
+
+    assert applied is False
+    assert tok.pair_address.startswith("77WQ")
+    assert tok.price_usd == 0.000257201
+    assert tok.fdv == 276_900.0
+
+
 def test_entry_rejected_when_feed_disagrees_with_jupiter(cfg, monkeypatch):
     async def jup(_mints):
         return {"MINT1": 0.0004}

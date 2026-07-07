@@ -2,14 +2,42 @@
 
 # Helius RPC (free tier) — full speed. Public fallback: https://api.mainnet-beta.solana.com
 rpc_url: https://mainnet.helius-rpc.com/?api-key=YOUR_HELIUS_KEY_HERE
+rpc_url_2: ""              # optional second keyed RPC: failover + launch tape
 
 scan_interval_s: 45        # radar refresh cadence
+scan_timeout_s: 120        # abort one stuck scan before the dashboard goes stale
 enrich_top_n: 10           # deep-check (authorities/holders/rugcheck) this many per scan
+data_dir: data             # runtime state directory
+
+audit:
+  enabled: true            # structured decision trail; not raw provider payload dumps
+  file: decisions.jsonl
+  max_mb: 50               # rotate to .old when this file gets large
+  db_enabled: true         # mirror structured events into SQLite for indexed review
+  db_file: memehound.db
+
+event_bus:
+  enabled: true            # fan out normalized/raw events without blocking trading
+  subscriber_queue: 5000   # bounded per-subscriber queue; slow subscribers drop, not trade
+  db_batch_size: 100       # SQLite subscriber batches normalized events
+  raw_batch_size: 50
+  flush_interval_s: 0.25
+  raw_archive_enabled: true
+  raw_archive_dir: raw     # compressed provider payload archive under data/
+  raw_archive_max_payload_bytes: 2000000
+
+pricing:
+  jupiter_cache_ttl_s: 30   # reuse routed prices inside one scan burst
+  jupiter_miss_ttl_s: 15    # brief backoff for 429/no-route mints
+  sol_cache_ttl_s: 60
+  sol_failure_retry_s: 15   # don't let wallet bursts hammer SOL price
+  max_fill_mints_per_scan: 40  # positions first, then due shadow marks
 
 radar:
   min_liquidity_usd: 8000  # ignore anything thinner than this
   max_age_min: 720         # only tokens younger than 12h
   min_vol_m5_usd: 500      # must actually be trading
+  max_stale_s: 180         # retained tokens need a fresh market print
 
 score:
   green_safety: 60         # 🟢 needs safety ≥ this ...
@@ -29,12 +57,20 @@ tracker:
   max_tx_per_poll: 6
   min_sol_amount: 0.1      # ignore trades smaller than this (dust/noise)
 
+grade:
+  rpc_url: ""              # optional: Alchemy/QuickNode/etc for batch imports only
+  wallet_timeout_s: 75     # one slow wallet cannot stall the whole import
+  wallet_retry_timeout_s: 180  # one bounded longer retry before giving up
+  timeout_retries: 1
+  tx_batch_size: 5         # jsonParsed getTransaction responses are huge
+
 scout:                     # smart-wallet auto-discovery
   winners_to_sample: 4     # already-pumped tokens to pull profit-takers from
   winner_min_chg_pct: 80   # "winner" = +80% h24 (or +40% h1), with…
   winner_min_liq_usd: 15000  # …enough liquidity that the sells are real
   txs_per_winner: 15       # recent txs to read per winner hunting sellers
   birdeye_every_min: 90    # birdeye nomination cadence (~2 calls/run; mind monthly CUs)
+  gmgn_every_min: 45       # GMGN smart/KOL wallet nomination cadence
   pairs_to_sample: 4       # hot pairs to pull recent traders from (padding)
   traders_per_pair: 20
   grade_per_run: 24        # wallets to grade per scout run (parallel, helius-speed)
@@ -43,6 +79,7 @@ scout:                     # smart-wallet auto-discovery
   min_win_rate: 0.55       #   ≥55% winning round-trips
   min_net_sol: 0.5         #   ≥0.5 SOL realized profit in sampled window
   max_wallets: 40
+  max_sensors: 20          # watch-only near-misses; no copy entries
   auto_every_min: 20       # rerun the scout inside `watch` this often (0 = off)
   regrade_after_h: 24      # never re-grade the same wallet sooner than this
   revalidate_after_h: 6    # tracked wallets must RE-EARN their spot this often
@@ -53,7 +90,8 @@ copy:
   base_sol: 0.1            # base position size (scaled 0.5-1.5x by token score)
   max_sol_per_trade: 0.25  # hard cap, never exceeded
   max_open_positions: 6
-  daily_sol_budget: 1.5    # stop opening once this much SOL deployed in a day
+  daily_sol_budget: 1.5    # live-trading daily cap
+  paper_daily_sol_budget: 25.0  # simulator cap; keep paper hunting for evidence
   max_pct_of_m5_vol: 2.0   # position ≤2% of 5-min volume so the exit is real
   convergence_window_min: 30  # ≥2 smart wallets buying within this = strongest signal
   convergence_boost: 1.5
@@ -69,6 +107,10 @@ copy:
   breakeven_at_pct: 50     # once up 50%, stop-out at entry — winners never go red
   fresh_green_paper: true  # PAPER-ONLY strategy: half-size entries on new greens
   fresh_green_max_age_min: 30
+  strategy_timeout_s: 20   # cap slow entry checks so radar keeps publishing
+  regime_min_hit: 0.35     # autonomous lane parks below this hit rate
+  regime_lookback: 12      # ...measured over this many recent signals
+  min_regime_samples: 6    # no autonomous entries before this evidence
 
 exits:
   take_profit_pct: 100     # at +100%: sell half, trail the rest (moonbag)
@@ -76,12 +118,30 @@ exits:
   stop_loss_pct: -35
   max_hold_min: 360
   momentum_fade_exit: true # exit if sells overwhelm buys while underwater
-  follow_leader_sell: true # mirror the copied wallet's exit
+  conviction: true         # graduated exits from smart flow/tape/liquidity/thesis
+  follow_leader_sell: soft # soft: leader sell feeds conviction; hard: instant exit; off: ignore
   dead_after_min: 10       # no price/route this long -> write the loss off for real
 
 alerts:
   webhook_url: ""          # optional: Discord webhook / any JSON endpoint
                            # (or export MEMEHOUND_WEBHOOK=...)
+
+launch:                    # pump.fun second-zero lane (PAPER ONLY)
+  enabled: true
+  base_sol: 0.03           # tiny probes; this lane earns trust first
+  max_positions: 2
+  watch_min: 10
+  min_dev_buy_sol: 0.2
+  max_dev_buy_sol: 5.0
+  min_sol_raised: 3.0
+  min_sol_velocity: 1.0
+  max_sol_velocity: 10.0
+  regime_min_hit: 0.15
+  regime_lookback: 30
+  min_regime_samples: 10
+  tape_max_subs: 45
+  tape_mb_per_day: 400
+  tape_when_parked: false  # when parked, keep tape only for open positions
 
 breakers:                  # circuit breakers — the feature that keeps you solvent
   max_daily_loss_sol: 0.75
@@ -90,6 +150,42 @@ breakers:                  # circuit breakers — the feature that keeps you sol
 
 birdeye_key: ""            # optional: Birdeye API key — adds a scout channel that
                            # nominates wallets; the chain grader still judges them
+gmgn_key: ""               # optional: passed to gmgn-cli as GMGN_API_KEY
+gmgn:
+  enabled: false           # requires `gmgn-cli config --check` to pass
+  cli: gmgn-cli
+  rate_per_s: 4.0          # local throttle; GMGN docs say 20/20, stay below it
+  burst: 8
+  min_call_interval_s: 0.35
+  market_ttl_s: 300        # cache combined market scan; protects GMGN rate limit
+  market_limit: 50
+  trending_intervals: [1m, 5m, 1h, 6h, 24h]
+  filters: [renounced, frozen, not_wash_trading]
+  signal_groups:           # no signal types 14-16; GMGN rejects those in groups
+    - {signal_type: [12]}   # smart-degen buy
+    - {signal_type: [6, 7]} # price spike / ATH
+    - {signal_type: [11, 13]} # CTO / platform call
+  hot_intervals: [1h, 24h]
+  hot_limit: 50
+  hot_filters: [renounced, frozen, not_wash_trading]
+  trenches_types: [new_creation, near_completion, completed]
+  trenches_preset: safe
+  trenches_limit: 50
+  track_enabled: true      # token nominations + scout wallets from smart/KOL buys
+  track_ttl_s: 60
+  track_limit: 100
+  track_min_usd: 100
+  deep_enabled: true       # top radar candidates get token info/security/pool
+  deep_max_per_scan: 2     # cap automatic deep checks; holders/traders are heavy
+  deep_ttl_s: 600
+  holders_enabled: false   # optional slow path; off so scans do not stall
+  holders_limit: 20
+  traders_enabled: false   # optional slow path; use for spot checks/deeper audits
+  traders_limit: 20
+  kline_enabled: true      # deep-check confirmation, not a scan-every-token feed
+  kline_resolution: 1m
+  kline_lookback_s: 3600
+pumpportal_key: ""         # optional keyed data connection for pump.fun creates
 
 # LIVE TRADING stays off unless ALL THREE: this flag + --live on the CLI +
 # MEMEHOUND_PRIVATE_KEY in the environment. Paper mode needs none of them.

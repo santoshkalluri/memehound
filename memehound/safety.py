@@ -18,6 +18,14 @@ TRIP_TTL = 300
 HOLDER_TTL = 600
 TAPE_TTL = 240
 W_SAFETY, W_MOMENTUM = 0.55, 0.45
+PAIR_MARKET_FRESH_TTL = 180
+GMGN_MARKET_FIELDS = frozenset({
+    "price_usd", "liquidity_usd", "fdv", "market_cap_usd",
+    "vol_m5", "vol_h1", "vol_h24",
+    "buys_m5", "sells_m5", "buys_h1", "sells_h1",
+    "chg_m5", "chg_m30", "chg_h1", "chg_h24",
+    "pair_created_ms", "pair_address", "dex",
+})
 
 
 def combine(tok: Token):
@@ -33,13 +41,15 @@ class Enricher:
         self._trip: dict[str, tuple[float, float | None]] = {}
         self._top10: dict[str, tuple[float, float | None]] = {}
         self._tape: dict[str, tuple[float, tuple | None]] = {}
+        self._gmgn: dict[str, tuple[float, dict]] = {}
         self.traderdb = None                      # set by the app after Store loads
+        self.gmgn_deep_allowed: set[str] | None = None
         self._sem = asyncio.Semaphore(4)
 
     def prune(self, alive: set):
         """Drop cache rows for mints the scanner no longer tracks."""
         for cache in (self._mint, self._rug, self._trip, self._top10,
-                      self._tape):
+                      self._tape, self._gmgn):
             for mint in [m for m in cache if m not in alive]:
                 del cache[mint]
 
@@ -69,12 +79,38 @@ class Enricher:
                 tok.rug_score = rug["score"]
                 tok.rug_risks = rug["risks"]
 
+            ttl = float(getattr(self.cfg.gmgn, "deep_ttl_s", 600))
+            at, gmgn = self._gmgn.get(tok.mint, (0.0, {}))
+            allowed = self.gmgn_deep_allowed
+            may_fetch_gmgn = allowed is None or tok.mint in allowed
+            if may_fetch_gmgn and now - at > ttl:
+                gmgn = await S.gmgn_token_deep(tok.mint, self.cfg.gmgn)
+                self._gmgn[tok.mint] = (now, gmgn or {})
+            pair_market_at = float(getattr(tok, "_pair_market_seen_at", 0.0)
+                                   or 0.0)
+            pair_market_fresh = now - pair_market_at <= PAIR_MARKET_FRESH_TTL
+            for key, value in (gmgn or {}).items():
+                if value is None:
+                    continue
+                if pair_market_fresh and key in GMGN_MARKET_FIELDS:
+                    continue
+                if (key in ("mint_renounced", "freeze_renounced")
+                        and getattr(tok, key) is not None):
+                    continue
+                if key == "gmgn_signal_types":
+                    tok.gmgn_signal_types |= set(value)
+                elif (value or isinstance(value, bool)
+                      or key in ("chg_m5", "chg_h1", "chg_h24")):
+                    setattr(tok, key, value)
+
             at, pct = self._top10.get(tok.mint, (0.0, None))
             if (now - at > HOLDER_TTL and tok.supply
                     and not self.rpc.unavailable("getTokenLargestAccounts")):
                 pct = await self.rpc.top10_pct(tok.mint, tok.supply)
                 self._top10[tok.mint] = (now, pct)
             tok.top10_pct = pct
+            if tok.top10_pct is None and tok.gmgn_top10_holder_rate is not None:
+                tok.top10_pct = round(tok.gmgn_top10_holder_rate * 100, 2)
 
             at, trip = self._trip.get(tok.mint, (0.0, None))
             if now - at > TRIP_TTL:
@@ -137,6 +173,15 @@ def score(tok: Token, cfg) -> None:
                                    (cfg.radar.min_liquidity_usd, 4), (0, 0)], 2)
     if tok.xfer_fee_bps:
         s -= min(20.0, tok.xfer_fee_bps / 25)   # on-chain tax: -1 pt per 0.25%
+    if tok.gmgn_rug_ratio is not None:
+        s += _pick(1.0 - tok.gmgn_rug_ratio,
+                   [(0.90, 6), (0.70, 4), (0.50, 2), (0, 0)], 0)
+    if tok.gmgn_is_wash_trading is True:
+        s -= 15.0
+    if tok.gmgn_bundler_rate is not None and tok.gmgn_bundler_rate > 0.3:
+        s -= min(10.0, tok.gmgn_bundler_rate * 20)
+    if tok.gmgn_insider_rate is not None and tok.gmgn_insider_rate > 0.3:
+        s -= min(10.0, tok.gmgn_insider_rate * 20)
 
     # ---------- MOMENTUM (0-100)
     m = 0.0
@@ -164,6 +209,31 @@ def score(tok: Token, cfg) -> None:
         m += 3.0
     if tok.socials >= 2:
         m += 2.0
+    if tok.gmgn_smart_buyers:
+        m += min(16.0, tok.gmgn_smart_buyers * 4.0)
+        m += min(8.0, tok.gmgn_smart_buy_usd / 2500.0)
+    elif tok.gmgn_smart_degen_count:
+        m += min(12.0, tok.gmgn_smart_degen_count * 3.0)
+    if tok.gmgn_kol_buyers:
+        m += min(6.0, tok.gmgn_kol_buyers * 2.0)
+        m += min(4.0, tok.gmgn_kol_buy_usd / 5000.0)
+    elif tok.gmgn_renowned_count:
+        m += min(5.0, tok.gmgn_renowned_count * 1.0)
+    if tok.gmgn_hot_level:
+        m += min(5.0, tok.gmgn_hot_level)
+    if tok.gmgn_visiting_count:
+        m += min(4.0, tok.gmgn_visiting_count / 50.0)
+    if 12 in tok.gmgn_signal_types:
+        m += 8.0                                      # smart-degen buy signal
+    if tok.gmgn_signal_types & {6, 7, 11, 13}:
+        m += 4.0                                      # price/CTO/platform signal
+    if tok.gmgn_kline_trend_pct is not None:
+        if 2 <= tok.gmgn_kline_trend_pct <= 40:
+            m += 5.0
+        elif tok.gmgn_kline_trend_pct > 40:
+            m += 2.0                                  # moving, but chase risk
+        elif tok.gmgn_kline_trend_pct < -10:
+            m -= 5.0
 
     tok.safety = round(max(0.0, min(100.0, s)), 1)
     tok.momentum = round(max(0.0, min(100.0, m)), 1)
@@ -179,6 +249,12 @@ def score(tok: Token, cfg) -> None:
     elif tok.roundtrip_pct is not None and tok.roundtrip_pct < trip_min:
         tok.verdict = "🔴"      # you can buy but not leave
     elif tok.rug_score is not None and tok.rug_score >= 70:
+        tok.verdict = "🔴"
+    elif tok.gmgn_is_honeypot is True:
+        tok.verdict = "🔴"
+    elif tok.gmgn_is_wash_trading is True:
+        tok.verdict = "🔴"
+    elif tok.gmgn_rug_ratio is not None and tok.gmgn_rug_ratio > 0.3:
         tok.verdict = "🔴"
     elif (tok.safety >= cfg.score.green_safety
           and tok.momentum >= cfg.score.green_momentum

@@ -6,6 +6,7 @@ import time
 from collections import deque
 
 from . import safety, sources as S
+from .audit import NullAudit, radar_gate, score_reasons, token_snapshot
 from .models import Token
 from .rpc import Rpc
 
@@ -13,6 +14,15 @@ PRUNE_AFTER_S = 24 * 3600
 BARS = "▁▂▃▄▅▆▇█"
 META_STOP = {"the", "coin", "token", "official", "solana", "sol", "pump",
              "fun", "and", "for", "with", "inu", "meme"}
+PAIR_MARKET_FIELDS = frozenset({
+    "price_usd", "liquidity_usd", "fdv", "market_cap_usd",
+    "vol_m5", "vol_h1", "vol_h24",
+    "buys_m5", "sells_m5", "buys_h1", "sells_h1",
+    "chg_m5", "chg_m30", "chg_h1", "chg_h24",
+    "pair_created_ms", "pair_address", "dex",
+})
+PAIR_SWITCH_MAX_PRICE_RATIO = 20.0
+PAIR_SWITCH_MAX_CAP_RATIO = 20.0
 
 
 def shakeout_state(prices: list) -> str:
@@ -79,7 +89,93 @@ def sparkline(values, width: int = 10) -> str:
     return "".join(BARS[int((v - lo) / span * (len(BARS) - 1))] for v in vals)
 
 
-def merge_pair_fields(tok: Token, fields: dict) -> None:
+def price_values(points) -> list[float]:
+    vals: list[float] = []
+    for point in points or []:
+        if isinstance(point, (list, tuple)) and len(point) >= 2:
+            point = point[1]
+        try:
+            v = float(point)
+        except (TypeError, ValueError):
+            continue
+        if v > 0:
+            vals.append(v)
+    return vals
+
+
+def window_change_pct(points, minutes: float,
+                      max_ref_gap_s: float | None = None) -> float | None:
+    rows: list[tuple[float, float]] = []
+    for point in points or []:
+        if not isinstance(point, (list, tuple)) or len(point) < 2:
+            continue
+        try:
+            ts = float(point[0])
+            px = float(point[1])
+        except (TypeError, ValueError):
+            continue
+        if ts > 0 and px > 0:
+            rows.append((ts, px))
+    if len(rows) < 2:
+        return None
+    current_ts, current_px = rows[-1]
+    target_ts = current_ts - minutes * 60
+    if rows[0][0] > target_ts:
+        return None
+    max_ref_gap_s = (max(120.0, minutes * 60 * 0.25)
+                     if max_ref_gap_s is None else max_ref_gap_s)
+    ref = None
+    for ts, px in rows:
+        if ts <= target_ts:
+            ref = (ts, px)
+        else:
+            break
+    if not ref:
+        return None
+    ref_ts, ref_px = ref
+    if target_ts - ref_ts > max_ref_gap_s:
+        return None
+    return (current_px / ref_px - 1.0) * 100.0
+
+
+def note_price_sample(price_hist: dict[str, deque], tok: Token,
+                      ts: float) -> None:
+    if not tok.price_usd:
+        return
+    ph = price_hist.setdefault(tok.mint, deque(maxlen=120))
+    ph.append((ts, tok.price_usd))
+    chg_m30 = window_change_pct(ph, 30)
+    tok.chg_m30 = round(chg_m30, 1) if chg_m30 is not None else None
+
+
+def _mark_pair_market_fresh(tok: Token, fields: dict,
+                            ts: float | None = None) -> None:
+    if any(k in fields for k in PAIR_MARKET_FIELDS):
+        tok._pair_market_seen_at = ts if ts is not None else time.time()
+
+
+def _far_apart(a, b, max_ratio: float) -> bool:
+    try:
+        left = float(a)
+        right = float(b)
+    except (TypeError, ValueError):
+        return False
+    if left <= 0 or right <= 0:
+        return False
+    return max(left / right, right / left) > max_ratio
+
+
+def _implausible_pair_switch(tok: Token, fields: dict) -> bool:
+    if _far_apart(tok.price_usd, fields.get("price_usd"),
+                  PAIR_SWITCH_MAX_PRICE_RATIO):
+        return True
+    old_cap = tok.market_cap_usd or tok.fdv
+    new_cap = fields.get("market_cap_usd") or fields.get("fdv")
+    return _far_apart(old_cap, new_cap, PAIR_SWITCH_MAX_CAP_RATIO)
+
+
+def merge_pair_fields(tok: Token, fields: dict,
+                      protect_downgrade: bool = True) -> bool:
     """Merge feed fields onto a token, refusing a pair DOWNGRADE.
 
     Hot mints attract parasite pools (observed: 10 pools on one mint, nine
@@ -87,37 +183,45 @@ def merge_pair_fields(tok: Token, fields: dict) -> None:
     pool's price with fantasy prints and reset pair age — which re-arms
     fresh-green and books entries at prices that never existed."""
     new_pair = fields.get("pair_address") or ""
-    if (tok.pair_address and new_pair and new_pair != tok.pair_address
-            and fields.get("liquidity_usd", 0.0)
-            < max(tok.liquidity_usd, 1.0) * 0.5):
-        return
+    if (protect_downgrade and tok.pair_address and new_pair
+            and new_pair != tok.pair_address):
+        if (fields.get("liquidity_usd", 0.0)
+                < max(tok.liquidity_usd, 1.0) * 0.5):
+            return False
+        if _implausible_pair_switch(tok, fields):
+            return False
     same = bool(new_pair) and new_pair == tok.pair_address
+    applied = False
     for k, v in fields.items():
-        if (v or k in ("chg_m5", "chg_h1", "chg_h24")
+        if (v or k in ("chg_m5", "chg_m30", "chg_h1", "chg_h24")
                 or (same and k in ("liquidity_usd", "price_usd",
-                                   "vol_m5", "vol_h1"))):
+                                   "vol_m5", "vol_h1"))
+                or k == "market_cap_usd"):
             setattr(tok, k, v)      # a same-pair zero IS the rug signal
+            applied = True
+    return applied
 
 
 class Scanner:
-    def __init__(self, cfg, rpc: Rpc):
+    def __init__(self, cfg, rpc: Rpc, audit=None):
         self.cfg = cfg
         self.rpc = rpc
+        self.audit = audit or NullAudit()
         self.enricher = safety.Enricher(rpc, cfg)
         self.tokens: dict[str, Token] = {}
         self.history: dict[str, deque] = {}     # mint -> recent scores
-        self.price_hist: dict[str, deque] = {}  # mint -> recent prices
         self.meta = MetaRadar()
-        self.price_hist: dict[str, deque] = {}  # mint -> recent prices (charts)
+        self.price_hist: dict[str, deque] = {}  # mint -> recent (ts, price)
         self.scans = 0
         self.last_scan_s = 0.0
 
     async def _discover(self) -> dict[str, set[str]]:
         """mint -> which feeds surfaced it (source overlap is itself a signal)."""
-        profiles, boosts, newp, trend, pump = await asyncio.gather(
+        profiles, boosts, newp, trend, pump, gmgn = await asyncio.gather(
             S.dex_profile_mints(), S.dex_boosted_mints(),
             S.gecko_pools("new_pools"), S.gecko_pools("trending_pools"),
             S.pump_recent(),
+            S.gmgn_market_tokens(getattr(self.cfg, "gmgn", None)),
         )
         found: dict[str, set[str]] = {}
 
@@ -133,18 +237,40 @@ class Scanner:
         for m, fields in {**newp, **trend}.items():
             add(m, "gecko-new" if m in newp else "gecko-trend")
             tok = self.tokens.get(m) or Token(mint=m)
-            merge_pair_fields(tok, fields)
+            trusted_pair = bool(getattr(tok, "_pair_market_seen_at", 0.0)
+                                or 0.0)
+            if merge_pair_fields(tok, fields, trusted_pair):
+                _mark_pair_market_fresh(tok, fields)
             self.tokens[m] = tok
         for m in pump:
             add(m, "pumpfun")
+        for m, fields in gmgn.items():
+            srcs = set(fields.get("_sources") or {"gmgn"})
+            for src in srcs:
+                add(m, src)
+            tok = self.tokens.get(m) or Token(mint=m)
+            tok.sources |= srcs
+            sigs = fields.get("gmgn_signal_types") or set()
+            if sigs:
+                tok.gmgn_signal_types |= set(sigs)
+            merge_pair_fields(
+                tok, {k: v for k, v in fields.items()
+                      if k not in ("_sources", "gmgn_signal_types")},
+                protect_downgrade=False,
+            )
+            self.tokens[m] = tok
+            self.audit.write(
+                "gmgn", "nomination",
+                mint=m,
+                decision="nominate",
+                reason=",".join(sorted(srcs)),
+                evidence=token_snapshot(tok),
+            )
         return found
 
-    def _radar_ok(self, tok: Token) -> bool:
-        r = self.cfg.radar
-        age = tok.age_min
-        return (tok.liquidity_usd >= r.min_liquidity_usd
-                and tok.vol_m5 >= r.min_vol_m5_usd
-                and (age is None or age <= r.max_age_min))
+    def _radar_ok(self, tok: Token, now: float | None = None) -> bool:
+        passed, _reasons = radar_gate(tok, self.cfg, now)
+        return passed
 
     async def scan(self) -> list[Token]:
         t0 = time.time()
@@ -156,18 +282,35 @@ class Scanner:
         for mint, srcs in found.items():
             tok = self.tokens.get(mint) or Token(mint=mint)
             tok.sources |= srcs
-            merge_pair_fields(tok, fields_by_mint.get(mint) or {})
+            fields = fields_by_mint.get(mint) or {}
+            trusted_pair = bool(getattr(tok, "_pair_market_seen_at", 0.0)
+                                or 0.0)
+            if merge_pair_fields(tok, fields, trusted_pair):
+                _mark_pair_market_fresh(tok, fields, now)
             tok.seen_at = now       # market fields are fresh as of this scan
+            note_price_sample(self.price_hist, tok, now)
             self.tokens[mint] = tok
 
         # rank on what we have, then deep-check the most interesting
-        candidates = [t for t in self.tokens.values() if self._radar_ok(t)]
+        candidates = [t for t in self.tokens.values()
+                      if self._radar_ok(t, now)]
         for tok in candidates:
             safety.score(tok, self.cfg)
         candidates.sort(key=lambda t: t.score, reverse=True)
         top = candidates[: self.cfg.enrich_top_n]
         if top:
-            await asyncio.gather(*(self.enricher.enrich(t) for t in top))
+            deep_limit = getattr(self.cfg.gmgn, "deep_max_per_scan", None)
+            if deep_limit is None:
+                self.enricher.gmgn_deep_allowed = None
+            else:
+                deep_n = max(0, int(deep_limit))
+                self.enricher.gmgn_deep_allowed = {
+                    t.mint for t in top[:deep_n]
+                }
+            try:
+                await asyncio.gather(*(self.enricher.enrich(t) for t in top))
+            finally:
+                self.enricher.gmgn_deep_allowed = None
             for tok in top:
                 safety.score(tok, self.cfg)
 
@@ -177,17 +320,12 @@ class Scanner:
                     and (tok.chg_h1 >= 40 or tok.chg_h24 >= 80)):
                 self.meta.note_winner(tok)
         for tok in candidates:
-            ph = self.price_hist.setdefault(tok.mint, deque(maxlen=30))
-            if tok.price_usd:
-                ph.append(tok.price_usd)
-            tok.shakeout = shakeout_state(list(ph))
+            ph = self.price_hist.get(tok.mint, ())
+            tok.shakeout = shakeout_state(price_values(ph))
             tok.meta_heat = self.meta.heat(tok)
 
         # score velocity: reward tokens whose composite is climbing scan-over-scan
         for tok in candidates:
-            if tok.price_usd:
-                self.price_hist.setdefault(tok.mint, deque(maxlen=60)) \
-                    .append(tok.price_usd)
             hist = self.history.setdefault(tok.mint, deque(maxlen=30))
             hist.append(tok.score)
             base = hist[-4] if len(hist) >= 4 else hist[0]
@@ -197,6 +335,70 @@ class Scanner:
                 safety.combine(tok)
             tok.spark = sparkline(hist)
         candidates.sort(key=lambda t: t.score, reverse=True)
+        ranks = {t.mint: i + 1 for i, t in enumerate(candidates)}
+
+        audited = set()
+        for tok in candidates:
+            if tok.verdict == "🟢":
+                decision = "green"
+                reason = "score-green"
+            elif tok.verdict == "🟡":
+                decision = "watch"
+                reason = "score-yellow"
+            else:
+                decision = "reject"
+                reason = ",".join(score_reasons(tok, self.cfg))
+            audited.add(tok.mint)
+            self.audit.write(
+                "radar", "candidate",
+                scan=self.scans + 1,
+                mint=tok.mint,
+                decision=decision,
+                reason=reason,
+                rank=ranks.get(tok.mint),
+                evidence=token_snapshot(tok),
+            )
+
+        for mint, tok in self.tokens.items():
+            if mint in audited or mint in found:
+                continue
+            _passed_gate, gate_reasons = radar_gate(tok, self.cfg, now)
+            if gate_reasons != ["stale-market"]:
+                continue
+            audited.add(mint)
+            self.audit.write(
+                "radar", "candidate",
+                scan=self.scans + 1,
+                mint=mint,
+                decision="reject",
+                reason="stale-market",
+                rank=None,
+                evidence=token_snapshot(tok),
+            )
+
+        for mint in found:
+            if mint in audited:
+                continue
+            tok = self.tokens.get(mint)
+            if tok is None:
+                continue
+            passed_gate, gate_reasons = radar_gate(tok, self.cfg, now)
+            if not passed_gate:
+                safety.score(tok, self.cfg)
+                decision = "reject"
+                reason = ",".join(gate_reasons)
+            else:
+                decision = "watch"
+                reason = "not-ranked"
+            self.audit.write(
+                "radar", "candidate",
+                scan=self.scans + 1,
+                mint=mint,
+                decision=decision,
+                reason=reason,
+                rank=ranks.get(mint),
+                evidence=token_snapshot(tok),
+            )
 
         # forget stale tokens so a long-running watch doesn't grow forever —
         # and every cache keyed by mint prunes WITH the token registry
@@ -219,9 +421,10 @@ class Scanner:
         """Full workup of a single mint for the `check` command."""
         fields = await S.dex_token_pairs([mint])
         tok = self.tokens.get(mint) or Token(mint=mint)
-        for k, v in (fields.get(mint) or {}).items():
-            if v or k in ("chg_m5", "chg_h1", "chg_h24"):
-                setattr(tok, k, v)
+        pair_fields = fields.get(mint) or {}
+        trusted_pair = bool(getattr(tok, "_pair_market_seen_at", 0.0) or 0.0)
+        if merge_pair_fields(tok, pair_fields, trusted_pair):
+            _mark_pair_market_fresh(tok, pair_fields)
         tok.sources.add("manual")
         self.tokens[mint] = tok
         await self.enricher.enrich(tok)

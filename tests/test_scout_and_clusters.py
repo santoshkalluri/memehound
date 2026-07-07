@@ -108,6 +108,34 @@ def test_near_miss_is_two_of_three(cfg):
     assert not scout.near_miss(passer, cfg.scout)       # passing ≠ near
 
 
+def test_sensor_candidate_and_store_lifecycle(cfg, tmp_path):
+    from memehound.models import WalletGrade
+    g = WalletGrade(wallet="S", closed_trades=4, wins=2, net_sol=0.2,
+                    median_hold_min=30.0)
+    assert scout.sensor_candidate(g, cfg.scout)
+
+    store = scout.Store(str(tmp_path))
+    store.add_sensor(g, max_sensors=3, via="winner")
+    assert "S" in store.sensors
+    assert scout.Store(str(tmp_path)).sensors["S"]["label"].startswith("watch:")
+
+    p = WalletGrade(wallet="S", closed_trades=4, wins=3, net_sol=1.0,
+                    median_hold_min=30.0)
+    store.add(p, max_wallets=3, via="winner")
+    fresh = scout.Store(str(tmp_path))
+    assert "S" in fresh.wallets and "S" not in fresh.sensors
+
+
+def test_sensor_cap_survives_merge_on_save(tmp_path):
+    from memehound.models import WalletGrade
+    store = scout.Store(str(tmp_path))
+    for i in range(4):
+        g = WalletGrade(wallet=f"W{i}", closed_trades=2, wins=1,
+                        net_sol=0.1 + i, median_hold_min=30.0)
+        store.add_sensor(g, max_sensors=2, via="hot-pair")
+    assert set(scout.Store(str(tmp_path)).sensors) == {"W2", "W3"}
+
+
 def test_store_near_miss_quarter_ttl(cfg, tmp_path):
     import time
     from memehound.models import WalletGrade
@@ -228,6 +256,36 @@ def test_wallet_history_horizon_is_a_parameter(monkeypatch):
     Rpc.tx_calls = 0
     run(tracker.wallet_history(Rpc(), "W", max_age_s=30 * 86400))
     assert Rpc.tx_calls == 2                 # position ruler reads it
+
+
+def test_wallet_history_passes_transaction_chunk_size(monkeypatch):
+    import asyncio, time
+    from memehound import tracker
+
+    async def solp():
+        return 150.0
+    monkeypatch.setattr("memehound.tracker.S.sol_price", solp)
+
+    now = time.time()
+
+    class Rpc:
+        chunk_sizes = []
+
+        async def signatures(self, addr, limit=50, before=None):
+            if before:
+                return []
+            return [{"signature": "s1", "blockTime": now - 60},
+                    {"signature": "s2", "blockTime": now - 60}]
+
+        async def transactions(self, sigs, chunk_size=20):
+            Rpc.chunk_sizes.append(chunk_size)
+            return [{"meta": {}, "transaction": {"message": {}}}
+                    for _ in sigs]
+
+    run = asyncio.new_event_loop().run_until_complete
+    run(tracker.wallet_history(Rpc(), "W", max_tx=2, tx_chunk_size=3))
+
+    assert Rpc.chunk_sizes == [3]
 
 
 def test_store_save_merges_disk_grades(tmp_path):

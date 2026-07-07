@@ -63,7 +63,7 @@ class HeliusMintTape:
         self._day = None
         self._day_start_bytes = 0
         self.ws = WsFeed(rpc_url, lambda *_: None, say, max_subs=max_subs,
-                         logs_cb=self._on_logs)
+                         logs_cb=self._on_logs, name="tape feed")
 
     def _on_logs(self, _mint: str, sig: str, logs: list[str]):
         for ln in logs:
@@ -254,7 +254,7 @@ class HeliusFirehose:
         self.events: dict[str, int] = {}
         self.last_event = 0.0
         self.ws = WsFeed(rpc_url, lambda *_: None, say, max_subs=2,
-                         logs_cb=self._on_logs)
+                         logs_cb=self._on_logs, name="program feed")
         self.ws.want(program)
 
     # ------------------------------------------------ normalization

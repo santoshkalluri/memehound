@@ -1,0 +1,9 @@
+[Unit]
+Description=Run memehound v2 autopsy daily at 08:35 (before the 08:47 analyst)
+
+[Timer]
+OnCalendar=*-*-* 08:35:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

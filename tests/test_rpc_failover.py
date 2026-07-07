@@ -11,9 +11,13 @@ class FakeHTTP:
         self.calls = []                 # (url, method, n_keys_or_None)
 
     async def post_json(self, url, payload):
-        keys = payload["params"][0] if payload["params"] else None
-        self.calls.append((url, payload["method"],
-                           len(keys) if isinstance(keys, list) else None))
+        if isinstance(payload, list):
+            method = payload[0]["method"] if payload else None
+            self.calls.append((url, method, len(payload)))
+        else:
+            keys = payload["params"][0] if payload["params"] else None
+            self.calls.append((url, payload["method"],
+                               len(keys) if isinstance(keys, list) else None))
         for frag, ans in self.answers.items():
             if frag in url:
                 return ans(payload) if callable(ans) else ans
@@ -57,6 +61,79 @@ def test_get_accounts_chunks_at_100(monkeypatch):
     out = run(rpc.get_accounts_b64([f"k{i}" for i in range(250)]))
     assert len(out) == 250
     assert [n for _, _, n in fake.calls] == [100, 100, 50]
+
+
+def test_transactions_batch_into_one_http_post(monkeypatch):
+    rpc = Rpc("https://helius.example/?api-key=k")
+
+    def answer(payload):
+        return [{"jsonrpc": "2.0", "id": p["id"],
+                 "result": {"sig": p["params"][0]}} for p in payload]
+
+    fake = FakeHTTP({"helius": answer})
+    monkeypatch.setattr("memehound.rpc.HTTP", fake)
+
+    out = run(rpc.transactions(["s1", "s2", "s3"]))
+
+    assert [r["sig"] for r in out] == ["s1", "s2", "s3"]
+    assert fake.calls == [("https://helius.example/?api-key=k",
+                           "getTransaction", 3)]
+
+
+def test_transactions_can_use_small_batch_size(monkeypatch):
+    rpc = Rpc("https://alchemy.example/v2/k")
+
+    def answer(payload):
+        return [{"jsonrpc": "2.0", "id": p["id"],
+                 "result": {"sig": p["params"][0]}} for p in payload]
+
+    fake = FakeHTTP({"alchemy": answer})
+    monkeypatch.setattr("memehound.rpc.HTTP", fake)
+
+    out = run(rpc.transactions(["s1", "s2", "s3"], chunk_size=2))
+
+    assert [r["sig"] for r in out] == ["s1", "s2", "s3"]
+    assert [n for _, _, n in fake.calls] == [2, 1]
+
+
+def test_transactions_split_oversized_batch_before_singles(monkeypatch):
+    rpc = Rpc("https://alchemy.example/v2/k")
+
+    def answer(payload):
+        if isinstance(payload, list) and len(payload) > 1:
+            return None
+        if isinstance(payload, list):
+            return [{"jsonrpc": "2.0", "id": payload[0]["id"],
+                     "result": {"sig": payload[0]["params"][0]}}]
+        return {"jsonrpc": "2.0", "id": payload["id"],
+                "result": {"sig": payload["params"][0]}}
+
+    fake = FakeHTTP({"alchemy": answer})
+    monkeypatch.setattr("memehound.rpc.HTTP", fake)
+
+    out = run(rpc.transactions(["s1", "s2", "s3"], chunk_size=3))
+
+    assert [r["sig"] for r in out] == ["s1", "s2", "s3"]
+    assert [n for _, _, n in fake.calls] == [3, 1, 1, 1]
+
+
+def test_batch_invalid_request_degrades_to_single_calls(monkeypatch):
+    rpc = Rpc("https://helius.example/?api-key=k")
+
+    def answer(payload):
+        if isinstance(payload, list):
+            return {"jsonrpc": "2.0",
+                    "error": {"code": -32600, "message": "Invalid Request"}}
+        return {"jsonrpc": "2.0", "id": payload["id"],
+                "result": {"sig": payload["params"][0]}}
+
+    fake = FakeHTTP({"helius": answer})
+    monkeypatch.setattr("memehound.rpc.HTTP", fake)
+
+    out = run(rpc.transactions(["s1", "s2"]))
+
+    assert [r["sig"] for r in out] == ["s1", "s2"]
+    assert [n for _, _, n in fake.calls] == [2, None, None]
 
 
 def test_custom_fallback_then_public_floor(monkeypatch):

@@ -78,6 +78,121 @@ class Rpc:
             return None
         return None
 
+    async def batch_call(self, method: str, params_list: list[list],
+                         chunk_size: int = 20) -> list:
+        """JSON-RPC batch call for same-method reads.
+
+        Providers bill by RPC method, but batching collapses many logical reads
+        into fewer HTTP round trips and keeps connection pacing useful. If a
+        provider rejects batch payloads, fall back to the normal single-call path.
+        """
+        import asyncio
+        import random
+        import time
+        if not params_list:
+            return []
+        out: list = []
+        for i in range(0, len(params_list), chunk_size):
+            chunk = params_list[i:i + chunk_size]
+            if self.unavailable(method):
+                out.extend([None] * len(chunk))
+                continue
+            url = self.url
+            if self.fallback_url and time.time() < self._primary_down_until:
+                url = self.fallback_url
+            vals = [None] * len(chunk)
+            pending = list(enumerate(chunk))
+            for attempt in range(2):
+                id_to_local = {}
+                payload = []
+                for local_i, params in pending:
+                    self._id += 1
+                    id_to_local[self._id] = local_i
+                    payload.append({"jsonrpc": "2.0", "id": self._id,
+                                    "method": method, "params": params})
+                res = await HTTP.post_json(url, payload)
+                whole_err = res.get("error") if isinstance(res, dict) else None
+                if whole_err:
+                    code = whole_err.get("code")
+                    if code not in (429, -32429):
+                        singles = await asyncio.gather(
+                            *(self.call(method, params)
+                              for _, params in pending))
+                        for (local_i, _), val in zip(pending, singles):
+                            vals[local_i] = val
+                        pending = []
+                        break
+                    capped = "max usage" in str(
+                        whole_err.get("message", "")).lower()
+                    if capped and url == self.url and self.fallback_url:
+                        self._primary_down_until = time.time() + 600
+                        url = self.fallback_url
+                        continue
+                    if (capped and url == self.fallback_url
+                            and self.fallback_url != PUBLIC_RPC):
+                        self.fallback_url = url = PUBLIC_RPC
+                        continue
+                    if attempt == 0:
+                        await asyncio.sleep(0.8 + random.random() * 0.4)
+                        continue
+                    if code in (429, -32429):
+                        self._method_down[method] = time.time() + 600
+                    break
+                if not isinstance(res, list):
+                    sub = await self._split_or_single(
+                        method, pending, max(1, len(pending) // 2))
+                    for (local_i, _), val in zip(pending, sub):
+                        vals[local_i] = val
+                    pending = []
+                    break
+                retry = []
+                capped = False
+                for item in res:
+                    if not isinstance(item, dict):
+                        continue
+                    local_i = id_to_local.get(item.get("id"))
+                    if local_i is None:
+                        continue
+                    err = item.get("error")
+                    if err is None:
+                        self._method_down.pop(method, None)
+                        vals[local_i] = item.get("result")
+                        continue
+                    if err.get("code") in (429, -32429):
+                        capped = capped or "max usage" in str(
+                            err.get("message", "")).lower()
+                        retry.append((local_i, chunk[local_i]))
+                if not retry:
+                    break
+                if capped and url == self.url and self.fallback_url:
+                    self._primary_down_until = time.time() + 600
+                    url = self.fallback_url
+                    pending = retry
+                    continue
+                if (capped and url == self.fallback_url
+                        and self.fallback_url != PUBLIC_RPC):
+                    self.fallback_url = url = PUBLIC_RPC
+                    pending = retry
+                    continue
+                if attempt == 0:
+                    await asyncio.sleep(0.8 + random.random() * 0.4)
+                    pending = retry
+                    continue
+                self._method_down[method] = time.time() + 600
+            out.extend(vals)
+        return out
+
+    async def _split_or_single(self, method: str,
+                               pending: list[tuple[int, list]],
+                               chunk_size: int) -> list:
+        """Retry a rejected batch as smaller batches before single calls."""
+        if not pending:
+            return []
+        if len(pending) == 1:
+            return [await self.call(method, pending[0][1])]
+        params = [params for _, params in pending]
+        return await self.batch_call(method, params, max(1, chunk_size))
+
     # ---- token safety reads
 
     async def mint_info(self, mint: str) -> dict | None:
@@ -135,6 +250,12 @@ class Rpc:
             "maxSupportedTransactionVersion": 0,
             "commitment": "confirmed",
         }])
+
+    async def transactions(self, sigs: list[str], chunk_size: int = 20) -> list:
+        params = [[sig, {"encoding": "jsonParsed",
+                         "maxSupportedTransactionVersion": 0,
+                         "commitment": "confirmed"}] for sig in sigs]
+        return await self.batch_call("getTransaction", params, chunk_size)
 
     # ---- live trading writes (used only by the gated executor)
 

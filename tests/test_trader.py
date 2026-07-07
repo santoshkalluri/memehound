@@ -4,7 +4,7 @@ import json
 import os
 import time
 
-from memehound.models import Token
+from memehound.models import Token, WalletEvent
 from memehound.trader import Trader
 
 
@@ -12,6 +12,14 @@ def make_tok(mint="MINT1", price=1.0, score=80.0):
     return Token(mint=mint, symbol="T", price_usd=price, liquidity_usd=50_000,
                  vol_m5=10_000, score=score, safety=80, momentum=70,
                  verdict="🟢", roundtrip_pct=98.0, decimals=6)
+
+
+def make_pos_dict(mint="MINT1", realized=0.0, closed=True):
+    return {"mint": mint, "symbol": "T", "entry_price": 1.0,
+            "qty": 1.0, "sol_in": 0.1, "usd_in": 8.0,
+            "opened": time.time() - 60, "reason": "test",
+            "closed": time.time() if closed else 0.0,
+            "realized_usd": realized}
 
 
 def run(coro):
@@ -41,10 +49,42 @@ def test_partial_then_full_close_accounting(cfg):
     assert abs(t.positions["MINT1"].qty - qty0 / 2) < 1e-9
     banked = t.positions["MINT1"].realized_usd
     assert banked > 0
-    assert t.pnl_summary({})["realized_usd"] >= round(banked, 2) - 0.01
+    summary = t.pnl_summary({})
+    assert summary["realized_usd"] >= round(banked, 2) - 0.01
+    assert summary["day_realized_usd"] >= round(banked, 2) - 0.01
+    assert summary["overall_spent_sol"] == 0.1
+    assert summary["overall_spent_usd"] == 8.0
     run(t.close("MINT1", 2.0, "rest", 80.0))
     assert not t.positions
     assert abs(t.closed[-1].realized_usd - 2 * banked) < 0.5
+
+
+def test_partial_open_summary_splits_banked_unrealized_open_and_total(cfg):
+    t = Trader(cfg, cfg.data_dir)
+    run(t.open(make_tok(), 0.1, "test", "", 80.0))
+    run(t.close("MINT1", 2.0, "half", 80.0, fraction=0.5))
+    pos = t.positions["MINT1"]
+
+    summary = t.pnl_summary({"MINT1": 1.5})
+
+    banked = round(pos.realized_usd, 2)
+    unrealized = round(pos.unrealized_usd(1.5), 2)
+    assert summary["open_banked_usd"] == banked
+    assert summary["unrealized_usd"] == unrealized
+    assert summary["open_total_usd"] == round(banked + unrealized, 2)
+    assert summary["total_pnl_usd"] == round(summary["realized_usd"] + unrealized, 2)
+
+
+def test_trade_logs_show_mint_and_partial_sell_remaining_semantics(cfg):
+    lines = []
+    t = Trader(cfg, cfg.data_dir, log=lines.append)
+
+    run(t.open(make_tok(), 0.1, "test", "", 80.0))
+    run(t.close("MINT1", 2.0, "half", 80.0, fraction=0.5))
+
+    assert any("PAPER BUY T@MINT1" in line for line in lines)
+    assert any("PAPER SELL T@MINT1 50% of remaining" in line
+               for line in lines)
 
 
 def test_close_unknown_price_books_at_entry_not_peak(cfg):
@@ -56,7 +96,10 @@ def test_close_unknown_price_books_at_entry_not_peak(cfg):
 
 
 def test_breaker_status_is_pure_and_units_are_sol(cfg):
-    t = Trader(cfg, cfg.data_dir)
+    class Executor:
+        pass
+
+    t = Trader(cfg, cfg.data_dir, executor=Executor())
     t.day_realized_usd = -1.0                   # -$1 at SOL=$80 is NOT -1 SOL
     assert t.breaker_status(80.0) is None
     t.consec_losses = 99
@@ -64,6 +107,45 @@ def test_breaker_status_is_pure_and_units_are_sol(cfg):
     assert t.cooldown_until == 0.0              # pure read: nothing armed
     why = t.breaker(80.0)
     assert "cooldown" in why and t.cooldown_until > time.time()
+
+
+def test_paper_loss_breakers_are_advisory_for_entries(cfg):
+    async def resolve(_mint):
+        return make_tok("LOSSOK")
+
+    t = Trader(cfg, cfg.data_dir, resolve_token=resolve)
+    t.day_realized_usd = -100.0
+    t.consec_losses = cfg.breakers.max_consecutive_losses
+    ev = WalletEvent(wallet="SMART", side="BUY", mint="LOSSOK",
+                     token_amount=160.0, sol_amount=2.0, sig="sig",
+                     ts=time.time())
+
+    assert t.live_breaker_status(80.0) == "daily loss limit hit"
+    assert t.breaker_status(80.0) is None
+    assert t.breaker(80.0) is None
+
+    run(t.on_wallet_event(ev, 80.0, copy_allowed=True))
+
+    assert "LOSSOK" in t.positions
+    assert t.cooldown_until == 0.0
+
+
+def test_paper_budget_is_separate_from_live_budget(cfg):
+    t = Trader(cfg, cfg.data_dir)
+    t.day_spent_sol = cfg.copy.daily_sol_budget
+
+    assert cfg.copy.paper_daily_sol_budget > cfg.copy.daily_sol_budget
+    assert t._size_sol(make_tok(), False, 80.0) > 0
+
+
+def test_live_budget_still_caps_at_daily_sol_budget(cfg):
+    class Executor:
+        pass
+
+    t = Trader(cfg, cfg.data_dir, executor=Executor())
+    t.day_spent_sol = cfg.copy.daily_sol_budget
+
+    assert t._size_sol(make_tok(), False, 80.0) == 0.0
 
 
 def test_state_roundtrip_and_junk_tolerance(cfg):
@@ -83,6 +165,62 @@ def test_state_roundtrip_and_junk_tolerance(cfg):
     assert "JUNK" not in t2.positions
     assert os.path.exists(path + ".bak")
     assert t2.last_price_at["MINT1"] > time.time() - 5   # reaper grace seeded
+
+
+def test_overall_spent_migrates_from_ledger_when_state_lacks_totals(cfg):
+    os.makedirs(cfg.data_dir, exist_ok=True)
+    state_path = os.path.join(cfg.data_dir, "trader_state.json")
+    with open(state_path, "w", encoding="utf-8") as f:
+        json.dump({"positions": {}, "closed": []}, f)
+    ledger_path = os.path.join(cfg.data_dir, "ledger.jsonl")
+    with open(ledger_path, "w", encoding="utf-8") as f:
+        f.write(json.dumps({"kind": "open", "sol": 0.25,
+                            "price": 2.0, "qty": 10.0}) + "\n")
+
+    summary = Trader(cfg, cfg.data_dir).pnl_summary({})
+
+    assert summary["overall_spent_sol"] == 0.25
+    assert summary["overall_spent_usd"] == 20.0
+
+
+def test_day_realized_rebuilds_from_ledger_when_state_day_is_stale(cfg):
+    os.makedirs(cfg.data_dir, exist_ok=True)
+    state_path = os.path.join(cfg.data_dir, "trader_state.json")
+    stale_day = time.strftime("%Y-%m-%d", time.localtime(time.time() - 86400))
+    with open(state_path, "w", encoding="utf-8") as f:
+        json.dump({"positions": {}, "closed": [], "day": stale_day,
+                   "day_realized_usd": -999.0}, f)
+    ledger_path = os.path.join(cfg.data_dir, "ledger.jsonl")
+    yesterday = time.time() - 86400
+    with open(ledger_path, "w", encoding="utf-8") as f:
+        f.write(json.dumps({"t": yesterday, "kind": "close",
+                            "pnl_usd": -10.0}) + "\n")
+        f.write(json.dumps({"t": time.time(), "kind": "close",
+                            "pnl_usd": 5.05}) + "\n")
+
+    summary = Trader(cfg, cfg.data_dir).pnl_summary({})
+
+    assert summary["day_realized_usd"] == 5.05
+
+
+def test_total_realized_uses_ledger_when_closed_state_is_truncated(cfg):
+    os.makedirs(cfg.data_dir, exist_ok=True)
+    state_path = os.path.join(cfg.data_dir, "trader_state.json")
+    with open(state_path, "w", encoding="utf-8") as f:
+        json.dump({"positions": {},
+                   "closed": [make_pos_dict("RETAINED", realized=-1.0)],
+                   "overall_spent_sol": 0.0,
+                   "overall_spent_usd": 0.0}, f)
+    ledger_path = os.path.join(cfg.data_dir, "ledger.jsonl")
+    with open(ledger_path, "w", encoding="utf-8") as f:
+        f.write(json.dumps({"t": time.time() - 60, "kind": "close",
+                            "pnl_usd": -5.0}) + "\n")
+        f.write(json.dumps({"t": time.time(), "kind": "close",
+                            "pnl_usd": 2.0}) + "\n")
+
+    summary = Trader(cfg, cfg.data_dir).pnl_summary({})
+
+    assert summary["realized_usd"] == -3.0
 
 
 def test_dead_token_reaper_books_real_loss(cfg):
@@ -110,6 +248,87 @@ def test_tick_path_runs_full_exit_ladder(cfg):
     assert t.closed[-1].exit_reason == "break-even-stop"
 
 
+def test_soft_rug_signal_marks_open_position_without_force_exit(cfg):
+    t = Trader(cfg, cfg.data_dir)
+    run(t.open(make_tok(), 0.1, "test", "", 80.0))
+    tok = make_tok(price=1.2)
+    tok.gmgn_rug_ratio = 0.5
+
+    run(t.refresh({"MINT1": 1.2}, {"MINT1": tok}, 80.0))
+
+    assert "MINT1" in t.positions
+    assert "gmgn-rug-ratio" in t.positions["MINT1"].risk_flags
+    assert not t.closed
+
+
+def test_high_rugcheck_score_marks_open_position_without_force_exit(cfg):
+    t = Trader(cfg, cfg.data_dir)
+    run(t.open(make_tok(), 0.1, "test", "", 80.0))
+    tok = make_tok(price=1.2)
+    tok.rug_score = 75
+
+    run(t.refresh({"MINT1": 1.2}, {"MINT1": tok}, 80.0))
+
+    assert "MINT1" in t.positions
+    assert "rugcheck-high-risk" in t.positions["MINT1"].risk_flags
+    assert not t.closed
+
+
+def test_hard_honeypot_signal_exits_open_position_without_rewriting_pnl(cfg):
+    t = Trader(cfg, cfg.data_dir)
+    run(t.open(make_tok(), 0.1, "test", "", 80.0))
+    tok = make_tok(price=1.2)
+    tok.gmgn_is_honeypot = True
+
+    run(t.refresh({"MINT1": 1.2}, {"MINT1": tok}, 80.0))
+
+    assert "MINT1" not in t.positions
+    closed = t.closed[-1]
+    assert closed.exit_reason == "rug-risk"
+    assert "gmgn-honeypot" in closed.risk_flags
+    assert closed.realized_usd > 0
+
+
+def test_bad_roundtrip_signal_exits_open_position(cfg):
+    t = Trader(cfg, cfg.data_dir)
+    run(t.open(make_tok(), 0.1, "test", "", 80.0))
+    tok = make_tok(price=1.2)
+    tok.roundtrip_pct = cfg.honeypot.min_roundtrip_pct - 1
+
+    run(t.refresh({"MINT1": 1.2}, {"MINT1": tok}, 80.0))
+
+    assert "MINT1" not in t.positions
+    closed = t.closed[-1]
+    assert closed.exit_reason == "rug-risk"
+    assert "bad-roundtrip" in closed.risk_flags
+
+
+def test_refresh_ignores_unvalidated_phantom_feed_exit(cfg):
+    t = Trader(cfg, cfg.data_dir)
+    run(t.open(make_tok(price=0.000257201), 0.1, "test", "", 80.0))
+    tok = make_tok(price=1.5)
+    tok.seen_at = time.time()
+
+    run(t.refresh({}, {"MINT1": tok}, 80.0))
+
+    assert "MINT1" in t.positions
+    assert not t.positions["MINT1"].took_profit
+    assert not t.closed
+
+
+def test_partial_exit_stage_flag_survives_immediate_reload(cfg):
+    t = Trader(cfg, cfg.data_dir)
+    run(t.open(make_tok(), 0.1, "test", "", 80.0))
+    qty0 = t.positions["MINT1"].qty
+    run(t.tick("MINT1", 2.2, make_tok(), 80.0))  # +100% -> take-profit half
+    assert t.positions["MINT1"].took_profit
+
+    reloaded = Trader(cfg, cfg.data_dir)
+    pos = reloaded.positions["MINT1"]
+    assert pos.took_profit
+    assert abs(pos.qty - qty0 / 2) < 1e-9
+
+
 def test_fresh_green_regime_gate_and_reentry_cooldown(cfg):
     t = Trader(cfg, cfg.data_dir)
     tok = make_tok("FRESH", score=80.0)
@@ -131,6 +350,41 @@ def test_fresh_green_regime_gate_and_reentry_cooldown(cfg):
     run(t.close("FRESH", 0.5, "stop-loss", 80.0))
     run(t.maybe_fresh_green(tok, 80.0))
     assert "FRESH" not in t.positions
+
+
+def test_fresh_green_requires_minimum_regime_samples(cfg):
+    t = Trader(cfg, cfg.data_dir)
+    tok = make_tok("WARMUP", score=80.0)
+    tok.pair_created_ms = int((time.time() - 300) * 1000)
+    now = time.time()
+    for i in range(cfg.copy.min_regime_samples - 1):
+        t.shadow.marks.append({"mint": f"warm{i}", "symbol": "s",
+                               "kind": "green", "t0": now - i, "p0": 1.0,
+                               "p15": 1.0, "p60": 2.0, "p240": 2.0})
+    run(t.maybe_fresh_green(tok, 80.0))
+    assert "WARMUP" not in t.positions
+
+    t.shadow.marks.append({"mint": "warm-last", "symbol": "s",
+                           "kind": "green", "t0": now + 1, "p0": 1.0,
+                           "p15": 1.0, "p60": 2.0, "p240": 2.0})
+    run(t.maybe_fresh_green(tok, 80.0))
+    assert "WARMUP" in t.positions
+
+
+def test_sensor_wallet_buy_is_watch_only_for_entries(cfg):
+    async def resolve(_mint):
+        return make_tok("SENSOR")
+
+    t = Trader(cfg, cfg.data_dir, resolve_token=resolve)
+    ev = WalletEvent(wallet="SENSORW", side="BUY", mint="SENSOR",
+                     token_amount=1000.0, sol_amount=12.5, sig="sig",
+                     ts=time.time())
+    run(t.on_wallet_event(ev, 80.0, copy_allowed=False))
+    assert not t.positions
+    assert "SENSOR" not in t.recent_buys
+
+    run(t.on_wallet_event(ev, 80.0, copy_allowed=True))
+    assert "SENSOR" in t.positions
 
 
 def test_shadow_evicts_scored_before_pending(cfg):
