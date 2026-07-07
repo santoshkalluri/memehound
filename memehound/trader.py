@@ -35,8 +35,22 @@ def trade_label(symbol: str, mint: str) -> str:
 class Shadow:
     """Phantom-tracks every signal so the tool can prove (or disprove) itself."""
 
-    def __init__(self):
+    def __init__(self, persist_path: str | None = None):
         self.marks: list[dict] = []
+        self.persist_path = persist_path
+
+    def _persist(self, m: dict, **extra):
+        """Append a finished mark to the evidence file. The RAM window spans
+        ~9h at live volume (SHADOW_MAX) — without this, every non-launch
+        kind's track record evaporated before weekly reviews could read it."""
+        if not self.persist_path or m.get("_saved"):
+            return
+        m["_saved"] = 1
+        try:
+            with open(self.persist_path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({**m, **extra}) + "\n")
+        except OSError:
+            pass                    # evidence write never blocks trading
 
     def mark(self, kind: str, tok: Token):
         now = time.time()
@@ -72,6 +86,7 @@ class Shadow:
                 if done:
                     del self.marks[done[0]]
                 else:
+                    self._persist(self.marks[0], evicted_unscored=1)
                     del self.marks[0]
 
     def pending_mints(self) -> set[str]:
@@ -92,6 +107,8 @@ class Shadow:
                     # dead. Scoring it 0 instead of skipping kills the
                     # survivor bias that inflated every hit-rate readout.
                     m[key] = 0.0
+                if key == "p240" and m[key] is not None:
+                    self._persist(m)    # fully scored — evidence banked
 
     def recent_hit_rate(self, kinds=("green", "fresh-green"),
                         lookback: int = 12) -> tuple[float, int]:
@@ -133,7 +150,7 @@ class Trader:
         self.data_dir = data_dir
         self.positions: dict[str, Position] = {}
         self.closed: list[Position] = []
-        self.shadow = Shadow()
+        self.shadow = Shadow(os.path.join(data_dir, "shadow-scored.jsonl"))
         self.conviction = ConvictionEngine(cfg)
         self.v2gate = BlockedGate(cfg)      # seam #1, off unless v2.blocked_gate
         self.recent_buys: dict[str, dict[str, float]] = {}   # mint -> wallet -> ts
