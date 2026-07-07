@@ -1,5 +1,6 @@
 import json
 import os
+import time
 
 from v2.bridge import Bridge, tg_to_event
 
@@ -52,8 +53,8 @@ def test_tg_fdv_surge_repromotes_archived_token(tmp_path):
     assert bridge.book.get("MTG")["tier"] == "archive"
     # weeks later GMGN TG fires an FDV surge -> instant hot (the day-2 mooner)
     write_rows(data / "gmgn_telegram_adapter.jsonl",
-               [{"mint": "MTG", "alert_types": ["fdv_surge"],
                  "message_at": T0, "observed_at": T0 + 30}])
+                 "message_at": T0, "observed_at": time.time() + 30}])
     bridge.drain_once()
     assert bridge.book.get("MTG")["tier"] == "hot"
 
@@ -135,9 +136,11 @@ def test_hot_map_exports_ignitions_but_never_blocked(tmp_path):
         (data / f).touch()
     bridge = Bridge(str(data), str(tmp_path / "state"))
     write_rows(data / "gmgn_telegram_adapter.jsonl", [
+        # live timestamp: drain ticks the book with the real clock, and a
+        # frozen T0 ages past HOT_IDLE_S so the row would demote to warm
         {"mint": "HOT1", "feed_title": "CTO", "alert_types": ["burned"],
-         "observed_at": T0},
-    ])
+         "observed_at": time.time()},
+         "observed_at": time.time()},
     bridge.drain_once()
     bridge.book.block("HOT1", "test-block")   # blocked beats hot
     assert bridge.hot_map() == {}
