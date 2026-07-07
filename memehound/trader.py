@@ -1008,7 +1008,9 @@ class Trader:
             self.equity.append([round(now, 1), round(total, 2)])
             del self.equity[:-288]
         self.shadow.fill(prices)
-        self.ghost.on_prices(prices, now)   # ghost rides the same sweep
+        # ghost rides the same sweep; open positions already got their
+        # (condition-carrying) on_price from the exit ladder this cycle
+        self.ghost.on_prices(prices, now, exclude=set(self.positions))
         self.ghost.reap(now)
 
     async def maybe_smart_inflow(self, tok: Token, sol_price: float):

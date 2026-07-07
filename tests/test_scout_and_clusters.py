@@ -303,3 +303,36 @@ def test_store_save_merges_disk_grades(tmp_path):
     a.graded["W2"] = {"at": 50.0, "net_sol": -9.0}   # stale copy of W2
     a.save()
     assert Store(str(tmp_path)).graded["W2"]["at"] == 200.0
+
+
+def test_fast_wallet_history_paginates_past_100(monkeypatch):
+    """Audit finding #7: deep graders must not truncate at one page."""
+    import asyncio, time
+    from memehound import tracker as T
+
+    NOW = time.time()
+
+    class Rpc:
+        def __init__(self):
+            self.pages = 0
+        async def transactions_for_address(self, addr, limit=100,
+                                           pagination_token=None):
+            self.pages += 1
+            base = 0 if pagination_token is None else 100
+            items = [{"blockTime": NOW - (base + i),
+                      "meta": {"err": None, "preBalances": [], "postBalances": [],
+                               "preTokenBalances": [], "postTokenBalances": []},
+                      "transaction": {"signatures": [f"s{base+i}"],
+                                      "message": {"accountKeys": []}}}
+                     for i in range(min(limit, 100))]
+            return items, (None if pagination_token else "tok2")
+
+    async def fake_sol_price():
+        return 150.0
+    monkeypatch.setattr(T.S, "sol_price", fake_sol_price)
+    rpc = Rpc()
+    out = asyncio.run(T.wallet_history(rpc, "W", max_swaps=500, max_tx=150,
+                                       max_age_s=30 * 86400))
+    assert rpc.pages == 2                        # paginated past page one
+    assert out == []                             # no swaps in empty txs, but
+                                                 # both pages were consumed

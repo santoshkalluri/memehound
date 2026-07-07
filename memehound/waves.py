@@ -128,12 +128,38 @@ class WaveRanker:
             if r["verdict"]:                  # book already has a live verdict
                 continue
             self.queued_at[r["word"]] = now
+            if len(self.queued_at) > MAX_WORDS:      # matches the word table
+                for w in sorted(self.queued_at, key=self.queued_at.get
+                                )[:MAX_WORDS // 5]:
+                    del self.queued_at[w]
             os.makedirs(os.path.dirname(self.queue_path), exist_ok=True)
+            self._rotate_queue(now)
             with open(self.queue_path, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps({"t": now, **r}) + "\n")
             self.say(f"🌊 wave-call queued: '{r['word']}' score {r['score']} "
                      f"(n={r['n']}, traction={r['traction']}, tg={r['tg']})")
             return                            # one call request per rank pass
+
+    def _rotate_queue(self, now: float):
+        """Keep only fresh requests in the queue file — the runner reads it
+        whole per invocation, and stale ignitions aren't worth judging."""
+        try:
+            if os.path.getsize(self.queue_path) < 64 * 1024:
+                return
+            keep = []
+            with open(self.queue_path, encoding="utf-8") as fh:
+                for line in fh:
+                    try:
+                        if now - float(json.loads(line).get("t") or 0) < 86400:
+                            keep.append(line)
+                    except ValueError:
+                        continue
+            tmp = self.queue_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.writelines(keep[-200:])
+            os.replace(tmp, self.queue_path)
+        except OSError:
+            pass
 
     def _export(self, rows: list[dict], now: float):
         tmp = self.out_path + ".tmp"

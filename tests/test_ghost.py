@@ -114,3 +114,54 @@ def test_stale_conditions_expire(tmp_path):
     g.on_price("M", 1.2, now=1, cond=4)           # conditions noted early
     g.on_price("M", 2.5, now=1 + COND_FRESH_S + 5)   # reading long stale
     assert g.pos["M"]["adds"] == 0
+
+
+def test_reentry_is_mirrored_not_dropped(tmp_path):
+    """Audit finding #1: a closed record must not block the next real entry."""
+    g = make(tmp_path)
+    g.on_open("M", "M", 1.0, 10.0, now=100)
+    g.on_real_close("M", 0.8, now=200)
+    assert g.pos["M"]["state"] == "closed"
+    g.on_open("M", "M", 2.0, 10.0, now=300)         # real bot re-enters
+    assert g.pos["M"]["state"] == "open" and g.pos["M"]["e"] == 2.0
+    assert g.pos["M#100"]["state"] == "closed"      # history archived
+
+
+def test_adds_never_fire_on_a_retrace(tmp_path):
+    """Audit finding #4: 5x -> retrace to 3x must NOT trigger add-2."""
+    g = make(tmp_path)
+    g.on_open("M", "M", 1.0, 10.0)
+    g.on_price("M", 1.8, now=1, cond=4)             # add-1 at the highs
+    g.on_price("M", 5.0, now=2, cond=4)             # peak (add-2 already? 5>=3
+                                                    # and near peak -> fires)
+    assert g.pos["M"]["adds"] == 2
+    g2 = make(tmp_path / "b")
+    g2.on_open("M", "M", 1.0, 10.0)
+    g2.on_price("M", 1.8, now=1, cond=4)            # add-1
+    g2.on_price("M", 5.0, now=2, cond=0)            # peak w/o conditions
+    g2.on_price("M", 3.1, now=3, cond=4)            # retrace to 3.1 (62% of peak)
+    assert g2.pos["M"]["adds"] == 1                 # no add into weakness
+
+
+def test_moonbag_marks_to_market_and_dust_sweeps(tmp_path):
+    g = make(tmp_path)
+    g.on_open("M", "M", 1.0, 10.0)
+    g.on_price("M", 5.0, now=1)                     # freeroll on the way up
+    g.on_price("M", 2.9, now=2)                     # trail -> moonbag
+    assert g.pos["M"]["state"] == "moonbag"
+    s = g.stats()
+    assert s["riding_usd"] > 0                      # tail counts, not zero
+    g.on_price("M", 0.001, now=3)                   # bag decays to dust
+    g.on_open("X", "X", 1.0, 10.0, now=3 + 7 * 3600)   # housekeep runs
+    assert g.pos["M"]["state"] == "closed"
+    evs = [r["ev"] for r in rows(tmp_path)]
+    assert "dust-sweep" in evs
+
+
+def test_on_prices_excludes_ladder_fed_mints(tmp_path):
+    g = make(tmp_path)
+    g.on_open("M", "M", 1.0, 10.0)
+    g.on_prices({"M": 9.9}, now=5, exclude={"M"})
+    assert g.pos["M"]["peak"] == 1.0                # untouched
+    g.on_prices({"M": 2.0}, now=6)
+    assert g.pos["M"]["peak"] == 2.0

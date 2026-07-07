@@ -245,16 +245,26 @@ async def wallet_history(rpc: Rpc, addr: str, max_swaps: int = 20,
     solp = await S.sol_price()
     horizon = time.time() - max_age_s
     out: list[WalletEvent] = []
-    # fast path (Helius keys): one call returns full txs newest-first —
-    # ~100x cheaper than the signature walk. Any failure (other providers,
-    # public RPC) silently falls through to the classic path below.
+    # fast path (Helius keys): full txs newest-first, paginated until the
+    # horizon/depth caps — matches the classic walk's coverage instead of
+    # truncating deep-history graders at 100 txs (audit finding #7). Any
+    # first-page failure (other providers, public RPC) falls through to
+    # the classic path below.
     fast = getattr(rpc, "transactions_for_address", None)
     if fast is not None:
-        items, _tok = await fast(addr, limit=min(max_tx, 100))
-        if items is not None:
-            for item in items[:max_tx]:
+        token = None
+        taken = 0
+        page_ok = False
+        while taken < max_tx:
+            items, token = await fast(addr, limit=min(max_tx - taken, 100),
+                                      pagination_token=token)
+            if items is None:
+                break                     # endpoint unavailable / errored
+            page_ok = True
+            for item in items:
                 if float(item.get("blockTime") or 0) < horizon:
-                    break
+                    return out
+                taken += 1
                 sigs_ = (item.get("transaction") or {}).get("signatures") or []
                 for e in parse_swaps(item, addr, solp):
                     if e["sol_amount"] >= 0.02:
@@ -263,7 +273,12 @@ async def wallet_history(rpc: Rpc, addr: str, max_swaps: int = 20,
                                                **e))
                         if len(out) >= max_swaps:
                             return out
-            return out
+                if taken >= max_tx:
+                    return out
+            if not token or not items:
+                return out
+        if page_ok:
+            return out                    # partial fast result beats rewalking
     before: str | None = None
     fetched = 0
     while len(out) < max_swaps and fetched < max_tx:

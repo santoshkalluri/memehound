@@ -19,8 +19,10 @@ import json
 import os
 import time
 
-CONFIRM1_X = 1.75      # first add: 2x probe size
-CONFIRM2_X = 3.0       # second add: 3x probe size (max 2 adds — locked)
+CONFIRM1_X = 1.75      # price multiple that unlocks add #1 (sized 2x probe)
+CONFIRM2_X = 3.0       # price multiple that unlocks add #2 (sized 3x probe)
+NEAR_PEAK = 0.92       # adds fire only at/near highs — into strength,
+                       # never into a retrace (audit 2026-07-07 finding #4)
 ADD_MIN_COND = 3       # monster conditions required for adds (strict bar)
 COND_FRESH_S = 600     # a condition reading stays valid this long
 FREEROLL_X = 2.0       # sell invested basis once (house money from here)
@@ -48,8 +50,15 @@ class Ghost:
     # ---------------------------------------------------------------- intake
     def on_open(self, mint: str, symbol: str, price: float, usd: float,
                 entry_liq: float = 0.0, now: float | None = None):
-        if not self.enabled or not price or not usd or mint in self.pos:
+        if not self.enabled or not price or not usd:
             return
+        prev = self.pos.get(mint)
+        if prev is not None:
+            if prev["state"] != "closed":
+                return                    # still riding (incl. moonbag)
+            # re-entry: archive the closed record so the mirror keeps
+            # covering EVERY real trade (audit 2026-07-07 finding #1)
+            self.pos[f"{mint}#{int(prev['opened'])}"] = self.pos.pop(mint)
         try:
             now = now or time.time()
             self.pos[mint] = {
@@ -58,12 +67,33 @@ class Ghost:
                 "banked": 0.0, "adds": 0, "freerolled": False,
                 "thin": bool(entry_liq and entry_liq < THIN_LIQ_USD),
                 "state": "open", "opened": now, "last_px_t": now,
+                "last_px": price,
             }
             self._ledger({"t": now, "ev": "open", "mint": mint,
                           "symbol": symbol, "price": price, "usd": usd})
-            self._save(now)
+            self._save(now, force=True)   # an open must survive a crash
+            self._housekeep(now)
         except Exception:
             self.errors += 1
+
+    def _housekeep(self, now: float):
+        """Bound the state: archived/closed records beyond the cap drop
+        oldest-first (the ledger keeps the full history); moonbags whose
+        remaining value decayed to dust close at last price (locked knob #4:
+        forever bag, dust swept)."""
+        for m, p in list(self.pos.items()):
+            if (p["state"] == "moonbag"
+                    and p["tokens"] * (p.get("last_px") or 0) < 0.50
+                    and now - p["last_px_t"] > 6 * 3600):
+                p["banked"] += p["tokens"] * (p.get("last_px") or 0)
+                p["tokens"], p["state"] = 0.0, "closed"
+                self._ledger({"t": now, "ev": "dust-sweep", "mint": p["mint"],
+                              "pnl": round(p["banked"] - p["invested"], 2)})
+        closed = [m for m, p in self.pos.items() if p["state"] == "closed"]
+        if len(closed) > 400:
+            closed.sort(key=lambda m: self.pos[m].get("opened", 0))
+            for m in closed[:len(closed) - 400]:
+                del self.pos[m]
 
     def on_price(self, mint: str, price: float, now: float | None = None,
                  cond: int | None = None, veto: bool | None = None):
@@ -83,6 +113,7 @@ class Ghost:
         if not p or p["state"] not in ("open", "moonbag"):
             return
         p["last_px_t"] = now
+        p["last_px"] = price
         p["peak"] = max(p["peak"], price)
         if cond is not None:
             p["cond"], p["cond_t"], p["veto"] = cond, now, bool(veto)
@@ -90,12 +121,13 @@ class Ghost:
             self._save(now)
             return
         x = price / p["e"]
-        # adds into strength, never down (locked #3: max 2) — and only into
-        # CONFIRMED strength: price bar AND fresh monster conditions, never
-        # under a narrative veto (arming is a sizing event)
+        # adds into strength, never down (locked #3: max 2): price bar AND
+        # at/near the highs AND fresh monster conditions AND no narrative
+        # veto (arming is a sizing event). One add per price event.
         armed = (p.get("cond", 0) >= ADD_MIN_COND
                  and now - p.get("cond_t", 0) < COND_FRESH_S
-                 and not p.get("veto"))
+                 and not p.get("veto")
+                 and price >= NEAR_PEAK * p["peak"])
         if armed and p["adds"] == 0 and x >= CONFIRM1_X:
             self._buy(p, 2 * p["probe"], price, now, "add-1")
         elif armed and p["adds"] == 1 and x >= CONFIRM2_X:
@@ -121,11 +153,17 @@ class Ghost:
                           "pnl": round(p["banked"] - p["invested"], 2)})
         self._save(now)
 
-    def on_prices(self, prices: dict, now: float | None = None):
+    def on_prices(self, prices: dict, now: float | None = None,
+                  exclude: set | None = None):
+        """Sweep prices for ghost-held mints. `exclude` = mints the exit
+        ladder already fed this cycle (avoids double on_price per sweep,
+        which could fire two adds in one pass — audit finding #10)."""
         if not self.enabled:
             return
         now = now or time.time()
-        for mint in list(self.pos):
+        for mint, p in list(self.pos.items()):
+            if p["state"] == "closed" or (exclude and mint in exclude):
+                continue
             px = prices.get(mint)
             if px:
                 self.on_price(mint, px, now)
@@ -179,14 +217,21 @@ class Ghost:
 
     def stats(self) -> dict:
         states = {}
-        invested = banked = 0.0
+        invested = banked = riding = 0.0
         for p in self.pos.values():
             states[p["state"]] = states.get(p["state"], 0) + 1
             invested += p["invested"]
             banked += p["banked"]
+            if p["state"] in ("open", "moonbag"):
+                # mark-to-market at last seen price: without this the
+                # moonbag tail counts ZERO and the scoreboard is biased
+                # against the very thesis under test (audit finding #5)
+                riding += p["tokens"] * (p.get("last_px") or 0)
         return {"enabled": self.enabled, "positions": len(self.pos),
                 "states": states, "invested": round(invested, 2),
-                "banked": round(banked, 2), "errors": self.errors}
+                "banked": round(banked, 2), "riding_usd": round(riding, 2),
+                "pnl_marked": round(banked + riding - invested, 2),
+                "errors": self.errors}
 
     # ---------------------------------------------------------------- plumbing
     def _buy(self, p: dict, usd: float, price: float, now: float, ev: str):
