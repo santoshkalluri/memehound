@@ -16,7 +16,8 @@ HOST_RPS = {
     "api.rugcheck.xyz": 1.0,
     "lite-api.jup.ag": 3.0,
     "api.mainnet-beta.solana.com": 3.0,
-    "mainnet.helius-rpc.com": 8.0,
+    "mainnet.helius-rpc.com": 35.0,    # Developer plan (50 RPS) since 07-07;
+                                       # headroom left for WSS + failover keys
     "frontend-api.pump.fun": 1.0,
     "public-api.birdeye.so": 0.8,      # 1 rps hard cap on standard keys
 }
