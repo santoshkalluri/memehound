@@ -32,6 +32,21 @@ def trade_label(symbol: str, mint: str) -> str:
     return f"{sym}@{mint[:8]}" if mint else sym
 
 
+PATH_MIN_GAP_S = 20.0
+PATH_MAX_SAMPLES = 300
+
+
+def record_path(pos, now: float, price: float):
+    """Sparse price-path sampling on every priced tick: new-peak prints
+    always land; otherwise one sample per PATH_MIN_GAP_S. At the cap the
+    series is uniformly halved — old history coarsens, never truncates."""
+    p = pos.path
+    if not p or now - p[-1][0] >= PATH_MIN_GAP_S or price > pos.peak_price:
+        p.append((round(now, 1), price))
+        if len(p) > PATH_MAX_SAMPLES:
+            p[:] = p[::2]
+
+
 class Shadow:
     """Phantom-tracks every signal so the tool can prove (or disprove) itself."""
 
@@ -789,6 +804,7 @@ class Trader:
         """One position through the full exit decision — shared by the scan
         sweep (45s) and the tick feed (~2s on pool activity)."""
         e = self.cfg.exits
+        record_path(pos, now, price)
         pos.peak_price = max(pos.peak_price, price)
         pnl = pos.pnl_pct(price)
         held_min = (now - pos.opened) / 60

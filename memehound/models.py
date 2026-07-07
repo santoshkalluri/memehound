@@ -178,6 +178,9 @@ class Position:
     exit_reason: str = ""
     realized_usd: float = 0.0    # cumulative realized PnL in USD
     risk_flags: list = field(default_factory=list)
+    path: list = field(default_factory=list)   # sparse (t, price) samples so
+                                               # exit-policy replays are
+                                               # path-accurate, not bounded
 
     @property
     def is_open(self) -> bool:
