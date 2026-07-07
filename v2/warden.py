@@ -238,6 +238,14 @@ class Warden:
         """Resolve provider tokens (full or 'prefix...suffix' truncations)
         against wallets we know (shadow roster + desired list)."""
         known = set(self.state["roster"]) | set(self.desired())
+        wb = os.path.join(self.state_dir, "walletbook.jsonl")
+        if os.path.exists(wb):
+            with open(wb, encoding="utf-8") as fh:
+                for line in fh:
+                    try:
+                        known.add(json.loads(line)["wallet"])
+                    except Exception:
+                        continue
         resolved, unresolved = [], []
         for tok in tokens:
             if "..." not in tok:
