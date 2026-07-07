@@ -270,7 +270,7 @@ def _top_page_after_key(page: str | int | None,
                         key: str) -> tuple[str, bool]:
     """Return (page, quit_viewer) after one top-viewer keypress."""
     current = ui.page_key(page)
-    pages = ("trade", "intel", "flow", "diag")
+    pages = ("trade", "intel", "flow", "diag", "pulse")
     idx = pages.index(current)
     if key in ("q", "Q"):
         return current, True
@@ -282,6 +282,8 @@ def _top_page_after_key(page: str | int | None,
         return "flow", False
     if key in ("4", "d", "D"):
         return "diag", False
+    if key == "5":
+        return "pulse", False
     if key == "\x1b[C":
         return pages[(idx + 1) % len(pages)], False
     if key == "\x1b[D":
@@ -1863,6 +1865,9 @@ async def cmd_top(app: App):
         return mints[position_cursor]
 
     def render():
+        if ui.page_key(app.page) == "pulse":
+            from .pulse import build_pulse     # passive page: files only
+            return build_pulse(data, app.cfg)
         t = _Trader(app.cfg, data)             # fresh read of state files
         selected_mint = selected_mint_for(t)
         ranked, meta = load_radar(os.path.join(data, RADAR_FILE))
@@ -2446,11 +2451,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--headless", action="store_true",
                    help="log lines instead of the dashboard")
     p.add_argument("--page", default="trade",
-                   choices=("1", "2", "3", "4", "trade", "intel",
+                   choices=("1", "2", "3", "4", "5", "trade", "intel",
                             "intelligence", "signals", "gmgn", "flow",
                             "feed", "wallets", "overview", "diag",
-                            "diagnostics", "doctor", "health"),
-                   help="dashboard page: 1/trade, 2/intel, 3/flow, or 4/diag")
+                            "diagnostics", "doctor", "health", "pulse"),
+                   help="dashboard page: 1/trade, 2/intel, 3/flow, "
+                        "4/diag, 5/pulse")
     sub.add_parser("report", help="PnL + shadow-ledger signal quality")
     sub.add_parser("status", help="health check (exit 0 healthy, 1 attention)")
     p = sub.add_parser("trade-watchdog",
@@ -2471,11 +2477,12 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("top", help="live dashboard attached to the watch daemon "
                                    "(read-only, Ctrl-C to detach)")
     p.add_argument("--page", default="trade",
-                   choices=("1", "2", "3", "4", "trade", "intel",
+                   choices=("1", "2", "3", "4", "5", "trade", "intel",
                             "intelligence", "signals", "gmgn", "flow",
                             "feed", "wallets", "overview", "diag",
-                            "diagnostics", "doctor", "health"),
-                   help="dashboard page: 1/trade, 2/intel, 3/flow, or 4/diag")
+                            "diagnostics", "doctor", "health", "pulse"),
+                   help="dashboard page: 1/trade, 2/intel, 3/flow, "
+                        "4/diag, 5/pulse")
     _add_wallet_control_parser(sub)
     return ap
 
