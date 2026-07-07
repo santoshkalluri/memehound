@@ -110,3 +110,18 @@ def test_lineage_survives_restart(tmp_path):
                  "outcome": "watching"}])
     bridge2.drain_once()
     assert bridge2.book.is_blocked("NEW") == "creator-rugged-1x"
+
+
+def test_lane_title_supplies_kind_when_alert_types_dont():
+    cto = tg_to_event(json.dumps({
+        "mint": "MCTO", "feed_title": "CTO", "alert_types": ["burned"],
+        "message_at": 1783400000.0, "observed_at": 1783400030.0}))
+    assert cto.kind == "cto_signal"
+    paid = tg_to_event(json.dumps({
+        "mint": "MPAID", "feed_title": "Pump Update DEX Screener Social",
+        "alert_types": ["burned"], "observed_at": 1783400030.0}))
+    assert paid.kind == "paid_dex_update"
+    plain = tg_to_event(json.dumps({
+        "mint": "MX", "feed_title": "GMGN Featured Signals(Lv2) - SOL",
+        "alert_types": ["burned"], "observed_at": 1783400030.0}))
+    assert plain.kind == "tg_nomination"      # 'burned' alone never ignites

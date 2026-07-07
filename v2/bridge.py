@@ -147,7 +147,19 @@ def tg_to_event(line: str) -> Event | None:
     msg_at = _epoch(d.get("message_at"))
     obs_at = _epoch(d.get("observed_at")) or msg_at or time.time()
     kinds = [TG_KIND[a] for a in (d.get("alert_types") or []) if a in TG_KIND]
-    kind = kinds[0] if kinds else "tg_nomination"
+    kind = kinds[0] if kinds else None
+    if kind is None:
+        # forum-topic lanes (CTO, KOL FOMO, DEX Screener Social...) carry the
+        # signal in the lane title, not in parsed alert_types
+        title = (d.get("feed_title") or "").lower()
+        for frag, k in (("cto", "cto_signal"), ("kol", "kol_buy"),
+                        ("dex screener social", "paid_dex_update"),
+                        ("king of the hill", "koth"),
+                        ("completed", "pump_completed")):
+            if frag in title:
+                kind = k
+                break
+    kind = kind or "tg_nomination"
     ev_fields = {}
     for k in ("market_cap_usd", "liquidity_usd", "holders", "richness_score"):
         if d.get(k) is not None:
