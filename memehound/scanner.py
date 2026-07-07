@@ -212,6 +212,7 @@ class Scanner:
         self.enricher = safety.Enricher(rpc, cfg)
         self.tokens: dict[str, Token] = {}
         self.history: dict[str, deque] = {}     # mint -> recent scores
+        self._stale_audited: set[str] = set()   # stale-market: once per spell
         self.meta = MetaRadar()
         self.price_hist: dict[str, deque] = {}  # mint -> recent (ts, price)
         self.scans = 0
@@ -370,7 +371,13 @@ class Scanner:
                 continue
             _passed_gate, gate_reasons = radar_gate(tok, self.cfg, now)
             if gate_reasons != ["stale-market"]:
+                self._stale_audited.discard(mint)   # re-arm on recovery
                 continue
+            if mint in self._stale_audited:
+                continue        # audit the TRANSITION once, not every scan —
+                                # this line alone was ~1,900 rows/token/day
+                                # (~80% of all db writes; audit 2026-07-07 B4)
+            self._stale_audited.add(mint)
             audited.add(mint)
             self.audit.write(
                 "radar", "candidate",
@@ -417,6 +424,7 @@ class Scanner:
             del self.history[mint]
         for mint in [m for m in self.price_hist if m not in alive]:
             del self.price_hist[mint]
+        self._stale_audited &= alive
         self.enricher.prune(alive)
 
         self.scans += 1
