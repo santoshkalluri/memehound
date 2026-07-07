@@ -2464,6 +2464,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="with --loop, wait one interval before first check")
     p.add_argument("--no-changelog", action="store_true",
                    help="report only; do not append no-trade windows")
+    p = sub.add_parser("pulse", help="mission control: ghost A/B, wave radar, "
+                                     "governors, experiments (passive)")
+    p.add_argument("--once", action="store_true",
+                   help="print one frame and exit")
     p = sub.add_parser("top", help="live dashboard attached to the watch daemon "
                                    "(read-only, Ctrl-C to detach)")
     p.add_argument("--page", default="trade",
@@ -2502,9 +2506,35 @@ async def cmd_wallet_control(args) -> int:
     raise ValueError(f"unsupported wallet-control provider: {args.provider}")
 
 
+def cmd_pulse(config_path: str, once: bool = False):
+    """Mission control for the new brain — passive by construction: no App,
+    no engine, no DB; published files only (see memehound/pulse.py)."""
+    from rich.console import Console
+    from rich.live import Live
+    from .config import load as load_cfg
+    from .pulse import REFRESH_S, build_pulse
+    cfg = load_cfg(config_path)
+    data = cfg.data_dir
+    if once:
+        Console().print(build_pulse(data, cfg))
+        return
+    console = Console()
+    try:
+        with Live(build_pulse(data, cfg), console=console, screen=True,
+                  refresh_per_second=4) as live:
+            while True:
+                time.sleep(REFRESH_S)
+                live.update(build_pulse(data, cfg))
+    except KeyboardInterrupt:
+        pass
+
+
 def main(argv=None):
     ap = build_parser()
     args = ap.parse_args(argv)
+    if args.cmd == "pulse":
+        raise SystemExit(cmd_pulse(args.config or "config.yaml",
+                                   once=bool(getattr(args, "once", False))))
     if args.cmd == "wallet-control":
         raise SystemExit(asyncio.run(cmd_wallet_control(args)))
 
