@@ -16,6 +16,7 @@ from .audit import NullAudit, token_snapshot
 from . import sources as S
 from .conviction import ConvictionEngine
 from .models import Position, Token, WalletEvent
+from .v2gate import BlockedGate
 
 LEDGER = "ledger.jsonl"
 STATE = "trader_state.json"
@@ -134,6 +135,7 @@ class Trader:
         self.closed: list[Position] = []
         self.shadow = Shadow()
         self.conviction = ConvictionEngine(cfg)
+        self.v2gate = BlockedGate(cfg)      # seam #1, off unless v2.blocked_gate
         self.recent_buys: dict[str, dict[str, float]] = {}   # mint -> wallet -> ts
         self.last_price_at: dict[str, float] = {}            # mint -> ts (reaper)
         self.recently_closed: dict[str, float] = {}
@@ -631,6 +633,16 @@ class Trader:
 
     async def _open(self, tok: Token, sol: float, reason: str,
                     leader: str, sol_price: float):
+        # v2 seam #1: rug-lineage vetoes are token-level and shared by EVERY
+        # buy path — a mint the launch/radar lane vetoed can no longer be
+        # bought by the copy lane (the EVA -91% case)
+        blocked = self.v2gate.reason(tok.mint)
+        if blocked:
+            self.log(f"⛔ v2 lineage block {tok.symbol or tok.mint}: {blocked}")
+            self.audit.write("trade", "entry_blocked_lineage", mint=tok.mint,
+                             decision="skip", reason=blocked,
+                             evidence={"entry_reason": reason, "leader": leader})
+            return
         price = tok.price_usd
         # confirm the print against Jupiter's routed price: a parasite pool's
         # fantasy tick must never become an entry (observed: feed $1.43 vs

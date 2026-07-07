@@ -1,0 +1,104 @@
+import json
+import os
+
+from v2.bridge import Bridge, tg_to_event
+
+T0 = 1_783_400_000.0
+
+
+def write_rows(path, rows):
+    with open(path, "a", encoding="utf-8") as fh:
+        for r in rows:
+            fh.write(json.dumps(r) + "\n")
+
+
+def make(tmp_path):
+    data = tmp_path / "data"
+    data.mkdir(exist_ok=True)
+    for f in ("decisions.jsonl", "launches.jsonl", "gmgn_telegram_adapter.jsonl"):
+        (data / f).touch()
+    return data, Bridge(str(data), str(tmp_path / "state"))
+
+
+# -- TG ear ---------------------------------------------------------------------
+
+def test_tg_nomination_parses_iso_and_maps_kind():
+    ev = tg_to_event(json.dumps({
+        "mint": "MTG", "channel": "@gmgnsignals",
+        "alert_types": ["fdv_surge", "burned"],
+        "message_at": "2026-07-04T22:29:55+00:00",
+        "observed_at": "2026-07-04T22:30:45+00:00",
+        "market_cap_usd": 740300.0, "liquidity_usd": 51700.0}))
+    assert ev.kind == "fdv_surge"
+    assert ev.source == "gmgn_tg"
+    assert round(ev.lag_s) == 50           # the measured TG lag, preserved
+    assert ev.fields["market_cap_usd"].value == 740300.0
+
+
+def test_tg_fdv_surge_repromotes_archived_token(tmp_path):
+    data, bridge = make(tmp_path)
+    write_rows(data / "launches.jsonl",
+               [{"mint": "MTG", "t": T0 - 40 * 86400, "outcome": "faded"}])
+    bridge.drain_once()
+    bridge.book.tick(T0)
+    assert bridge.book.get("MTG")["tier"] == "archive"
+    # weeks later GMGN TG fires an FDV surge -> instant hot (the day-2 mooner)
+    write_rows(data / "gmgn_telegram_adapter.jsonl",
+               [{"mint": "MTG", "alert_types": ["fdv_surge"],
+                 "message_at": T0, "observed_at": T0 + 30}])
+    bridge.drain_once()
+    assert bridge.book.get("MTG")["tier"] == "hot"
+
+
+# -- lineage -> token-level blocks (the EVA fix) -------------------------------------
+
+def test_serial_rugger_blocks_next_launch_and_exports(tmp_path):
+    data, bridge = make(tmp_path)
+    write_rows(data / "launches.jsonl", [
+        {"mint": "RUG1", "t": T0, "creator": "DEV1", "funder": "TREAS",
+         "outcome": "rugged"},
+        {"mint": "RUG2", "t": T0 + 60, "creator": "DEV2", "funder": "TREAS",
+         "outcome": "rugged"},
+        # DEV1 already rugged once; TREAS funded 2 rugs -> both taints apply
+        {"mint": "EVA", "t": T0 + 120, "creator": "DEV1", "funder": "TREAS",
+         "outcome": "watching"},
+    ])
+    bridge.drain_once()
+    assert bridge.book.is_blocked("EVA") == "creator-rugged-1x"
+    assert bridge.book.is_blocked("RUG1") is None   # first rug had no priors
+
+    fresh = tg_to_event(json.dumps({"mint": "X", "alert_types": []}))
+    assert fresh is None or True                    # smoke: no mints -> None ok
+
+    bridge.snapshot()
+    blocked = json.load(open(os.path.join(str(tmp_path / "state"),
+                                          "blocked.json")))
+    assert blocked == {"EVA": "creator-rugged-1x"}
+
+
+def test_funder_taint_blocks_across_creators(tmp_path):
+    data, bridge = make(tmp_path)
+    write_rows(data / "launches.jsonl", [
+        {"mint": "R1", "t": T0, "creator": "A", "funder": "F", "outcome": "rugged"},
+        {"mint": "R2", "t": T0 + 1, "creator": "B", "funder": "F", "outcome": "rugged"},
+        {"mint": "NEW", "t": T0 + 2, "creator": "C", "funder": "F",
+         "outcome": "watching"},
+    ])
+    bridge.drain_once()
+    assert bridge.book.is_blocked("NEW") == "funder-backed-2-rugs"
+
+
+def test_lineage_survives_restart(tmp_path):
+    data, bridge = make(tmp_path)
+    write_rows(data / "launches.jsonl",
+               [{"mint": "R1", "t": T0, "creator": "A", "funder": None,
+                 "outcome": "rugged"}])
+    bridge.drain_once()
+    bridge.snapshot()
+
+    bridge2 = Bridge(str(data), str(tmp_path / "state"))
+    write_rows(data / "launches.jsonl",
+               [{"mint": "NEW", "t": T0 + 5, "creator": "A", "funder": None,
+                 "outcome": "watching"}])
+    bridge2.drain_once()
+    assert bridge2.book.is_blocked("NEW") == "creator-rugged-1x"

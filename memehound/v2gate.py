@@ -1,0 +1,50 @@
+"""Seam #1 of the v2 integration: the token-level blocked gate (EVA fix).
+
+Reads the small {mint: reason} map the v2 bridge exports and answers one
+question at entry time: is this mint blocked by rug lineage? OFF by default —
+enable with `v2: {blocked_gate: true}` in config.yaml. Never raises, never
+blocks the loop: a missing/broken file simply means "no blocks".
+
+Rollback: flag off (see v2/CHANGELOG.md).
+"""
+from __future__ import annotations
+
+import json
+import os
+import time
+
+RECHECK_S = 30.0
+
+
+class BlockedGate:
+    def __init__(self, cfg):
+        v2 = getattr(cfg, "v2", None)
+        self.enabled = bool(getattr(v2, "blocked_gate", False)) if v2 else False
+        data_dir = getattr(cfg, "data_dir", "data")
+        self.path = os.path.join(data_dir, "v2", "blocked.json")
+        self._map: dict = {}
+        self._mtime = 0.0
+        self._checked = 0.0
+
+    def _refresh(self) -> None:
+        now = time.time()
+        if now - self._checked < RECHECK_S:
+            return
+        self._checked = now
+        try:
+            mtime = os.stat(self.path).st_mtime
+            if mtime == self._mtime:
+                return
+            with open(self.path, encoding="utf-8") as fh:
+                self._map = json.load(fh) or {}
+            self._mtime = mtime
+        except Exception:
+            self._map = {}   # unreadable/missing => no blocks, never an error
+
+    def reason(self, mint: str) -> str | None:
+        """Why this mint must not be bought, or None. Cheap: RAM dict hit,
+        file re-read at most every 30s and only when it changed."""
+        if not self.enabled or not mint:
+            return None
+        self._refresh()
+        return self._map.get(mint)

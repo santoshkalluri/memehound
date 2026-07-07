@@ -16,12 +16,40 @@ import json
 import os
 import time
 
+from datetime import datetime
+
 from .contract import Event, make_fields
 from .spine import Spine
 from .tokenbook import TokenBook
 
 SNAPSHOT_EVERY_S = 60.0
 TICK_EVERY_S = 300.0
+
+# forensics doctrine (mirrors memehound/forensics.py `blocked`):
+CREATOR_RUGS_BLOCK = 1
+CREATOR_DEATHS_BLOCK = 3
+FUNDER_RUGS_BLOCK = 2
+
+# TG alert_types -> spine kinds (REPROMOTE_KINDS members ignite the book)
+TG_KIND = {
+    "fdv_surge": "fdv_surge", "smart_money": "smart_buy", "kol": "kol_buy",
+    "cto": "cto_signal", "dex_paid": "paid_dex_update",
+    "pump_dev_sold": "dev_sold", "pump_dev_bought": "dev_bought",
+    "new_pool": "new_pool", "pump_completed": "pump_completed",
+    "pump_koth": "koth", "lp_burn": "lp_burn",
+}
+
+
+def _epoch(ts) -> float | None:
+    """Adapter rows carry ISO strings; v1 rows carry epochs. Accept both."""
+    if ts is None:
+        return None
+    if isinstance(ts, (int, float)):
+        return float(ts)
+    try:
+        return datetime.fromisoformat(str(ts)).timestamp()
+    except Exception:
+        return None
 
 
 class Tail:
@@ -101,7 +129,32 @@ def launch_to_event(line: str) -> Event | None:
                  observed_at=float(ts), source_time=float(ts), mint=mint,
                  fields=make_fields("v1_launch", seen_at=float(ts), **ev_fields),
                  payload={"outcome": d.get("outcome"),
-                          "creator": d.get("creator")})
+                          "creator": d.get("creator"),
+                          "funder": d.get("funder")})
+
+
+def tg_to_event(line: str) -> Event | None:
+    """GMGN Telegram adapter nomination row -> spine event."""
+    try:
+        d = json.loads(line)
+    except Exception:
+        return None
+    mint = d.get("mint") or (d.get("mints") or [None])[0]
+    if not mint:
+        return None
+    msg_at = _epoch(d.get("message_at"))
+    obs_at = _epoch(d.get("observed_at")) or msg_at or time.time()
+    kinds = [TG_KIND[a] for a in (d.get("alert_types") or []) if a in TG_KIND]
+    kind = kinds[0] if kinds else "tg_nomination"
+    ev_fields = {}
+    for k in ("market_cap_usd", "liquidity_usd", "holders", "richness_score"):
+        if d.get(k) is not None:
+            ev_fields[k] = d[k]
+    return Event(kind=kind, source="gmgn_tg",
+                 observed_at=obs_at, source_time=msg_at, mint=mint,
+                 fields=make_fields("gmgn_tg", seen_at=obs_at, **ev_fields),
+                 payload={"channel": d.get("channel"),
+                          "alert_types": d.get("alert_types")})
 
 
 class Bridge:
@@ -119,12 +172,60 @@ class Bridge:
             "launches": (Tail(os.path.join(data_dir, "launches.jsonl"),
                               self.cursors.setdefault("launches", {})),
                          launch_to_event),
+            # the TG ear: flows the moment the adapter starts writing
+            "tg": (Tail(os.path.join(data_dir, "gmgn_telegram_adapter.jsonl"),
+                        self.cursors.setdefault("tg", {})),
+                   tg_to_event),
         }
         self.spine = Spine()          # v1 files ARE the journal; no second copy
         self.book = TokenBook.load(self.book_path)
+        self.lineage_path = os.path.join(state_dir, "lineage.json")
+        self.blocked_path = os.path.join(state_dir, "blocked.json")
+        self.lineage = self._load_lineage()
         self.spine.subscribe(self.book.on_event)
+        self.spine.subscribe(self._on_launch)
         self._last_snapshot = 0.0
         self._last_tick = 0.0
+
+    # -- creator/funder rug lineage -> token-level blocks (the EVA fix) --------
+    def _load_lineage(self) -> dict:
+        try:
+            with open(self.lineage_path, encoding="utf-8") as fh:
+                return json.load(fh)
+        except Exception:
+            return {"creators": {}, "funders": {}}
+
+    def _on_launch(self, ev: Event) -> None:
+        if ev.kind != "v1:launch":
+            return
+        creator = ev.payload.get("creator")
+        funder = ev.payload.get("funder")
+        outcome = ev.payload.get("outcome")
+        creators, funders = self.lineage["creators"], self.lineage["funders"]
+        # judge on PRIORS first — a creator's first rug doesn't block that
+        # same launch retroactively, it taints the NEXT one
+        reason = self._taint_reason(creator, funder)
+        if reason:
+            self.book.block(ev.mint, reason, now=ev.observed_at)
+        if creator and outcome:
+            row = creators.setdefault(creator, {"rugs": 0, "deaths": 0})
+            if outcome == "rugged":
+                row["rugs"] += 1
+                if funder:
+                    funders[funder] = funders.get(funder, 0) + 1
+            if outcome in ("rugged", "faded"):
+                row["deaths"] += 1
+
+    def _taint_reason(self, creator, funder) -> str | None:
+        c = self.lineage["creators"].get(creator or "", {})
+        if c.get("rugs", 0) >= CREATOR_RUGS_BLOCK:
+            return f"creator-rugged-{c['rugs']}x"
+        if c.get("deaths", 0) >= CREATOR_DEATHS_BLOCK:
+            return f"creator-{c['deaths']}-dead-launches"
+        f = self.lineage["funders"].get(funder or "", 0)
+        if f >= FUNDER_RUGS_BLOCK:
+            return f"funder-backed-{f}-rugs"
+        return None
 
     def _load_cursors(self) -> dict:
         try:
@@ -152,18 +253,31 @@ class Bridge:
             self.book.tick(now)
             self._last_tick = now
         if now - self._last_snapshot > SNAPSHOT_EVERY_S:
-            self.book.save(self.book_path)
-            self._save_cursors()
+            self.snapshot()
             self._last_snapshot = now
         return n
+
+    def snapshot(self) -> None:
+        self.book.save(self.book_path)
+        self._save_cursors()
+        for path, obj in ((self.lineage_path, self.lineage),
+                          (self.blocked_path, self.blocked_map())):
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(obj, fh, separators=(",", ":"))
+            os.replace(tmp, path)
+
+    def blocked_map(self) -> dict:
+        """Small {mint: reason} export the v1 gate reads (seam #1)."""
+        return {m: r["blocked"]["reason"] for m, r in self.book.rows.items()
+                if r["blocked"]}
 
     def run(self, interval_s: float = 5.0, once: bool = False) -> None:
         while True:
             n = self.drain_once()
             if once:
                 self.book.tick(time.time())
-                self.book.save(self.book_path)
-                self._save_cursors()
+                self.snapshot()
                 print(json.dumps({"ingested_rows": n,
                                   "book": self.book.stats(),
                                   "spine": self.spine.stats()}, indent=1))

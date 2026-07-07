@@ -1,0 +1,48 @@
+import json
+import os
+import time
+
+from memehound.config import Section
+from memehound.v2gate import BlockedGate
+
+
+def make_cfg(tmp_path, enabled):
+    d = {"data_dir": str(tmp_path)}
+    if enabled is not None:
+        d["v2"] = {"blocked_gate": enabled}
+    return Section(d)
+
+
+def write_blocked(tmp_path, mapping):
+    os.makedirs(tmp_path / "v2", exist_ok=True)
+    with open(tmp_path / "v2" / "blocked.json", "w") as fh:
+        json.dump(mapping, fh)
+
+
+def test_off_by_default_even_with_blocks_present(tmp_path):
+    write_blocked(tmp_path, {"EVA": "funder-backed-492-rugs"})
+    gate = BlockedGate(make_cfg(tmp_path, None))       # no v2 section at all
+    assert gate.enabled is False
+    assert gate.reason("EVA") is None
+
+
+def test_enabled_gate_blocks(tmp_path):
+    write_blocked(tmp_path, {"EVA": "funder-backed-492-rugs"})
+    gate = BlockedGate(make_cfg(tmp_path, True))
+    assert gate.reason("EVA") == "funder-backed-492-rugs"
+    assert gate.reason("CLEAN") is None
+
+
+def test_missing_file_means_no_blocks_never_raises(tmp_path):
+    gate = BlockedGate(make_cfg(tmp_path, True))
+    assert gate.reason("ANY") is None
+
+
+def test_reload_on_change(tmp_path):
+    write_blocked(tmp_path, {})
+    gate = BlockedGate(make_cfg(tmp_path, True))
+    assert gate.reason("EVA") is None
+    write_blocked(tmp_path, {"EVA": "creator-rugged-2x"})
+    gate._checked = 0.0                        # skip the 30s recheck wait
+    os.utime(tmp_path / "v2" / "blocked.json", (time.time(), time.time() + 1))
+    assert gate.reason("EVA") == "creator-rugged-2x"

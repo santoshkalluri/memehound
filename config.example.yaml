@@ -192,3 +192,8 @@ pumpportal_key: ""         # optional keyed data connection for pump.fun creates
 live_trading: false
 
 tracked_wallets: []        # optional manual additions; `scout` fills data/tracked.json
+
+# --- v2 integration seams (see v2/CHANGELOG.md; all default OFF) ---
+# v2:
+#   blocked_gate: true   # every buy path consults data/v2/blocked.json
+#                        # (rug-lineage token blocks from the v2 bridge)
