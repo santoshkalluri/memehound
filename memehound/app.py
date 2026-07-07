@@ -1579,6 +1579,35 @@ class App:
                 self.log(f"📊 key1 wss: {' + '.join(parts)} MB this hour "
                          f"(~{total * 20:,.0f} credits if metered)")
 
+        async def own_ws_sync():
+            """Seam §5: the Wallet Book's own-WS tier joins the wallet feed
+            as watch-only sensors (priority 50). Add-and-remove follows the
+            book's export; wallets v1 already tracks are never touched."""
+            from .v2gate import OwnWsRoster
+            roster = OwnWsRoster(self.cfg)
+            if not roster.enabled:
+                return
+            mine: set[str] = set()
+            while not stop.is_set():
+                try:
+                    want = roster.wallets()
+                    for w in want - mine:
+                        if w not in self.tracker.priorities:
+                            self.tracker.track(w, "v2:own-ws", priority=50)
+                            self.sensor_wallets.add(w)
+                            mine.add(w)
+                    for w in mine - want:
+                        self.tracker.untrack(w)
+                        self.sensor_wallets.discard(w)
+                        mine.discard(w)
+                except Exception:
+                    pass
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=300)
+                    return
+                except asyncio.TimeoutError:
+                    pass
+
         async def wallet_wss_governor():
             """Daily byte budget for the wallet feed — the tape governor's
             twin (measured 2026-07-07: ungoverned wallet WSS was ~2/3 of the
@@ -1625,6 +1654,7 @@ class App:
             tasks.append(asyncio.create_task(self.ws.run(stop)))
             tasks.append(asyncio.create_task(key1_meter()))
             tasks.append(asyncio.create_task(wallet_wss_governor()))
+            tasks.append(asyncio.create_task(own_ws_sync()))
         if self.poolfeed is not None:
             tasks.append(asyncio.create_task(self.poolfeed.run(stop)))
         if launchlane is not None:
