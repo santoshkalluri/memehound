@@ -15,7 +15,8 @@ enough tape to judge" — unknown is never treated as guilty.
 """
 from __future__ import annotations
 
-from collections import Counter
+import time
+from collections import Counter, deque
 
 MIN_TRADES = 20          # below this the fingerprint is noise
 MIN_BUYS = 8
@@ -83,3 +84,56 @@ def analyze(trades: list[dict]) -> dict | None:
             "dup_frac": round(dup_frac, 3), "size_cv": round(_cv(usd), 2),
             "gap_cv": round(_cv(gaps), 2) if gaps else 0.0,
             "pingpong": round(pingpong, 3), "n": len(trades)}
+
+
+# --------------------------------------------------------------- the window
+WINDOW_TRADES = 150      # per mint
+WINDOW_TTL_S = 900.0     # a trade older than this says nothing about now
+WINDOW_MINTS = 300       # LRU bound on tracked mints
+
+
+class TapeWindow:
+    """Rolling per-mint trade windows fed by the streamed Helius tape, in
+    the exact schema analyze()/TraderDB.inflow() already take — the same
+    fingerprint math scores both transports, so historical tape numbers
+    stay comparable (that is the point: source swap, not scoring swap).
+
+    Replaces the GeckoTerminal per-pool trades pull for subscribed mints
+    (audit 2026-07-07 B1: the 0.45rps gecko pacer serialized the scan's
+    enrichment stage to 20+s). Gecko remains the fallback transport."""
+
+    def __init__(self):
+        self.mints: dict[str, deque] = {}
+        self.noted = 0
+
+    def note(self, mint: str, wallet: str, sol: float, is_buy: bool,
+             now: float | None = None):
+        now = now or time.time()
+        q = self.mints.get(mint)
+        if q is None:
+            if len(self.mints) > WINDOW_MINTS:      # LRU: drop stalest mint
+                stale = min(self.mints, key=lambda m: self.mints[m][-1]["ts"]
+                            if self.mints[m] else 0)
+                del self.mints[stale]
+            q = self.mints[mint] = deque(maxlen=WINDOW_TRADES)
+        q.append({"wallet": wallet, "side": "buy" if is_buy else "sell",
+                  "sol": sol, "ts": now})
+        self.noted += 1
+
+    def snapshot(self, mint: str, solp: float,
+                 now: float | None = None) -> list[dict] | None:
+        """Fresh trades in analyze() schema, or None when too thin to judge
+        (callers then fall back to gecko). usd is computed at snapshot time;
+        amt carries the SOL leg, exactly like the gecko converter."""
+        q = self.mints.get(mint)
+        if not q:
+            return None
+        now = now or time.time()
+        out = [{"wallet": t["wallet"], "side": t["side"],
+                "usd": t["sol"] * (solp or 0.0), "amt": t["sol"],
+                "ts": t["ts"]}
+               for t in q if now - t["ts"] <= WINDOW_TTL_S]
+        return out if len(out) >= MIN_TRADES else None
+
+    def stats(self) -> dict:
+        return {"mints": len(self.mints), "noted": self.noted}

@@ -283,6 +283,7 @@ class LaunchLane:
         from .waves import WaveRanker
         self.waveranker = WaveRanker(cfg.data_dir, log)
         self._wave_hot = HotFeed(cfg)   # TG-ignition map (empty if flag off)
+        self.radar_tape_wants = None  # injected by app: () -> [mint] leaders
         from .freshminer import FreshMiner
         miner_url = getattr(cfg.launch, "miner_rpc_url", "") or ""
         self.freshminer = FreshMiner(
@@ -620,15 +621,26 @@ class LaunchLane:
             # unmarked launches (the first-100-buyer window is where
             # sniper/bundle intel forms, BEFORE qualification) > qualifiers
             crit = {l.mint for l in watch if l.mint in self.trader.positions}
+            # radar leaders are the near-entry tier (spec §8) — they stream
+            # regardless of the launch lane's own regime state
+            radar = []
+            if self.radar_tape_wants is not None:
+                try:
+                    radar = [m for m in self.radar_tape_wants()
+                             if m not in crit]
+                except Exception:
+                    radar = []
             if (not self._lane_ok
                     and not getattr(lcfg, "tape_when_parked", False)):
-                self.tape.sync(sorted(crit), critical=crit)
+                self.tape.sync(sorted(crit) + radar, critical=crit)
             else:
+                seen_ = crit | set(radar)
                 young = [l.mint for l in sorted(watch, key=lambda l: l.age_s)
-                         if not l.marked and l.mint not in crit]
+                         if not l.marked and l.mint not in seen_]
                 qual = [l.mint for l in watch
-                        if l.marked and l.mint not in crit]
-                self.tape.sync(sorted(crit) + young + qual, critical=crit)
+                        if l.marked and l.mint not in seen_]
+                self.tape.sync(sorted(crit) + radar + young + qual,
+                               critical=crit)
         # curve-read tiering: young/marked/position mints read every sweep;
         # the cold tail (mostly dying launches) every other sweep — measured
         # 2026-07-07: watched-curve reads were a top Helius HTTP line

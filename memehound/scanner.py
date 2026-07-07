@@ -213,6 +213,7 @@ class Scanner:
         self.tokens: dict[str, Token] = {}
         self.history: dict[str, deque] = {}     # mint -> recent scores
         self._stale_audited: set[str] = set()   # stale-market: once per spell
+        self.tape_wants: list[str] = []         # current top mints (tape subs)
         self.meta = MetaRadar()
         self.price_hist: dict[str, deque] = {}  # mint -> recent (ts, price)
         self.scans = 0
@@ -305,6 +306,14 @@ class Scanner:
             safety.score(tok, self.cfg)
         candidates.sort(key=lambda t: t.score, reverse=True)
         top = candidates[: self.cfg.enrich_top_n]
+        # streamed-tape wants: the launch lane's tape sync subscribes these
+        # (radar leaders are the near-entry tier, spec §8); gecko pulls are
+        # capped to the first few so the 0.45rps pacer can't serialize the
+        # stage anymore (audit B1)
+        self.tape_wants = [t.mint for t in top if t.mint]
+        if self.enricher.tape_window is not None:
+            cap = int(getattr(self.cfg.radar, "gecko_tape_max_per_scan", 4))
+            self.enricher.gecko_tape_allowed = {t.mint for t in top[:cap]}
         if top:
             deep_limit = getattr(self.cfg.gmgn, "deep_max_per_scan", None)
             if deep_limit is None:

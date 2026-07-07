@@ -84,3 +84,47 @@ def test_manufactured_tape_cannot_go_green(cfg):
     unknown = _green_token(tape_organic=None)
     safety.score(unknown, cfg)
     assert unknown.verdict == "🟢"              # unknown is never guilty
+
+
+def test_tape_window_schema_parity_with_gecko_shape():
+    """Same trades through either transport must score identically —
+    the swap changes the source, never the fingerprint."""
+    import time
+    from memehound.tape import TapeWindow, analyze
+    now = time.time()
+    solp = 150.0
+    gecko_shape, w = [], TapeWindow()
+    for i in range(30):
+        sol = 0.1 + (i % 7) * 0.037
+        side_buy = i % 4 != 0
+        ts = now - 300 + i * 9.7
+        gecko_shape.append({"wallet": f"w{i % 12}",
+                            "side": "buy" if side_buy else "sell",
+                            "usd": sol * solp, "amt": sol, "ts": ts})
+        w.note("M", f"w{i % 12}", sol, side_buy, now=ts)
+    snap = w.snapshot("M", solp, now=now)
+    assert snap is not None
+    assert analyze(snap)["organic"] == analyze(gecko_shape)["organic"]
+
+
+def test_tape_window_bounds_and_thin_returns_none():
+    import time
+    from memehound.tape import (MIN_TRADES, WINDOW_MINTS, WINDOW_TRADES,
+                                WINDOW_TTL_S, TapeWindow)
+    now = time.time()
+    w = TapeWindow()
+    for i in range(WINDOW_TRADES + 50):            # per-mint deque cap
+        w.note("M", f"w{i}", 0.1, True, now=now)
+    assert len(w.mints["M"]) == WINDOW_TRADES
+    w2 = TapeWindow()
+    for i in range(MIN_TRADES - 1):                # thin -> None
+        w2.note("X", f"w{i}", 0.1, True, now=now)
+    assert w2.snapshot("X", 150.0, now=now) is None
+    w3 = TapeWindow()
+    for i in range(MIN_TRADES + 5):                # stale -> None
+        w3.note("Y", f"w{i}", 0.1, True, now=now - WINDOW_TTL_S - 5)
+    assert w3.snapshot("Y", 150.0, now=now) is None
+    w4 = TapeWindow()
+    for i in range(WINDOW_MINTS + 10):             # mint LRU bound
+        w4.note(f"m{i}", "w", 0.1, True, now=now + i)
+    assert len(w4.mints) <= WINDOW_MINTS + 1

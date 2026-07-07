@@ -44,6 +44,8 @@ class Enricher:
         self._gmgn: dict[str, tuple[float, dict]] = {}
         self.traderdb = None                      # set by the app after Store loads
         self.gmgn_deep_allowed: set[str] | None = None
+        self.tape_window = None                   # streamed tape (radar.tape_stream)
+        self.gecko_tape_allowed: set[str] | None = None   # None = uncapped
         self._sem = asyncio.Semaphore(4)
 
     def prune(self, alive: set):
@@ -119,17 +121,34 @@ class Enricher:
             tok.roundtrip_pct = trip
 
             at, cached = self._tape.get(tok.mint, (0.0, None))
-            if tok.pair_address and now - at > TAPE_TTL:
-                trades = await S.gecko_trades(tok.pair_address)
-                fp = tape.analyze(trades)
-                flow = self.traderdb.inflow(trades) if self.traderdb else None
-                whale = max((t.get("usd") or 0.0 for t in trades
-                             if t.get("side") == "buy"), default=0.0)
-                cached = (fp["organic"] if fp else None, flow, whale)
+            # the streamed window is free local math -> rescore every scan
+            # when it's rich enough; gecko stays the (rate-capped) fallback
+            # at the old 240s cadence. Same analyze()/inflow() either way —
+            # the transport changes, the fingerprint math never does.
+            stream = None
+            if self.tape_window is not None and tok.mint:
+                stream = self.tape_window.snapshot(
+                    tok.mint, await S.sol_price() or 0.0, now)
+            if stream is not None or (tok.pair_address
+                                      and now - at > TAPE_TTL):
+                trades = stream
+                if trades is not None:
+                    tok.tape_src = "stream"
+                elif tok.pair_address and (
+                        self.gecko_tape_allowed is None
+                        or tok.mint in self.gecko_tape_allowed):
+                    trades = await S.gecko_trades(tok.pair_address)
+                    tok.tape_src = "gecko"
+                if trades is not None:
+                    fp = tape.analyze(trades)
+                    flow = (self.traderdb.inflow(trades)
+                            if self.traderdb else None)
+                    whale = max((t.get("usd") or 0.0 for t in trades
+                                 if t.get("side") == "buy"), default=0.0)
+                    cached = (fp["organic"] if fp else None, flow, whale)
+                    self._tape[tok.mint] = (now, cached)
             organic, flow, whale = (cached if cached and len(cached) == 3
                                     else (None, None, 0.0))
-            if tok.pair_address and now - at > TAPE_TTL:
-                self._tape[tok.mint] = (now, (organic, flow, whale))
             tok.tape_organic = organic
             tok.whale_buy = round(whale, 2)
             if flow:
