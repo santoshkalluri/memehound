@@ -1577,6 +1577,43 @@ class App:
                 self.log(f"📊 key1 wss: {' + '.join(parts)} MB this hour "
                          f"(~{total * 20:,.0f} credits if metered)")
 
+        async def wallet_wss_governor():
+            """Daily byte budget for the wallet feed — the tape governor's
+            twin (measured 2026-07-07: ungoverned wallet WSS was ~2/3 of the
+            paid key's burn). Over budget: sensor-tier subs (priority >= 50)
+            shed; the earned roster and positions keep streaming. UTC
+            midnight re-arms. tracker.ws_mb_per_day 0/absent = off."""
+            budget = float(getattr(self.cfg.tracker, "ws_mb_per_day", 0) or 0)
+            if budget <= 0:
+                return
+            day, start, shed = None, 0, False
+            while not stop.is_set():
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=300)
+                    return
+                except asyncio.TimeoutError:
+                    pass
+                d = time.gmtime().tm_yday
+                if d != day:
+                    day, start = d, self.ws.bytes_in
+                    if shed:
+                        shed = False
+                        for w, pr in self.tracker.priorities.items():
+                            if pr >= 50:
+                                self.ws.want(w, priority=pr)
+                        self.log("☀ wallet feed budget reset — sensor tier "
+                                 "resubscribed")
+                if not shed and (self.ws.bytes_in - start) / 1e6 >= budget:
+                    shed = True
+                    dropped = 0
+                    for w, pr in list(self.tracker.priorities.items()):
+                        if pr >= 50:
+                            self.ws.unwant(w)
+                            dropped += 1
+                    self.log(f"🌧 wallet feed budget ({budget:.0f} MB/day) "
+                             f"spent — shed {dropped} sensor wallets until "
+                             f"UTC midnight")
+
         tasks = [asyncio.create_task(scan_loop()),
                  asyncio.create_task(self.tracker.run(stop)),
                  asyncio.create_task(scout_loop()),
@@ -1585,6 +1622,7 @@ class App:
         if self.ws is not None:
             tasks.append(asyncio.create_task(self.ws.run(stop)))
             tasks.append(asyncio.create_task(key1_meter()))
+            tasks.append(asyncio.create_task(wallet_wss_governor()))
         if self.poolfeed is not None:
             tasks.append(asyncio.create_task(self.poolfeed.run(stop)))
         if launchlane is not None:
