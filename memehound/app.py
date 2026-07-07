@@ -1547,6 +1547,27 @@ class App:
                 except asyncio.TimeoutError:
                     pass
 
+        async def key1_meter():
+            """Hourly streamed-volume report for the key-1 WSS feeds (wallet +
+            pool). These were the only unmetered Helius consumers — the same
+            blind spot that let the program firehose cap the first key."""
+            feeds_ = [f for f in (self.ws, self.poolfeed) if f is not None]
+            last = [f.bytes_in for f in feeds_]
+            while not stop.is_set():
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=3600)
+                    return
+                except asyncio.TimeoutError:
+                    pass
+                parts, total = [], 0.0
+                for i, f in enumerate(feeds_):
+                    mb = (f.bytes_in - last[i]) / 1e6
+                    last[i] = f.bytes_in
+                    total += mb
+                    parts.append(f"{f.name} {mb:,.0f}")
+                self.log(f"📊 key1 wss: {' + '.join(parts)} MB this hour "
+                         f"(~{total * 20:,.0f} credits if metered)")
+
         tasks = [asyncio.create_task(scan_loop()),
                  asyncio.create_task(self.tracker.run(stop)),
                  asyncio.create_task(scout_loop()),
@@ -1554,6 +1575,7 @@ class App:
                  asyncio.create_task(ui_command_loop())]
         if self.ws is not None:
             tasks.append(asyncio.create_task(self.ws.run(stop)))
+            tasks.append(asyncio.create_task(key1_meter()))
         if self.poolfeed is not None:
             tasks.append(asyncio.create_task(self.poolfeed.run(stop)))
         if launchlane is not None:
