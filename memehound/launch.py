@@ -174,11 +174,35 @@ class Launch:
 
 
 def qualifies(launch: Launch, lcfg) -> bool:
-    return (SETTLE_S <= launch.age_s <= lcfg.watch_min * 60
-            and not launch.complete
-            and lcfg.min_dev_buy_sol <= launch.dev_buy_sol <= lcfg.max_dev_buy_sol
-            and launch.sol_raised >= lcfg.min_sol_raised
-            and launch.velocity >= lcfg.min_sol_velocity)
+    v1 = (SETTLE_S <= launch.age_s <= lcfg.watch_min * 60
+          and not launch.complete
+          and lcfg.min_dev_buy_sol <= launch.dev_buy_sol <= lcfg.max_dev_buy_sol
+          and launch.sol_raised >= lcfg.min_sol_raised
+          and launch.velocity >= lcfg.min_sol_velocity)
+    if not v1 or not getattr(lcfg, "qualify_v2", False):
+        return v1
+    return not _v2_blocks(launch, lcfg)
+
+
+def _v2_blocks(launch: Launch, lcfg) -> list[str]:
+    """Organic-shape pre-conditions (qualify_v2). The review (2026-07-07)
+    showed threshold-only qualification selects rugs: 366 taped+qualified
+    launches -> 0 graduated, 56% rugged. Manufactured pumps are built to
+    pass velocity/raise bars; they can't fake buyer breadth and diversity."""
+    from collections import Counter
+    reasons: list[str] = []
+    if launch.velocity > getattr(lcfg, "max_sol_velocity", 10.0):
+        reasons.append("velocity-hot")           # 10-20 SOL/min = 77% dead
+    buys = [b for b in launch.buyers.values() if b["sol"] > 0]
+    if len(buys) < int(getattr(lcfg, "q2_min_buyers", 12)):
+        reasons.append("low-buyer-breadth")
+    elif (Counter(round(b["sol"], 2) for b in buys).most_common(1)[0][1]
+          / len(buys) > 0.5):
+        reasons.append("bundle-shaped-sizes")
+    veto = intel_veto(launch_intel(launch))
+    if veto:
+        reasons.append(veto)                     # snipers/bundles/dev-sell
+    return reasons
 
 
 def qualification_blocks(launch: Launch, lcfg) -> list[str]:
@@ -197,6 +221,8 @@ def qualification_blocks(launch: Launch, lcfg) -> list[str]:
         reasons.append("low-sol-raised")
     if launch.velocity < lcfg.min_sol_velocity:
         reasons.append("low-velocity")
+    if not reasons and getattr(lcfg, "qualify_v2", False):
+        reasons += _v2_blocks(launch, lcfg)
     return reasons
 
 
