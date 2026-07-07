@@ -48,3 +48,35 @@ class BlockedGate:
             return None
         self._refresh()
         return self._map.get(mint)
+
+
+class HotFeed:
+    """Seam #2: the Token Book's hot tier as a radar discovery source.
+    Re-promoted tokens (CTO, KOL, FDV surge, source overlap...) re-enter
+    scanning instead of staying invisible to v1. OFF unless v2.book_radar."""
+
+    def __init__(self, cfg):
+        v2 = getattr(cfg, "v2", None)
+        self.enabled = bool(getattr(v2, "book_radar", False)) if v2 else False
+        data_dir = getattr(cfg, "data_dir", "data")
+        self.path = os.path.join(data_dir, "v2", "hot.json")
+        self._map: dict = {}
+        self._mtime = 0.0
+        self._checked = 0.0
+
+    def mints(self) -> dict:
+        """{mint: ignition reason} currently hot in the Token Book."""
+        if not self.enabled:
+            return {}
+        now = time.time()
+        if now - self._checked >= RECHECK_S:
+            self._checked = now
+            try:
+                mtime = os.stat(self.path).st_mtime
+                if mtime != self._mtime:
+                    with open(self.path, encoding="utf-8") as fh:
+                        self._map = json.load(fh) or {}
+                    self._mtime = mtime
+            except Exception:
+                self._map = {}
+        return self._map

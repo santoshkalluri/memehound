@@ -125,3 +125,21 @@ def test_lane_title_supplies_kind_when_alert_types_dont():
         "mint": "MX", "feed_title": "GMGN Featured Signals(Lv2) - SOL",
         "alert_types": ["burned"], "observed_at": 1783400030.0}))
     assert plain.kind == "tg_nomination"      # 'burned' alone never ignites
+
+
+def test_hot_map_exports_ignitions_but_never_blocked(tmp_path):
+    from v2.tokenbook import TokenBook
+    from v2.bridge import Bridge
+    data = tmp_path / "data"; data.mkdir()
+    for f in ("decisions.jsonl", "launches.jsonl", "gmgn_telegram_adapter.jsonl"):
+        (data / f).touch()
+    bridge = Bridge(str(data), str(tmp_path / "state"))
+    write_rows(data / "gmgn_telegram_adapter.jsonl", [
+        {"mint": "HOT1", "feed_title": "CTO", "alert_types": ["burned"],
+         "observed_at": T0},
+    ])
+    bridge.drain_once()
+    bridge.book.block("HOT1", "test-block")   # blocked beats hot
+    assert bridge.hot_map() == {}
+    bridge.book.rows["HOT1"]["blocked"] = None
+    assert bridge.hot_map() == {"HOT1": "cto_signal"}

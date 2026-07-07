@@ -46,3 +46,15 @@ def test_reload_on_change(tmp_path):
     gate._checked = 0.0                        # skip the 30s recheck wait
     os.utime(tmp_path / "v2" / "blocked.json", (time.time(), time.time() + 1))
     assert gate.reason("EVA") == "creator-rugged-2x"
+
+
+def test_hotfeed_off_by_default_and_reads_when_enabled(tmp_path):
+    from memehound.v2gate import HotFeed
+    os.makedirs(tmp_path / "v2", exist_ok=True)
+    with open(tmp_path / "v2" / "hot.json", "w") as fh:
+        json.dump({"MINT1": "cto_signal"}, fh)
+    off = HotFeed(make_cfg(tmp_path, None))
+    assert off.mints() == {}
+    cfg = Section({"data_dir": str(tmp_path), "v2": {"book_radar": True}})
+    on = HotFeed(cfg)
+    assert on.mints() == {"MINT1": "cto_signal"}

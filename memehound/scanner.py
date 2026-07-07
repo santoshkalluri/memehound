@@ -9,6 +9,7 @@ from . import safety, sources as S
 from .audit import NullAudit, radar_gate, score_reasons, token_snapshot
 from .models import Token
 from .rpc import Rpc
+from .v2gate import HotFeed
 
 PRUNE_AFTER_S = 24 * 3600
 BARS = "▁▂▃▄▅▆▇█"
@@ -207,6 +208,7 @@ class Scanner:
         self.cfg = cfg
         self.rpc = rpc
         self.audit = audit or NullAudit()
+        self.v2hot = HotFeed(cfg)          # seam #2, off unless v2.book_radar
         self.enricher = safety.Enricher(rpc, cfg)
         self.tokens: dict[str, Token] = {}
         self.history: dict[str, deque] = {}     # mint -> recent scores
@@ -244,6 +246,10 @@ class Scanner:
             self.tokens[m] = tok
         for m in pump:
             add(m, "pumpfun")
+        # seam #2: Token Book ignitions (CTO/KOL/FDV/overlap re-promotions)
+        # re-enter discovery; the normal radar-gate/safety pipeline judges them
+        for m, why in self.v2hot.mints().items():
+            add(m, f"v2:{why}")
         for m, fields in gmgn.items():
             srcs = set(fields.get("_sources") or {"gmgn"})
             for src in srcs:

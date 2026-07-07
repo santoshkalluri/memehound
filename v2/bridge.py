@@ -326,6 +326,8 @@ class Bridge:
         assigned = self.wallets.allocate_transport()
         for path, obj in ((self.lineage_path, self.lineage),
                           (self.blocked_path, self.blocked_map()),
+                          (os.path.join(self.state_dir, "hot.json"),
+                           self.hot_map()),
                           (self.transports_path, assigned)):
             tmp = path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
@@ -344,6 +346,13 @@ class Bridge:
         """Small {mint: reason} export the v1 gate reads (seam #1)."""
         return {m: r["blocked"]["reason"] for m, r in self.book.rows.items()
                 if r["blocked"]}
+
+    def hot_map(self) -> dict:
+        """{mint: ignition reason} export the v1 radar reads (seam #2).
+        Blocked mints never reach the radar this way."""
+        return {m: r.get("promoted_reason") or "hot"
+                for m, r in self.book.rows.items()
+                if r["tier"] == "hot" and not r["blocked"]}
 
     def run(self, interval_s: float = 5.0, once: bool = False) -> None:
         while True:

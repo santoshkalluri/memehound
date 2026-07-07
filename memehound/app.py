@@ -2094,6 +2094,12 @@ async def cmd_status(app: App) -> int:
         if getattr(gcfg, "enabled", False)
         else "gmgn       - disabled"
     )
+    gmgn_x_line, gmgn_x_problem = wallet_control.gmgn_x_status_line(
+        run_root=wallet_control.DEFAULT_GMGN_ANDROID_RUN_ROOT,
+        bridge_status_path=os.path.join(data, "gmgn_x_bridge", "status.json"),
+    )
+    if gmgn_x_problem:
+        problems.append(gmgn_x_problem)
     du = sum(os.path.getsize(os.path.join(data, f))
              for f in os.listdir(data)
              if os.path.isfile(os.path.join(data, f))) if os.path.isdir(data) else 0
@@ -2112,6 +2118,7 @@ async def cmd_status(app: App) -> int:
         f"regime     {rate:.0%} hit over last {n} signals"
         + ("" if n >= min_regime else " (warming up)"),
         gmgn_line,
+        gmgn_x_line,
         audit_line,
         logdb_line,
         bus_line,
@@ -2243,18 +2250,18 @@ def _add_wallet_control_parser(sub) -> None:
     gmgn = providers.add_parser(
         "gmgn-android",
         aliases=["gmgn"],
-        help="manage GMGN Android app wallet tracking",
+        help="manage GMGN Android Track -> Wallet Tracker",
     )
     gmgn_sub = gmgn.add_subparsers(dest="action", required=True)
     gmgn_sub.add_parser("status", parents=[gmgn_runtime],
-                        help="print Android app control readiness")
+                        help="print Track -> Wallet Tracker readiness")
     p = gmgn_sub.add_parser("add", parents=[gmgn_runtime],
-                            help="add a wallet through the Android app")
+                            help="add a wallet through Track -> Wallet Tracker")
     p.add_argument("wallet")
     p.add_argument("--label", default="")
     p.add_argument("--yes", action="store_true")
     p = gmgn_sub.add_parser("remove", parents=[gmgn_runtime],
-                            help="remove a wallet through the Android app")
+                            help="remove a wallet through Track -> Wallet Tracker")
     p.add_argument("wallet")
     p.add_argument("--yes", action="store_true")
 
