@@ -1,0 +1,9 @@
+[Unit]
+Description=Check the wave-call queue every 10 minutes (runner is inert while agents.wave_calls_per_day is 0)
+
+[Timer]
+OnCalendar=*-*-* *:00/10:00
+Persistent=false
+
+[Install]
+WantedBy=timers.target
