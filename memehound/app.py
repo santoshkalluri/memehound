@@ -1396,10 +1396,12 @@ class App:
                 self.spineshadow.tee(launchlane.on_event, "pumpportal"),
                 self.log,
                 api_key=getattr(self.cfg, "pumpportal_key", ""))
-            # the tape rides the second key when one exists — its own
-            # credit pool, so tape bytes never crowd out HTTP reads
+            # the tape rides launch.tape_rpc_url when set (post-upgrade: the
+            # paid key, whose 10M pool absorbs the x5 budget), else key #2 —
+            # a pool separate from HTTP reads either way
             self.tapefeed = HeliusMintTape(
-                self.cfg.rpc_url_2 or self.cfg.rpc_url,
+                getattr(self.cfg.launch, "tape_rpc_url", "")
+                or self.cfg.rpc_url_2 or self.cfg.rpc_url,
                 self.spineshadow.tee(launchlane.on_event, "helius_tape"),
                 self.log,
                 max_subs=self.cfg.launch.tape_max_subs,
