@@ -21,6 +21,8 @@ import time
 
 CONFIRM1_X = 1.75      # first add: 2x probe size
 CONFIRM2_X = 3.0       # second add: 3x probe size (max 2 adds — locked)
+ADD_MIN_COND = 3       # monster conditions required for adds (strict bar)
+COND_FRESH_S = 600     # a condition reading stays valid this long
 FREEROLL_X = 2.0       # sell invested basis once (house money from here)
 FREEROLL_THIN_X = 1.5  # thin pools free-roll earlier (locked knob #2)
 THIN_LIQ_USD = 15_000
@@ -63,28 +65,40 @@ class Ghost:
         except Exception:
             self.errors += 1
 
-    def on_price(self, mint: str, price: float, now: float | None = None):
+    def on_price(self, mint: str, price: float, now: float | None = None,
+                 cond: int | None = None, veto: bool | None = None):
+        """cond/veto are the monster-condition readings computed by the
+        trader when token context exists; they stick for COND_FRESH_S so
+        tick-path calls without context still see the last reading."""
         if not self.enabled or not price:
             return
         try:
-            self._on_price(mint, price, now or time.time())
+            self._on_price(mint, price, now or time.time(), cond, veto)
         except Exception:
             self.errors += 1
 
-    def _on_price(self, mint: str, price: float, now: float):
+    def _on_price(self, mint: str, price: float, now: float,
+                  cond: int | None, veto: bool | None):
         p = self.pos.get(mint)
         if not p or p["state"] not in ("open", "moonbag"):
             return
         p["last_px_t"] = now
         p["peak"] = max(p["peak"], price)
+        if cond is not None:
+            p["cond"], p["cond_t"], p["veto"] = cond, now, bool(veto)
         if p["state"] == "moonbag":
             self._save(now)
             return
         x = price / p["e"]
-        # adds into strength, never down (locked #3: max 2)
-        if p["adds"] == 0 and x >= CONFIRM1_X:
+        # adds into strength, never down (locked #3: max 2) — and only into
+        # CONFIRMED strength: price bar AND fresh monster conditions, never
+        # under a narrative veto (arming is a sizing event)
+        armed = (p.get("cond", 0) >= ADD_MIN_COND
+                 and now - p.get("cond_t", 0) < COND_FRESH_S
+                 and not p.get("veto"))
+        if armed and p["adds"] == 0 and x >= CONFIRM1_X:
             self._buy(p, 2 * p["probe"], price, now, "add-1")
-        elif p["adds"] == 1 and x >= CONFIRM2_X:
+        elif armed and p["adds"] == 1 and x >= CONFIRM2_X:
             self._buy(p, 3 * p["probe"], price, now, "add-2")
         # free-roll once: basis out, house money rides (thin pools earlier)
         bar = FREEROLL_THIN_X if p["thin"] else FREEROLL_X

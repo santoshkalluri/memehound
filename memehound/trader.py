@@ -36,6 +36,25 @@ PATH_MIN_GAP_S = 20.0
 PATH_MAX_SAMPLES = 300
 
 
+def monster_conditions(pos, tok, wave_verdict: str | None) -> tuple[int, bool]:
+    """Count the live monster-mode conditions for a position (0-5) and
+    whether the narrative VETOES adds. Strict by design: unknown never
+    counts (arming is a sizing event — pnl-strategy spec 2026-07-07)."""
+    cond = 0
+    if pos.entry_liq > 0 and tok.liquidity_usd >= pos.entry_liq:
+        cond += 1                                   # liquidity deepening
+    if (tok.vol_m5 or 0) > 0 and tok.buy_ratio_m5 >= 0.5:
+        cond += 1                                   # buyers still arriving
+    if (tok.tape_organic or 0) >= 40:
+        cond += 1                                   # organic tape (unknown≠pass)
+    if (tok.meta_heat or 0) > 0:
+        cond += 1                                   # riding the meta
+    if wave_verdict == "real_theme":
+        cond += 1                                   # narrative confirmed
+    veto = wave_verdict in ("spam", "avoid", "exit_risk")
+    return cond, veto
+
+
 def record_path(pos, now: float, price: float):
     """Sparse price-path sampling on every priced tick: new-peak prints
     always land; otherwise one sample per PATH_MIN_GAP_S. At the cap the
@@ -168,6 +187,9 @@ class Trader:
         self.shadow = Shadow(os.path.join(data_dir, "shadow-scored.jsonl"))
         from .ghost import Ghost                 # paper-on-paper A/B sidecar
         self.ghost = Ghost(cfg, data_dir, self.log)
+        from .waves import WaveBook              # narrative verdicts (LLM-fed)
+        self.wavebook = WaveBook(os.path.join(data_dir, "wave-book.json"))
+        self._symbol_words: dict[str, list] = {}
         self.conviction = ConvictionEngine(cfg)
         self.v2gate = BlockedGate(cfg)      # seam #1, off unless v2.blocked_gate
         self.recent_buys: dict[str, dict[str, float]] = {}   # mint -> wallet -> ts
@@ -804,13 +826,34 @@ class Trader:
         self.save()
         return True
 
+    def _wave_verdict(self, symbol: str, now: float) -> str | None:
+        """Live wave-book verdict for this symbol's name-words, or None."""
+        try:
+            words = self._symbol_words.get(symbol)
+            if words is None:
+                from .scanner import MetaRadar
+                words = self._symbol_words[symbol] = MetaRadar._tokenize(symbol)
+                if len(self._symbol_words) > 500:
+                    self._symbol_words.clear()
+            for w in words:
+                v = self.wavebook.lookup(w, now)
+                if v:
+                    return v.get("verdict")
+        except Exception:
+            pass
+        return None
+
     async def _exit_ladder(self, mint: str, pos: Position, tok: Token | None,
                            price: float, sol_price: float, now: float):
         """One position through the full exit decision — shared by the scan
         sweep (45s) and the tick feed (~2s on pool activity)."""
         e = self.cfg.exits
         record_path(pos, now, price)
-        self.ghost.on_price(mint, price, now)
+        cond = veto = None
+        if tok is not None:
+            cond, veto = monster_conditions(pos, tok,
+                                            self._wave_verdict(pos.symbol, now))
+        self.ghost.on_price(mint, price, now, cond=cond, veto=veto)
         pos.peak_price = max(pos.peak_price, price)
         pnl = pos.pnl_pct(price)
         held_min = (now - pos.opened) / 60

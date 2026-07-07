@@ -60,3 +60,21 @@ def test_no_persist_path_stays_silent(tmp_path):
     sh.marks[0]["t0"] = time.time() - 5 * 3600
     sh.fill({"M1": 2.0})                             # must not raise
     assert sh.marks[0]["p240"] == 2.0
+
+
+def test_monster_conditions_strict_and_veto():
+    from types import SimpleNamespace
+    from memehound.trader import monster_conditions
+    pos = SimpleNamespace(entry_liq=10_000)
+    tok = SimpleNamespace(liquidity_usd=15_000, vol_m5=500.0, tape_organic=70,
+                          meta_heat=2)
+    tok.buy_ratio_m5 = 0.7
+    cond, veto = monster_conditions(pos, tok, "real_theme")
+    assert (cond, veto) == (5, False)
+    # unknown tape never counts; thinning liquidity never counts
+    tok2 = SimpleNamespace(liquidity_usd=8_000, vol_m5=0.0, tape_organic=None,
+                           meta_heat=0)
+    tok2.buy_ratio_m5 = 0.9
+    cond, veto = monster_conditions(pos, tok2, None)
+    assert (cond, veto) == (0, False)
+    assert monster_conditions(pos, tok, "spam")[1] is True

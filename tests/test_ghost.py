@@ -29,12 +29,12 @@ def test_disabled_is_inert(tmp_path):
 def test_full_monster_sequence(tmp_path):
     g = make(tmp_path)
     g.on_open("M", "M", 1.0, 10.0, entry_liq=50_000)   # deep pool
-    g.on_price("M", 1.8, now=1)     # confirm1 -> add $20 @1.8
+    g.on_price("M", 1.8, now=1, cond=3)   # confirmed strength -> add $20 @1.8
     p = g.pos["M"]
     assert p["adds"] == 1 and p["invested"] == 30.0
     g.on_price("M", 2.1, now=2)     # free-roll: sell $30 basis @2.1
     assert p["freerolled"] and round(p["banked"], 2) == 30.0
-    g.on_price("M", 3.2, now=3)     # confirm2 -> add $30 @3.2
+    g.on_price("M", 3.2, now=3, cond=4)   # second leg -> add $30 @3.2
     assert p["adds"] == 2 and p["invested"] == 60.0
     g.on_price("M", 10.0, now=4)    # new peak, rides
     assert p["state"] == "open"
@@ -88,3 +88,29 @@ def test_state_survives_restart(tmp_path):
     g._save(999.0, force=True)
     g2 = make(tmp_path)
     assert g2.pos["M"]["freerolled"] is True
+
+
+def test_adds_require_conditions_not_just_price(tmp_path):
+    g = make(tmp_path)
+    g.on_open("M", "M", 1.0, 10.0)
+    g.on_price("M", 2.5, now=1)                   # price bar met, no conditions
+    assert g.pos["M"]["adds"] == 0                # no add without evidence
+    assert g.pos["M"]["freerolled"]               # safety still price-only
+    g.on_price("M", 2.6, now=2, cond=3)           # conditions arrive -> add
+    assert g.pos["M"]["adds"] == 1
+
+
+def test_narrative_veto_blocks_adds(tmp_path):
+    g = make(tmp_path)
+    g.on_open("M", "M", 1.0, 10.0)
+    g.on_price("M", 2.5, now=1, cond=5, veto=True)
+    assert g.pos["M"]["adds"] == 0
+
+
+def test_stale_conditions_expire(tmp_path):
+    from memehound.ghost import COND_FRESH_S
+    g = make(tmp_path)
+    g.on_open("M", "M", 1.0, 10.0)
+    g.on_price("M", 1.2, now=1, cond=4)           # conditions noted early
+    g.on_price("M", 2.5, now=1 + COND_FRESH_S + 5)   # reading long stale
+    assert g.pos["M"]["adds"] == 0
