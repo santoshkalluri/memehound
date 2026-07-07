@@ -1,0 +1,260 @@
+"""Tracker warden — design E (locked): league transfer windows + wildcards.
+
+Governs external wallet trackers (Cielo live, GMGN stub) against the Wallet
+Book's desired state. Rosters change ONLY at transfer windows (bounded swaps,
+inherent hysteresis) plus an event-driven wildcard pool for wakeups. Every
+mutation is journaled with a reason. Manual adds discovered at resync are
+adopted as pins, never "corrected".
+
+Usage:
+    python -m v2.warden window  --state data/v2 [--apply] [--bootstrap]
+    python -m v2.warden wildcard <wallet> --state data/v2 [--apply]
+    python -m v2.warden resync  --state data/v2 [--apply]
+    python -m v2.warden status  --state data/v2
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import time
+
+CIELO_CAP = 50
+RESERVED_WILDCARDS = 5          # kept free for wakeups; windows fill the rest
+MAX_SWAPS_PER_WINDOW = 3
+TENURE_S = 48 * 3600            # a wallet holds its slot at least this long
+WILDCARD_TTL_S = 72 * 3600
+MUTATION_SPACING_S = 4.0        # be gentle: it's the user's own TG account
+
+B58 = re.compile(r"\b[1-9A-HJ-NP-Za-km-z]{32,44}\b")
+
+
+class CieloProvider:
+    """Drives run.py wallet-control cielo (verified live)."""
+    name = "cielo"
+    capacity = CIELO_CAP
+
+    def __init__(self, repo: str):
+        self.repo = repo
+
+    def _run(self, *args: str) -> tuple[bool, str]:
+        cmd = [os.path.join(self.repo, ".venv/bin/python"), "run.py",
+               "wallet-control", "cielo", *args]
+        try:
+            p = subprocess.run(cmd, cwd=self.repo, capture_output=True,
+                               text=True, timeout=120)
+            out = (p.stdout + p.stderr)[-2000:]
+            return p.returncode == 0, out
+        except Exception as e:
+            return False, f"exec-error: {e}"
+
+    def add(self, wallet: str) -> tuple[bool, str]:
+        ok, out = self._run("add", wallet, "--yes")
+        return ok and ("add" in out.lower() or "👍" in out), out
+
+    def remove(self, wallet: str) -> tuple[bool, str]:
+        ok, out = self._run("remove", wallet, "--yes")
+        return ok and ("delet" in out.lower() or "remov" in out.lower()
+                       or "👍" in out), out
+
+    def list(self) -> list[str] | None:
+        ok, out = self._run("list")
+        if not ok:
+            return None
+        return list(dict.fromkeys(B58.findall(out)))
+
+
+class GmgnStubProvider:
+    """Journal-only until the GMGN bot/app grammar is verified."""
+    name = "gmgn_tg"
+    capacity = 2000
+
+    def add(self, wallet):    return False, "gmgn provider not wired (stub)"
+    def remove(self, wallet): return False, "gmgn provider not wired (stub)"
+    def list(self):           return None
+
+
+class Warden:
+    def __init__(self, state_dir: str, provider, repo: str = "."):
+        self.state_dir = state_dir
+        self.provider = provider
+        self.state_path = os.path.join(state_dir, f"warden-{provider.name}.json")
+        self.journal_path = os.path.join(state_dir, "warden-journal.jsonl")
+        self.state = self._load_state()
+
+    # -- state ----------------------------------------------------------------
+    def _load_state(self) -> dict:
+        try:
+            with open(self.state_path, encoding="utf-8") as fh:
+                return json.load(fh)
+        except Exception:
+            return {"roster": {}, "last_window": 0.0}
+
+    def save(self) -> None:
+        tmp = self.state_path + ".tmp"
+        os.makedirs(self.state_dir, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(self.state, fh, indent=1)
+        os.replace(tmp, self.state_path)
+
+    def journal(self, op: str, wallet: str, reason: str, ok: bool | None,
+                detail: str = "") -> None:
+        row = {"t": time.time(), "provider": self.provider.name, "op": op,
+               "wallet": wallet, "reason": reason, "ok": ok,
+               "detail": detail[-300:]}
+        with open(self.journal_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row) + "\n")
+
+    def desired(self) -> list[str]:
+        with open(os.path.join(self.state_dir, "transports.json"),
+                  encoding="utf-8") as fh:
+            return json.load(fh).get(self.provider.name, [])
+
+    # -- the transfer window (§design E) ----------------------------------------
+    def plan_window(self, now: float | None = None,
+                    bootstrap: bool = False) -> list[dict]:
+        """Compute this window's mutations. Bounded by MAX_SWAPS unless
+        bootstrap (initial fill). Pins and young tenure are untouchable."""
+        now = now or time.time()
+        roster = self.state["roster"]
+        desired = self.desired()
+        managed_cap = self.provider.capacity - RESERVED_WILDCARDS
+        target = desired[:managed_cap]
+        plan: list[dict] = []
+        budget = 10**9 if bootstrap else MAX_SWAPS_PER_WINDOW
+
+        # 1. expired wildcards go first (their slot returns to the pool)
+        for w, meta in sorted(roster.items()):
+            if meta.get("wildcard") and now - meta.get("added_at", 0) > WILDCARD_TTL_S:
+                plan.append({"op": "remove", "wallet": w,
+                             "reason": "wildcard-expired"})
+
+        # 2. relegations: in roster, not in target, not protected
+        removable = [w for w, m in roster.items()
+                     if w not in target and not m.get("pinned")
+                     and not m.get("wildcard")
+                     and now - m.get("added_at", 0) >= TENURE_S]
+        removable.sort(key=lambda w: roster[w].get("added_at", 0))
+        # 3. promotions: top of target not yet in roster
+        managed_now = [w for w, m in roster.items()
+                       if not m.get("wildcard")]
+        additions = [w for w in target if w not in roster]
+
+        free = max(0, managed_cap - len(managed_now))
+        swaps = 0
+        for w in additions:
+            if free > 0:
+                plan.append({"op": "add", "wallet": w, "reason": "window-fill"})
+                free -= 1
+            elif swaps < budget and removable:
+                out = removable.pop(0)
+                plan.append({"op": "remove", "wallet": out,
+                             "reason": "relegated: below cut past tenure"})
+                plan.append({"op": "add", "wallet": w,
+                             "reason": "promoted: above cut"})
+                swaps += 1
+            else:
+                break
+        return plan
+
+    def apply(self, plan: list[dict], live: bool) -> dict:
+        done = {"add": 0, "remove": 0, "failed": 0}
+        for step in plan:
+            w, op, reason = step["wallet"], step["op"], step["reason"]
+            if not live:
+                self.journal(f"dry-{op}", w, reason, None)
+                continue
+            ok, out = (self.provider.add(w) if op == "add"
+                       else self.provider.remove(w))
+            self.journal(op, w, reason, ok, out)
+            if ok and op == "add":
+                self.state["roster"][w] = {"added_at": time.time(),
+                                           "wildcard": step.get("wildcard", False)}
+                done["add"] += 1
+            elif ok and op == "remove":
+                self.state["roster"].pop(w, None)
+                done["remove"] += 1
+            else:
+                done["failed"] += 1
+            time.sleep(MUTATION_SPACING_S)
+        if live:
+            self.state["last_window"] = time.time()
+            self.save()
+        return done
+
+    # -- wildcards (event-driven fast lane) -----------------------------------------
+    def wildcard(self, wallet: str) -> list[dict]:
+        n_wild = sum(1 for m in self.state["roster"].values()
+                     if m.get("wildcard"))
+        if n_wild >= RESERVED_WILDCARDS:
+            return []          # pool exhausted; next window/expiry frees one
+        if wallet in self.state["roster"]:
+            return []
+        return [{"op": "add", "wallet": wallet, "wildcard": True,
+                 "reason": "wildcard: wakeup/hot event"}]
+
+    # -- resync (drift detection; manual adds become pins) ------------------------------
+    def resync(self, adopt: bool) -> dict:
+        actual = self.provider.list()
+        if actual is None:
+            return {"error": "provider list unavailable"}
+        roster = self.state["roster"]
+        unknown = [w for w in actual if w not in roster]
+        missing = [w for w in roster if w not in actual]
+        if adopt:
+            for w in unknown:
+                roster[w] = {"added_at": time.time(), "pinned": True}
+                self.journal("adopt-pin", w, "manual add found at resync", True)
+            for w in missing:
+                roster.pop(w, None)
+                self.journal("drift-lost", w,
+                             "provider no longer tracks it", False)
+            self.save()
+        return {"actual": len(actual), "shadow": len(roster),
+                "unknown_adopted" if adopt else "unknown": unknown,
+                "missing" if not adopt else "missing_dropped": missing}
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="memehound v2 tracker warden")
+    ap.add_argument("cmd", choices=["window", "wildcard", "resync", "status"])
+    ap.add_argument("wallet", nargs="?")
+    ap.add_argument("--state", default="data/v2")
+    ap.add_argument("--provider", default="cielo", choices=["cielo", "gmgn_tg"])
+    ap.add_argument("--repo", default=".")
+    ap.add_argument("--apply", action="store_true")
+    ap.add_argument("--bootstrap", action="store_true")
+    args = ap.parse_args()
+
+    provider = (CieloProvider(args.repo) if args.provider == "cielo"
+                else GmgnStubProvider())
+    warden = Warden(args.state, provider, repo=args.repo)
+
+    if args.cmd == "window":
+        plan = warden.plan_window(bootstrap=args.bootstrap)
+        print(json.dumps({"plan": plan, "live": args.apply}, indent=1))
+        if plan:
+            print(json.dumps(warden.apply(plan, live=args.apply), indent=1))
+    elif args.cmd == "wildcard":
+        if not args.wallet:
+            ap.error("wildcard needs a wallet")
+        plan = warden.wildcard(args.wallet)
+        print(json.dumps({"plan": plan, "live": args.apply}, indent=1))
+        if plan:
+            print(json.dumps(warden.apply(plan, live=args.apply), indent=1))
+    elif args.cmd == "resync":
+        print(json.dumps(warden.resync(adopt=args.apply), indent=1))
+    else:
+        r = warden.state["roster"]
+        print(json.dumps({"provider": provider.name, "roster": len(r),
+                          "wildcards": sum(1 for m in r.values()
+                                           if m.get("wildcard")),
+                          "pins": sum(1 for m in r.values()
+                                      if m.get("pinned")),
+                          "last_window": warden.state["last_window"]}, indent=1))
+
+
+if __name__ == "__main__":
+    main()
