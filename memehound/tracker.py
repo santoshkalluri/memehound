@@ -245,6 +245,25 @@ async def wallet_history(rpc: Rpc, addr: str, max_swaps: int = 20,
     solp = await S.sol_price()
     horizon = time.time() - max_age_s
     out: list[WalletEvent] = []
+    # fast path (Helius keys): one call returns full txs newest-first —
+    # ~100x cheaper than the signature walk. Any failure (other providers,
+    # public RPC) silently falls through to the classic path below.
+    fast = getattr(rpc, "transactions_for_address", None)
+    if fast is not None:
+        items, _tok = await fast(addr, limit=min(max_tx, 100))
+        if items is not None:
+            for item in items[:max_tx]:
+                if float(item.get("blockTime") or 0) < horizon:
+                    break
+                sigs_ = (item.get("transaction") or {}).get("signatures") or []
+                for e in parse_swaps(item, addr, solp):
+                    if e["sol_amount"] >= 0.02:
+                        out.append(WalletEvent(wallet=addr,
+                                               sig=sigs_[0] if sigs_ else "?",
+                                               **e))
+                        if len(out) >= max_swaps:
+                            return out
+            return out
     before: str | None = None
     fetched = 0
     while len(out) < max_swaps and fetched < max_tx:

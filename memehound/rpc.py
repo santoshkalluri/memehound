@@ -277,6 +277,23 @@ class Rpc:
             "commitment": "confirmed",
         }])
 
+    async def transactions_for_address(self, addr: str, limit: int = 100,
+                                       pagination_token: str | None = None):
+        """Helius-only: full jsonParsed txs newest-first in ONE call
+        (10 cr/100 txs vs a signature walk + per-tx fetches). Returns
+        (items, pagination_token); (None, None) anywhere it's unsupported —
+        callers fall back to the classic walk."""
+        opts: dict = {"limit": limit, "transactionDetails": "full",
+                      "encoding": "jsonParsed",
+                      "maxSupportedTransactionVersion": 0,
+                      "commitment": "confirmed"}
+        if pagination_token:
+            opts["paginationToken"] = pagination_token
+        res = await self.call("getTransactionsForAddress", [addr, opts])
+        if not isinstance(res, dict):
+            return None, None
+        return res.get("data") or [], res.get("paginationToken")
+
     async def transactions(self, sigs: list[str], chunk_size: int = 20) -> list:
         params = [[sig, {"encoding": "jsonParsed",
                          "maxSupportedTransactionVersion": 0,
