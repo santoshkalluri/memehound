@@ -230,10 +230,56 @@ class Tracker:
                 w.cancel()
 
 
+async def _cache_serve(rpc: Rpc, cache, addr: str, horizon: float,
+                       max_swaps: int, solp: float,
+                       tx_chunk_size: int) -> list[WalletEvent] | None:
+    """Serve a wallet's history from the event cache after a cheap top-up.
+
+    None = cache can't serve (never walked, window deeper than coverage,
+    or too much new activity since the cursor) — caller does the cold walk,
+    which itself repopulates the cache.
+    """
+    from .walletcache import FRESH_SIG_PAGE
+    cur = cache.cursor(addr)
+    if cur is None:
+        return None
+    newest_sig, _newest_ts, floor_ts = cur
+    if floor_ts > horizon:
+        return None                    # caller wants deeper than we covered
+    sigs = await rpc.signatures(addr, limit=FRESH_SIG_PAGE)
+    fresh: list[dict] = []
+    found = not newest_sig             # empty-history cursor: all rows fresh
+    if newest_sig:
+        for row in sigs:
+            if row.get("signature") == newest_sig:
+                found = True
+                break
+            fresh.append(row)
+    else:
+        fresh = list(sigs)
+    if not found:
+        return None                    # >1 page of new activity: cold rewalk
+    good = [r["signature"] for r in fresh if r.get("err") is None]
+    if good:
+        txs = await transactions_for_signatures(rpc, good,
+                                                chunk_size=tx_chunk_size)
+        if any(tx is None for tx in txs):
+            return None    # transient fetch miss: don't advance the cursor
+                           # past a tx we never parsed — cold walk recovers
+        for sig, tx in zip(good, txs):
+            cache.add_events(addr, sig, parse_swaps(tx, addr, solp))
+    if sigs:
+        cache.set_cursor(addr, sigs[0].get("signature") or newest_sig,
+                         float(sigs[0].get("blockTime") or 0), floor_ts)
+    cache.hits += 1
+    return cache.read_events(addr, horizon, max_swaps)
+
+
 async def wallet_history(rpc: Rpc, addr: str, max_swaps: int = 20,
                          max_tx: int = 30,
                          max_age_s: float = HISTORY_MAX_AGE_S,
                          tx_chunk_size: int = 20,
+                         cache=None,
                          ) -> list[WalletEvent]:
     """Recent swaps for one wallet (powers the `wallet` command and the scout).
 
@@ -241,10 +287,26 @@ async def wallet_history(rpc: Rpc, addr: str, max_swaps: int = 20,
     stops at max_swaps swaps / max_tx fetches / the lookback horizon
     (default 3 days: recent form. Position graders pass ~30 days: a slow
     wallet's round-trips simply don't exist on a scalper's ruler).
+
+    With a WalletCache, a previously-walked wallet is served from cache
+    after one cheap signatures call (chain history is immutable); cold
+    walks record events + coverage so the next call is warm.
     """
     solp = await S.sol_price()
     horizon = time.time() - max_age_s
+    if cache is not None:
+        served = await _cache_serve(rpc, cache, addr, horizon, max_swaps,
+                                    solp, tx_chunk_size)
+        if served is not None:
+            return served
+    from .walletcache import Recorder
+    rec = Recorder(cache, addr)
     out: list[WalletEvent] = []
+
+    def done(reached_horizon: bool) -> list[WalletEvent]:
+        rec.commit(horizon, reached_horizon)
+        return out
+
     # fast path (Helius keys): full txs newest-first, paginated until the
     # horizon/depth caps — matches the classic walk's coverage instead of
     # truncating deep-history graders at 100 txs (audit finding #7). Any
@@ -262,50 +324,71 @@ async def wallet_history(rpc: Rpc, addr: str, max_swaps: int = 20,
                 break                     # endpoint unavailable / errored
             page_ok = True
             for item in items:
-                if float(item.get("blockTime") or 0) < horizon:
-                    return out
-                taken += 1
                 sigs_ = (item.get("transaction") or {}).get("signatures") or []
-                for e in parse_swaps(item, addr, solp):
+                sig = sigs_[0] if sigs_ else "?"
+                bt = float(item.get("blockTime") or 0)
+                rec.note_sig(sig, bt)
+                if bt < horizon:
+                    return done(True)
+                rec.note_covered(bt)
+                taken += 1
+                evs = parse_swaps(item, addr, solp)
+                rec.add(sig, evs)
+                for e in evs:
                     if e["sol_amount"] >= 0.02:
-                        out.append(WalletEvent(wallet=addr,
-                                               sig=sigs_[0] if sigs_ else "?",
-                                               **e))
+                        out.append(WalletEvent(wallet=addr, sig=sig, **e))
                         if len(out) >= max_swaps:
-                            return out
+                            return done(False)
                 if taken >= max_tx:
-                    return out
+                    return done(False)
             if not token or not items:
-                return out
+                rec.hit_bottom = True
+                return done(False)
         if page_ok:
-            return out                    # partial fast result beats rewalking
+            return done(False)            # partial fast result beats rewalking
     before: str | None = None
     fetched = 0
     while len(out) < max_swaps and fetched < max_tx:
         sigs = await rpc.signatures(addr, limit=50, before=before)
         if not sigs:
+            if before is None:
+                rec.hit_bottom = True     # empty history (or dead RPC — the
+                                          # cache self-heals on the next call)
             break
         todo: list[str] = []
+        reached = False
+        capped = False
         for row in sigs:
             before = row["signature"]
-            if float(row.get("blockTime") or 0) < horizon:
+            bt = float(row.get("blockTime") or 0)
+            rec.note_sig(row["signature"], bt)
+            if bt < horizon:
+                reached = True
                 break
             if fetched >= max_tx or len(out) >= max_swaps:
+                capped = True
                 break
             if row.get("err") is not None:
+                rec.note_covered(bt)   # failed tx = provably no events
                 continue
+            rec.note_covered(bt)
             todo.append(row["signature"])
             fetched += 1
         txs = await transactions_for_signatures(
             rpc, todo, chunk_size=tx_chunk_size)
         for sig, tx in zip(todo, txs):
-            for e in parse_swaps(tx, addr, solp):
+            evs = parse_swaps(tx, addr, solp)
+            rec.add(sig, evs)
+            for e in evs:
                 if e["sol_amount"] >= 0.02:            # drop dust spam
                     out.append(WalletEvent(wallet=addr, sig=sig, **e))
                     if len(out) >= max_swaps:
-                        return out
-        if before and sigs and float(sigs[-1].get("blockTime") or 0) < horizon:
-            return out
+                        return done(reached)
+        if reached:
+            return done(True)
+        if capped:
+            return done(False)
         if len(sigs) < 50:
+            rec.hit_bottom = True
             break
-    return out
+    return done(rec.hit_bottom)

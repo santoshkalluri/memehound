@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import time
 
-from . import sources as S, tape
+from . import marketstructure, sources as S, tape
 from .models import Token
 from .rpc import Rpc
 
@@ -43,6 +43,7 @@ class Enricher:
         self._tape: dict[str, tuple[float, tuple | None]] = {}
         self._gmgn: dict[str, tuple[float, dict]] = {}
         self.traderdb = None                      # set by the app after Store loads
+        self.clusters = None                      # set by the app (whale dedup)
         self.gmgn_deep_allowed: set[str] | None = None
         self.tape_window = None                   # streamed tape (radar.tape_stream)
         self.gecko_tape_allowed: set[str] | None = None   # None = uncapped
@@ -145,12 +146,27 @@ class Enricher:
                             if self.traderdb else None)
                     whale = max((t.get("usd") or 0.0 for t in trades
                                  if t.get("side") == "buy"), default=0.0)
-                    cached = (fp["organic"] if fp else None, flow, whale)
+                    same = (self.clusters.same
+                            if self.clusters is not None else None)
+                    ms = marketstructure.flow_metrics(
+                        trades, await S.sol_price() or 0.0, same_entity=same)
+                    ms["_thick"] = fp is not None
+                    cached = (fp["organic"] if fp else None, flow, whale, ms)
                     self._tape[tok.mint] = (now, cached)
-            organic, flow, whale = (cached if cached and len(cached) == 3
-                                    else (None, None, 0.0))
+            organic, flow, whale, ms = (
+                (*cached, None) if cached and len(cached) == 3
+                else cached if cached and len(cached) == 4
+                else (None, None, 0.0, None))
             tok.tape_organic = organic
             tok.whale_buy = round(whale, 2)
+            if ms is not None:
+                tok.whale_net_sol = ms["whale_net_sol"]
+                tok.dolphin_net_sol = ms["dolphin_net_sol"]
+                tok.large_buyers = ms["large_buyers"]
+                tok.flow_breadth = ms["flow_breadth"]
+                tok.phase = marketstructure.classify_phase(
+                    ms, tok.chg_h1, tok.vol_m5, tok.vol_h1,
+                    min_trades_met=bool(ms.get("_thick")))
             if flow:
                 tok.inflow_proven = flow["proven"]
                 tok.inflow_promising = flow["promising"]

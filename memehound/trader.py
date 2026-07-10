@@ -110,6 +110,9 @@ class Shadow:
                                      "src": len(tok.sources),
                                      "shake": tok.shakeout,
                                      "whale": tok.whale_buy,
+                                     "phase": tok.phase,
+                                     "whale_net": tok.whale_net_sol,
+                                     "large_buyers": tok.large_buyers,
                                      "meta": tok.meta_heat,
                                      "utc_h": time.gmtime(now).tm_hour,
                                      "trend": tok.trend}})
@@ -1140,28 +1143,6 @@ class Trader:
                 evidence=token_snapshot(tok),
             )
             return                    # no martingale re-buys of a fresh loser
-        # regime gate: the shadow ledger's own recent hit rate decides whether
-        # the autonomous lane is allowed to hunt. Bad tape -> it parks itself.
-        rate, n = self.shadow.recent_hit_rate(lookback=c.regime_lookback)
-        min_samples = int(getattr(c, "min_regime_samples", 6))
-        regime_ok = n >= min_samples and rate >= c.regime_min_hit
-        if regime_ok != self._regime_ok:
-            self._regime_ok = regime_ok
-            self.log(f"{'☀️ regime clear' if regime_ok else '🌧 regime gate'}: "
-                     f"{rate:.0%} hit over last {n} signals — fresh-green "
-                     f"{'hunting' if regime_ok else 'parked'}")
-        if not regime_ok:
-            self.shadow.mark("fresh-green", tok)   # keep measuring while parked
-            self.audit.write(
-                "strategy", "fresh-green",
-                mint=tok.mint,
-                decision="shadow-only",
-                reason="regime-parked",
-                evidence={"hit_rate": round(rate, 3), "samples": n,
-                          "min_samples": min_samples,
-                          "token": token_snapshot(tok)},
-            )
-            return
         age = tok.age_min
         if age is None or age > c.fresh_green_max_age_min:
             self.audit.write(
@@ -1185,6 +1166,31 @@ class Trader:
                 decision="skip",
                 reason="shakeout-dipping",
                 evidence={"token": token_snapshot(tok)},
+            )
+            return
+        # regime gate: the lane's OWN recent hit rate decides whether it may
+        # hunt — measured on fresh-green signals only, so a flood of unrelated
+        # radar greens can't bench it. Age/shakeout filters run first, so the
+        # parked scoreboard only accumulates signals the lane would take.
+        rate, n = self.shadow.recent_hit_rate(kinds=("fresh-green",),
+                                              lookback=c.regime_lookback)
+        min_samples = int(getattr(c, "min_regime_samples", 6))
+        regime_ok = n >= min_samples and rate >= c.regime_min_hit
+        if regime_ok != self._regime_ok:
+            self._regime_ok = regime_ok
+            self.log(f"{'☀️ regime clear' if regime_ok else '🌧 regime gate'}: "
+                     f"{rate:.0%} hit over last {n} signals — fresh-green "
+                     f"{'hunting' if regime_ok else 'parked'}")
+        if not regime_ok:
+            self.shadow.mark("fresh-green", tok)   # keep measuring while parked
+            self.audit.write(
+                "strategy", "fresh-green",
+                mint=tok.mint,
+                decision="shadow-only",
+                reason="regime-parked",
+                evidence={"hit_rate": round(rate, 3), "samples": n,
+                          "min_samples": min_samples,
+                          "token": token_snapshot(tok)},
             )
             return
         if len(self.positions) >= c.max_open_positions or self.breaker(sol_price):

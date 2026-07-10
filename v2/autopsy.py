@@ -96,15 +96,72 @@ def load_gainers(path: str) -> list[dict]:
         return json.load(fh)
 
 
+# -- trading outcomes (capture + participation + giveback) --------------------------
+
+def load_trades(data_dir: str) -> dict[str, dict]:
+    """mint -> {opens, closes, pnl_usd} from the paper ledger."""
+    out: dict[str, dict] = {}
+    path = os.path.join(data_dir, "ledger.jsonl")
+    if not os.path.exists(path):
+        return out
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            try:
+                d = json.loads(line)
+            except Exception:
+                continue
+            mint = d.get("mint")
+            if not mint:
+                continue
+            row = out.setdefault(mint, {"opens": 0, "closes": 0, "pnl_usd": 0.0})
+            if d.get("kind") == "open":
+                row["opens"] += 1
+            elif d.get("kind") == "close":
+                row["closes"] += 1
+                row["pnl_usd"] += float(d.get("pnl_usd") or 0.0)
+    return out
+
+
+def giveback_stats(data_dir: str) -> dict:
+    """Banked vs peak on closed positions (the SAPIJIJU number): of the
+    profit that existed at peak, how much did we keep?"""
+    path = os.path.join(data_dir, "trader_state.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            closed = (json.load(fh).get("closed") or [])
+    except Exception:
+        return {"positions": 0}
+    banked = potential = 0.0
+    winners = 0
+    for c in closed:
+        entry, peak = c.get("entry_price") or 0.0, c.get("peak_price") or 0.0
+        usd_in = c.get("usd_in") or 0.0
+        if entry <= 0 or peak <= entry or usd_in <= 0:
+            continue
+        winners += 1
+        potential += usd_in * (peak / entry - 1.0)
+        banked += float(c.get("realized_usd") or 0.0)
+    return {"positions": len(closed), "peaked_winners": winners,
+            "peak_profit_usd": round(potential, 2),
+            "banked_usd": round(banked, 2),
+            "capture_ratio": round(banked / potential, 3) if potential else None}
+
+
 # -- the autopsy ---------------------------------------------------------------------
 
 def autopsy(gainers: list[dict], seen: dict[str, dict],
+            trades: dict[str, dict] | None = None,
             now: float | None = None) -> dict:
     now = now or time.time()
-    rows, hits = [], 0
+    trades = trades or {}
+    rows, hits, acted, part_pnl = [], 0, 0, 0.0
     for g in gainers:
         mint = g["mint"]
         s = seen.get(mint)
+        tr = trades.get(mint)
+        if tr and tr["opens"]:
+            acted += 1
+            part_pnl += tr["pnl_usd"]
         if s:
             hits += 1
             lead_h = ((now - s["first_seen"]) / 3600.0
@@ -112,6 +169,8 @@ def autopsy(gainers: list[dict], seen: dict[str, dict],
             rows.append({**g, "seen": True,
                          "lead_time_h": round(lead_h, 2) if lead_h else None,
                          "doors": s["doors"],
+                         "traded": bool(tr and tr["opens"]),
+                         "trade_pnl_usd": round(tr["pnl_usd"], 2) if tr else None,
                          "last_decision": s["decisions"][-1] if s["decisions"] else None})
         else:
             rows.append({**g, "seen": False, "lead_time_h": None,
@@ -120,12 +179,24 @@ def autopsy(gainers: list[dict], seen: dict[str, dict],
                          "non-pump birth or pre-corpus token"})
     recall = round(hits / len(gainers), 3) if gainers else None
     return {"generated_at": now, "runners": len(gainers), "seen": hits,
-            "recall": recall, "rows": rows}
+            "recall": recall,
+            "captured": acted,
+            "capture_rate": round(acted / len(gainers), 3) if gainers else None,
+            "participation_pnl_usd": round(part_pnl, 2),
+            "rows": rows}
 
 
 def render(report: dict) -> str:
     lines = [f"MOONER AUTOPSY — runners {report['runners']}, "
-             f"seen {report['seen']}, RECALL {report['recall']}"]
+             f"seen {report['seen']}, RECALL {report['recall']}, "
+             f"captured {report.get('captured')}, "
+             f"participation ${report.get('participation_pnl_usd')}"]
+    gb = report.get("giveback") or {}
+    if gb.get("capture_ratio") is not None:
+        lines.append(f"  giveback: banked ${gb['banked_usd']} of "
+                     f"${gb['peak_profit_usd']} peak "
+                     f"(capture_ratio {gb['capture_ratio']}, "
+                     f"{gb['peaked_winners']} peaked winners)")
     for r in report["rows"]:
         if r["seen"]:
             lines.append(f"  ✅ {r.get('symbol','?'):<12} lead {r['lead_time_h']}h "
@@ -153,7 +224,8 @@ def main() -> None:
         ap.error("need --gainers-file or --fetch")
 
     seen = load_seen(args.data)
-    report = autopsy(gainers, seen)
+    report = autopsy(gainers, seen, trades=load_trades(args.data))
+    report["giveback"] = giveback_stats(args.data)
     print(render(report))
     if args.out:
         with open(args.out, "w", encoding="utf-8") as fh:

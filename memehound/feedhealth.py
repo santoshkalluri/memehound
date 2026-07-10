@@ -1,0 +1,126 @@
+"""Data-source health from published files — nothing else.
+
+Every feed that matters leaves a heartbeat on disk: the daemon tails
+watch.log, the scan rewrites radar.json, the launch lane appends
+launches.jsonl, each ear service touches its own state/checkpoint, the
+Codex collector grows its JSONL. Freshness of those files IS the
+up/down truth, and reading mtimes costs nothing — so the pulse page can
+answer "are my data sources running?" without constructing the engine,
+opening SQLite, or shelling out to systemctl (pulse doctrine, H3/H4).
+
+Each source carries its own cadence: ok_s is the longest silence that
+is still normal for that feed, warn_s the point where silence means
+trouble. Cielo alerts are bursty (long quiets are healthy); the scan
+loop writing nothing for two minutes is not.
+"""
+from __future__ import annotations
+
+import json
+import os
+import time
+
+# (label, relative path or absolute, ok_s, warn_s)
+# launches.jsonl is written at OUTCOME time (a watched launch resolving),
+# so after a restart it is honestly quiet for a full watch window — its
+# clock is lax by design; the live launch tape is judged from the 🚀
+# lines instead (see _launch_tape_age).
+_FILE_SOURCES = (
+    ("daemon", "watch.log", 120, 600),
+    ("scan", "radar.json", 180, 600),
+    ("outcomes", "launches.jsonl", 2700, 7200),
+    ("gmgn-x", os.path.join("gmgn_x_bridge", "checkpoint.json"), 120, 600),
+    ("gmgn-tg", "gmgn_telegram_adapter.db-wal", 600, 3600),
+    # heartbeat = message OR successful 30-min label refresh (a real TG
+    # round trip) — alert lulls are organic (2026-07-09: 3h quiet was
+    # wallets napping, not an outage) and must not read as down
+    ("cielo", "cielo-listener-heartbeat.json", 2700, 2 * 3600),
+    ("gmgn-wal", "gmgn-wallet-bridge-state.json", 300, 1800),
+    ("collect", "/home/user/private_feeds/out/"
+     "gmgn_wallet_trades_prod.jsonl", 120, 600),
+    ("v2-brdg", os.path.join("v2", "tokenbook.jsonl"), 120, 600),
+)
+
+STATES = ("ok", "stale", "down")
+LAUNCH_OK_S, LAUNCH_WARN_S = 120, 600
+
+
+def _launch_tape_age(data_dir: str, now: float) -> float | None:
+    """Age of the last 🚀 line in the watch.log tail (the launch feed's
+    true arrival heartbeat; lines carry local HH:MM:SS, midnight-safe)."""
+    path = os.path.join(data_dir, "watch.log")
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as fh:
+            fh.seek(max(0, size - 64 * 1024))
+            lines = fh.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        if "🚀" not in line or len(line) < 8:
+            continue
+        try:
+            h, m, s = (int(x) for x in line[:8].split(":"))
+        except ValueError:
+            continue
+        lt = time.localtime(now)
+        stamp = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, h, m, s,
+                             0, 0, -1))
+        age = now - stamp
+        if age < -60:                  # stamped "later than now": yesterday
+            age += 86400
+        return max(0.0, age)
+    return None
+
+
+def age_fmt(s: float | None) -> str:
+    if s is None:
+        return "—"
+    if s < 90:
+        return f"{s:.0f}s"
+    if s < 5400:
+        return f"{s / 60:.0f}m"
+    return f"{s / 3600:.1f}h"
+
+
+def source_rows(data_dir: str, now: float | None = None) -> list[dict]:
+    """One row per source: name, age_s (None = missing), state."""
+    now = now or time.time()
+    rows = []
+
+    def state_of(age, ok_s, warn_s):
+        return ("down" if age is None or age > warn_s
+                else "stale" if age > ok_s else "ok")
+
+    age = _launch_tape_age(data_dir, now)
+    rows.append({"name": "launch", "age_s": age,
+                 "state": state_of(age, LAUNCH_OK_S, LAUNCH_WARN_S)})
+    for name, path, ok_s, warn_s in _FILE_SOURCES:
+        full = path if os.path.isabs(path) else os.path.join(data_dir, path)
+        try:
+            age = max(0.0, now - os.stat(full).st_mtime)
+        except OSError:
+            age = None
+        rows.append({"name": name, "age_s": age,
+                     "state": state_of(age, ok_s, warn_s)})
+    return rows
+
+
+def worst_state(rows: list[dict]) -> str:
+    order = {s: i for i, s in enumerate(STATES)}
+    return max((r["state"] for r in rows), key=order.get, default="ok")
+
+
+def snapshot(data_dir: str, now: float | None = None) -> dict:
+    """Machine-readable health, for anything beyond the pulse page."""
+    rows = source_rows(data_dir, now)
+    return {"t": now or time.time(), "worst": worst_state(rows),
+            "sources": rows}
+
+
+def main() -> int:                     # python -m memehound.feedhealth
+    print(json.dumps(snapshot("data"), indent=1))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

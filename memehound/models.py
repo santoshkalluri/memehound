@@ -60,6 +60,12 @@ class Token:
     inflow_promising: int = 0
     inflow_dumb: int = 0      # proven losers buying = exit liquidity arriving
     whale_buy: float = 0.0    # largest single buy (USD) in the tape window
+    phase: str = "unknown"    # market-structure phase (spec 2026-07-08):
+                              # quiet-accum|ignition|markup|distribution|decline
+    whale_net_sol: float = 0.0    # net whale flow in the tape window (SOL)
+    dolphin_net_sol: float = 0.0
+    large_buyers: int = 0         # distinct whale/dolphin buyers (deduped)
+    flow_breadth: int = 0         # distinct buyers, all sizes
     shakeout: str = "unknown" # pre | dipping | reclaiming — first-dip state
     meta_heat: int = 0        # name matches the running winner narrative
 

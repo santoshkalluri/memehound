@@ -28,6 +28,8 @@ SUB = "₀₁₂₃₄₅₆₇₈₉"
 WIDE_AT = 118          # columns needed for the two-pane layout + full table
 INTEL_CONTEXT_AT = 140  # columns needed for dense intel + source context
 INTEL_VERBOSE_AT = 202  # columns needed for page-2 source-context columns
+LANES_AT = 140         # columns needed for the page-1 LANES side panel
+LANES_W = 52           # side panel width; positions keep >= the tested 88 cols
 LINE_RE = re.compile(r"^(\d\d:\d\d:\d\d)\s+(.*)$")
 TRADE_FEED_RE = re.compile(
     r"(?:\b(?:PAPER|LIVE)\s+(?:BUY|SELL|SOLD)\b|👁.*\b(?:BUY|SELL|SOLD)\b)"
@@ -760,12 +762,86 @@ def selected_position_summary(selected_pos, prices: dict,
 def position_trade_controls(selected_pos, prices: dict, *, scroll: int = 0,
                             visible: int = 0, total: int = 0) -> Table:
     t = Table.grid(expand=True, padding=(0, 1))
-    t.add_column(ratio=1, overflow="ellipsis")
+    # no_wrap: a wrapped control row would shift every position row down one
+    # line and break the mouse row-mapping (LANES panel narrows this panel)
+    t.add_column(ratio=1, overflow="ellipsis", no_wrap=True)
     t.add_column(justify="right", no_wrap=True)
     t.add_row(selected_position_summary(selected_pos, prices, scroll,
                                         visible, total),
               position_action_buttons())
     return t
+
+
+def trade_lanes_width(width: int) -> int:
+    """Columns the page-1 LANES side panel takes (0 = panel hidden).
+
+    Mouse hitboxes for the positions controls are computed against the
+    POSITIONS panel width — callers subtract this before mapping clicks."""
+    return LANES_W if width >= LANES_AT else 0
+
+
+LANE_STATE_STYLES = {
+    "hunting": ("✓ hunting", "green"),
+    "armed": ("✓ armed", "green"),
+    "parked": ("🌧 parked", "yellow"),
+    "warmup": ("… warmup", "bright_black"),
+    "full": ("■ full", "yellow"),
+    "budget": ("■ budget", "yellow"),
+    "off": ("· off", "bright_black"),
+}
+
+
+def lane_state_text(state: str) -> Text:
+    label, style = LANE_STATE_STYLES.get(str(state or ""), (str(state), "dim"))
+    return Text(label, style=style)
+
+
+def lane_hit_text(hit, bar) -> Text:
+    if not hit or not hit[1]:
+        return Text("—", style="dim")
+    rate, n = float(hit[0]), int(hit[1])
+    if bar is None:
+        style = "cyan"
+    else:
+        style = "green" if rate >= float(bar) else "red"
+    return Text(f"{rate:.0%}/{n}", style=style)
+
+
+def lanes_panel(lanes: dict) -> Group:
+    """Page-1 side panel: one row per entry lane — live state, the lane's
+    own recent hit rate, and its loudest block reason from the audit tail.
+    Answers "why is it (not) buying right now?" without opening decisions.jsonl."""
+    t = Table(box=box.SIMPLE_HEAD, expand=True, pad_edge=False,
+              padding=(0, 1), header_style="bold bright_black")
+    # measured content budget inside the 52-col panel: 38 cells
+    cols = (("lane", "left", 11), ("state", "left", 9),
+            ("hit60", "right", 7), ("block 15m", "left", 11))
+    labels = {"launch-smart": "launch-sm"}
+    for name, justify, width in cols:
+        t.add_column(name, width=width, no_wrap=True, justify=justify,
+                     overflow="ellipsis" if name.startswith("block") else "crop")
+    for row in lanes.get("rows") or []:
+        lane = str(row.get("lane", "?"))
+        t.add_row(Text(labels.get(lane, lane)[:11], style="bold"),
+                  lane_state_text(row.get("state")),
+                  lane_hit_text(row.get("hit"), row.get("bar")),
+                  Text(str(row.get("block") or "·"),
+                       style="yellow" if row.get("block") else "dim"))
+    if not lanes.get("rows"):
+        t.add_row(Text("no lanes", style="dim"), "", "", "")
+    book = lanes.get("book") or {}
+    line = Text()
+    line.append(" book ", style="bright_black")
+    open_n = int(book.get("open", 0))
+    max_n = int(book.get("max", 0))
+    line.append(f"{open_n}/{max_n} open",
+                style="yellow" if max_n and open_n >= max_n else "bold")
+    line.append("  ·  day ", style="bright_black")
+    spent = float(book.get("spent", 0.0))
+    budget = float(book.get("budget", 0.0))
+    line.append(f"{spent:.1f}/{budget:.0f} SOL",
+                style="yellow" if budget and spent >= budget else "bold")
+    return Group(t, line)
 
 
 def trade_position_max_rows(width: int, height: int) -> int:
@@ -1271,22 +1347,39 @@ def compact_memehound_trade_lines(lines: list[str]) -> list[str]:
     ]
 
 
+MEMEHOUND_TAPE_COMPACT_AT = 84   # panel narrower than this drops size+px
+
+
 def memehound_tape_panel(lines: list[str], max_rows: int,
-                         scroll: int = 0, ledger_closes=None) -> Table:
+                         scroll: int = 0, ledger_closes=None,
+                         width: int | None = None) -> Table:
+    # narrow panels (page-3 lower split) render a compact column set —
+    # letting Rich collapse the full set crops time/side/why into confetti
+    compact = bool(width and width < MEMEHOUND_TAPE_COMPACT_AT)
     t = Table(box=box.SIMPLE_HEAD, expand=True, pad_edge=False,
               padding=(0, 1), header_style="bold bright_black")
-    cols = (
-        ("time", "left", 8),
-        ("side", "left", 4),
-        ("token", "left", 8),
-        ("size", "right", 6),
-        ("px", "right", 9),
-        ("move", "right", 6),
-        ("why", "left", 10),
-        ("pnl", "right", 8),
-    )
-    for name, justify, width in cols:
-        t.add_column(name, justify=justify, no_wrap=True, width=width,
+    if compact:
+        cols = (
+            ("time", "left", 8),
+            ("side", "left", 4),
+            ("token", "left", 10),
+            ("move", "right", 6),
+            ("why", "left", 8),
+            ("pnl", "right", 8),
+        )
+    else:
+        cols = (
+            ("time", "left", 8),
+            ("side", "left", 4),
+            ("token", "left", 8),
+            ("size", "right", 6),
+            ("px", "right", 9),
+            ("move", "right", 6),
+            ("why", "left", 10),
+            ("pnl", "right", 8),
+        )
+    for name, justify, col_width in cols:
+        t.add_column(name, justify=justify, no_wrap=True, width=col_width,
                      overflow="crop")
     rows = memehound_tape_rows(lines, ledger_closes=ledger_closes)
     max_rows = max(1, int(max_rows or 1))
@@ -1298,19 +1391,32 @@ def memehound_tape_panel(lines: list[str], max_rows: int,
             "red" if row["move"].startswith("-") else "dim")
         pnl_style = "green" if row["pnl"].startswith("+") else (
             "red" if row["pnl"].startswith("-") else "dim")
-        t.add_row(
+        cells = [
             Text(row["time"], style="bright_black"),
             Text(row["side"], style=side_style),
             Text(row["token"], style="bold"),
-            Text(row["size"], style="white"),
-            Text(row["price"] or "·", style="cyan" if row["price"] else "dim"),
+        ]
+        if not compact:
+            cells.append(Text(row["size"], style="white"))
+            cells.append(Text(row["price"] or "·",
+                              style="cyan" if row["price"] else "dim"))
+        cells.extend([
             Text(row["move"], style=move_style),
             Text(row["why"] or "·", style="yellow" if row["why"] else "dim"),
             Text(row["pnl"] or "·", style=pnl_style),
-        )
+        ])
+        t.add_row(*cells)
     if not rows:
-        t.add_row(Text("no bot trades", style="dim"), "", "", "", "", "", "", "")
+        t.add_row(Text("no bot trades", style="dim"),
+                  *[""] * (len(cols) - 1))
     return t
+
+
+def shorten_addresses(line: str) -> str:
+    """Base58 addresses -> 4…4 form. TRADES-panel display only: the log and
+    the wide FEED panel keep full addresses (grep-ability)."""
+    return re.sub(r"\b([1-9A-HJ-NP-Za-km-z]{32,44})\b",
+                  lambda m: f"{m.group(1)[:4]}…{m.group(1)[-4:]}", line)
 
 
 def smart_wallet_trade_lines(lines: list[str]) -> list[str]:
@@ -1354,53 +1460,68 @@ def feed_panel(lines: list[str], max_rows: int, width: int = 100,
 def header_bar(*, mode, daemon, ws_live, pushes, sol, scan_n, scan_age,
                n_radar, n_wallets, breaker, day_pnl_usd, total_pnl_usd,
                overall_spent_sol, regime, unrealized_pnl_usd=0.0,
-               db=None, page=None, compact: bool = False) -> Panel:
-    h = Text()
-    h.append(" memehound ", style="bold white on dark_green")
-    if mode:
-        h.append(f" {mode} ",
-                 style="bold white on red" if mode == "LIVE"
-                 else "black on cyan")
-    if daemon is not None:
-        h.append(" ● UP " if daemon else " ○ DOWN ",
-                 style="black on green" if daemon else "white on red")
-    if regime is not None:
-        rate, n = regime
-        if n >= 6:
-            good = rate >= 0.35
-            h.append(f" {'☀' if good else '🌧'} {rate:.0%}/{n} ",
-                     style="black on green" if good else "black on yellow")
-    if breaker:
-        h.append(f" ⛔ {breaker} ", style="black on yellow")
-    if ws_live is not None:
-        h.append(" ws" if ws_live else " ws-", style="yellow")
-        h.append(f"{pushes} ", style="bright_black")
-    h.append(f"  SOL ${sol:,.0f}", style="bold")
-    h.append(f" | #{scan_n}", style="white")
-    if scan_age is not None:
-        h.append(f" {scan_age:.0f}s", style="bright_black")
-    h.append(f" | {page_label(page)}", style="cyan")
-    if compact:
-        h.append(f" | r{n_radar}", style="white")
-    else:
-        h.append(f" | r{n_radar} | c{n_wallets}", style="white")
-    if not compact:
-        h.append(" | day pnl ", style="white")
-        h.append(f"${day_pnl_usd:+.2f}",
-                 style="bold green" if day_pnl_usd >= 0 else "bold red")
-        h.append(" | total pnl ", style="white")
-        h.append(f"${total_pnl_usd:+.2f}",
-                 style="bold green" if total_pnl_usd >= 0 else "bold red")
-        h.append(" | unrl pnl ", style="white")
-        h.append(f"${unrealized_pnl_usd:+.2f}",
-                 style="green" if unrealized_pnl_usd >= 0 else "red")
-        h.append(" | invested ", style="white")
-        h.append(f"{overall_spent_sol:.2f} SOL", style="bold cyan")
-    if db and not compact:
-        h.append(f"  | sensors {db.get('proven', 0)}✓ {db.get('promising', 0)}≈ "
-                 f"of {db.get('graded', 0)}", style="magenta")
-    if not compact:
-        h.append(f"  | {time.strftime('%H:%M:%S')}", style="bright_black")
+               db=None, page=None, compact: bool = False,
+               width: int | None = None) -> Panel:
+    def assemble(show_clock: bool, show_db: bool, show_unrl: bool) -> Text:
+        h = Text()
+        h.append(" memehound ", style="bold white on dark_green")
+        if mode:
+            h.append(f" {mode} ",
+                     style="bold white on red" if mode == "LIVE"
+                     else "black on cyan")
+        if daemon is not None:
+            h.append(" ● UP " if daemon else " ○ DOWN ",
+                     style="black on green" if daemon else "white on red")
+        if regime is not None:
+            rate, n = regime
+            if n >= 6:
+                good = rate >= 0.35
+                h.append(f" {'☀' if good else '🌧'} {rate:.0%}/{n} ",
+                         style="black on green" if good else "black on yellow")
+        if breaker:
+            h.append(f" ⛔ {breaker} ", style="black on yellow")
+        if ws_live is not None:
+            h.append(" ws" if ws_live else " ws-", style="yellow")
+            h.append(f"{pushes} ", style="bright_black")
+        h.append(f"  SOL ${sol:,.0f}", style="bold")
+        h.append(f" | #{scan_n}", style="white")
+        if scan_age is not None:
+            h.append(f" {scan_age:.0f}s", style="bright_black")
+        h.append(f" | {page_label(page)}", style="cyan")
+        if compact:
+            h.append(f" | r{n_radar}", style="white")
+        else:
+            h.append(f" | r{n_radar} | c{n_wallets}", style="white")
+        if not compact:
+            h.append(" | day pnl ", style="white")
+            h.append(f"${day_pnl_usd:+.2f}",
+                     style="bold green" if day_pnl_usd >= 0 else "bold red")
+            h.append(" | total pnl ", style="white")
+            h.append(f"${total_pnl_usd:+.2f}",
+                     style="bold green" if total_pnl_usd >= 0 else "bold red")
+            if show_unrl:
+                h.append(" | unrl pnl ", style="white")
+                h.append(f"${unrealized_pnl_usd:+.2f}",
+                         style="green" if unrealized_pnl_usd >= 0 else "red")
+            h.append(" | invested ", style="white")
+            h.append(f"{overall_spent_sol:.2f} SOL", style="bold cyan")
+        if db and not compact and show_db:
+            h.append(f"  | sensors {db.get('proven', 0)}✓ "
+                     f"{db.get('promising', 0)}≈ "
+                     f"of {db.get('graded', 0)}", style="magenta")
+        if not compact and show_clock:
+            h.append(f"  | {time.strftime('%H:%M:%S')}", style="bright_black")
+        return h
+
+    # money numbers must never fall off the right edge: drop the least
+    # important segments (clock, then sensors, then unrl) until the bar fits
+    h = assemble(True, True, True)
+    if width:
+        for flags in ((False, True, True), (False, False, True),
+                      (False, False, False)):
+            if h.cell_len <= width - 2:
+                break
+            h = assemble(*flags)
     return Panel(Align.left(h), box=box.HEAVY, border_style="dark_green",
                  padding=0)
 
@@ -1496,7 +1617,8 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
           wallets_scroll: int = 0,
           ledger_closes=None,
           selected_position_mint: str | None = None,
-          position_scroll: int = 0) -> Layout:
+          position_scroll: int = 0,
+          lanes: dict | None = None) -> Layout:
     page = page_key(page)
     feed_scroll = max(0, int(feed_scroll or 0))
     trades_scroll = max(0, int(trades_scroll or 0))
@@ -1550,6 +1672,9 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
             if page == "diag":
                 body["lower"].split_row(Layout(name="api", ratio=2),
                                         Layout(name="diag_detail", ratio=3))
+            elif lanes is not None and trade_lanes_width(console.width):
+                body["lower"].split_row(Layout(name="pos", ratio=1),
+                                        Layout(name="lanes", size=LANES_W))
             else:
                 body["lower"].split_row(Layout(name="pos", ratio=1))
             feed_rows = max(5, height - radar_rows - 10)
@@ -1585,7 +1710,8 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
         n_wallets=n_wallets, breaker=breaker, day_pnl_usd=day_pnl,
         total_pnl_usd=total_pnl, unrealized_pnl_usd=unrealized_pnl,
         overall_spent_sol=overall_spent_sol,
-        regime=regime, db=db, page=page, compact=not wide))
+        regime=regime, db=db, page=page, compact=not wide,
+        width=console.width))
     if page != "flow":
         radar_title = (f"[bold]DIAGNOSTICS[/] [bright_black]"
                        f"{getattr(diagnostics, 'worst_status', 'UNKNOWN')}[/]"
@@ -1645,6 +1771,13 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
                   f"closed {s['closed']} · unrl pnl ${unrealized_pnl:+.2f} · "
                   f"banked ${open_banked:+.2f}[/]",
             title_align="left", box=box.ROUNDED, border_style="bright_black"))
+        if lanes is not None and trade_lanes_width(console.width):
+            body["lanes"].update(Panel(
+                lanes_panel(lanes),
+                title="[bold]LANES[/] [bright_black]entry gates · "
+                      "blocks last 15m[/]",
+                title_align="left", box=box.ROUNDED,
+                border_style="bright_black"))
     if page == "flow":
         visible_feed = feed
         feed_title = "[bold]FEED[/] [bright_black]radar/event stream"
@@ -1660,8 +1793,9 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
             trades_title += f" · ↑{trades_scroll}"
         trades_title += "[/]"
         body["trades"].update(Panel(
-            feed_panel(trade_feed_lines(feed), feed_rows, trade_feed_w,
-                       trades_scroll),
+            feed_panel([shorten_addresses(ln)
+                        for ln in trade_feed_lines(feed)],
+                       feed_rows, trade_feed_w, trades_scroll),
             title=trades_title, title_align="left",
             box=box.ROUNDED, border_style="bright_black"))
         memehound_title = "[bold]MEMEHOUND[/] [bright_black]bot tape: buy/sell% move reason"
@@ -1670,7 +1804,8 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
         memehound_title += "[/]"
         body["memehound"].update(Panel(
             memehound_tape_panel(feed, lower_rows, memehound_scroll,
-                                 ledger_closes=ledger_closes),
+                                 ledger_closes=ledger_closes,
+                                 width=lower_feed_w),
             title=memehound_title,
             title_align="left", box=box.ROUNDED,
             border_style="bright_black"))

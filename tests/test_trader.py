@@ -336,7 +336,7 @@ def test_fresh_green_regime_gate_and_reentry_cooldown(cfg):
     # bad regime: 8 scored signals, 1 winner
     now = time.time()
     for i in range(8):
-        t.shadow.marks.append({"mint": f"m{i}", "symbol": "s", "kind": "green",
+        t.shadow.marks.append({"mint": f"m{i}", "symbol": "s", "kind": "fresh-green",
                                "t0": now - i, "p0": 1.0, "p15": 1.0,
                                "p60": 1.5 if i == 0 else 0.5, "p240": 1.0})
     run(t.maybe_fresh_green(tok, 80.0))
@@ -359,13 +359,13 @@ def test_fresh_green_requires_minimum_regime_samples(cfg):
     now = time.time()
     for i in range(cfg.copy.min_regime_samples - 1):
         t.shadow.marks.append({"mint": f"warm{i}", "symbol": "s",
-                               "kind": "green", "t0": now - i, "p0": 1.0,
+                               "kind": "fresh-green", "t0": now - i, "p0": 1.0,
                                "p15": 1.0, "p60": 2.0, "p240": 2.0})
     run(t.maybe_fresh_green(tok, 80.0))
     assert "WARMUP" not in t.positions
 
     t.shadow.marks.append({"mint": "warm-last", "symbol": "s",
-                           "kind": "green", "t0": now + 1, "p0": 1.0,
+                           "kind": "fresh-green", "t0": now + 1, "p0": 1.0,
                            "p15": 1.0, "p60": 2.0, "p240": 2.0})
     run(t.maybe_fresh_green(tok, 80.0))
     assert "WARMUP" in t.positions

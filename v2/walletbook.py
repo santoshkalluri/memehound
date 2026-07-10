@@ -93,10 +93,17 @@ class WalletBook:
 
     # -- activity + grades ----------------------------------------------------------
     def note_trade(self, wallet: str, now: float | None = None) -> None:
-        row = self.see(wallet, now)
         now = now or time.time()
-        row["prev_trade_at"] = row["last_trade_at"]
-        row["last_trade_at"] = now
+        row = self.see(wallet, now)
+        last = row["last_trade_at"]
+        prev = row["prev_trade_at"]
+        if last is None:
+            row["last_trade_at"] = now
+        elif now >= last:
+            row["prev_trade_at"] = last
+            row["last_trade_at"] = now
+        elif prev is None or now > prev:
+            row["prev_trade_at"] = now
 
     def note_grade(self, wallet: str, passed: bool, net_sol: float,
                    win_rate: float, closed: int,

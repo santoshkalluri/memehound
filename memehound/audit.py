@@ -37,6 +37,21 @@ def _clean(value):
     return str(value)
 
 
+
+def _db_retention_config(acfg, data_dir: str) -> dict:
+    enabled = bool(_get(acfg, "db_retention_enabled", False))
+    max_rows = int(_get(acfg, "db_retention_max_rows", 0) or 0)
+    root = _get(acfg, "db_retention_" "archive_dir",
+                "memehound-db-archive")
+    if root and not os.path.isabs(root):
+        root = os.path.join(data_dir, root)
+    return {
+        "enabled": enabled,
+        "max_rows": max_rows,
+        "archive_dir": root,
+        "batch_rows": int(_get(acfg, "db_retention_batch_rows", 10_000) or 10_000),
+    }
+
 class AuditTrail:
     def __init__(self, cfg):
         acfg = _get(cfg, "audit")
@@ -48,6 +63,7 @@ class AuditTrail:
         self.db_enabled = bool(_get(acfg, "db_enabled", True))
         self.db_file = _get(acfg, "db_file", "memehound.db") or "memehound.db"
         self.db_path = os.path.join(data_dir, self.db_file)
+        self.db_retention = _db_retention_config(acfg, data_dir)
         self.bus = build_event_bus(cfg)
         self._db: LogDB | None = None
         self.errors = 0
@@ -58,7 +74,7 @@ class AuditTrail:
         if not self.db_enabled:
             return None
         if self._db is None:
-            self._db = LogDB(self.db_path)
+            self._db = LogDB(self.db_path, retention=self.db_retention)
         return self._db
 
     def write(self, stage: str, action: str, **fields) -> None:
@@ -134,6 +150,11 @@ def token_snapshot(tok) -> dict:
         "roundtrip_pct": tok.roundtrip_pct,
         "rug_score": tok.rug_score,
         "tape_organic": tok.tape_organic,
+        "phase": tok.phase,
+        "whale_net_sol": tok.whale_net_sol,
+        "dolphin_net_sol": tok.dolphin_net_sol,
+        "large_buyers": tok.large_buyers,
+        "flow_breadth": tok.flow_breadth,
         "smart_buyers": len(tok.smart_buyers),
         "inflow_proven": len(tok.inflow_proven),
         "inflow_dumb": tok.inflow_dumb,

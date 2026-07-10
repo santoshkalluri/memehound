@@ -48,16 +48,17 @@ class HeliusMintTape:
     everything but the critical set (open positions) is shed until the UTC
     day rolls — the meter doesn't just report the invoice, it enforces it.
     """
-    name = "helius-tape"
-
     def __init__(self, rpc_url: str, on_event, say,
                  max_subs: int = 45, mb_per_day: float = 400.0,
-                 spent_path: str | None = None):
+                 spent_path: str | None = None, ration: str = "daily",
+                 name: str | None = None):
         from .launch import parse_trade_event   # lazy: pulls solders
         self._parse_trade = parse_trade_event
+        self.name = name or "helius-tape"
         self.on_event = on_event
         self.say = say
         self.mb_per_day = mb_per_day
+        self.ration = str(ration or "daily")
         self.events: dict[str, int] = {}
         self.last_event = 0.0
         self.shedding = False
@@ -70,7 +71,9 @@ class HeliusMintTape:
         self._carry_mb = 0.0
         self._persisted = 0.0
         self.ws = WsFeed(rpc_url, lambda *_: None, say, max_subs=max_subs,
-                         logs_cb=self._on_logs, name="tape feed")
+                         logs_cb=self._on_logs,
+                         name=("tape feed" if self.name == "helius-tape"
+                               else f"tape feed ({self.name})"))
 
     def _load_carry(self, day: int) -> float:
         if not self.spent_path:
@@ -120,16 +123,33 @@ class HeliusMintTape:
         return (self._carry_mb
                 + (self.ws.bytes_in - self._day_start_bytes) / 1e6)
 
+    def allowed_mb(self, now: float | None = None) -> float:
+        """Spendable so far. daily = the whole ration up front (legacy);
+        hourly = pro-rata through the UTC day with a one-hour headstart, so
+        the ration lasts all day instead of a 50-minute binge (2026-07-07:
+        894MB streamed in the first hour, dark for the next 23)."""
+        if self.ration != "hourly":
+            return self.mb_per_day
+        now = time.time() if now is None else now
+        g = time.gmtime(now)
+        utc_s = g.tm_hour * 3600 + g.tm_min * 60 + g.tm_sec
+        return self.mb_per_day * min(1.0, (utc_s + 3600) / 86400.0)
+
     def sync(self, wanted: list[str], critical: set[str] = frozenset()):
         """Reconcile subscriptions to `wanted` (priority order, critical
         first); over budget, only the critical set stays subscribed."""
-        over = self.spent_today_mb() >= self.mb_per_day
+        over = self.spent_today_mb() >= self.allowed_mb()
         self._persist_spend(time.time())
         if over != self.shedding:
             self.shedding = over
-            self.say("🌧 tape budget spent — critical subs only until UTC "
-                     "midnight" if over else "☀ tape budget reset — full "
-                     "subscriptions resume")
+            label = "" if self.name == "helius-tape" else f" ({self.name})"
+            if over:
+                self.say(f"🌧 tape budget{label} spent — critical subs only "
+                         + ("until the ration re-accrues"
+                            if self.ration == "hourly" else "until UTC midnight"))
+            else:
+                self.say(f"☀ tape budget{label} re-armed — full "
+                         "subscriptions resume")
         keep = ([m for m in wanted if m in critical] if over
                 else wanted[: self.ws.max_subs])
         keepset = set(keep)
@@ -151,6 +171,7 @@ class HeliusMintTape:
         return {"source": self.name, "bytes_in": self.bytes_in,
                 "events": dict(self.events), "subs": len(self.ws.subscribed),
                 "spent_today_mb": round(self.spent_today_mb(), 1),
+                "allowed_mb": round(self.allowed_mb(), 1),
                 "shedding": self.shedding}
 
     async def run(self, stop: asyncio.Event):
@@ -161,6 +182,112 @@ class HeliusMintTape:
             meter.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await meter
+
+
+class TapeFleet:
+    """N mint-tape feeds on separate keyed pools, one logical tape.
+
+    Each feed keeps its own byte governor and spent file; the fleet shards
+    the wanted mints across non-shedding feeds (sticky assignment — a mint
+    stays on its feed so trades never double-count during a reshard) and
+    presents the single-tape interface LaunchLane already speaks
+    (.ws.want / .sync / .shedding / .stats / .run)."""
+
+    name = "tape-fleet"
+
+    def __init__(self, feeds: list):
+        assert feeds, "fleet needs at least one feed"
+        self.feeds = feeds
+        self.ws = self                # LaunchLane calls tape.ws.want(mint)
+        self._assigned: dict[str, object] = {}
+
+    # -------------------------------------------------- tape interface
+    @property
+    def shedding(self) -> bool:
+        return all(f.shedding for f in self.feeds)
+
+    @property
+    def connected(self) -> bool:
+        return any(f.connected for f in self.feeds)
+
+    @property
+    def bytes_in(self) -> int:
+        return sum(f.bytes_in for f in self.feeds)
+
+    @property
+    def wanted(self) -> set:
+        out: set = set()
+        for f in self.feeds:
+            out |= set(f.ws.wanted)
+        return out
+
+    @property
+    def max_subs(self) -> int:
+        return sum(f.ws.max_subs for f in self.feeds)
+
+    def _pick(self):
+        """Feed for a new mint: non-shedding, most free slots."""
+        live = [f for f in self.feeds if not f.shedding]
+        if not live:
+            return None
+        return min(live, key=lambda f: len(f.ws.wanted) / max(1, f.ws.max_subs))
+
+    def want(self, mint: str, priority: int = 100):
+        f = self._assigned.get(mint)
+        if f is None or f.shedding:
+            f = self._pick()
+        if f is None:
+            return
+        self._assigned[mint] = f
+        f.ws.want(mint, priority=priority)
+
+    def unwant(self, mint: str):
+        f = self._assigned.pop(mint, None)
+        if f is not None:
+            f.ws.unwant(mint)
+
+    def sync(self, wanted: list[str], critical: set = frozenset()):
+        """Shard the priority-ordered wanted list. Critical mints ride the
+        primary feed (its governor keeps them streaming even while over
+        budget); the rest fill feeds by free capacity, sticky-first."""
+        keep: dict[int, list[str]] = {id(f): [] for f in self.feeds}
+        room: dict[int, int] = {id(f): f.ws.max_subs for f in self.feeds}
+        primary = self.feeds[0]
+        assigned: dict[str, object] = {}
+        for mint in wanted:
+            if mint in critical:
+                feed = primary
+            else:
+                feed = self._assigned.get(mint)
+                if feed is None or feed.shedding or room[id(feed)] <= 0:
+                    live = [f for f in self.feeds
+                            if not f.shedding and room[id(f)] > 0]
+                    if not live:
+                        continue
+                    feed = min(live, key=lambda f:
+                               (f.ws.max_subs - room[id(f)]) / max(1, f.ws.max_subs))
+            if room[id(feed)] <= 0 and mint not in critical:
+                continue
+            keep[id(feed)].append(mint)
+            room[id(feed)] -= 1
+            assigned[mint] = feed
+        self._assigned = assigned
+        for f in self.feeds:
+            f.sync(keep[id(f)],
+                   critical={m for m in keep[id(f)] if m in critical})
+
+    def spent_today_mb(self) -> float:
+        return sum(f.spent_today_mb() for f in self.feeds)
+
+    def stats(self) -> dict:
+        return {"source": self.name,
+                "bytes_in": self.bytes_in,
+                "shedding": self.shedding,
+                "spent_today_mb": round(self.spent_today_mb(), 1),
+                "feeds": [f.stats() for f in self.feeds]}
+
+    async def run(self, stop: asyncio.Event):
+        await asyncio.gather(*(f.run(stop) for f in self.feeds))
 
 
 class PumpPortalCreates:

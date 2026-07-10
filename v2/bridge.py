@@ -142,12 +142,17 @@ def tg_to_event(line: str) -> Event | None:
     except Exception:
         return None
     mint = d.get("mint") or (d.get("mints") or [None])[0]
-    if not mint:
+    wallet = d.get("wallet")
+    if not mint and not wallet:
         return None
+    source = d.get("source") or d.get("provider") or "gmgn_tg"
+    if not isinstance(source, str) or not source:
+        source = "gmgn_tg"
     msg_at = _epoch(d.get("message_at"))
     obs_at = _epoch(d.get("observed_at")) or msg_at or time.time()
     kinds = [TG_KIND[a] for a in (d.get("alert_types") or []) if a in TG_KIND]
-    kind = kinds[0] if kinds else None
+    row_kind = d.get("kind")
+    kind = kinds[0] if kinds else (row_kind if isinstance(row_kind, str) else None)
     if kind is None:
         # forum-topic lanes (CTO, KOL FOMO, DEX Screener Social...) carry the
         # signal in the lane title, not in parsed alert_types
@@ -159,21 +164,30 @@ def tg_to_event(line: str) -> Event | None:
             if frag in title:
                 kind = k
                 break
-    kind = kind or "tg_nomination"
+    kind = kind or ("wallet_trade" if wallet and not mint else "tg_nomination")
     ev_fields = {}
     for k in ("market_cap_usd", "liquidity_usd", "holders", "richness_score"):
         if d.get(k) is not None:
             ev_fields[k] = d[k]
-    return Event(kind=kind, source="gmgn_tg",
+    return Event(kind=kind, source=source,
                  observed_at=obs_at, source_time=msg_at, mint=mint,
-                 fields=make_fields("gmgn_tg", seen_at=obs_at, **ev_fields),
+                 wallet=wallet,
+                 fields=make_fields(source, seen_at=obs_at, **ev_fields),
                  payload={"channel": d.get("channel"),
                           "feed_key": d.get("feed_key"),
                           "feed_title": d.get("feed_title"),
                           "feed_kind": d.get("feed_kind"),
                           "topic_id": d.get("topic_id"),
                           "topic_title": d.get("topic_title"),
-                          "alert_types": d.get("alert_types")})
+                          "alert_types": d.get("alert_types"),
+                          "wallet": wallet,
+                          "side": d.get("side"),
+                          "symbol": d.get("symbol"),
+                          "token_amount": d.get("token_amount"),
+                          "sol_amount": d.get("sol_amount"),
+                          "usd_value": d.get("usd_value"),
+                          "platform": d.get("platform"),
+                          "age": d.get("age")})
 
 
 class Bridge:
@@ -216,7 +230,35 @@ class Bridge:
             return
         self.wallets.see(ev.wallet, now=ev.observed_at)
         if ev.kind in ("trade", "smart_buy", "kol_buy", "wallet_trade"):
+            row = self.wallets.get(ev.wallet)
+            prev = row.get("last_trade_at")
             self.wallets.note_trade(ev.wallet, now=ev.observed_at)
+            # seam #5: first trade after a long sleep -> wildcard request
+            # (warden `serve` consumes the queue; never auto-copies)
+            from .walletbook import DORMANT_AFTER_D
+            if prev and ev.observed_at - prev > DORMANT_AFTER_D * 86400:
+                self._enqueue_wildcard(ev.wallet, ev.observed_at,
+                                       f"wake after {(ev.observed_at - prev) / 86400:.0f}d")
+
+    def _enqueue_wildcard(self, wallet: str, ts: float, reason: str) -> None:
+        path = os.path.join(self.state_dir, "wildcard-queue.jsonl")
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"t": ts, "wallet": wallet,
+                                 "reason": reason}) + "\n")
+
+    # -- seam #4-lite: live mirror of scout grades ------------------------------
+    def _maybe_reload_grades(self) -> None:
+        """graded.json is rewritten by the scout; when its mtime moves,
+        re-mirror so lanes/transports track scout decisions automatically."""
+        path = os.path.join(self.data_dir, "graded.json")
+        try:
+            mtime = os.stat(path).st_mtime
+        except FileNotFoundError:
+            return
+        if mtime == getattr(self, "_graded_mtime", None):
+            return
+        self._graded_mtime = mtime
+        self.seed_wallets()
 
     # -- seed the Wallet Book from v1's earned corpus ----------------------------
     def seed_wallets(self) -> dict:
@@ -313,6 +355,7 @@ class Bridge:
         now = time.time()
         if now - self._last_tick > TICK_EVERY_S:
             self.book.tick(now)
+            self._maybe_reload_grades()
             self._last_tick = now
         if now - self._last_snapshot > SNAPSHOT_EVERY_S:
             self.snapshot()

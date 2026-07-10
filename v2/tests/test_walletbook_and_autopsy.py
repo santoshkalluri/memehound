@@ -57,6 +57,20 @@ def test_lane_classification():
     assert book.classify("BUILDER", now=T0) == OPEN_THESIS
 
 
+def test_note_trade_keeps_last_trade_newest_for_backfill():
+    book = WalletBook()
+
+    book.note_trade("W1", now=T0 + 100)
+    book.note_trade("W1", now=T0 + 90)
+    row = book.get("W1")
+    assert row["last_trade_at"] == T0 + 100
+    assert row["prev_trade_at"] == T0 + 90
+
+    book.note_trade("W1", now=T0 + 110)
+    assert row["last_trade_at"] == T0 + 110
+    assert row["prev_trade_at"] == T0 + 100
+
+
 # -- transport allocation: wallets earn bandwidth ----------------------------------
 
 def test_allocation_priorities_and_caps():

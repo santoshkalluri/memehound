@@ -180,8 +180,8 @@ class EventBus:
 
 
 class SQLiteEventSubscriber:
-    def __init__(self, path: str):
-        self.db = LogDB(path)
+    def __init__(self, path: str, retention=None):
+        self.db = LogDB(path, retention=retention)
 
     def __call__(self, batch: list[dict]) -> None:
         self.db.write_events([event["row"] for event in batch])
@@ -232,6 +232,23 @@ class RawArchiveSubscriber:
                                        sort_keys=True, default=str) + "\n")
 
 
+
+def _sqlite_retention_config(acfg, data_dir: str) -> dict:
+    enabled = bool(_get(acfg, "db_retention_enabled", False)) if acfg else False
+    max_rows = int(_get(acfg, "db_retention_max_rows", 0) or 0) if acfg else 0
+    root = (_get(acfg, "db_retention_" "archive_dir",
+                 "memehound-db-archive") if acfg
+            else "memehound-db-archive")
+    if root and not os.path.isabs(root):
+        root = os.path.join(data_dir, root)
+    return {
+        "enabled": enabled,
+        "max_rows": max_rows,
+        "archive_dir": root,
+        "batch_rows": int(_get(acfg, "db_retention_batch_rows", 10_000) or 10_000)
+        if acfg else 10_000,
+    }
+
 def build_event_bus(cfg) -> EventBus | None:
     ecfg = _get(cfg, "event_bus")
     if ecfg is not None and not bool(_get(ecfg, "enabled", True)):
@@ -246,7 +263,10 @@ def build_event_bus(cfg) -> EventBus | None:
         db_name = _get(acfg, "db_file", "memehound.db") if acfg else "memehound.db"
         bus.subscribe(
             "sqlite",
-            SQLiteEventSubscriber(os.path.join(data_dir, db_name)),
+            SQLiteEventSubscriber(
+                os.path.join(data_dir, db_name),
+                retention=_sqlite_retention_config(acfg, data_dir),
+            ),
             max_queue=queue_size,
             batch_size=batch_size,
             flush_interval_s=flush_s,

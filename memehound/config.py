@@ -20,6 +20,10 @@ DEFAULTS = {
         "max_mb": 50,
         "db_enabled": True,
         "db_file": "memehound.db",
+        "db_retention_enabled": False,
+        "db_retention_max_rows": 0,
+        "db_retention_" "archive_dir": "memehound-db-archive",
+        "db_retention_batch_rows": 10_000,
     },
     "event_bus": {
         "enabled": True,
@@ -63,6 +67,8 @@ DEFAULTS = {
         "min_sol_amount": 0.1,
     },
     "grade": {
+        "cache_enabled": True,      # wallet event cache: never fetch immutable
+        "cache_file": "wallet-events.db",   # chain history twice
         "rpc_url": "",              # optional separate RPC for offline imports
         "wallet_timeout_s": 75,     # one slow wallet cannot stall the batch
         "wallet_retry_timeout_s": 180,  # one bounded longer retry for slow wallets
@@ -147,6 +153,11 @@ DEFAULTS = {
         "min_regime_samples": 10,   # no launch probes on tiny warm-up samples
         "tape_max_subs": 45,        # per-mint trade subs (positions first)
         "tape_mb_per_day": 400,     # ~8k credits/day; governor sheds beyond
+        "tape_ration": "daily",     # hourly = spread the ration across the day
+        "tape_feeds": [],           # extra keyed feeds: [{rpc_url, mb_per_day,
+                                    #   max_subs, name, spent_file}]
+        "tape_sub_gate": False,     # only tape launches that could matter
+        "tape_sub_min_raise": 1.0,  # gate: late bloomers re-enter at this raise
         "tape_when_parked": False,  # don't spend tape subs on parked launches
     },
     "breakers": {

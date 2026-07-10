@@ -22,7 +22,7 @@ def render(tmp_path):
 
 def test_renders_on_empty_data_dir(tmp_path):
     out = render(tmp_path)
-    assert "memehound pulse" in out and "ghost vs real" in out
+    assert "memehound pulse" in out and "GHOST VS REAL" in out
 
 
 def test_renders_with_data(tmp_path):
@@ -40,4 +40,4 @@ def test_renders_with_data(tmp_path):
          "tg": True}]}))
     (tmp_path / "tape-spent.json").write_text('{"day": 1, "mb": 750}')
     out = render(tmp_path)
-    assert "ansem" in out and "governors" in out
+    assert "ansem" in out and "GOVERNORS" in out

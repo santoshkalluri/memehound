@@ -108,13 +108,16 @@ class GmgnAndroidProvider:
     def __init__(self, repo: str):
         self.repo = repo
 
-    def _run(self, *args: str) -> tuple[bool, str]:
+    def _run(self, *args: str, tail: int | None = 2000) -> tuple[bool, str]:
         cmd = [os.path.join(self.repo, ".venv/bin/python"), "run.py",
                "wallet-control", "gmgn-android", *args]
         try:
             p = subprocess.run(cmd, cwd=self.repo, capture_output=True,
                                text=True, timeout=300)
-            return p.returncode == 0, (p.stdout + p.stderr)[-2000:]
+            out = p.stdout + p.stderr
+            if tail is not None:
+                out = out[-tail:]
+            return p.returncode == 0, out
         except Exception as e:
             return False, f"exec-error: {e}"
 
@@ -134,7 +137,19 @@ class GmgnAndroidProvider:
                        or "unfollow" in low), out[-300:]
 
     def list(self):
-        return None      # no list surface yet: shadow is the record
+        ok, out = self._run("list", tail=None)
+        if not ok:
+            return None
+        try:
+            payload = json.loads(out.strip().splitlines()[-1])
+        except Exception:
+            return None
+        if not payload.get("ok"):
+            return None
+        wallets = payload.get("wallets")
+        if not isinstance(wallets, list):
+            return None
+        return [str(w) for w in wallets if B58.fullmatch(str(w))]
 
 
 class Warden:
@@ -262,6 +277,69 @@ class Warden:
         return [{"op": "add", "wallet": wallet, "wildcard": True,
                  "reason": "wildcard: wakeup/hot event"}]
 
+    # -- seam #5: serve queued wildcard requests (wakeups) --------------------------
+    def serve_wildcards(self, live: bool) -> dict:
+        """Consume data/v2/wildcard-queue.jsonl (written by the bridge on
+        wallet wakeups). Pool-capped; malformed rows are journaled and failed
+        provider mutations are requeued for the next pass."""
+        queue = os.path.join(self.state_dir, "wildcard-queue.jsonl")
+        work = queue + ".work"
+        empty = {"served": 0, "skipped": 0, "failed": 0,
+                 "requeued": 0, "malformed": 0}
+        if os.path.exists(work):
+            pass
+        elif os.path.exists(queue):
+            os.replace(queue, work)      # bridge keeps appending to a fresh file
+        else:
+            return empty
+
+        served = skipped = failed = malformed = 0
+        retry: list[dict] = []
+        with open(work, encoding="utf-8") as fh:
+            for line in fh:
+                raw = line.strip()
+                if not raw:
+                    continue
+                try:
+                    req = json.loads(raw)
+                except Exception:
+                    self.journal("wildcard-malformed", "",
+                                 "invalid wildcard queue JSON", False, raw)
+                    malformed += 1
+                    continue
+                wallet = req.get("wallet") if isinstance(req, dict) else None
+                if not wallet:
+                    self.journal("wildcard-malformed", "",
+                                 "missing wallet in wildcard queue row",
+                                 False, raw)
+                    malformed += 1
+                    continue
+                plan = self.wildcard(wallet)
+                if not plan:
+                    self.journal("wildcard-skip", wallet,
+                                 f"pool full or already tracked ({req.get('reason')})",
+                                 None)
+                    skipped += 1
+                    continue
+                plan[0]["reason"] = f"wildcard: {req.get('reason', 'wakeup')}"
+                out = self.apply(plan, live=live)
+                added = out.get("add", 0)
+                served += added
+                failed_now = out.get("failed", 0)
+                if added <= 0 and failed_now:
+                    failed += failed_now
+                    retry.append(req)
+                    self.journal("wildcard-requeue", wallet,
+                                 "provider add failed; queued for retry",
+                                 False)
+        if retry:
+            with open(queue, "a", encoding="utf-8") as fh:
+                for req in retry:
+                    fh.write(json.dumps(req) + "\n")
+        os.remove(work)
+        return {"served": served, "skipped": skipped, "failed": failed,
+                "requeued": len(retry), "malformed": malformed}
+
     # -- resync (drift detection; manual adds become pins) ------------------------------
     def _resolve(self, tokens: list[str]) -> tuple[list[str], list[str]]:
         """Resolve provider tokens (full or 'prefix...suffix' truncations)
@@ -313,7 +391,8 @@ class Warden:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="memehound v2 tracker warden")
-    ap.add_argument("cmd", choices=["window", "wildcard", "resync", "status"])
+    ap.add_argument("cmd", choices=["window", "wildcard", "serve", "resync",
+                                    "status"])
     ap.add_argument("wallet", nargs="?")
     ap.add_argument("--state", default="data/v2")
     ap.add_argument("--provider", default="cielo", choices=["cielo", "gmgn_tg"])
@@ -343,6 +422,8 @@ def main() -> None:
         print(json.dumps({"plan": plan, "live": args.apply}, indent=1))
         if plan:
             print(json.dumps(warden.apply(plan, live=args.apply), indent=1))
+    elif args.cmd == "serve":
+        print(json.dumps(warden.serve_wildcards(live=args.apply), indent=1))
     elif args.cmd == "resync":
         print(json.dumps(warden.resync(adopt=args.apply), indent=1))
     else:

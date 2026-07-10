@@ -119,3 +119,106 @@ def test_resync_resolves_truncated_addresses(tmp_path, monkeypatch):
     assert out["actual"] == 1
     assert wd.state["roster"][full]["pinned"] is True
     assert out["unresolved_truncations"] == ["ZZxx11...yyQQ"]
+
+
+def test_serve_wildcards_consumes_queue(tmp_path, monkeypatch):
+    wd = make(tmp_path, [], monkeypatch)
+    q = tmp_path / "wildcard-queue.jsonl"
+    lines = [json.dumps({"t": T0, "wallet": f"WAKE{i}",
+                         "reason": "wake after 20d"}) for i in range(7)]
+    q.write_text("\n".join(lines) + "\n")
+    out = wd.serve_wildcards(live=True)
+    assert out["served"] == 5 and out["skipped"] == 2     # pool cap 5
+    assert not q.exists() or q.read_text() == ""
+    assert sum(1 for m in wd.state["roster"].values() if m.get("wildcard")) == 5
+
+
+def test_serve_wildcards_skips_malformed_rows_without_stranding_work(
+        tmp_path, monkeypatch):
+    wd = make(tmp_path, [], monkeypatch)
+    q = tmp_path / "wildcard-queue.jsonl"
+    q.write_text(
+        json.dumps({"reason": "missing wallet"}) + "\n" +
+        json.dumps({"wallet": "WAKE1", "reason": "wake after 20d"}) + "\n"
+    )
+
+    out = wd.serve_wildcards(live=True)
+
+    assert out["served"] == 1
+    assert out["malformed"] == 1
+    assert not q.exists()
+    assert not (tmp_path / "wildcard-queue.jsonl.work").exists()
+    assert "WAKE1" in wd.state["roster"]
+
+
+def test_serve_wildcards_requeues_provider_failures(tmp_path, monkeypatch):
+    wd = make(tmp_path, [], monkeypatch)
+
+    def fail_add(w):
+        wd.provider.calls.append(("add", w))
+        return False, "temporary provider failure"
+    wd.provider.add = fail_add
+    q = tmp_path / "wildcard-queue.jsonl"
+    q.write_text(json.dumps({"wallet": "WAKE1", "reason": "wake"}) + "\n")
+
+    out = wd.serve_wildcards(live=True)
+
+    assert out["served"] == 0
+    assert out["failed"] == 1
+    assert out["requeued"] == 1
+    assert "WAKE1" not in wd.state["roster"]
+    assert json.loads(q.read_text())["wallet"] == "WAKE1"
+    assert not (tmp_path / "wildcard-queue.jsonl.work").exists()
+
+
+def test_serve_wildcards_processes_existing_work_before_new_queue(
+        tmp_path, monkeypatch):
+    wd = make(tmp_path, [], monkeypatch)
+    q = tmp_path / "wildcard-queue.jsonl"
+    work = tmp_path / "wildcard-queue.jsonl.work"
+    q.write_text(json.dumps({"wallet": "NEW", "reason": "new"}) + "\n")
+    work.write_text(json.dumps({"wallet": "OLD", "reason": "old"}) + "\n")
+
+    out = wd.serve_wildcards(live=True)
+
+    assert out["served"] == 1
+    assert "OLD" in wd.state["roster"]
+    assert "NEW" not in wd.state["roster"]
+    assert json.loads(q.read_text())["wallet"] == "NEW"
+    assert not work.exists()
+
+
+def test_gmgn_android_provider_list_parses_wallet_control_json(monkeypatch):
+    provider = W.GmgnAndroidProvider("/repo")
+    calls = []
+
+    def fake_run(*args, tail=2000):
+        calls.append((args, tail))
+        return True, json.dumps({
+            "provider": "gmgn_android",
+            "action": "list",
+            "ok": True,
+            "status": "listed",
+            "wallets": [
+                "ERZrPce39muZPQXwJrmNvCSYgswZHCsRBLo7urBpCHc9",
+                "7BcJKZHJEvt16rFgSKz7Qj2onLqD7np9Dh7BDSjNqLdM",
+            ],
+        })
+
+    monkeypatch.setattr(provider, "_run", fake_run)
+
+    assert provider.list() == [
+        "ERZrPce39muZPQXwJrmNvCSYgswZHCsRBLo7urBpCHc9",
+        "7BcJKZHJEvt16rFgSKz7Qj2onLqD7np9Dh7BDSjNqLdM",
+    ]
+    assert calls == [(("list",), None)]
+
+
+def test_v2_warden_service_runs_wildcard_serve_and_gmgn_window():
+    from pathlib import Path
+    text = Path("systemd/memehound-v2-warden.service").read_text()
+    assert "MEMEHOUND_GMGN_ANDROID_LIST_LIVE=1" in text
+    assert "-m v2.warden serve --provider cielo" in text
+    assert "-m v2.warden resync --provider gmgn_tg" in text
+    assert "-m v2.warden window --provider gmgn_tg" in text
+    assert "--limit 3 --apply" in text

@@ -58,3 +58,24 @@ def test_seed_survives_restart_and_reseed_is_idempotent(tmp_path):
     assert bridge2.wallets.get("W1")["grade"]["passed"] is True
     bridge2.seed_wallets()                       # reseed must not duplicate
     assert len(bridge2.wallets.rows) == 1
+
+
+def test_wake_event_enqueues_wildcard_and_grades_reload(tmp_path):
+    import json as J
+    from v2.contract import Event
+    data, bridge = make(tmp_path, {"W1": grade_row("W1", True, 5.0, 3, 5,
+                                                   at=T0 - 30 * 86400)})
+    bridge.seed_wallets()
+    # W1 traded 30d ago; a fresh trade event = wakeup -> queue
+    bridge.spine.ingest(Event(kind="smart_buy", source="gmgn_tg",
+                              observed_at=T0, wallet="W1", mint="M1"))
+    q = tmp_path / "state" / "wildcard-queue.jsonl"
+    row = J.loads(q.read_text().strip())
+    assert row["wallet"] == "W1" and "wake after 30d" in row["reason"]
+
+    # graded.json rewritten -> next tick auto-mirrors without --seed-wallets
+    (data / "graded.json").write_text(J.dumps(
+        {"W1": grade_row("W1", True, 5.0, 3, 5),
+         "W2": grade_row("W2", True, 9.0, 4, 6)}))
+    bridge._maybe_reload_grades()
+    assert bridge.wallets.get("W2")["grade"]["passed"] is True

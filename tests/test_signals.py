@@ -49,7 +49,7 @@ def test_fresh_green_skips_the_falling_knife(cfg):
     now = time.time()
     for i in range(cfg.copy.min_regime_samples):
         t.shadow.marks.append({"mint": f"regime{i}", "symbol": "s",
-                               "kind": "green", "t0": now - i, "p0": 1.0,
+                               "kind": "fresh-green", "t0": now - i, "p0": 1.0,
                                "p15": 1.0, "p60": 2.0, "p240": 2.0})
     run = asyncio.get_event_loop_policy().new_event_loop().run_until_complete
     run(t.maybe_fresh_green(tok, 80.0))

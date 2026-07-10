@@ -1,9 +1,12 @@
 import json
 import os
+import time
 
 from v2.bridge import Bridge
 
-T0 = 1_783_400_000.0
+# recent, not frozen: a hardcoded epoch ages past the book's 24h warm-idle
+# demotion clock and the test rots into a time bomb (bit us 2026-07-08)
+T0 = time.time() - 3600
 
 
 def write_rows(path, rows):

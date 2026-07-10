@@ -44,6 +44,68 @@ def test_tg_nomination_parses_iso_and_maps_kind():
     assert ev.payload["topic_id"] == 4437216
 
 
+def test_tg_wallet_alert_reaches_wallet_book(tmp_path):
+    ev = tg_to_event(json.dumps({
+        "mint": "MWALLET",
+        "wallet": "WALLET1",
+        "alert_types": ["smart_money"],
+        "observed_at": T0,
+    }))
+    assert ev.kind == "smart_buy"
+    assert ev.mint == "MWALLET"
+    assert ev.wallet == "WALLET1"
+
+    wallet_only = tg_to_event(json.dumps({
+        "wallet": "WALLET2",
+        "observed_at": T0 + 1,
+    }))
+    assert wallet_only.kind == "wallet_trade"
+    assert wallet_only.mint is None
+    assert wallet_only.wallet == "WALLET2"
+
+    data, bridge = make(tmp_path)
+    write_rows(data / "gmgn_telegram_adapter.jsonl", [
+        {"mint": "MWALLET", "wallet": "WALLET1",
+         "alert_types": ["smart_money"], "observed_at": T0},
+        {"wallet": "WALLET2", "observed_at": T0 + 1},
+    ])
+    assert bridge.drain_once() == 2
+    assert bridge.wallets.get("WALLET1")["last_trade_at"] == T0
+    assert bridge.wallets.get("WALLET2")["last_trade_at"] == T0 + 1
+
+
+def test_cielo_wallet_alert_row_keeps_source_and_reaches_wallet_book(tmp_path):
+    ev = tg_to_event(json.dumps({
+        "source": "cielo",
+        "kind": "wallet_trade",
+        "wallet": "CIELOWALLET",
+        "side": "SELL",
+        "symbol": "BELLA",
+        "sol_amount": 2.16,
+        "market_cap_usd": 13_400.0,
+        "message_at": T0,
+        "observed_at": T0 + 5,
+    }))
+    assert ev.kind == "wallet_trade"
+    assert ev.source == "cielo"
+    assert ev.wallet == "CIELOWALLET"
+    assert ev.fields["market_cap_usd"].source == "cielo"
+    assert ev.payload["side"] == "SELL"
+    assert ev.payload["symbol"] == "BELLA"
+
+    data, bridge = make(tmp_path)
+    write_rows(data / "gmgn_telegram_adapter.jsonl", [{
+        "source": "cielo",
+        "kind": "wallet_trade",
+        "wallet": "CIELOWALLET",
+        "side": "SELL",
+        "symbol": "BELLA",
+        "observed_at": T0 + 5,
+    }])
+    assert bridge.drain_once() == 1
+    assert bridge.wallets.get("CIELOWALLET")["last_trade_at"] == T0 + 5
+
+
 def test_tg_fdv_surge_repromotes_archived_token(tmp_path):
     data, bridge = make(tmp_path)
     write_rows(data / "launches.jsonl",

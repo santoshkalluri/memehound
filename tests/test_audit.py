@@ -1,5 +1,6 @@
 """Structured decision audit trail."""
 import asyncio
+import gzip
 import json
 import os
 import time
@@ -48,6 +49,43 @@ def test_audit_trail_mirrors_events_to_sqlite(cfg):
                        "WALLET")
     assert json.loads(row[6])["evidence"]["slip_pct"] == 12.5
 
+
+
+def test_logdb_retention_writes_gzip_then_deletes(tmp_path):
+    from memehound.logdb import LogDB
+
+    db = tmp_path / "memehound.db"
+    arc = tmp_path / ("archive")
+    log = LogDB(
+        str(db),
+        retention={
+            "enabled": True,
+            "max_rows": 2,
+            "archive_dir": str(arc),
+            "batch_rows": 10,
+        },
+    )
+    log.write_events([
+        {"t": 1, "stage": "radar", "action": "old", "mint": "OLD"},
+        {"t": 2, "stage": "radar", "action": "keep", "mint": "KEEP1"},
+        {"t": 3, "stage": "radar", "action": "keep", "mint": "KEEP2"},
+    ])
+
+    rows = log.con.execute(
+        "select mint from events order by id"
+    ).fetchall()
+    log.close()
+    gz = list(arc.rglob("*.jsonl.gz"))
+
+    assert rows == [("KEEP1",), ("KEEP2",)]
+    assert len(gz) == 1
+    fh = gzip.open(gz[0], "rt", encoding="utf-8")
+    try:
+        old_rows = [json.loads(line) for line in fh]
+    finally:
+        fh.close()
+    assert old_rows[0]["mint"] == "OLD"
+    assert old_rows[0]["_archive"]["table"] == "events"
 
 def test_audit_database_can_be_disabled(cfg):
     cfg.audit._d["db_enabled"] = False

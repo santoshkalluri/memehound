@@ -1,9 +1,11 @@
 """SQLite-backed structured event store for memehound logs."""
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import sqlite3
+import time
 from collections.abc import Mapping
 from typing import Any
 
@@ -15,8 +17,9 @@ class LogDB:
     structured events into indexed columns plus the full payload JSON.
     """
 
-    def __init__(self, path: str):
+    def __init__(self, path: str, retention=None):
         self.path = path
+        self.retention = dict(retention or {})
         self._con: sqlite3.Connection | None = None
 
     @property
@@ -98,6 +101,73 @@ class LogDB:
             ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             payloads,
+        )
+        self.con.commit()
+        self._enforce_retention()
+
+    def _retention_enabled(self) -> bool:
+        return bool(self.retention.get("enabled")) and self._retention_max_rows() > 0
+
+    def _retention_max_rows(self) -> int:
+        try:
+            return max(0, int(self.retention.get("max_rows") or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def _retention_batch_rows(self) -> int:
+        try:
+            return max(1, int(self.retention.get("batch_rows") or 10_000))
+        except (TypeError, ValueError):
+            return 10_000
+
+    def _retention_dir(self) -> str:
+        root = self.retention.get("archive_dir")
+        if not root:
+            root = os.path.join(os.path.dirname(self.path), "memehound-db-archive")
+        return str(root)
+
+    def _write_retention_rows(self, rows) -> None:
+        if not rows:
+            return
+        ts = float(rows[0][1] or time.time())
+        month = time.strftime("%Y-%m", time.localtime(ts))
+        root = os.path.join(self._retention_dir(), month)
+        os.makedirs(root, exist_ok=True)
+        path = os.path.join(root, f"events-{rows[0][0]}-{rows[-1][0]}.jsonl.gz")
+        fh = gzip.open(path, "at", encoding="utf-8")
+        try:
+            for row_id, _ts, payload_json in rows:
+                try:
+                    payload = json.loads(payload_json)
+                except Exception:
+                    payload = {"payload_json": payload_json}
+                if not isinstance(payload, dict):
+                    payload = {"payload": payload}
+                payload["_archive"] = {"table": "events", "id": int(row_id)}
+                fh.write(json.dumps(payload, separators=(",", ":"),
+                                    sort_keys=True) + "\n")
+        finally:
+            fh.close()
+
+    def _enforce_retention(self) -> None:
+        if not self._retention_enabled():
+            return
+        max_rows = self._retention_max_rows()
+        total = self.count()
+        over = total - max_rows
+        if over <= 0:
+            return
+        to_purge = min(over, self._retention_batch_rows())
+        rows = self.con.execute(
+            "select id, t, payload_json from events order by id limit ?",
+            (to_purge,),
+        ).fetchall()
+        if not rows:
+            return
+        self._write_retention_rows(rows)
+        self.con.executemany(
+            "delete from events where id = ?",
+            [(int(row[0]),) for row in rows],
         )
         self.con.commit()
 

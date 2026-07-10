@@ -3,6 +3,7 @@ from memehound.cielo_telegram_bot import (
     build_parser,
     format_add_command,
     format_delete_command,
+    parse_cielo_wallet_alert,
     parse_capacity,
     redact_addresses,
 )
@@ -81,3 +82,47 @@ def test_parser_accepts_runtime_flags_after_subcommand():
     assert args.action == "list"
     assert args.wait_seconds == 2
     assert args.limit == 6
+
+
+def test_parse_cielo_wallet_alert_buy_maps_label_to_wallet():
+    text = (
+        "#mh Swapped 1.98 #SOL ($160.99) for 13.17M #BELLA "
+        "On #PumpFun @ MC: $12.2k | Age: 2h #solana | Trade | ViewTx | Wallet | Chart"
+    )
+
+    row = parse_cielo_wallet_alert(text, label_to_wallet={"mh": SOL_WALLET})
+
+    assert row == {
+        "source": "cielo",
+        "kind": "wallet_trade",
+        "alert_types": ["cielo_wallet_trade"],
+        "wallet": SOL_WALLET,
+        "side": "BUY",
+        "symbol": "BELLA",
+        "token_amount": 13_170_000.0,
+        "sol_amount": 1.98,
+        "usd_value": 160.99,
+        "market_cap_usd": 12_200.0,
+        "age": "2h",
+        "platform": "PumpFun",
+        "raw_text": text,
+    }
+
+
+def test_parse_cielo_wallet_alert_sell_maps_label_to_wallet():
+    text = (
+        "#mh Swapped 13.17M #BELLA ($176.43) for 2.16 #SOL "
+        "On #PumpFun @ MC: $13.4k | Age: 2h #solana | Trade | ViewTx | Wallet | Chart"
+    )
+
+    row = parse_cielo_wallet_alert(text, label_to_wallet={"mh": SOL_WALLET})
+
+    assert row["source"] == "cielo"
+    assert row["kind"] == "wallet_trade"
+    assert row["wallet"] == SOL_WALLET
+    assert row["side"] == "SELL"
+    assert row["symbol"] == "BELLA"
+    assert row["token_amount"] == 13_170_000.0
+    assert row["sol_amount"] == 2.16
+    assert row["usd_value"] == 176.43
+    assert row["market_cap_usd"] == 13_400.0

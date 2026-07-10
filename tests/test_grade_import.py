@@ -12,7 +12,7 @@ def test_grade_wallets_saves_each_wallet_and_continues_timeouts(monkeypatch):
     calls = []
 
     async def fake_wallet_history(rpc, wallet, max_swaps, max_tx,
-                                  max_age_s, tx_chunk_size=20):
+                                  max_age_s, tx_chunk_size=20, cache=None):
         calls.append((rpc.name, wallet, tx_chunk_size))
         if wallet == "SLOW":
             await asyncio.sleep(0.05)
@@ -88,7 +88,7 @@ def test_grade_wallets_retries_timeout_once_with_longer_cap(monkeypatch):
     attempts = {}
 
     async def fake_wallet_history(rpc, wallet, max_swaps, max_tx,
-                                  max_age_s, tx_chunk_size=20):
+                                  max_age_s, tx_chunk_size=20, cache=None):
         attempts[wallet] = attempts.get(wallet, 0) + 1
         if wallet == "SLOW" and attempts[wallet] == 1:
             await asyncio.sleep(0.03)

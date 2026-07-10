@@ -14,7 +14,7 @@ import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 
 DEFAULT_BOT = "EVMTrackerBot"
@@ -146,6 +146,111 @@ def parse_capacity(text: str) -> dict[str, int]:
             out[f"{key}_used"] = int(match.group(1))
             out[f"{key}_limit"] = int(match.group(2))
     return out
+
+
+def _compact_number(raw: str | None) -> float | None:
+    if raw is None:
+        return None
+    text = raw.strip().replace(",", "").replace("$", "")
+    if not text:
+        return None
+    mult = 1.0
+    if text[-1:].lower() == "k":
+        mult = 1_000.0
+        text = text[:-1]
+    elif text[-1:].lower() == "m":
+        mult = 1_000_000.0
+        text = text[:-1]
+    elif text[-1:].lower() == "b":
+        mult = 1_000_000_000.0
+        text = text[:-1]
+    try:
+        return float(text) * mult
+    except ValueError:
+        return None
+
+
+def parse_cielo_wallet_alert(
+    text: str,
+    *,
+    label_to_wallet: Mapping[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """Parse a Cielo Telegram wallet swap alert into a v2 wallet event row.
+
+    Cielo alert text carries the configured label as the first hashtag. The
+    wallet address may be absent from the visible text, so callers should pass
+    the current Cielo label->wallet map built from /list or warden state.
+    """
+    raw = " ".join((text or "").split())
+    if not raw or " swapped " not in f" {raw.lower()} ":
+        return None
+
+    label = None
+    label_match = re.match(r"\s*#([A-Za-z0-9_.-]+)\b", raw)
+    if label_match:
+        label = label_match.group(1)
+
+    wallet = None
+    address_match = ADDRESS_RE.search(raw)
+    if address_match:
+        wallet = address_match.group(1)
+    elif label and label_to_wallet:
+        wallet = label_to_wallet.get(label) or label_to_wallet.get(f"#{label}")
+    if not wallet:
+        return None
+
+    swap = re.search(
+        r"(?i)\bSwapped\s+([0-9.,]+[KMB]?)\s+#([A-Za-z0-9]+)"
+        r"\s*\(\s*\$([0-9.,]+[KMB]?)\s*\)\s+for\s+"
+        r"([0-9.,]+[KMB]?)\s+#([A-Za-z0-9]+)\b",
+        raw,
+    )
+    if not swap:
+        return None
+
+    from_amount = _compact_number(swap.group(1))
+    from_symbol = swap.group(2).upper()
+    usd_value = _compact_number(swap.group(3))
+    to_amount = _compact_number(swap.group(4))
+    to_symbol = swap.group(5).upper()
+    if from_amount is None or to_amount is None:
+        return None
+
+    if from_symbol == "SOL" and to_symbol != "SOL":
+        side = "BUY"
+        sol_amount = from_amount
+        token_amount = to_amount
+        symbol = to_symbol
+    elif to_symbol == "SOL" and from_symbol != "SOL":
+        side = "SELL"
+        sol_amount = to_amount
+        token_amount = from_amount
+        symbol = from_symbol
+    else:
+        return None
+
+    platform = None
+    platform_match = re.search(r"(?i)\bOn\s+#([A-Za-z0-9_.-]+)", raw)
+    if platform_match:
+        platform = platform_match.group(1)
+    mc_match = re.search(r"(?i)@\s*MC\s*:\s*\$([0-9.,]+[KMB]?)", raw)
+    age_match = re.search(r"(?i)\bAge\s*:\s*([^|#]+)", raw)
+
+    return {
+        "source": "cielo",
+        "kind": "wallet_trade",
+        "alert_types": ["cielo_wallet_trade"],
+        "wallet": wallet,
+        "side": side,
+        "symbol": symbol,
+        "token_amount": token_amount,
+        "sol_amount": sol_amount,
+        "usd_value": usd_value,
+        "market_cap_usd": _compact_number(mc_match.group(1)) if mc_match else None,
+        "age": age_match.group(1).strip() if age_match else None,
+        "platform": platform,
+        "raw_text": raw,
+    }
 
 
 def redact_addresses(text: str) -> str:

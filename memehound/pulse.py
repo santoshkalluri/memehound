@@ -88,10 +88,21 @@ def _governors(data_dir: str, cfg) -> Panel:
     rows = Table.grid(padding=(0, 1))
     rows.add_column(width=7)
     rows.add_column()
-    rows.add_column(justify="right", width=10)
+    rows.add_column(justify="right", width=12)
     caps = [
         ("tape", "tape-spent.json", "mb",
          float(getattr(cfg.launch, "tape_mb_per_day", 0) or 1)),
+    ]
+    # the tape fleet: one governor row per extra keyed feed
+    for row in getattr(cfg.launch, "tape_feeds", None) or []:
+        if not isinstance(row, dict) or not row.get("rpc_url"):
+            continue
+        label = str(row.get("name") or "tape2")
+        caps.append((label[:7],
+                     str(row.get("spent_file",
+                                 f"tape-spent-{label}.json")),
+                     "mb", float(row.get("mb_per_day", 600) or 1)))
+    caps += [
         ("wallet", "wallet-wss-spent.json", "mb",
          float(getattr(cfg.tracker, "ws_mb_per_day", 0) or 1)),
         ("http", "rpc-calls-today.json", "calls",
@@ -103,17 +114,17 @@ def _governors(data_dir: str, cfg) -> Panel:
         frac = spent / cap if cap > 1 else 0.0
         worst = max(worst, frac)
         unit = "MB" if key == "mb" else ""
-        rows.add_row(Text(name, style="bold"), _bar(frac),
-                     Text(f"{spent:,.0f}/{cap:,.0f}{unit}", style="dim"))
+        rows.add_row(Text(name, style="bold"), _bar(frac, 10),
+                     Text(f"{spent:.0f}/{cap:.0f}{unit}", style="dim"))
     est = 0.0
     for name, fname, key, cap in caps:
         spent = float(_json(os.path.join(data_dir, fname), {}).get(key) or 0)
         est += spent * (20 if key == "mb" else 1)
-    rows.add_row(Text("credits", style="bold"),
-                 Text(f"≈{est:,.0f} today", style="cyan"), Text(""))
+    rows.add_row(Text("credits", style="bold"), Text(""),
+                 Text(f"≈{est:,.0f}", style="cyan"))
     style = "red" if worst >= 1 else "yellow" if worst > 0.7 else "green"
-    return Panel(rows, box=box.SIMPLE_HEAD, title="governors (UTC day)",
-                 border_style=style)
+    return Panel(rows, box=box.ROUNDED, title="[bold]GOVERNORS[/] [bright_black]UTC day[/]",
+                 title_align="left", border_style=style)
 
 
 def _ghost(data_dir: str) -> Panel:
@@ -147,13 +158,14 @@ def _ghost(data_dir: str) -> Panel:
     t.add_row(Text("edge", style="bold"), _money(delta),
               f"open {states.get('open', 0)} bag "
               f"{states.get('moonbag', 0)} closed {states.get('closed', 0)}")
-    style = "green" if delta > 0 else "red" if delta < 0 else "dim"
-    return Panel(t, box=box.SIMPLE_HEAD,
-                 title="ghost vs real — concentration A/B",
-                 border_style=style)
+    style = ("green" if delta > 0 else "red" if delta < 0
+             else "bright_black")
+    return Panel(t, box=box.ROUNDED,
+                 title="[bold]GHOST VS REAL[/] [bright_black]A/B[/]",
+                 title_align="left", border_style=style)
 
 
-def _waves(data_dir: str) -> Panel:
+def _waves(data_dir: str, max_rows: int = 6) -> Panel:
     d = _json(os.path.join(data_dir, "waves.json"), {})
     book = _json(os.path.join(data_dir, "wave-book.json"), {})
     queued = len(_tail_lines(os.path.join(data_dir, "agents",
@@ -165,7 +177,7 @@ def _waves(data_dir: str) -> Panel:
     t.add_column("sig", justify="center")
     t.add_column("verdict", ratio=1)
     now = time.time()
-    for w in (d.get("waves") or [])[:7]:
+    for w in (d.get("waves") or [])[:max(1, max_rows)]:
         sig = ("T" if w.get("traction") else "·") + \
               ("G" if w.get("tg") else "·")
         v = book.get(w["word"]) or {}
@@ -177,12 +189,12 @@ def _waves(data_dir: str) -> Panel:
                   str(w.get("n", 0)), sig, Text(verdict or "—", style=vstyle))
     sub = Text(f"queued wave-calls: {queued} (runner "
                + ("armed" if book else "dark") + ")", style="dim")
-    return Panel(Group(t, sub), box=box.SIMPLE_HEAD,
-                 title="wave radar — narrative ignitions",
-                 border_style="magenta")
+    return Panel(Group(t, sub), box=box.ROUNDED,
+                 title="[bold]WAVE RADAR[/] [bright_black]ignitions[/]",
+                 title_align="left", border_style="magenta")
 
 
-def _experiments(data_dir: str) -> Panel:
+def _experiments(data_dir: str, top_n: int = 12) -> Panel:
     st = _json(os.path.join(data_dir, "trader_state.json"), {})
     kinds: dict[str, list] = {}
     for m in st.get("shadow") or []:
@@ -192,40 +204,71 @@ def _experiments(data_dir: str) -> Panel:
     t.add_column("signal", ratio=1)
     t.add_column("hit60", justify="right")
     t.add_column("n", justify="right", style="dim")
-    for k in sorted(kinds, key=lambda k: -len(kinds[k]))[:8]:
+    for k in sorted(kinds, key=lambda k: -len(kinds[k]))[:max(1, top_n)]:
         xs = kinds[k]
         hit = sum(1 for x in xs if x > 1) / len(xs)
         style = "green" if hit >= 0.5 else "yellow" if hit >= 0.3 else "red"
         t.add_row(k, Text(f"{hit:.0%}", style=style), str(len(xs)))
-    return Panel(t, box=box.SIMPLE_HEAD,
-                 title="experiments — shadow ledger (9h window)",
-                 border_style="cyan")
+    return Panel(t, box=box.ROUNDED,
+                 title="[bold]EXPERIMENTS[/] [bright_black]hit rates · 9h[/]",
+                 title_align="left", border_style="cyan")
 
 
-def _activity(data_dir: str) -> Panel:
+def _sources(data_dir: str, max_rows: int = 12) -> Panel:
+    from .feedhealth import age_fmt, source_rows, worst_state
+    rows = source_rows(data_dir)
+    t = Table(box=None, expand=True, pad_edge=False, show_header=False,
+              padding=(0, 1))
+    t.add_column(width=2)
+    t.add_column(ratio=1)
+    t.add_column(justify="right", width=5)
+    dot = {"ok": Text("●", style="green"),
+           "stale": Text("●", style="yellow"),
+           "down": Text("●", style="red")}
+    for r in rows[:max(3, max_rows)]:
+        t.add_row(dot[r["state"]], Text(r["name"], style="bold"),
+                  Text(age_fmt(r["age_s"]), style="dim"))
+    worst = worst_state(rows)
+    style = {"ok": "green", "stale": "yellow", "down": "red"}[worst]
+    return Panel(t, box=box.ROUNDED,
+                 title="[bold]SOURCES[/] [bright_black]file heartbeats[/]",
+                 title_align="left", border_style=style)
+
+
+def _activity(data_dir: str, keep: int = 12) -> Panel:
     marks = ("🟩", "🟥", "🌱", "🌊", "🧲", "💀", "⛔", "🌧", "☀", "🎞", "🚀 ☀")
-    lines = _tail_lines(os.path.join(data_dir, "watch.log"), keep=12,
+    lines = _tail_lines(os.path.join(data_dir, "watch.log"),
+                        keep=max(4, keep),
                         want=lambda ln: any(m in ln for m in marks))
-    body = Text("\n".join(lines) or "quiet…", no_wrap=True, style="default")
-    return Panel(body, box=box.SIMPLE_HEAD, title="activity",
-                 border_style="bright_black")
+    body = Text("\n".join(lines) or "quiet…", no_wrap=True,
+                overflow="ellipsis", style="default")
+    return Panel(body, box=box.ROUNDED,
+                 title="[bold]ACTIVITY[/] [bright_black]trades · vetoes · "
+                 "signals[/]",
+                 title_align="left", border_style="bright_black")
 
 
 # ------------------------------------------------------------------ frame
-def build_pulse(data_dir: str, cfg) -> Layout:
+def build_pulse(data_dir: str, cfg, height: int | None = None) -> Layout:
+    """height = console rows; the low panels stretch to fill them so the
+    page doesn't render as two islands in a sea of blank space."""
+    height = int(height or 42)
+    mid = 12                     # governors 4 rows + borders; waves 6 rows
+    low = max(10, height - 3 - mid)
     root = Layout()
     root.split_column(
         Layout(_header(data_dir, cfg), name="header", size=3),
-        Layout(name="mid", size=9),
+        Layout(name="mid", size=mid),
         Layout(name="low"),
     )
     root["mid"].split_row(
         Layout(_governors(data_dir, cfg), name="gov", ratio=2),
         Layout(_ghost(data_dir), name="ghost", ratio=3),
-        Layout(_waves(data_dir), name="waves", ratio=3),
+        Layout(_waves(data_dir, max_rows=mid - 6), name="waves", ratio=3),
     )
     root["low"].split_row(
-        Layout(_experiments(data_dir), name="exp", ratio=2),
-        Layout(_activity(data_dir), name="act", ratio=3),
+        Layout(_experiments(data_dir, top_n=low - 6), name="exp", ratio=2),
+        Layout(_sources(data_dir, max_rows=low - 4), name="src", ratio=2),
+        Layout(_activity(data_dir, keep=low - 4), name="act", ratio=3),
     )
     return root

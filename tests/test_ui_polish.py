@@ -1,0 +1,63 @@
+"""UI polish regressions: adaptive header, compact bot tape, TRADES-panel
+address shortening (2026-07-07 page sweep)."""
+from rich.console import Console
+
+from memehound import ui
+
+
+def _header_text(width: int, **over) -> str:
+    kwargs = dict(mode=None, daemon=True, ws_live=None, pushes=0, sol=81.0,
+                  scan_n=44, scan_age=3.0, n_radar=43, n_wallets=36,
+                  breaker=None, day_pnl_usd=25.33, total_pnl_usd=-64.02,
+                  unrealized_pnl_usd=-0.21, overall_spent_sol=21.36,
+                  regime=(0.33, 12), db={"proven": 103, "promising": 216,
+                                         "graded": 2545},
+                  page="trade", compact=False, width=width)
+    kwargs.update(over)
+    console = Console(record=True, width=width)
+    console.print(ui.header_bar(**kwargs))
+    return console.export_text()
+
+
+def test_header_money_never_falls_off_the_right_edge():
+    # 145 cols: clock + sensors (+ unrl if needed) drop so invested survives
+    out = _header_text(145)
+    assert "invested 21.36 SOL" in out
+    assert "total pnl $-64.02" in out
+    assert "sensors" not in out
+    # plenty of room: everything renders
+    out = _header_text(220)
+    assert "invested 21.36 SOL" in out
+    assert "sensors 103✓ 216≈ of 2545" in out
+    assert "unrl pnl $-0.21" in out
+
+
+def test_memehound_tape_panel_compact_keeps_verbs_and_pnl():
+    lines = [
+        "14:42:12 🟩 PAPER BUY Soba 0.140 SOL @ $0.00007377 (copy:6rgFNk)",
+        "15:01:19 🟥 PAPER SELL CUBE 100% @ $0.00001152 (-80%, stop-loss) pnl $-8.03",
+    ]
+    console = Console(record=True, width=70)
+    console.print(ui.memehound_tape_panel(lines, max_rows=4, scroll=0,
+                                          width=70))
+    out = console.export_text()
+    assert "BUY" in out and "SELL" in out          # verbs intact
+    assert "14:42:12" in out and "15:01:19" in out  # full timestamps
+    assert "Soba" in out and "CUBE" in out
+    assert "-80%" in out and "stop" in out and "$-8.03" in out
+    assert "px" not in out                          # size/px dropped
+    # wide panels keep the full column set
+    console = Console(record=True, width=120)
+    console.print(ui.memehound_tape_panel(lines, max_rows=4, scroll=0,
+                                          width=120))
+    assert "px" in console.export_text()
+
+
+def test_shorten_addresses_compacts_base58_only():
+    line = ("👁 watch:scout:A💰 33R1j9WmMmE6fVHUYYFU8J9MrHdXohgKgvKnhCFmoZiC "
+            "BUY GWDGhkjJ9fETk1zviaG59xYc7pP8TMxrwEJh92t8ShJa 0.12 SOL")
+    out = ui.shorten_addresses(line)
+    assert "33R1…oZiC" in out and "GWDG…ShJa" in out
+    assert "BUY" in out and "0.12 SOL" in out
+    assert ui.shorten_addresses("no addresses here 123") == \
+        "no addresses here 123"

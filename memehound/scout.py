@@ -24,6 +24,8 @@ from .audit import NullAudit, wallet_grade_snapshot
 from .models import Token, WalletEvent, WalletGrade
 from .rpc import Rpc, parse_swaps
 from .tracker import transactions_for_signatures, wallet_history
+from . import walletcache
+from .marketstructure import wallet_class
 
 TRACKED_FILE = "tracked.json"
 GRADED_FILE = "graded.json"
@@ -347,11 +349,14 @@ async def revalidate(cfg, rpc: Rpc, store: Store,
            if now - row.get("revalidated_at", row.get("graded_at", 0))
            > scfg.revalidate_after_h * 3600]
     out: list[tuple[str, str, str]] = []
+    cache = walletcache.for_cfg(cfg)
     for w in due:
         depth = scfg.swaps_per_wallet * 2
-        events = await wallet_history(rpc, w, depth, max_tx=depth + 10)
+        events = await wallet_history(rpc, w, depth, max_tx=depth + 10,
+                                      cache=cache)
         g = grade(events, w)
         row = store.wallets[w]
+        row["size_class"] = wallet_class(events)
         action = apply_revalidation(row, g, scfg)
         out.append((w, action, row["label"]))
         audit.write(
@@ -469,13 +474,18 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
         async with sem:
             events = await wallet_history(
                 rpc, w, depth, max_tx=depth + 10,
-                max_age_s=(30 * 86400 if slow else 3 * 86400))
+                max_age_s=(30 * 86400 if slow else 3 * 86400),
+                cache=walletcache.for_cfg(cfg))
         g = grade(events, w)
         # position wallets are grade-only: their tiers feed the smart-money
         # signals, but the copy lane's 6h exits would scratch a day-scale
         # thesis every time — no roster spot until a position lane exists
         ok = passes(g, scfg) and not slow
         store.record(g, ok, via.get(w, ""), near=near_miss(g, scfg))
+        # market-structure spec §1: size identity rides every grade record
+        row_g = getattr(store, "graded", {}).get(g.wallet)
+        if row_g is not None:
+            row_g["size_class"] = wallet_class(events)
         if ok:
             store.add(g, scfg.max_wallets, via.get(w, ""))
         elif sensor_candidate(g, scfg) or (slow and passes(g, scfg)):

@@ -308,6 +308,26 @@ class LaunchLane:
                                              # in minutes; sign unknown, so
                                              # recorded into marks, not gated
 
+    def _tape_worthy(self, launch: Launch) -> bool:
+        """Does this launch deserve a (metered) tape subscription?
+
+        Gate OFF: every launch streams (legacy). Gate ON: only launches
+        that could ever matter — dev-buy in the qualifying sweet spot,
+        real SOL raised (late bloomers get picked up by the sweep), or a
+        graded smart wallet already aboard. Most creates have dust dev
+        buys and can never qualify; taping them bought nothing but bytes
+        (894MB in the first budget hour, 2026-07-07)."""
+        lcfg = self.cfg.launch
+        if not getattr(lcfg, "tape_sub_gate", False):
+            return True
+        if launch.mint in self.trader.positions or launch.smart_buyers:
+            return True
+        if (lcfg.min_dev_buy_sol <= launch.dev_buy_sol
+                <= lcfg.max_dev_buy_sol):
+            return True
+        return launch.sol_raised >= float(
+            getattr(lcfg, "tape_sub_min_raise", 1.0))
+
     # ------------------------------------------------------------ intake
 
     def on_event(self, ev: dict):
@@ -378,7 +398,8 @@ class LaunchLane:
         )
         lcfg = self.cfg.launch
         if (self.tape is not None and not self.tape.shedding
-                and (self._lane_ok or getattr(lcfg, "tape_when_parked", False))):
+                and (self._lane_ok or getattr(lcfg, "tape_when_parked", False))
+                and self._tape_worthy(self.launches[ev["mint"]])):
             # close the first-100 gap: subscribe the tape NOW — the very
             # first trades are where snipers/bundles show; sync reconciles
             self.tape.ws.want(ev["mint"])
@@ -636,7 +657,8 @@ class LaunchLane:
             else:
                 seen_ = crit | set(radar)
                 young = [l.mint for l in sorted(watch, key=lambda l: l.age_s)
-                         if not l.marked and l.mint not in seen_]
+                         if not l.marked and l.mint not in seen_
+                         and self._tape_worthy(l)]
                 qual = [l.mint for l in watch
                         if l.marked and l.mint not in seen_]
                 self.tape.sync(sorted(crit) + radar + young + qual,

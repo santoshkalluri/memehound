@@ -6,3 +6,8 @@ config.yaml
 # runtime state
 data/
 nohup.out
+# tool-generated
+memehound.egg-info/
+graphify-out/
+.engram/
+.frostrail-*/
