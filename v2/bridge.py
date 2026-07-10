@@ -23,7 +23,10 @@ from .spine import Spine
 from .tokenbook import TokenBook
 from .walletbook import CIELO, GMGN_TG, OWN_WS, WalletBook
 
-SNAPSHOT_EVERY_S = 60.0
+SNAPSHOT_EVERY_S = 60.0        # small derived exports (blocked/hot/transports)
+BOOK_SNAPSHOT_EVERY_S = 900.0  # the full Token Book (~100s of MB): cursors
+                               # persist ONLY alongside it, so a crash replays
+                               # the gap instead of losing it
 TICK_EVERY_S = 300.0
 
 # forensics doctrine (mirrors memehound/forensics.py `blocked`):
@@ -68,9 +71,15 @@ class Tail:
             st = os.stat(self.path)
         except FileNotFoundError:
             return
-        if st.st_ino != self.state.get("inode") or st.st_size < self.state.get("offset", 0):
+        if st.st_ino != self.state.get("inode"):
+            # rotation: v1 renames the file to .old and starts fresh. Drain
+            # the unread tail of the rotated-out file first — if the bridge
+            # was down across a rotation, that tail is otherwise lost.
+            yield from self._drain_rotated()
             self.state["inode"] = st.st_ino
             self.state["offset"] = 0
+        elif st.st_size < self.state.get("offset", 0):
+            self.state["offset"] = 0          # truncated in place
         if st.st_size == self.state.get("offset", 0):
             return
         with open(self.path, encoding="utf-8", errors="replace") as fh:
@@ -82,6 +91,25 @@ class Tail:
                 if not line.endswith("\n"):
                     break  # torn tail mid-append; retry next pass
                 self.state["offset"] = fh.tell()
+                line = line.strip()
+                if line:
+                    yield line
+
+    def _drain_rotated(self):
+        """Yield the unread remainder of `<path>.old` when it is the file our
+        cursor was tracking (matching inode). The file is final — read to EOF,
+        no torn-tail retry."""
+        old = self.path + ".old"
+        try:
+            ost = os.stat(old)
+        except OSError:
+            return
+        offset = self.state.get("offset", 0)
+        if ost.st_ino != self.state.get("inode") or ost.st_size <= offset:
+            return
+        with open(old, encoding="utf-8", errors="replace") as fh:
+            fh.seek(offset)
+            for line in fh:
                 line = line.strip()
                 if line:
                     yield line
@@ -222,7 +250,9 @@ class Bridge:
         self.spine.subscribe(self._on_launch)
         self.spine.subscribe(self._on_wallet)
         self._last_snapshot = 0.0
+        self._last_book_snapshot = time.time()  # relative to process start
         self._last_tick = 0.0
+        self._dirty = 0
 
     # -- wallet sightings from any ear (TG wallet-track, Cielo, ...) -----------
     def _on_wallet(self, ev: Event) -> None:
@@ -353,19 +383,36 @@ class Bridge:
                     self.spine.ingest(ev)
                     n += 1
         now = time.time()
+        self._dirty += n
         if now - self._last_tick > TICK_EVERY_S:
             self.book.tick(now)
             self._maybe_reload_grades()
             self._last_tick = now
-        if now - self._last_snapshot > SNAPSHOT_EVERY_S:
-            self.snapshot()
+            self._dirty += 1
+        if now - self._last_book_snapshot > BOOK_SNAPSHOT_EVERY_S:
+            if self._dirty:
+                self.snapshot()
+            self._last_book_snapshot = now
+            self._last_snapshot = now
+        elif now - self._last_snapshot > SNAPSHOT_EVERY_S:
+            if self._dirty:
+                self.snapshot_light()
             self._last_snapshot = now
         return n
 
     def snapshot(self) -> None:
+        """Full persistence: the Token Book, the Wallet Book and the read
+        cursors move TOGETHER — cursors ahead of a stale book would turn a
+        crash into silent event loss (the gap is never re-read)."""
         self.book.save(self.book_path)
         self.wallets.save(self.walletbook_path)
         self._save_cursors()
+        self.snapshot_light()
+        self._dirty = 0
+
+    def snapshot_light(self) -> None:
+        """The small derived exports v1 actually reads (seams #1/#2) — cheap
+        enough for the 60s cadence; the multi-hundred-MB book is not."""
         assigned = self.wallets.allocate_transport()
         for path, obj in ((self.lineage_path, self.lineage),
                           (self.blocked_path, self.blocked_map()),

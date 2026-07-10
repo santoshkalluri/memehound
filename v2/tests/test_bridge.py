@@ -81,3 +81,47 @@ def test_torn_tail_line_retried_next_pass(tmp_path):
         fh.write("\n")
     assert bridge.drain_once() == 1
     assert bridge.book.get("M1") is not None
+
+
+def test_rotation_drains_old_file_tail(tmp_path):
+    # bridge down across a rotation: the unread tail of the rotated-out file
+    # must still reach the spine (2026-07-07 audit finding R1)
+    data, bridge = make(tmp_path)
+    path = data / "decisions.jsonl"
+    write_rows(path, [{"mint": "M1", "ts": T0, "kind": "x"}])
+    assert bridge.drain_once() == 1
+    # two more rows land, THEN v1 rotates, THEN more rows in the new file —
+    # all before the bridge gets another turn
+    write_rows(path, [{"mint": "M2", "ts": T0 + 1, "kind": "x"},
+                      {"mint": "M3", "ts": T0 + 2, "kind": "x"}])
+    os.replace(path, str(path) + ".old")
+    write_rows(path, [{"mint": "M4", "ts": T0 + 3, "kind": "x"}])
+    assert bridge.drain_once() == 3            # M2+M3 from .old, M4 from new
+    for mint in ("M2", "M3", "M4"):
+        assert bridge.book.get(mint) is not None, mint
+
+
+def test_book_snapshot_is_dirty_gated_and_slower_than_light(tmp_path):
+    data, bridge = make(tmp_path)
+    saves = {"book": 0, "light": 0}
+    real_light = bridge.snapshot_light
+    bridge.book.save = lambda _p: saves.__setitem__("book", saves["book"] + 1)
+    bridge.snapshot_light = (
+        lambda: (saves.__setitem__("light", saves["light"] + 1), real_light())[1])
+
+    bridge._last_tick = time.time()            # suppress the startup tick
+    bridge._last_snapshot = time.time()
+    bridge.drain_once()                        # nothing ingested: not dirty
+    bridge._last_snapshot = 0.0                # window open, still not dirty
+    bridge.drain_once()
+    assert saves == {"book": 0, "light": 0}
+
+    write_rows(data / "decisions.jsonl", [{"mint": "M1", "ts": T0, "kind": "x"}])
+    bridge._last_snapshot = 0.0                # force the 60s window open
+    bridge.drain_once()
+    assert saves["light"] == 1 and saves["book"] == 0   # light only
+
+    bridge._last_book_snapshot = 0.0           # force the 900s window open
+    bridge.drain_once()
+    assert saves["book"] == 1                  # full: book + cursors together
+    assert bridge._dirty == 0

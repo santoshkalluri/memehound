@@ -24,6 +24,10 @@ DEFAULTS = {
         "db_retention_max_rows": 0,
         "db_retention_" "archive_dir": "memehound-db-archive",
         "db_retention_batch_rows": 10_000,
+        # radar-gate rows are ~85% of production volume; without their own
+        # cap they evict the copy/scout/wallet decision trail in hours
+        "db_retention_radar_max_rows": 250_000,
+        "db_retention_archive_keep_days": 30,
     },
     "event_bus": {
         "enabled": True,

@@ -13,6 +13,10 @@ audit:
   enabled: true            # structured decision trail; not raw provider payload dumps
   file: decisions.jsonl
   max_mb: 50               # rotate to .old when this file gets large
+  # db_retention_enabled: true       # cap the events table, archive overflow
+  # db_retention_max_rows: 2000000
+  # db_retention_radar_max_rows: 250000   # radar spam gets its own tight cap
+  # db_retention_archive_keep_days: 30    # prune gzip archives after N days
   db_enabled: true         # mirror structured events into SQLite for indexed review
   db_file: memehound.db
 

@@ -45,11 +45,18 @@ def _db_retention_config(acfg, data_dir: str) -> dict:
                 "memehound-db-archive")
     if root and not os.path.isabs(root):
         root = os.path.join(data_dir, root)
+    stage_caps = {}
+    radar_cap = int(_get(acfg, "db_retention_radar_max_rows", 0) or 0)
+    if radar_cap > 0:
+        stage_caps["radar"] = radar_cap
     return {
         "enabled": enabled,
         "max_rows": max_rows,
         "archive_dir": root,
         "batch_rows": int(_get(acfg, "db_retention_batch_rows", 10_000) or 10_000),
+        "stage_max_rows": stage_caps,
+        "archive_keep_days": int(
+            _get(acfg, "db_retention_archive_keep_days", 0) or 0),
     }
 
 class AuditTrail:

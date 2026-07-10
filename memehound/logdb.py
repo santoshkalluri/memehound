@@ -21,6 +21,8 @@ class LogDB:
         self.path = path
         self.retention = dict(retention or {})
         self._con: sqlite3.Connection | None = None
+        self._stage_swept_at = 0.0
+        self._archive_pruned_at = 0.0
 
     @property
     def con(self) -> sqlite3.Connection:
@@ -126,6 +128,26 @@ class LogDB:
             root = os.path.join(os.path.dirname(self.path), "memehound-db-archive")
         return str(root)
 
+    def _archive_keep_days(self) -> int:
+        try:
+            return max(0, int(self.retention.get("archive_keep_days") or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def _stage_max_rows(self) -> dict[str, int]:
+        caps = self.retention.get("stage_max_rows")
+        if not isinstance(caps, Mapping):
+            return {}
+        out = {}
+        for stage, cap in caps.items():
+            try:
+                cap = int(cap)
+            except (TypeError, ValueError):
+                continue
+            if cap > 0:
+                out[str(stage)] = cap
+        return out
+
     def _write_retention_rows(self, rows) -> None:
         if not rows:
             return
@@ -133,7 +155,10 @@ class LogDB:
         month = time.strftime("%Y-%m", time.localtime(ts))
         root = os.path.join(self._retention_dir(), month)
         os.makedirs(root, exist_ok=True)
-        path = os.path.join(root, f"events-{rows[0][0]}-{rows[-1][0]}.jsonl.gz")
+        # roll by hour, appending: one file per hour instead of one per purge
+        # batch (the old id-range names piled up ~50k files/day in one dir)
+        hour = time.strftime("%Y%m%d-%H", time.localtime(ts))
+        path = os.path.join(root, f"events-{hour}.jsonl.gz")
         fh = gzip.open(path, "at", encoding="utf-8")
         try:
             for row_id, _ts, payload_json in rows:
@@ -155,21 +180,90 @@ class LogDB:
         max_rows = self._retention_max_rows()
         total = self.count()
         over = total - max_rows
-        if over <= 0:
+        if over > 0:
+            to_purge = min(over, self._retention_batch_rows())
+            rows = self.con.execute(
+                "select id, t, payload_json from events order by id limit ?",
+                (to_purge,),
+            ).fetchall()
+            if rows:
+                self._write_retention_rows(rows)
+                self.con.executemany(
+                    "delete from events where id = ?",
+                    [(int(row[0]),) for row in rows],
+                )
+                self.con.commit()
+        self._enforce_stage_caps()
+        self._prune_archive()
+
+    def _enforce_stage_caps(self) -> None:
+        """Per-stage row caps: the radar firehose (85% of rows in production)
+        must not evict the copy/scout/wallet decision trail. Throttled — a
+        count per capped stage on every write would be pure overhead."""
+        caps = self._stage_max_rows()
+        if not caps:
             return
-        to_purge = min(over, self._retention_batch_rows())
-        rows = self.con.execute(
-            "select id, t, payload_json from events order by id limit ?",
-            (to_purge,),
-        ).fetchall()
-        if not rows:
+        now = time.monotonic()
+        if now - self._stage_swept_at < 30.0:
             return
-        self._write_retention_rows(rows)
-        self.con.executemany(
-            "delete from events where id = ?",
-            [(int(row[0]),) for row in rows],
-        )
-        self.con.commit()
+        self._stage_swept_at = now
+        for stage, cap in caps.items():
+            total = int(self.con.execute(
+                "select count(*) from events where stage = ?", (stage,)
+            ).fetchone()[0])
+            over = total - cap
+            if over <= 0:
+                continue
+            rows = self.con.execute(
+                "select id, t, payload_json from events where stage = ? "
+                "order by id limit ?",
+                (stage, min(over, self._retention_batch_rows())),
+            ).fetchall()
+            if not rows:
+                continue
+            self._write_retention_rows(rows)
+            self.con.executemany(
+                "delete from events where id = ?",
+                [(int(row[0]),) for row in rows],
+            )
+            self.con.commit()
+
+    def _prune_archive(self) -> None:
+        """Delete archive files older than archive_keep_days (0 = keep all).
+        Throttled to one sweep per hour — it walks the archive tree."""
+        keep_days = self._archive_keep_days()
+        if not keep_days:
+            return
+        now = time.monotonic()
+        if now - self._archive_pruned_at < 3600.0:
+            return
+        self._archive_pruned_at = now
+        cutoff = time.time() - keep_days * 86400
+        root = self._retention_dir()
+        try:
+            months = sorted(os.listdir(root))
+        except OSError:
+            return
+        for month in months:
+            mdir = os.path.join(root, month)
+            if not os.path.isdir(mdir):
+                continue
+            try:
+                names = os.listdir(mdir)
+            except OSError:
+                continue
+            for name in names:
+                path = os.path.join(mdir, name)
+                try:
+                    if os.path.getmtime(path) < cutoff:
+                        os.remove(path)
+                except OSError:
+                    pass
+            try:
+                if not os.listdir(mdir):
+                    os.rmdir(mdir)
+            except OSError:
+                pass
 
     def count(self) -> int:
         return int(self.con.execute("select count(*) from events").fetchone()[0])
