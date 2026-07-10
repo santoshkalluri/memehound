@@ -10,7 +10,8 @@ from memehound.trader import Trader
 def make_tok(mint="MINT1", price=1.0, chg_m5=5.0):
     return Token(mint=mint, symbol="T", price_usd=price, liquidity_usd=50_000,
                  vol_m5=10_000, score=80.0, safety=80, momentum=70,
-                 verdict="🟢", roundtrip_pct=98.0, decimals=6, chg_m5=chg_m5)
+                 verdict="🟢", roundtrip_pct=98.0, decimals=6, chg_m5=chg_m5,
+                 mint_renounced=True, freeze_renounced=True)
 
 
 def buy_ev(wallet="LEAD", mint="MINT1", qty=1000.0, sol=1.0):

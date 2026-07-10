@@ -11,7 +11,8 @@ from memehound.trader import Trader
 def make_tok(mint="MINT1", price=1.0, score=80.0):
     return Token(mint=mint, symbol="T", price_usd=price, liquidity_usd=50_000,
                  vol_m5=10_000, score=score, safety=80, momentum=70,
-                 verdict="🟢", roundtrip_pct=98.0, decimals=6)
+                 verdict="🟢", roundtrip_pct=98.0, decimals=6,
+                 mint_renounced=True, freeze_renounced=True)
 
 
 def make_pos_dict(mint="MINT1", realized=0.0, closed=True):

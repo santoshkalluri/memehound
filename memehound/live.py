@@ -87,7 +87,26 @@ class LiveExecutor:
                 return False, f"tx failed on-chain: {sig}"
         return False, f"unconfirmed after 40s: {sig}"
 
-    async def buy(self, tok: Token, sol: float) -> tuple[bool, str, float | None]:
+    async def _fill(self, sig: str, mint: str, side: str) -> dict | None:
+        """Chain-truth fill: what the wallet ACTUALLY paid/received, read from
+        the confirmed tx's balance diffs with the same parser the wallet
+        tracker trusts. The quote is a hope; this is the fill. None only when
+        the tx can't be fetched/parsed inside the window."""
+        from .rpc import parse_swaps
+        wallet = str(self.kp.pubkey())
+        for _ in range(6):
+            tx = await self.rpc.transaction(sig)
+            if tx:
+                for ev in parse_swaps(tx, wallet):
+                    if (ev["mint"] == mint and ev["side"] == side
+                            and ev["sol_amount"] and ev["token_amount"]):
+                        return {"qty": ev["token_amount"],
+                                "sol": ev["sol_amount"], "src": "chain"}
+                return None       # parsed, no matching leg — don't spin
+            await asyncio.sleep(2)
+        return None
+
+    async def buy(self, tok: Token, sol: float) -> tuple[bool, str, dict | None]:
         sol = min(sol, self.cfg.copy.max_sol_per_trade)   # belt and suspenders
         quote = await S.jup_quote(SOL_MINT, tok.mint, int(sol * 1e9),
                                   self.cfg.copy.slippage_bps)
@@ -96,10 +115,13 @@ class LiveExecutor:
         ok, detail = await self._swap(quote)
         if not ok:
             return False, detail, None
-        qty = int(quote["outAmount"]) / 10 ** tok.decimals
-        return True, detail, qty
+        fill = await self._fill(detail, tok.mint, "BUY")
+        if fill is None:          # chain read lagged: quote is the best truth left
+            fill = {"qty": int(quote["outAmount"]) / 10 ** tok.decimals,
+                    "sol": sol, "src": "quote"}
+        return True, detail, fill
 
-    async def sell(self, pos: Position, fraction: float) -> tuple[bool, str]:
+    async def sell(self, pos: Position, fraction: float) -> tuple[bool, str, dict | None]:
         # decimals were captured on the Position at buy time; a live RPC read
         # only ever CONFIRMS them — guessing 10^6 on an RPC miss once sold
         # 0.1% of a 9-decimals stack while booking a full exit
@@ -109,9 +131,16 @@ class LiveExecutor:
             decimals = info["decimals"]
         raw = int(pos.qty * fraction * 10 ** decimals)
         if raw <= 0:
-            return False, "nothing to sell"
+            return False, "nothing to sell", None
         quote = await S.jup_quote(pos.mint, SOL_MINT, raw,
                                   self.cfg.copy.slippage_bps)
         if not quote or not quote.get("outAmount"):
-            return False, "no exit route"
-        return await self._swap(quote)
+            return False, "no exit route", None
+        ok, detail = await self._swap(quote)
+        if not ok:
+            return False, detail, None
+        fill = await self._fill(detail, pos.mint, "SELL")
+        if fill is None:
+            fill = {"qty": raw / 10 ** decimals,
+                    "sol": int(quote["outAmount"]) / 1e9, "src": "quote"}
+        return True, detail, fill

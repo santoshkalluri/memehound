@@ -187,23 +187,26 @@ def _pick(value, table, unknown):
 def score(tok: Token, cfg) -> None:
     """Mutates tok.safety / tok.momentum / tok.score / tok.verdict."""
     # ---------- SAFETY (0-100)
+    # unknowns score LOW everywhere: points reward affirmative evidence, and
+    # failed external checks cluster during outages — "we couldn't verify"
+    # must never add up to "safe" across three axes at once
     s = 0.0
-    s += {True: 20.0, None: 8.0, False: 0.0}[tok.mint_renounced]
-    s += {True: 10.0, None: 4.0, False: 0.0}[tok.freeze_renounced]
+    s += {True: 20.0, None: 0.0, False: 0.0}[tok.mint_renounced]
+    s += {True: 10.0, None: 0.0, False: 0.0}[tok.freeze_renounced]
     # RugCheck: 0 risk -> 25 pts
     s += _pick(100 - tok.rug_score if tok.rug_score is not None else None,
-               [(90, 25), (70, 19), (50, 12), (30, 6), (0, 0)], unknown=12)
+               [(90, 25), (70, 19), (50, 12), (30, 6), (0, 0)], unknown=6)
     # holder concentration (top10 excl. pool); RugCheck risk names as fallback
     if tok.top10_pct is not None:
         s += _pick(-tok.top10_pct, [(-15, 20), (-30, 13), (-50, 6), (-101, 0)], 0)
     else:
         risky = any("holder" in r.lower() or "ownership" in r.lower()
                     for r in tok.rug_risks)
-        s += 4.0 if risky else 10.0
+        s += 0.0 if risky else 3.0
     # sellability probe
     trip_min = cfg.honeypot.min_roundtrip_pct
     s += _pick(tok.roundtrip_pct,
-               [(95, 15), (85, 10), (trip_min, 6), (0, 0)], unknown=7)
+               [(95, 15), (85, 10), (trip_min, 6), (0, 0)], unknown=3)
     s += _pick(tok.liquidity_usd, [(100_000, 10), (25_000, 7),
                                    (cfg.radar.min_liquidity_usd, 4), (0, 0)], 2)
     if tok.xfer_fee_bps:
@@ -293,7 +296,12 @@ def score(tok: Token, cfg) -> None:
         tok.verdict = "🔴"
     elif (tok.safety >= cfg.score.green_safety
           and tok.momentum >= cfg.score.green_momentum
-          and tok.mint_renounced is not False
+          # green demands AFFIRMATIVE proof on the on-chain axes: authorities
+          # verified renounced and a sell route actually quoted — a token we
+          # merely failed to check is 🟡 at best
+          and tok.mint_renounced is True
+          and tok.freeze_renounced is True
+          and tok.roundtrip_pct is not None
           and (tok.rug_score is None or tok.rug_score < 50)
           # a manufactured tape means the "crowd" is the operator: entering
           # is volunteering to be their exit liquidity. Unknown stays allowed.

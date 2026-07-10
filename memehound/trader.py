@@ -423,7 +423,12 @@ class Trader:
         b = self.cfg.breakers
         if time.time() < self.cooldown_until:
             return f"cooldown {int((self.cooldown_until - time.time()) / 60)}m left"
-        if sol_price and self.day_realized_usd / sol_price <= -b.max_daily_loss_sol:
+        if not sol_price:
+            # fail CLOSED: no real SOL price means the daily-loss limit can't
+            # be measured — halt entries instead of trading with the meter off
+            # (feeds die during exactly the market stress that needs the limit)
+            return "sol price unavailable"
+        if self.day_realized_usd / sol_price <= -b.max_daily_loss_sol:
             return "daily loss limit hit"
         if self.consec_losses >= b.max_consecutive_losses:
             return "consecutive losses"
@@ -580,6 +585,12 @@ class Trader:
                 evidence={"open_positions": len(self.positions)},
             )
             return
+        if time.time() - self.recently_closed.get(ev.mint, 0) < REENTRY_COOLDOWN_S:
+            # the leader re-buying a mint we just stopped out of is how a
+            # copy-bot martingales into a loser — same rule as every other lane
+            self.audit.write("copy", "skip", wallet=ev.wallet, mint=ev.mint,
+                             decision="skip", reason="reentry-cooldown")
+            return
 
         tok = None
         if self.resolve_token:
@@ -592,7 +603,13 @@ class Trader:
             tok.smart_buyers |= set(buys)
             self.shadow.mark("convergence", tok)
         trip_min = self.cfg.honeypot.min_roundtrip_pct
+        # authorities must be affirmatively renounced (None = the RPC read
+        # failed, not "probably fine") — paper obeys the same rule so paper
+        # evidence keeps predicting live behavior
+        authorities_ok = (tok.mint_renounced is True
+                          and tok.freeze_renounced is True)
         if (tok.verdict == "🔴" or tok.safety < c.require_safety
+                or not authorities_ok
                 or (tok.roundtrip_pct is not None and tok.roundtrip_pct < trip_min)):
             self.log(f"⛔ won't copy {tok.symbol}: safety {tok.safety:.0f} "
                      f"verdict {tok.verdict}")
@@ -604,7 +621,9 @@ class Trader:
                 mint=ev.mint,
                 decision="reject",
                 reason=("bad-roundtrip" if tok.roundtrip_pct is not None
-                        and tok.roundtrip_pct < trip_min else "safety"),
+                        and tok.roundtrip_pct < trip_min
+                        else "authorities-unverified" if not authorities_ok
+                        else "safety"),
                 evidence={"require_safety": c.require_safety,
                           "min_roundtrip_pct": trip_min,
                           "token": token_snapshot(tok)},
@@ -724,22 +743,64 @@ class Trader:
                               "token": token_snapshot(tok)},
                 )
                 return
-        qty = None
+        fill = None
         if self.executor is not None:
-            ok, detail, qty = await self.executor.buy(tok, sol)
+            # fail CLOSED: real money never buys a mint whose authorities we
+            # could not affirmatively verify — an RPC outage must not read as
+            # "renounced" (None means unknown, not safe)
+            if tok.mint_renounced is not True or tok.freeze_renounced is not True:
+                self.log(f"⛔ live entry blocked {tok.symbol}: authorities "
+                         f"unverified (mint={tok.mint_renounced} "
+                         f"freeze={tok.freeze_renounced})")
+                self.audit.write("trade", "entry_blocked_authorities",
+                                 mint=tok.mint, decision="reject",
+                                 reason="authorities-unverified",
+                                 evidence={"entry_reason": reason,
+                                           "token": token_snapshot(tok)})
+                return
+            ok, detail, fill = await self.executor.buy(tok, sol)
             if not ok:
                 self.log(f"❌ live buy failed {tok.symbol}: {detail}")
                 self.journal("live_buy_failed", mint=tok.mint, error=str(detail))
                 return
-            if tok.mint in self.positions:      # lost the race during the buy
-                self.log(f"⚠️ duplicate {tok.symbol} entry race — keeping first")
+            if tok.mint in self.positions:
+                # lost a race during the buy (unreachable via open()'s
+                # _inflight guard) — merge the real fill, never orphan tokens
+                # that were actually bought
+                pos = self.positions[tok.mint]
+                px = sol_price or (pos.usd_in / pos.sol_in if pos.sol_in else 0.0)
+                add_usd = fill["sol"] * px
+                total = pos.qty + fill["qty"]
+                if total > 0 and add_usd:
+                    pos.entry_price = (pos.entry_price * pos.qty + add_usd) / total
+                pos.qty = total
+                pos.sol_in += fill["sol"]
+                pos.usd_in += add_usd
+                self.day_spent_sol += fill["sol"]
+                self.overall_spent_sol += fill["sol"]
+                self.overall_spent_usd += add_usd
+                self.log(f"⚠️ duplicate {tok.symbol} entry race — merged fill "
+                         f"into open position")
+                self.journal("live_buy_merged", mint=tok.mint, sig=detail,
+                             qty=fill["qty"], sol=fill["sol"])
+                self.save()
                 return
         haircut = self.cfg.copy.sim_haircut_pct / 100.0
-        entry = price * (1 + haircut)
-        usd_in = sol * sol_price
-        if qty is None:
+        if fill is not None:
+            # LIVE: cost basis is the chain truth — what was actually paid for
+            # what actually arrived. The feed print and sim haircut stay out
+            # of real-money accounting.
+            sol = fill["sol"]
+            qty = fill["qty"]
+            usd_in = sol * sol_price
+            if not usd_in and price:      # SOL price feed down: routed feed
+                usd_in = qty * price      # print is the best USD basis left
+            entry = usd_in / qty if qty else 0.0
+        else:
+            entry = price * (1 + haircut)
+            usd_in = sol * sol_price
             qty = usd_in / entry if entry else 0.0
-        if not qty:
+        if not qty or not entry:
             return
         pos = Position(mint=tok.mint, symbol=tok.symbol, entry_price=entry,
                        qty=qty, sol_in=sol, usd_in=usd_in, opened=time.time(),
@@ -756,7 +817,8 @@ class Trader:
         self.log(f"🟩 {mode} BUY {trade_label(tok.symbol, tok.mint)} "
                  f"{sol:.3f} SOL @ ${entry:.8f} ({reason})")
         self.journal("open", mint=tok.mint, symbol=tok.symbol, sol=sol,
-                     price=entry, qty=qty, reason=reason, mode=mode)
+                     price=entry, qty=qty, reason=reason, mode=mode,
+                     fill_src=(fill or {}).get("src"))
         self.save()
 
     # ------------------------------------------------------------ exits
@@ -783,8 +845,9 @@ class Trader:
         # unknown price books at ENTRY — never at peak, which would flatter
         # every leader-sold exit with its best-case number
         price = pos.entry_price if price is None else price
+        fill_info = None
         if self.executor is not None:
-            ok, detail = await self.executor.sell(pos, fraction)
+            ok, detail, fill_info = await self.executor.sell(pos, fraction)
             if not ok and not force:
                 self.log(f"❌ live sell failed {pos.symbol}: {detail}")
                 self.journal("live_sell_failed", mint=mint, error=str(detail))
@@ -792,8 +855,17 @@ class Trader:
             if not ok and force:      # dead token: book the loss, stop pretending
                 self.log(f"💀 {pos.symbol} unsellable — written off")
         haircut = self.cfg.copy.sim_haircut_pct / 100.0
-        fill = price * (1 - haircut)
-        sell_qty = pos.qty * fraction
+        if fill_info is not None:
+            # LIVE: realized PnL is what the chain actually returned, not a
+            # feed print minus a paper haircut — the daily-loss breaker reads
+            # this number, so it must be real money
+            sell_qty = min(fill_info["qty"], pos.qty)   # never oversell the book
+            px = sol_price or (pos.usd_in / pos.sol_in if pos.sol_in else 0.0)
+            proceeds_usd = fill_info["sol"] * px
+            fill = proceeds_usd / sell_qty if sell_qty else pos.entry_price
+        else:
+            fill = price * (1 - haircut)
+            sell_qty = pos.qty * fraction
         realized = (fill - pos.entry_price) * sell_qty
         pos.realized_usd += realized
         pos.qty -= sell_qty

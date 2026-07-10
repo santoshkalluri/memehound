@@ -155,7 +155,12 @@ def test_scanner_audits_discovered_candidates(cfg, monkeypatch):
             },
         }
 
-    async def enrich(_self, _tok):
+    async def enrich(_self, tok):
+        # fail-closed scoring rejects unverified tokens, so the stub must
+        # supply the affirmative evidence real enrichment would
+        tok.mint_renounced = True
+        tok.freeze_renounced = True
+        tok.roundtrip_pct = 98.0
         return None
 
     monkeypatch.setattr("memehound.scanner.S.dex_profile_mints", profiles)
@@ -369,7 +374,7 @@ def test_trader_copy_skip_includes_token_evidence(cfg):
     tok = Token(mint="MINT1", symbol="T", price_usd=0.10,
                 liquidity_usd=50_000, vol_m5=10_000, score=80.0,
                 safety=80, momentum=70, verdict="🟢", roundtrip_pct=98.0,
-                decimals=6)
+                decimals=6, mint_renounced=True, freeze_renounced=True)
 
     async def resolve(_mint):
         return tok
