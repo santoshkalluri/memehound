@@ -68,6 +68,9 @@ DEFAULTS = {
         "green_momentum": 45,
         "yellow_safety": 40,
         "min_organic_green": 40,    # tape below this can't go green (None = unknown, allowed)
+        "first_seen_anchor": True,  # dock momentum when price ≥10x our first
+                                    # sighting (bought febu at 10x above first
+                                    # sight, unaware)
     },
     "honeypot": {
         "probe_sol": 0.1,
@@ -127,8 +130,23 @@ DEFAULTS = {
         "sim_haircut_pct": 1.5,
         "max_entry_slip_pct": 10,   # skip copies filling >10% over the leader
         "max_chase_m5_pct": 30,     # don't copy a leader chasing a +30% 5-min candle
+        "second_look": True,        # re-examine slip/chase skips: 310 graded skips
+                                    # had median -34.8%@1h (guards right) but 14
+                                    # went 2x+ with zero second look (febu)
+        "second_look_min_wait_min": 30,  # wait at least this long before re-looking
         "mute_after_losses": 3,     # K straight losing copies mutes the leader…
         "mute_hours": 12,           # …for this long (shadow keeps measuring)
+        "muted_size_mult": 0.5,     # muted leader trades at this size: copy-muted
+                                    # graded IDENTICAL to copy-taken (hit 0.40 vs
+                                    # 0.42, median -3.2% vs -3.7%, n=129) — the
+                                    # mute filtered nothing. 0.0 restores the skip.
+        "whale_fomo_paper": True,   # PAPER lane: big independent money, no smart
+                                    # wallets — whale flow was measured everywhere
+                                    # but no entry rule used it (phase alone: 0.40)
+        "convergence_window_wide_min": 45,  # measurement-only wide window:
+                                    # convergence is the only above-coinflip
+                                    # signal (0.67 hit, n=6); shadow-scores
+                                    # whether 45min keeps the edge before trading it
         "smart_inflow_paper": True, # PAPER lane: buy when the trader DB piles in
         "min_inflow_proven": 2,     # …requiring this many proven DB wallets
         "breakeven_at_pct": 50,     # once up this much, stop-out at entry, not -35%

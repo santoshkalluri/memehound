@@ -280,6 +280,13 @@ def score(tok: Token, cfg) -> None:
             m += 2.0                                  # moving, but chase risk
         elif tok.gmgn_kline_trend_pct < -10:
             m -= 5.0
+    # first-seen anchor: bought febu at 10x above our first sighting, unaware
+    # — the scanner persists the first price it EVER saw per mint, so a token
+    # already 10x past that is being chased, not discovered
+    if (getattr(cfg.score, "first_seen_anchor", True)
+            and tok.first_seen_price and tok.price_usd
+            and tok.price_usd >= 10.0 * tok.first_seen_price):
+        m -= 8.0
 
     tok.safety = round(max(0.0, min(100.0, s)), 1)
     tok.momentum = round(max(0.0, min(100.0, m)), 1)

@@ -50,6 +50,8 @@ score:
   green_momentum: 45       # ... and momentum ≥ this
   yellow_safety: 40
   min_organic_green: 40    # tape-forensics floor: manufactured tape can't go 🟢
+  first_seen_anchor: true  # -8 momentum when price ≥10x our first sighting
+                           # (bought febu at 10x above first sight, unaware)
 
 honeypot:
   probe_sol: 0.1           # round-trip probe size (quotes only) — keep near your typical entry size
@@ -106,8 +108,19 @@ copy:
   sim_haircut_pct: 1.5     # paper mode: simulated slippage+fees per side
   max_entry_slip_pct: 10   # skip copies that would fill >10% above the leader's price
   max_chase_m5_pct: 30     # don't copy a leader who is chasing a +30% 5-min candle
+  second_look: true        # watch slip/chase skips: 310 graded skips median -34.8%@1h
+                           # (guards right) but 14 went 2x+ unwatched (febu) — re-enter
+                           # half-size if price holds above the leader's fill + whale flow
+  second_look_min_wait_min: 30  # wait at least this long; entry window closes at 60m
   mute_after_losses: 3     # 3 straight losing copies mutes that leader…
   mute_hours: 12           # …for 12h (its signals stay shadow-tracked)
+  muted_size_mult: 0.5     # muted leaders trade at this size: copy-muted graded
+                           # IDENTICAL to copy-taken (hit 0.40 vs 0.42, n=129) —
+                           # the mute filtered nothing. 0.0 restores the old skip.
+  whale_fomo_paper: true   # PAPER lane: no smart wallets, big independent money —
+                           # ≥2 deduped whales, ≥8 net SOL, ≥12 buyers, organic tape, 🟢
+  convergence_window_wide_min: 45  # measurement only: shadow-scores whether a wider
+                           # window keeps the 0.67-hit convergence edge (n=6)
   smart_inflow_paper: true # PAPER lane: enter when the trader DATABASE piles in
   min_inflow_proven: 2     # …this many chain-proven wallets buying in the tape window
   breakeven_at_pct: 50     # once up 50%, stop-out at entry — winners never go red

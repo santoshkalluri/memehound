@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import time
 from collections import deque
 
@@ -12,6 +14,7 @@ from .rpc import Rpc
 from .v2gate import HotFeed
 
 PRUNE_AFTER_S = 24 * 3600
+FIRST_SEEN_FILE = "first_seen.json"
 BARS = "▁▂▃▄▅▆▇█"
 META_STOP = {"the", "coin", "token", "official", "solana", "sol", "pump",
              "fun", "and", "for", "with", "inu", "meme"}
@@ -216,6 +219,21 @@ class Scanner:
         self.tape_wants: list[str] = []         # current top mints (tape subs)
         self.meta = MetaRadar()
         self.price_hist: dict[str, deque] = {}  # mint -> recent (ts, price)
+        # first-seen price anchor, persisted across restarts: the momentum
+        # dock in safety.score() needs the price at FIRST sighting, and a
+        # restart must not re-anchor a runner at its already-pumped price
+        # (bought febu at 10x above first sight, unaware)
+        self.first_seen_price: dict[str, float] = {}
+        self._first_seen_path = os.path.join(
+            getattr(cfg, "data_dir", "data"), FIRST_SEEN_FILE)
+        self._first_seen_dirty = False
+        try:
+            with open(self._first_seen_path, encoding="utf-8") as f:
+                raw = json.load(f)
+            self.first_seen_price = {m: float(p) for m, p in raw.items()
+                                     if p and float(p) > 0}
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass                # missing/corrupt anchor file: start fresh
         self.scans = 0
         self.last_scan_s = 0.0
 
@@ -280,6 +298,30 @@ class Scanner:
         passed, _reasons = radar_gate(tok, self.cfg, now)
         return passed
 
+    def note_first_seen(self, tok: Token):
+        """Anchor the first price ever seen for a mint and stamp it on the
+        token before scoring (safety.score reads tok.first_seen_price)."""
+        if tok.price_usd and tok.mint not in self.first_seen_price:
+            self.first_seen_price[tok.mint] = tok.price_usd
+            self._first_seen_dirty = True
+        tok.first_seen_price = self.first_seen_price.get(tok.mint)
+
+    def _save_first_seen(self):
+        """Atomic tmp+rename, same rule as trader state: a crash mid-write
+        must never leave a half-JSON anchor file behind."""
+        if not self._first_seen_dirty:
+            return
+        self._first_seen_dirty = False
+        try:
+            os.makedirs(os.path.dirname(self._first_seen_path) or ".",
+                        exist_ok=True)
+            tmp = self._first_seen_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.first_seen_price, f)
+            os.replace(tmp, self._first_seen_path)
+        except OSError:
+            pass                # anchor persistence never blocks a scan
+
     async def scan(self) -> list[Token]:
         t0 = time.time()
         found = await self._discover()
@@ -297,6 +339,7 @@ class Scanner:
                 _mark_pair_market_fresh(tok, fields, now)
             tok.seen_at = now       # market fields are fresh as of this scan
             note_price_sample(self.price_hist, tok, now)
+            self.note_first_seen(tok)
             self.tokens[mint] = tok
 
         # rank on what we have, then deep-check the most interesting
@@ -437,6 +480,10 @@ class Scanner:
         for mint in [m for m in self.price_hist if m not in alive]:
             del self.price_hist[mint]
         self._stale_audited &= alive
+        for mint in [m for m in self.first_seen_price if m not in alive]:
+            del self.first_seen_price[mint]    # anchors prune WITH the registry
+            self._first_seen_dirty = True
+        self._save_first_seen()
         self.enricher.prune(alive)
 
         self.scans += 1
@@ -452,6 +499,7 @@ class Scanner:
         if merge_pair_fields(tok, pair_fields, trusted_pair):
             _mark_pair_market_fresh(tok, pair_fields)
         tok.sources.add("manual")
+        self.note_first_seen(tok)
         self.tokens[mint] = tok
         await self.enricher.enrich(tok)
         safety.score(tok, self.cfg)

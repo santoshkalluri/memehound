@@ -928,7 +928,8 @@ def lane_skip_counts(cfg, now: float | None = None,
         action = row.get("action") or ""
         if stage == "copy":
             lane = "copy"
-        elif stage == "strategy" and action in ("smart-inflow", "fresh-green"):
+        elif stage == "strategy" and action in ("smart-inflow", "fresh-green",
+                                                "whale-fomo", "second-look"):
             lane = action
         elif stage == "launch" and action == "probe":
             lane = "launch"
@@ -1502,6 +1503,14 @@ class App:
                 await self._strategy_call(
                     "smart-inflow", tok,
                     self.trader.maybe_smart_inflow(tok, solp))
+        for tok in self.ranked:
+            # whale-FOMO paper lane: big independent money with no smart
+            # wallets in sight — pre-filter on the cheap flow fields so the
+            # audit trail only carries tokens the lane could plausibly take
+            if tok.large_buyers >= 2 and tok.whale_net_sol > 0:
+                await self._strategy_call(
+                    "whale-fomo", tok,
+                    self.trader.maybe_whale_fomo(tok, solp))
         self._scan_stage_done("strategy", stage_t)
         # ranked tokens count as priced only if a feed refreshed them THIS
         # scan — a token that left the feeds keeps a frozen price_usd, and

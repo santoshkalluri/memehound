@@ -61,8 +61,13 @@ def test_leader_mute_after_k_losses_and_timed_redemption(cfg):
     now = time.time()
     t.leader_stats["LEAD"] = [[now, -2.0], [now, -1.0], [now, -0.5]]
     assert t._leader_muted("LEAD")
+    # a mute now REDUCES size instead of skipping: copy-muted graded
+    # identical to copy-taken (hit 0.40 vs 0.42, median -3.2% vs -3.7%,
+    # n=129) — the size cut keeps the caution without the skipped upside
+    full = t._size_sol(tok, False, 80.0)
     run(t.on_wallet_event(buy_ev(qty=1000.0, sol=1.0), 80.0))
-    assert not t.positions
+    pos = t.positions["MINT1"]
+    assert abs(pos.sol_in - round(full * cfg.copy.muted_size_mult, 4)) < 1e-9
     assert any(m["kind"] == "copy-muted" for m in t.shadow.marks)
     # one win in the window clears it
     t.leader_stats["LEAD"][-1][1] = +0.5

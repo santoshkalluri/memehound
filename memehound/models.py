@@ -40,6 +40,9 @@ class Token:
     boosts: int = 0
     first_seen: float = field(default_factory=time.time)
     seen_at: float = 0.0      # last time market fields were refreshed from a feed
+    first_seen_price: float | None = None  # first price memehound EVER saw for
+                              # this mint (persisted by the scanner) — the
+                              # anchor the first-seen momentum dock reads
 
     # on-chain / third-party enrichment (None = not checked yet)
     mint_renounced: bool | None = None

@@ -25,6 +25,18 @@ REENTRY_COOLDOWN_S = 3600      # never rebuy a mint within an hour of closing it
 MAX_UNVALIDATED_EXIT_PRICE_RATIO = 20.0
 GMGN_RUG_RATIO_SOFT = 0.3
 RUGCHECK_SOFT_SCORE = 60.0
+# second-look window: entries only inside [min_wait, 60m] — the 14 graded
+# 2x+ skips had all reclaimed the leader's fill inside the hour; past 90m
+# the "too late" theory is stale either way and the watch expires
+SECOND_LOOK_ENTRY_MAX_S = 60 * 60
+SECOND_LOOK_EXPIRE_S = 90 * 60
+# whale-FOMO thresholds: whale flow was measured on every token but zero
+# entry rules used it, and phase alone graded 0.40 hit — so the lane demands
+# net whale SOL + buyer breadth + organic tape TOGETHER
+WHALE_FOMO_MIN_LARGE_BUYERS = 2     # distinct whales/dolphins, cluster-deduped
+WHALE_FOMO_MIN_NET_SOL = 8.0        # net whale flow in the tape window
+WHALE_FOMO_MIN_BREADTH = 12         # distinct buyers, all sizes
+WHALE_FOMO_MIN_ORGANIC = 40         # tape must be known AND organic (None fails)
 
 
 def trade_label(symbol: str, mint: str) -> str:
@@ -197,6 +209,12 @@ class Trader:
         self.conviction = ConvictionEngine(cfg)
         self.v2gate = BlockedGate(cfg)      # seam #1, off unless v2.blocked_gate
         self.recent_buys: dict[str, dict[str, float]] = {}   # mint -> wallet -> ts
+        # wide-window convergence bookkeeping (measurement only, feature-flag
+        # copy.convergence_window_wide_min) — same shape as recent_buys
+        self.recent_buys_wide: dict[str, dict[str, float]] = {}
+        # slip/chase skips under watch for a second look (RAM only — a
+        # restart mid-watch just forfeits that one re-entry)
+        self.second_look: dict[str, dict] = {}    # mint -> {leader_px, t, wallet}
         self.last_price_at: dict[str, float] = {}            # mint -> ts (reaper)
         self.recently_closed: dict[str, float] = {}
         self.leader_stats: dict[str, list] = {}   # leader -> [[ts, pnl_usd] x8]
@@ -508,6 +526,95 @@ class Trader:
 
     # ------------------------------------------------------------ entries
 
+    def _watch_second_look(self, mint: str, leader_px: float, wallet: str):
+        """Watch a slip/chase skip for a disproving move. 310 graded skips
+        had median -34.8% @1h — the guards are right — but 14 went 2x+ with
+        zero second look (febu): if the price holds at/above the leader's
+        fill with whale flow behind it, the sweep re-enters at half size."""
+        if not getattr(self.cfg.copy, "second_look", False) or not leader_px:
+            return
+        self.second_look[mint] = {"leader_px": leader_px,
+                                  "t": time.time(), "wallet": wallet}
+
+    async def _second_look_sweep(self, sol_price: float):
+        """Second-look entries: a slip/chase skip said "too late". If 30-60
+        min later a FRESH resolve shows price at/above the leader's fill —
+        the coin disproved the theory — and whale flow is supportive, take
+        the half-size entry. Safety/authority/roundtrip gates re-run here on
+        the fresh token; open() re-applies v2 lineage, slots, budget and the
+        price-sanity check downstream."""
+        c = self.cfg.copy
+        if (not getattr(c, "second_look", False) or not self.second_look
+                or self.resolve_token is None):
+            return
+        now = time.time()
+        min_wait_s = float(getattr(c, "second_look_min_wait_min", 30)) * 60
+        for mint in list(self.second_look):
+            rec = self.second_look[mint]
+            age = now - rec["t"]
+            if age > SECOND_LOOK_EXPIRE_S:
+                del self.second_look[mint]
+                continue
+            if age < min_wait_s or age > SECOND_LOOK_ENTRY_MAX_S:
+                continue
+            if mint in self.positions:
+                del self.second_look[mint]      # some other lane got there
+                continue
+            if (now - self.recently_closed.get(mint, 0) < REENTRY_COOLDOWN_S
+                    or len(self.positions) >= c.max_open_positions
+                    or self.breaker(sol_price)):
+                continue                        # blocked now, retry next scan
+            tok = await self.resolve_token(mint)
+            if tok is None or not tok.price_usd:
+                continue
+            if tok.price_usd < rec["leader_px"]:
+                continue        # still below the leader's fill: skip stands
+            if not (tok.whale_net_sol > 0 or tok.large_buyers >= 2):
+                continue        # no whale support: not disproved, keep waiting
+            # same vetting as the copy lane: affirmative authorities, safety
+            # floor, sell probe — a second look is not a second standard
+            if (tok.verdict == "🔴" or tok.safety < c.require_safety
+                    or tok.mint_renounced is not True
+                    or tok.freeze_renounced is not True
+                    or (tok.roundtrip_pct is not None and tok.roundtrip_pct
+                        < self.cfg.honeypot.min_roundtrip_pct)):
+                del self.second_look[mint]      # failed vetting: drop the watch
+                self.audit.write(
+                    "strategy", "second-look",
+                    mint=mint,
+                    decision="reject",
+                    reason="safety",
+                    evidence={"leader_px": rec["leader_px"],
+                              "wait_min": round(age / 60, 1),
+                              "token": token_snapshot(tok)},
+                )
+                continue
+            del self.second_look[mint]
+            self.shadow.mark("second-look", tok)
+            sol = round(self._size_sol(tok, False, sol_price) * 0.5, 4)
+            if sol < 0.01:
+                self.audit.write(
+                    "strategy", "second-look",
+                    mint=mint,
+                    decision="skip",
+                    reason="size-too-small",
+                    evidence={"size_sol": sol, "token": token_snapshot(tok)},
+                )
+                continue
+            self.log(f"🔁 second look {tok.symbol}: price held above "
+                     f"{rec['wallet'][:6]}…'s fill after {age / 60:.0f}m — "
+                     f"half-size entry")
+            self.audit.write(
+                "strategy", "second-look",
+                mint=mint,
+                decision="enter",
+                reason="skip-disproved",
+                evidence={"leader_px": rec["leader_px"],
+                          "wait_min": round(age / 60, 1),
+                          "size_sol": sol, "token": token_snapshot(tok)},
+            )
+            await self.open(tok, sol, "second-look", rec["wallet"], sol_price)
+
     async def on_wallet_event(self, ev: WalletEvent, sol_price: float,
                               copy_allowed: bool = True):
         c = self.cfg.copy
@@ -567,6 +674,18 @@ class Trader:
             self.log(f"🕸 {len(buys)} wallets on {ev.mint[:6]}… but same cluster "
                      f"— convergence discounted")
 
+        # wide-window convergence (measurement only): convergence is the only
+        # above-coinflip signal on the book (0.67 hit, n=6). This scores
+        # whether a wider window keeps that edge BEFORE any sizing trusts it.
+        wide_window = float(getattr(c, "convergence_window_wide_min", 45)) * 60
+        wide = self.recent_buys_wide.setdefault(ev.mint, {})
+        wide[ev.wallet] = ev.ts or time.time()
+        wide_cutoff = time.time() - wide_window
+        for w in [w for w, t in wide.items() if t < wide_cutoff]:
+            del wide[w]
+        independent_wide = (self.clusters.independent_count(wide)
+                            if self.clusters is not None else len(wide))
+
         if not c.enabled:
             self.audit.write("copy", "skip", wallet=ev.wallet, mint=ev.mint,
                              decision="skip", reason="copy-disabled")
@@ -605,6 +724,10 @@ class Trader:
         if convergence:
             tok.smart_buyers |= set(buys)
             self.shadow.mark("convergence", tok)
+        elif independent_wide >= 2:
+            # ≥2 independent clusters inside the wide window but NOT the
+            # normal one: shadow-score it, change nothing about the entry
+            self.shadow.mark("convergence-wide", tok)
         trip_min = self.cfg.honeypot.min_roundtrip_pct
         # authorities must be affirmatively renounced (None = the RPC read
         # failed, not "probably fine") — paper obeys the same rule so paper
@@ -647,6 +770,7 @@ class Trader:
                 self.journal("copy_slip_skip", mint=ev.mint, wallet=ev.wallet,
                              slip_pct=round(slip, 1))
                 self.shadow.mark("copy-skipped", tok)
+                self._watch_second_look(ev.mint, lead_px, ev.wallet)
                 self.audit.write(
                     "copy", "skip",
                     wallet=ev.wallet,
@@ -665,6 +789,8 @@ class Trader:
             self.journal("copy_chase_skip", mint=ev.mint, wallet=ev.wallet,
                          chg_m5=round(tok.chg_m5, 1))
             self.shadow.mark("copy-skipped", tok)
+            self._watch_second_look(ev.mint, lead_px or tok.price_usd,
+                                    ev.wallet)
             self.audit.write(
                 "copy", "skip",
                 wallet=ev.wallet,
@@ -676,20 +802,36 @@ class Trader:
                           "token": token_snapshot(tok)},
             )
             return
+        size_mult = 1.0
         if not convergence:
             muted = self._leader_muted(ev.wallet)
             if muted:
-                self.log(f"🔇 {ev.wallet[:6]}… muted ({muted}) — shadow only")
-                self.shadow.mark("copy-muted", tok)
-                self.audit.write("copy", "skip", wallet=ev.wallet,
-                                 mint=ev.mint, decision="shadow-only",
+                # copy-muted outcomes graded IDENTICAL to copy-taken (hit 0.40
+                # vs 0.42, median -3.2% vs -3.7%, n=129) — the mute filtered
+                # nothing, so a muted leader now trades at reduced size
+                # instead of not at all. muted_size_mult 0.0 restores the skip.
+                mult = float(getattr(c, "muted_size_mult", 0.5))
+                self.shadow.mark("copy-muted", tok)   # evidence keeps accruing
+                if mult <= 0:
+                    self.log(f"🔇 {ev.wallet[:6]}… muted ({muted}) — "
+                             f"shadow only")
+                    self.audit.write("copy", "skip", wallet=ev.wallet,
+                                     mint=ev.mint, decision="shadow-only",
+                                     reason="leader-muted",
+                                     evidence={"muted": muted,
+                                               "token": token_snapshot(tok)})
+                    return
+                size_mult = mult
+                self.log(f"🔇 {ev.wallet[:6]}… muted ({muted}) — copying at "
+                         f"{mult:.0%} size")
+                self.audit.write("copy", "size", wallet=ev.wallet,
+                                 mint=ev.mint, decision="reduce",
                                  reason="leader-muted",
-                                 evidence={"muted": muted,
+                                 evidence={"muted": muted, "size_mult": mult,
                                            "token": token_snapshot(tok)})
-                return
         self.shadow.mark("copy-taken", tok)   # same phantom basis as skips
 
-        sol = self._size_sol(tok, convergence, sol_price)
+        sol = round(self._size_sol(tok, convergence, sol_price) * size_mult, 4)
         if sol < 0.01:
             self.audit.write("copy", "skip", wallet=ev.wallet, mint=ev.mint,
                              decision="skip", reason="size-too-small",
@@ -1139,7 +1281,10 @@ class Trader:
             self.last_price_at[mint] = now
             await self._exit_ladder(mint, pos, tok, price, sol_price, now)
 
-        # GC the convergence window so multi-day runs don't accrete mints
+        # second-look watches ride the same sweep (runs every scan)
+        await self._second_look_sweep(sol_price)
+
+        # GC the convergence windows so multi-day runs don't accrete mints
         cutoff = now - self.cfg.copy.convergence_window_min * 60
         for m in list(self.recent_buys):
             live = {w: t for w, t in self.recent_buys[m].items() if t >= cutoff}
@@ -1147,6 +1292,16 @@ class Trader:
                 self.recent_buys[m] = live
             else:
                 del self.recent_buys[m]
+        wide_cutoff = now - float(getattr(self.cfg.copy,
+                                          "convergence_window_wide_min",
+                                          45)) * 60
+        for m in list(self.recent_buys_wide):
+            live = {w: t for w, t in self.recent_buys_wide[m].items()
+                    if t >= wide_cutoff}
+            if live:
+                self.recent_buys_wide[m] = live
+            else:
+                del self.recent_buys_wide[m]
 
         # equity curve sample (max 1/min): total realized + marked-to-market
         if now - self._last_eq >= 60:
@@ -1370,6 +1525,87 @@ class Trader:
                 reason="size-too-small",
                 evidence={"size_sol": sol, "token": token_snapshot(tok)},
             )
+
+    async def maybe_whale_fomo(self, tok: Token, sol_price: float):
+        """Paper-only lane: NO smart wallets needed — big INDEPENDENT money
+        piling in. Whale flow was measured on every token but zero entry
+        rules used it, and the phase signal alone graded 0.40 hit — this
+        lane requires whale-net + breadth + organic tape together, on a 🟢
+        (which already implies affirmative authorities + a quoted sell
+        probe). Half base size. Never runs live."""
+        c = self.cfg.copy
+        if (self.executor is not None
+                or not getattr(c, "whale_fomo_paper", False)
+                or tok.mint in self.positions):
+            self.audit.write(
+                "strategy", "whale-fomo",
+                mint=tok.mint,
+                decision="skip",
+                reason=("live-mode" if self.executor is not None
+                        else "disabled"
+                        if not getattr(c, "whale_fomo_paper", False)
+                        else "already-held"),
+                evidence=token_snapshot(tok),
+            )
+            return
+        met = (tok.large_buyers >= WHALE_FOMO_MIN_LARGE_BUYERS  # cluster-deduped
+               and tok.whale_net_sol >= WHALE_FOMO_MIN_NET_SOL
+               and tok.flow_breadth >= WHALE_FOMO_MIN_BREADTH
+               and tok.tape_organic is not None
+               and tok.tape_organic >= WHALE_FOMO_MIN_ORGANIC
+               and tok.verdict == "🟢"
+               and tok.safety >= c.require_safety)
+        if not met:
+            self.audit.write(
+                "strategy", "whale-fomo",
+                mint=tok.mint,
+                decision="skip",
+                reason="conditions-not-met",
+                evidence=token_snapshot(tok),
+            )
+            return
+        # mark ALWAYS once the signal fires — blocked entries still accrue
+        # hit rate, or the lane's evidence would be survivor-biased
+        self.shadow.mark("whale-fomo", tok)
+        if time.time() - self.recently_closed.get(tok.mint, 0) < REENTRY_COOLDOWN_S:
+            self.audit.write(
+                "strategy", "whale-fomo",
+                mint=tok.mint,
+                decision="skip",
+                reason="reentry-cooldown",
+                evidence=token_snapshot(tok),
+            )
+            return
+        if len(self.positions) >= c.max_open_positions or self.breaker(sol_price):
+            self.audit.write(
+                "strategy", "whale-fomo",
+                mint=tok.mint,
+                decision="skip",
+                reason=("max-open-positions"
+                        if len(self.positions) >= c.max_open_positions
+                        else "breaker"),
+                evidence={"open_positions": len(self.positions),
+                          "token": token_snapshot(tok)},
+            )
+            return
+        sol = round(self._size_sol(tok, False, sol_price) * 0.5, 4)
+        if sol < 0.01:
+            self.audit.write(
+                "strategy", "whale-fomo",
+                mint=tok.mint,
+                decision="skip",
+                reason="size-too-small",
+                evidence={"size_sol": sol, "token": token_snapshot(tok)},
+            )
+            return
+        self.audit.write(
+            "strategy", "whale-fomo",
+            mint=tok.mint,
+            decision="enter",
+            reason="whale-fomo",
+            evidence={"size_sol": sol, "token": token_snapshot(tok)},
+        )
+        await self.open(tok, sol, "whale-fomo", "", sol_price)
 
     # ------------------------------------------------------------ reporting
 
