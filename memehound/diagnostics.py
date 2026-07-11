@@ -224,6 +224,34 @@ def passive_snapshot(cfg, app, radar_meta: dict | None, *,
         else "not configured",
     ))
 
+    # jito tip floor: latest landed-tip percentiles (jito.tip_floor flag)
+    jito = getattr(app, "jitotips", None)
+    if jito is not None:
+        js = jito.stats()
+        latest, age = js.get("latest"), js.get("age_s")
+        if latest and latest.get("p50") is not None:
+            stale = age is not None and age > 3 * jito.poll_s
+            rows.append(DiagnosticRow(
+                "providers", "jito tips", "WARN" if stale else "OK",
+                f"p50 {latest['p50'] * 1e9:,.0f} lamports · "
+                f"p95 {latest.get('p95', 0) * 1e9:,.0f} · age {age:.0f}s"))
+        else:
+            rows.append(DiagnosticRow(
+                "providers", "jito tips",
+                "WARN" if js.get("errors") else "UNKNOWN",
+                f"no sample yet ({js.get('errors', 0)} errors)"))
+
+    # solanatracker monthly budget: visible cap, not a silent drop
+    stb = getattr(app, "st_budget", None)
+    stcfg = _section(cfg, "solanatracker")
+    if stb is not None and getattr(stcfg, "enabled", False):
+        bs = stb.stats()
+        rows.append(DiagnosticRow(
+            "providers", "solanatracker",
+            "WARN" if bs["spent"] else "OK",
+            f"{bs['calls']:,}/{bs['cap']:,} calls this month"
+            + (" — budget spent" if bs["spent"] else "")))
+
     if active_rows:
         rows.extend(active_rows)
     else:

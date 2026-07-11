@@ -208,6 +208,54 @@ gmgn:
   kline_resolution: 1m
   kline_lookback_s: 3600
 pumpportal_key: ""         # optional keyed data connection for pump.fun creates
+pumpportal:                # extra subscriptions on the ONE allowed socket
+  migrations: false        # free subscribeMigration — redundant graduation ear
+  account_trades: false    # tracked-wallet trade mirror via subscribeAccountTrade.
+                           # Needs pumpportal_key AND a linked wallet holding
+                           # >= 0.02 SOL (a refused sub is logged + retried
+                           # hourly, never fatal). Bonding-curve trades are
+                           # free; PumpSwap trades cost 0.01 SOL per 10k
+                           # events — the daily event cap below governs that.
+  trade_events_per_day: 20000   # visible cap + carry file (data/pumpportal-events.json)
+  roster_sync_s: 60        # reconcile subs to the tracker roster this often
+
+solanatracker_key: ""      # SolanaTracker Data API key — free tier is 10,000
+                           # req/mo at 3 rps, no card: sign up at
+                           # https://www.solanatracker.io/data-api and paste
+                           # the key here (or MEMEHOUND_SOLANATRACKER_KEY)
+solanatracker:
+  enabled: false           # needs solanatracker_key; slow-path intel only
+  monthly_call_budget: 9000  # hard monthly guard (carry file survives restarts)
+  leaderboard: true        # nightly /v2/pnl/leaderboard/top pull nominates
+                           # trader wallets into the scout's import channel —
+                           # the chain grader stays the judge
+  leaderboard_every_h: 24
+  leaderboard_limit: 100
+  leaderboard_grade_per_pull: 20
+  first_buyers: true       # first-buyer/insider evidence on copy-path opens
+                           # (audit + token fields; deliberately NOT a gate)
+  first_buyers_ttl_h: 24
+
+fees:
+  priority_estimate: false # record Helius getPriorityFeeEstimate (recommended
+                           # level, µ-lamports/CU) on every paper fill's
+                           # ledger row — 1 credit/call on the existing key,
+                           # 30s cache; calibration data for live fills
+  cache_s: 30
+
+jito:
+  tip_floor: false         # poll the free Jito tip-floor API every 5 min and
+                           # journal landed-tip percentiles to
+                           # data/jito-tips.jsonl (rotated); latest sample
+                           # shows on the diagnostics page
+  poll_s: 300
+  file_max_mb: 5
+
+jupiter_key: ""            # optional free Jupiter portal key: sign up at
+                           # https://portal.jup.ag — raises jup_* calls from
+                           # keyless 0.5 rps (lite-api.jup.ag) to 1 rps on
+                           # api.jup.ag; sent as the x-api-key header. Empty
+                           # keeps the keyless lite tier.
 
 # LIVE TRADING stays off unless ALL THREE: this flag + --live on the CLI +
 # MEMEHOUND_PRIVATE_KEY in the environment. Paper mode needs none of them.

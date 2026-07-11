@@ -291,26 +291,229 @@ class TapeFleet:
 
 
 class PumpPortalCreates:
-    """Pump.fun creates via PumpPortal's free subscribeNewToken stream.
+    """Pump.fun events via PumpPortal's WebSocket — ONE connection (their
+    hard limit), several subscriptions.
 
-    Creates only, on purpose: their per-token trade subs are metered
-    (0.01 SOL / 10k events — dollars a day at launch-tape volume), so the
-    tape must come from an RPC-side source or stay dark. ~20k creates/day
-    at ~700B each is ~15 MB/day: free tier forever.
+    Always on: free subscribeNewToken (creates). Opt-in on the same socket
+    (research 2026-07-11, https://pumpportal.fun/data-api/real-time/):
+
+      migrations      — free subscribeMigration; redundant graduation ear
+                        beside the Helius mint tape (dedupe downstream).
+      account_trades  — subscribeAccountTrade on the tracked-wallet roster,
+                        a watch-only mirror of the Helius wallet WS. Events
+                        arrive pre-parsed; we hand (wallet, sig) to
+                        tracker.enqueue_sig, whose shared seen-set dedupes
+                        against the on-chain feed. Bonding-curve trades are
+                        free; PumpSwap trades are metered 0.01 SOL / 10k
+                        events, so a daily EVENT cap + carry file governs it
+                        (visible cap, not a silent drop). Needs an api key
+                        AND a linked wallet holding >= 0.02 SOL — a refused
+                        sub is logged and retried hourly, never a crash.
+
+    Per-token trade subs stay off, on purpose: dollars a day at launch-tape
+    volume; the tape comes from an RPC-side source or stays dark. ~20k
+    creates/day at ~700B each is ~15 MB/day: free tier forever.
     """
     name = "pumpportal"
 
+    # ≤5,000 addresses per subscribe message (documented limit); the roster
+    # is ~60 wallets, the slice is a seatbelt, not a policy
+    MAX_KEYS_PER_MSG = 5000
+    REFUSAL_RETRY_S = 3600.0
+
     def __init__(self, on_event, say, url: str = PUMPPORTAL_URL,
-                 api_key: str = ""):
+                 api_key: str = "", migrations: bool = False,
+                 account_trades: bool = False, roster=None,
+                 enqueue_sig=None, trade_events_per_day: int = 20000,
+                 spent_path: str | None = None, roster_sync_s: float = 60.0):
         self.on_event = on_event
         self.say = say
         self.url = url + (f"?api-key={api_key}" if api_key else "")
+        self.has_key = bool(api_key)
         self.connected = False
         self.bytes_in = 0
         self.events: dict[str, int] = {}
         self.last_event = 0.0
         self.odd_shapes = 0
         self._warned_shape = False
+        # ---- optional subscriptions (flags default OFF in config.py)
+        self.migrations = bool(migrations)
+        self.account_trades = bool(account_trades) and self.has_key
+        if account_trades and not self.has_key:
+            say("🛰 pumpportal account-trade mirror needs pumpportal_key — off")
+        self._roster = roster or (lambda: set())
+        self._enqueue_sig = enqueue_sig
+        self.roster_sync_s = max(5.0, float(roster_sync_s))
+        # ---- account-trade budget governor (events/day, carry file)
+        self.trade_events_per_day = int(trade_events_per_day)
+        self.spent_path = spent_path
+        self.trade_capped = False
+        self.trade_refused_until = 0.0
+        self._trade_subs: set[str] = set()   # wallets subscribed on THIS socket
+        self._day = None
+        self.day_events = 0
+        self.day_metered = 0       # PumpSwap-pool events: the 0.01 SOL/10k ones
+        self.mirror_enqueued = 0
+        self._persisted = 0.0
+
+    # ------------------------------------------- account-trade budget
+
+    def _load_spent(self, day: int) -> tuple[int, int]:
+        if not self.spent_path:
+            return 0, 0
+        try:
+            import json
+            d = json.load(open(self.spent_path, encoding="utf-8"))
+            if int(d.get("day", -1)) == day:
+                return int(d.get("events", 0)), int(d.get("metered", 0))
+        except (OSError, ValueError, KeyError):
+            pass
+        return 0, 0
+
+    def _persist_spent(self, now: float):
+        # same restart-survivor doctrine as the tape governor: 8 same-day
+        # restarts on 2026-07-07 each granted a fresh budget until the
+        # carry file existed
+        if not self.spent_path or now - self._persisted < 30:
+            return
+        self._persisted = now
+        try:
+            import json
+            import os
+            tmp = self.spent_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"day": self._day, "events": self.day_events,
+                           "metered": self.day_metered}, fh)
+            os.replace(tmp, self.spent_path)
+        except OSError:
+            pass
+
+    def _roll_day(self, now: float):
+        day = time.gmtime(now).tm_yday
+        if day == self._day:
+            return
+        first = self._day is None
+        self._day = day
+        self.day_events, self.day_metered = self._load_spent(day)
+        if not first and self.trade_capped:
+            self.say("☀ pumpportal account-trade budget re-armed — "
+                     "mirror resubscribes")
+        self.trade_capped = self.day_events >= self.trade_events_per_day > 0
+
+    def _count_trade(self, metered: bool, now: float):
+        self._roll_day(now)
+        self.day_events += 1
+        self.day_metered += int(metered)
+        self._persist_spent(now)
+        if (not self.trade_capped and self.trade_events_per_day > 0
+                and self.day_events >= self.trade_events_per_day):
+            self.trade_capped = True
+            self.say(f"🌧 pumpportal account-trade budget "
+                     f"({self.trade_events_per_day:,} events/day) spent — "
+                     f"mirror unsubscribes until UTC midnight "
+                     f"({self.day_metered:,} were metered PumpSwap events)")
+
+    # ------------------------------------------- roster reconciliation
+
+    def _wanted_trade_subs(self, now: float) -> set[str]:
+        if (not self.account_trades or self.trade_capped
+                or now < self.trade_refused_until):
+            return set()
+        return set(self._roster() or ())
+
+    def _roster_msgs(self, now: float | None = None) -> list[dict]:
+        """Control messages that reconcile the socket's account-trade subs
+        to the tracked-wallet roster. ≤2 messages per pass — far inside the
+        documented 200 subscribe msgs/s ceiling."""
+        now = time.time() if now is None else now
+        self._roll_day(now)
+        want = self._wanted_trade_subs(now)
+        out: list[dict] = []
+        add = sorted(want - self._trade_subs)[: self.MAX_KEYS_PER_MSG]
+        drop = sorted(self._trade_subs - want)[: self.MAX_KEYS_PER_MSG]
+        if add:
+            out.append({"method": "subscribeAccountTrade", "keys": add})
+        if drop:
+            out.append({"method": "unsubscribeAccountTrade", "keys": drop})
+        self._trade_subs = (self._trade_subs | set(add)) - set(drop)
+        return out
+
+    def _note_refusal(self, text: str) -> bool:
+        """Server pushback on the account-trade sub (metered feature): the
+        linked wallet 3cUE… holds < 0.02 SOL, so PumpPortal may refuse the
+        subscription outright. Back off an hour, keep the free subs alive."""
+        if not self.account_trades:
+            return False
+        low = text.lower()
+        if not any(w in low for w in ("insufficient", "balance", "0.02",
+                                      "payment", "unauthorized", "api key",
+                                      "not authorized", "denied")):
+            return False
+        first = time.time() >= self.trade_refused_until
+        self.trade_refused_until = time.time() + self.REFUSAL_RETRY_S
+        self._trade_subs.clear()          # server holds no subs for us now
+        if first:
+            self.say("🛰 pumpportal refused the account-trade sub "
+                     f"({text[:120]}) — wallet likely under the 0.02 SOL "
+                     "floor; mirror retries hourly, creates/migrations "
+                     "unaffected")
+        self.events["trade_sub_refused"] = (
+            self.events.get("trade_sub_refused", 0) + 1)
+        return True
+
+    # ------------------------------------------- message dispatch
+
+    def _handle(self, msg: dict, now: float | None = None):
+        """Route one decoded frame. Sync + transport-free so tests exercise
+        the seam without a socket (the ears doctrine)."""
+        now = time.time() if now is None else now
+        tx_type = msg.get("txType")
+        if tx_type == "create":
+            ev = self._normalize(msg)
+            if ev is not None:
+                self._emit("create", ev, now)
+            return
+        if tx_type == "migrate":
+            if not self.migrations:
+                return
+            mint = msg.get("mint")
+            if not mint:
+                self.odd_shapes += 1
+                return
+            self._emit("migration", {"kind": "migration", "mint": mint,
+                                     "pool": msg.get("pool") or "",
+                                     "sig": msg.get("signature") or ""}, now)
+            return
+        if tx_type in ("buy", "sell"):
+            self._on_account_trade(msg, now)
+            return
+        # acks / errors / unknown shapes: check for a trade-sub refusal
+        text = " ".join(str(msg.get(k) or "") for k in ("message", "errors"))
+        if text.strip():
+            self._note_refusal(text)
+
+    def _emit(self, kind: str, ev: dict, now: float):
+        self.events[kind] = self.events.get(kind, 0) + 1
+        self.last_event = now
+        self.on_event(ev)
+
+    def _on_account_trade(self, msg: dict, now: float):
+        wallet = msg.get("traderPublicKey")
+        sig = msg.get("signature")
+        if not (self.account_trades and wallet and sig):
+            self.odd_shapes += int(bool(self.account_trades))
+            return
+        # bonding-curve trades are free; anything routed through a
+        # post-migration pool (pump-amm/PumpSwap) is the metered kind
+        metered = str(msg.get("pool") or "pump") != "pump"
+        self.events["account_trade"] = self.events.get("account_trade", 0) + 1
+        self.last_event = now
+        self._count_trade(metered, now)
+        if self.trade_capped or self._enqueue_sig is None:
+            return                      # counted (visible in stats), not fed
+        if wallet in (self._roster() or ()):   # watch-only mirror: roster only
+            self.mirror_enqueued += 1
+            self._enqueue_sig(wallet, sig)
 
     def _normalize(self, msg: dict) -> dict | None:
         if msg.get("txType") != "create":
@@ -339,10 +542,48 @@ class PumpPortalCreates:
                 "mayhem": bool(msg.get("is_mayhem_mode"))}
 
     def stats(self) -> dict:
-        return {"source": self.name, "bytes_in": self.bytes_in,
-                "events": dict(self.events), "odd_shapes": self.odd_shapes,
-                "last_event_age_s": (round(time.time() - self.last_event, 1)
-                                     if self.last_event else None)}
+        out = {"source": self.name, "bytes_in": self.bytes_in,
+               "events": dict(self.events), "odd_shapes": self.odd_shapes,
+               "last_event_age_s": (round(time.time() - self.last_event, 1)
+                                    if self.last_event else None)}
+        if self.account_trades:
+            out["mirror"] = {
+                "subs": len(self._trade_subs),
+                "enqueued": self.mirror_enqueued,
+                "day_events": self.day_events,
+                "day_metered": self.day_metered,
+                "cap": self.trade_events_per_day,
+                "capped": self.trade_capped,
+                "refused_for_s": max(0.0, round(
+                    self.trade_refused_until - time.time(), 0)),
+            }
+        return out
+
+    async def _recv(self, ws, stop: asyncio.Event):
+        import json
+        async for raw in ws:
+            if stop.is_set():
+                return
+            self.bytes_in += len(raw)
+            try:
+                msg = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(msg, dict):
+                self._handle(msg)
+
+    async def _control(self, ws, stop: asyncio.Event):
+        """Keep account-trade subs reconciled to the roster while the
+        socket lives (new/demoted wallets, budget cap, refusal backoff)."""
+        import json
+        while not stop.is_set():
+            for m in self._roster_msgs():
+                await ws.send(json.dumps(m))
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=self.roster_sync_s)
+                return
+            except asyncio.TimeoutError:
+                pass
 
     async def run(self, stop: asyncio.Event):
         try:
@@ -361,25 +602,35 @@ class PumpPortalCreates:
                             close_timeout=5, max_size=2 ** 20,
                             open_timeout=15) as ws:
                         self.connected = True
+                        self._trade_subs.clear()   # fresh socket, no subs yet
                         await ws.send(json.dumps(
                             {"method": "subscribeNewToken"}))
-                        self.say("🛰 pumpportal creates feed up")
-                        async for raw in ws:
-                            if stop.is_set():
-                                return
-                            self.bytes_in += len(raw)
-                            try:
-                                msg = json.loads(raw)
-                            except ValueError:
-                                continue
-                            ev = self._normalize(msg)
-                            if ev is None:
-                                continue
-                            self.events["create"] = (
-                                self.events.get("create", 0) + 1)
-                            self.last_event = time.time()
-                            self.on_event(ev)
-                            backoff = 1.0
+                        if self.migrations:
+                            await ws.send(json.dumps(
+                                {"method": "subscribeMigration"}))
+                        subs = ["creates"] + (["migrations"] * self.migrations
+                                              ) + (["acct-trades"]
+                                                   * self.account_trades)
+                        self.say(f"🛰 pumpportal feed up ({'+'.join(subs)})")
+                        backoff = 1.0
+                        recv = asyncio.create_task(self._recv(ws, stop))
+                        ctrl = asyncio.create_task(self._control(ws, stop))
+                        stopper = asyncio.create_task(stop.wait())
+                        done, pending = await asyncio.wait(
+                            {recv, ctrl, stopper},
+                            return_when=asyncio.FIRST_COMPLETED)
+                        for t in pending:
+                            t.cancel()
+                        # consume every outcome or asyncio spams "Task
+                        # exception was never retrieved" (ws.py doctrine)
+                        results = await asyncio.gather(
+                            recv, ctrl, stopper, return_exceptions=True)
+                        err = next((r for r in results
+                                    if isinstance(r, Exception)
+                                    and not isinstance(r, asyncio.CancelledError)),
+                                   None)
+                        if err is not None and not stop.is_set():
+                            raise err
                 except Exception as e:
                     if not stop.is_set():
                         self.say(f"🛰 pumpportal dropped ({type(e).__name__}),"

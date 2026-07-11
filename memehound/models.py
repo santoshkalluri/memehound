@@ -104,6 +104,12 @@ class Token:
     gmgn_kline_volume_usd: float | None = None
     gmgn_kline_volatility_pct: float | None = None
 
+    # SolanaTracker first-buyer evidence (copy-path opens only; audit +
+    # ledger material, deliberately NOT read by any entry/exit gate yet)
+    st_first_buyers: int | None = None
+    st_first_buyers_holding: int | None = None
+    st_first_buyers_sold_pct: float | None = None
+
     # scoring output
     safety: float = 0.0
     momentum: float = 0.0

@@ -1,0 +1,54 @@
+"""Jupiter portal key: keyed host + x-api-key header when set, keyless
+lite tier untouched when not."""
+import asyncio
+
+import pytest
+
+from memehound import sources as S
+
+
+def run(coro):
+    return asyncio.new_event_loop().run_until_complete(coro)
+
+
+@pytest.fixture(autouse=True)
+def _reset_key():
+    old = S.JUPITER_KEY
+    yield
+    S.JUPITER_KEY = old
+
+
+def test_keyless_stays_on_the_lite_host():
+    S.JUPITER_KEY = ""
+    assert S._jup("/price/v3?ids=X") == "https://lite-api.jup.ag/price/v3?ids=X"
+    assert S._jup_kw() == {}
+
+
+def test_key_switches_host_and_sends_the_documented_header():
+    S.JUPITER_KEY = "JUPKEY"
+    assert S._jup("/swap/v1/quote?x=1") == "https://api.jup.ag/swap/v1/quote?x=1"
+    assert S._jup_kw() == {"headers": {"x-api-key": "JUPKEY"}}
+
+
+def test_jup_quote_passes_key_through(monkeypatch):
+    seen = {}
+
+    async def fake(url, **kw):
+        seen["url"] = url
+        seen["headers"] = kw.get("headers")
+        return {"outAmount": "1"}
+    monkeypatch.setattr(S.HTTP, "get_json", fake)
+    S.JUPITER_KEY = "JUPKEY"
+    res = run(S.jup_quote(S.SOL_MINT, "MINT", 10 ** 9))
+    assert res == {"outAmount": "1"}
+    assert seen["url"].startswith("https://api.jup.ag/swap/v1/quote")
+    assert seen["headers"] == {"x-api-key": "JUPKEY"}
+
+
+def test_config_slot_exists_and_defaults_empty(cfg):
+    assert cfg.jupiter_key == ""
+    assert cfg.pumpportal.migrations is False       # new flags default OFF
+    assert cfg.pumpportal.account_trades is False
+    assert cfg.solanatracker.enabled is False
+    assert cfg.fees.priority_estimate is False
+    assert cfg.jito.tip_floor is False

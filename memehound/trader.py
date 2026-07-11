@@ -232,6 +232,10 @@ class Trader:
         self.leader_stats: dict[str, list] = {}   # leader -> [[ts, pnl_usd] x8]
         self._inflight: set[str] = set()          # mints mid-open/close
         self._opening: set[str] = set()           # entries in flight (slot cap)
+        self.fees = None            # PriorityFees (fees.priority_estimate):
+                                    # recommended fee recorded on every fill
+        self.token_intel = None     # async callable(tok): slow-path token
+                                    # evidence on opens (SolanaTracker)
         self.day_reserved_sol = 0.0               # budget held by in-flight buys
         self.persist = True         # False = CLI one-shot beside the daemon          # mint -> closed ts
         self._regime_ok = True                                # log transitions once
@@ -419,6 +423,29 @@ class Trader:
             if row.get("kind") == "close"
         ]
         return rows[-max(1, int(limit or 1)):]
+
+    async def _prio_fee(self) -> float | None:
+        """Helius recommended priority fee (µ-lamports/CU) for the ledger
+        row — calibration data live fills will inherit. 30s-cached upstream;
+        the timeout means a dead fee API can never stall a fill."""
+        if self.fees is None:
+            return None
+        import asyncio
+        try:
+            return await asyncio.wait_for(self.fees.recommended(), timeout=2.5)
+        except Exception:
+            return None
+
+    def _spawn_token_intel(self, tok: Token):
+        """Fire-and-forget slow-path evidence lookup (never awaited on the
+        fill path; a lookup failure is a missing audit row, not a bad fill)."""
+        if self.token_intel is None:
+            return
+        import asyncio
+        try:
+            asyncio.get_running_loop().create_task(self.token_intel(tok))
+        except RuntimeError:
+            pass                       # no loop (sync tests/CLI one-shots)
 
     def journal(self, kind: str, **fields):
         if not self.persist:
@@ -990,7 +1017,9 @@ class Trader:
                  f"{sol:.3f} SOL @ ${entry:.8f} ({reason})")
         self.journal("open", mint=tok.mint, symbol=tok.symbol, sol=sol,
                      price=entry, qty=qty, reason=reason, mode=mode,
-                     fill_src=(fill or {}).get("src"))
+                     fill_src=(fill or {}).get("src"),
+                     prio_fee=await self._prio_fee())
+        self._spawn_token_intel(tok)
         self.save()
 
     # ------------------------------------------------------------ exits
@@ -1070,7 +1099,8 @@ class Trader:
                  f"({pct:+.0f}%, {why}) pnl ${realized:+.2f}")
         self.journal("close", mint=mint, symbol=pos.symbol, fraction=fraction,
                      price=fill, pnl_usd=round(realized, 2), reason=why,
-                     mode=mode, risk_flags=getattr(pos, "risk_flags", []) or [])
+                     mode=mode, risk_flags=getattr(pos, "risk_flags", []) or [],
+                     prio_fee=await self._prio_fee())
         self.save()
         return True
 

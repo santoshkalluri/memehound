@@ -210,7 +210,7 @@ def label_for(g: WalletGrade, via: str = "") -> str:
             "A" if g.net_sol >= 3 and g.win_rate >= 0.6 else "B")
     tag = {"winner": "💰", "birdeye": "🐦", "launchwin": "🎓",
            "position": "🐳", "gmgn-smartmoney": "🧠",
-           "gmgn-kol": "📣"}.get(via, "")
+           "gmgn-kol": "📣", "st-leader": "🏆"}.get(via, "")
     return (f"scout:{tier}{tag} {g.win_rate:.0%} wr, {g.net_sol:+.1f} SOL, "
             f"{g.closed_trades} trades")
 
@@ -537,6 +537,12 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
     return grades
 
 
+IMPORT_VIAS = ("import", "st-leader")   # batch-graded nomination channels:
+                                        # wallet files and the SolanaTracker
+                                        # leaderboard ride the same adoption
+                                        # path (chain grader already judged)
+
+
 def adopt_import_passers(store: Store, scfg, say=None, audit=None) -> int:
     """Import-channel passers with an A-tier-or-better record earn roster
     spots through the SAME Store.add path as discovery passers - same cap,
@@ -546,7 +552,7 @@ def adopt_import_passers(store: Store, scfg, say=None, audit=None) -> int:
     audit = audit or NullAudit()
     adopted = 0
     for w, row in list(getattr(store, "graded", {}).items()):
-        if (not row.get("passed") or row.get("via") != "import"
+        if (not row.get("passed") or row.get("via") not in IMPORT_VIAS
                 or w in store.wallets):
             continue
         closed = int(row.get("closed_trades") or 0)

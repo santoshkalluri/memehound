@@ -15,6 +15,9 @@ HOST_RPS = {
     "api.geckoterminal.com": 0.45,     # 30/min hard cap
     "api.rugcheck.xyz": 1.0,
     "lite-api.jup.ag": 3.0,
+    "api.jup.ag": 0.9,                 # free portal key: 1 rps / 60 rpm hard
+    "data.solanatracker.io": 2.5,      # free tier: 3 rps hard, 10k req/mo
+    "bundles.jito.wtf": 1.0,           # tip_floor poll; sendBundle is 5 rps
     "api.mainnet-beta.solana.com": 3.0,
     "mainnet.helius-rpc.com": 35.0,    # Developer plan (50 RPS) since 07-07;
                                        # headroom left for WSS + failover keys
@@ -30,6 +33,7 @@ UA = {"User-Agent": "memehound/0.1 (research tool)"}
 FAST_FAIL_429 = {
     "api.mainnet-beta.solana.com": 2.5,
     "lite-api.jup.ag": 1.0,
+    "api.jup.ag": 1.0,
     "api.geckoterminal.com": 0.5,
 }
 

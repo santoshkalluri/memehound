@@ -21,8 +21,22 @@ from .models import QUOTE_MINTS, SOL_MINT
 DEX = "https://api.dexscreener.com"
 GECKO = "https://api.geckoterminal.com/api/v2"
 RUG = "https://api.rugcheck.xyz/v1"
-JUP = "https://lite-api.jup.ag"
+JUP = "https://lite-api.jup.ag"        # keyless lite tier: 0.5 rps
+JUP_KEYED = "https://api.jup.ag"       # free portal key: 1 rps / 60 rpm
+                                       # (https://developers.jup.ag/docs/portal/rate-limits)
+JUPITER_KEY = ""    # set from config at app startup; empty = keyless lite
 PUMP = "https://frontend-api.pump.fun"
+
+
+def _jup(path: str) -> str:
+    """Jupiter URL on the keyed host when a portal key is set; the keyless
+    lite host stays the fallback (identical paths on both hosts)."""
+    return (JUP_KEYED if JUPITER_KEY else JUP) + path
+
+
+def _jup_kw() -> dict:
+    """Documented auth header for portal keys: x-api-key."""
+    return {"headers": {"x-api-key": JUPITER_KEY}} if JUPITER_KEY else {}
 
 JUP_PRICE_TTL_S = 30.0
 JUP_PRICE_MISS_TTL_S = 15.0
@@ -1116,7 +1130,8 @@ async def jup_prices(mints: list[str]) -> dict[str, float]:
             missing.append(mint)
     for i in range(0, len(missing), 50):
         batch = missing[i:i + 50]
-        res = await HTTP.get_json(f"{JUP}/price/v3?ids={','.join(batch)}")
+        res = await HTTP.get_json(_jup(f"/price/v3?ids={','.join(batch)}"),
+                                  **_jup_kw())
         seen = set()
         for mint, row in (res or {}).items():
             if isinstance(row, dict):
@@ -1154,8 +1169,9 @@ async def sol_price() -> float:
 async def jup_quote(in_mint: str, out_mint: str, amount_raw: int,
                     slippage_bps: int = 250) -> dict | None:
     return await HTTP.get_json(
-        f"{JUP}/swap/v1/quote?inputMint={in_mint}&outputMint={out_mint}"
-        f"&amount={amount_raw}&slippageBps={slippage_bps}")
+        _jup(f"/swap/v1/quote?inputMint={in_mint}&outputMint={out_mint}"
+             f"&amount={amount_raw}&slippageBps={slippage_bps}"),
+        **_jup_kw())
 
 
 async def roundtrip_pct(mint: str, probe_sol: float = 0.05) -> float | None:

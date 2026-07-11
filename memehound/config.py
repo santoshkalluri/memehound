@@ -252,6 +252,43 @@ DEFAULTS = {
     },
     "pumpportal_key": "",           # optional: keyed data connection now;
                                     # Lightning execution option for live probes
+    "pumpportal": {                 # extra subs on the ONE allowed socket
+        "migrations": False,        # free subscribeMigration (redundant ear)
+        "account_trades": False,    # tracked-wallet trade mirror (needs key +
+                                    # >=0.02 SOL linked wallet; refusal is
+                                    # handled, not fatal)
+        "trade_events_per_day": 20000,  # event cap: bonding-curve trades are
+                                    # free, PumpSwap 0.01 SOL/10k events —
+                                    # 20k/day caps worst case at 0.02 SOL
+        "roster_sync_s": 60,        # reconcile subs to the tracker roster
+    },
+    "solanatracker_key": "",        # data API key (https://www.solanatracker.io
+                                    # /data-api, free 10k req/mo, no card)
+    "solanatracker": {
+        "enabled": False,           # needs solanatracker_key; slow path only
+        "monthly_call_budget": 9000,  # hard guard under the 10k free tier
+        "leaderboard": True,        # nightly /v2/pnl/leaderboard/top pull ->
+                                    # grader candidates (chain grader judges)
+        "leaderboard_every_h": 24,
+        "leaderboard_limit": 100,
+        "leaderboard_grade_per_pull": 20,  # chain-grades this many per night
+        "first_buyers": True,       # first-buyer evidence on copy-path opens
+        "first_buyers_ttl_h": 24,   # one lookup per mint per day
+    },
+    "fees": {
+        "priority_estimate": False, # record Helius getPriorityFeeEstimate
+                                    # (recommended) on each paper fill —
+                                    # 1 credit/call, 30s cache
+        "cache_s": 30,
+    },
+    "jito": {
+        "tip_floor": False,         # poll the free Jito tip-floor endpoint,
+        "poll_s": 300,              # journal percentiles to data/jito-tips.jsonl
+        "file_max_mb": 5,
+    },
+    "jupiter_key": "",              # free portal key (https://portal.jup.ag):
+                                    # 1 rps vs keyless 0.5 — jup_* calls send
+                                    # it as x-api-key on api.jup.ag when set
     "ghost": {                      # paper-on-paper A/B sidecar (ghost.py)
         "enabled": False,
         "moonshot_ladder": False,   # winner-study 2026-07-11 exit ladder:
@@ -307,4 +344,8 @@ def load(path: str = "config.yaml") -> Section:
         cfg["gmgn_key"] = os.environ["MEMEHOUND_GMGN_KEY"]
     elif os.environ.get("GMGN_API_KEY"):
         cfg["gmgn_key"] = os.environ["GMGN_API_KEY"]
+    if os.environ.get("MEMEHOUND_SOLANATRACKER_KEY"):
+        cfg["solanatracker_key"] = os.environ["MEMEHOUND_SOLANATRACKER_KEY"]
+    if os.environ.get("MEMEHOUND_JUPITER_KEY"):
+        cfg["jupiter_key"] = os.environ["MEMEHOUND_JUPITER_KEY"]
     return Section(cfg)
