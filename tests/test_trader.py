@@ -417,16 +417,56 @@ def test_shadow_scores_dead_tokens_as_zero(cfg):
     assert m["p240"] is None                      # 4h checkpoint not due yet
 
 
-def test_stale_scanner_price_cannot_freeze_the_reaper(cfg):
+def test_stale_scanner_price_cannot_freeze_the_reaper(cfg, monkeypatch):
     import time as _t
     t = Trader(cfg, cfg.data_dir)
     run(t.open(make_tok(), 0.1, "test", "", 80.0))
     tok = make_tok()                       # stale: seen_at = 0 (never fresh)
     tok.seen_at = _t.time() - 3600
     t.last_price_at["MINT1"] = _t.time() - cfg.exits.dead_after_min * 60 - 5
+
+    # Jupiter is UP and says "no route for this token" — genuinely dead
+    async def quote(in_mint, out_mint, amount, slippage_bps=250):
+        if in_mint == "MINT1":
+            return None                     # no exit route
+        return {"outAmount": "160000000"}   # control pair still routes
+
+    monkeypatch.setattr("memehound.trader.S.jup_quote", quote)
     run(t.refresh({}, {"MINT1": tok}, 80.0))
     assert not t.positions                 # reaper fired despite stale price
     assert t.closed[-1].exit_reason == "dead-token"
+
+
+def test_reaper_waits_out_a_feed_outage_instead_of_booking_minus_100(cfg,
+                                                                     monkeypatch):
+    import time as _t
+    t = Trader(cfg, cfg.data_dir)
+    run(t.open(make_tok(), 0.1, "test", "", 80.0))
+    t.last_price_at["MINT1"] = _t.time() - cfg.exits.dead_after_min * 60 - 5
+
+    # the whole network is down: token quote AND control quote both fail
+    async def quote(*_a, **_k):
+        return None
+
+    monkeypatch.setattr("memehound.trader.S.jup_quote", quote)
+    run(t.refresh({}, {}, 80.0))
+    assert "MINT1" in t.positions          # deferred, not written off
+
+
+def test_reaper_spares_a_token_jupiter_still_routes(cfg, monkeypatch):
+    import time as _t
+    t = Trader(cfg, cfg.data_dir)
+    run(t.open(make_tok(), 0.1, "test", "", 80.0))
+    t.last_price_at["MINT1"] = _t.time() - cfg.exits.dead_after_min * 60 - 5
+
+    # feed is dark but Jupiter quotes a healthy exit — token is alive
+    async def quote(in_mint, out_mint, amount, slippage_bps=250):
+        return {"outAmount": "100000000"}   # 0.1 SOL for the stack
+
+    monkeypatch.setattr("memehound.trader.S.jup_quote", quote)
+    run(t.refresh({}, {}, 80.0))
+    assert "MINT1" in t.positions          # alive: kept, not reaped
+    assert t.last_price_at["MINT1"] > _t.time() - 5   # timer reset
 
 
 def test_concurrent_opens_cannot_double_book(cfg):

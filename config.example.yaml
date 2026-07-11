@@ -52,7 +52,7 @@ score:
   min_organic_green: 40    # tape-forensics floor: manufactured tape can't go 🟢
 
 honeypot:
-  probe_sol: 0.05          # size of the Jupiter round-trip probe (quotes only, no trade)
+  probe_sol: 0.1           # round-trip probe size (quotes only) — keep near your typical entry size
   min_roundtrip_pct: 70    # must get back ≥70% instantly or it's a trap / too thin
 
 tracker:

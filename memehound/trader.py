@@ -14,8 +14,8 @@ from datetime import date
 
 from .audit import NullAudit, token_snapshot
 from . import sources as S
-from .conviction import ConvictionEngine
-from .models import Position, Token, WalletEvent
+from .conviction import LIQ_RUG_RATIO, ConvictionEngine
+from .models import Position, SOL_MINT, Token, USDC_MINT, WalletEvent
 from .v2gate import BlockedGate
 
 LEDGER = "ledger.jsonl"
@@ -201,6 +201,8 @@ class Trader:
         self.recently_closed: dict[str, float] = {}
         self.leader_stats: dict[str, list] = {}   # leader -> [[ts, pnl_usd] x8]
         self._inflight: set[str] = set()          # mints mid-open/close
+        self._opening: set[str] = set()           # entries in flight (slot cap)
+        self.day_reserved_sol = 0.0               # budget held by in-flight buys
         self.persist = True         # False = CLI one-shot beside the daemon          # mint -> closed ts
         self._regime_ok = True                                # log transitions once
         self.conv_scores: dict[str, float] = {}              # mint -> live conviction
@@ -465,7 +467,8 @@ class Trader:
             vol_cap = (tok.vol_m5 * c.max_pct_of_m5_vol / 100.0) / sol_price
             sol = min(sol, vol_cap)
         sol = min(sol, c.max_sol_per_trade,
-                  max(0.0, budget - self.day_spent_sol))
+                  max(0.0, budget - self.day_spent_sol
+                      - self.day_reserved_sol))
         return round(sol, 4)
 
     def hard_rug_reasons(self, tok: Token | None) -> list[str]:
@@ -699,16 +702,31 @@ class Trader:
     async def open(self, tok: Token, sol: float, reason: str,
                    leader: str, sol_price: float):
         self._rollover()
+        c = self.cfg.copy
         # re-check the gate here: an await ran between the caller's check and
-        # now, and two workers can race the same mint
+        # now. Entries still in flight occupy slots and budget too — two
+        # concurrent opens on DIFFERENT mints must not both pass caps that
+        # were read before a multi-second buy completed.
         if (tok.mint in self.positions or tok.mint in self._inflight
-                or len(self.positions) >= self.cfg.copy.max_open_positions):
+                or len(self.positions) + len(self._opening)
+                >= c.max_open_positions):
+            return
+        budget = (float(getattr(c, "paper_daily_sol_budget",
+                                c.daily_sol_budget))
+                  if self.executor is None else float(c.daily_sol_budget))
+        sol = min(sol, max(0.0, budget - self.day_spent_sol
+                           - self.day_reserved_sol))
+        if sol < 0.01:
             return
         self._inflight.add(tok.mint)
+        self._opening.add(tok.mint)
+        self.day_reserved_sol += sol
         try:
             await self._open(tok, sol, reason, leader, sol_price)
         finally:
             self._inflight.discard(tok.mint)
+            self._opening.discard(tok.mint)
+            self.day_reserved_sol = max(0.0, self.day_reserved_sol - sol)
 
     async def _open(self, tok: Token, sol: float, reason: str,
                     leader: str, sol_price: float):
@@ -974,7 +992,12 @@ class Trader:
             await self.close(mint, price, "rug-risk", sol_price)
         elif pnl <= e.stop_loss_pct:
             await self.close(mint, price, "stop-loss", sol_price)
-        elif v is not None and v.action == "rug-exit":
+        elif (v is not None and v.action == "rug-exit") or (
+                # the pool-drain reflex is a SAFETY exit — it must fire even
+                # with exits.conviction disabled. Unknown liquidity (absent
+                # tok / no reading) never triggers, same rule as conviction.
+                tok is not None and pos.entry_liq and tok.liquidity_usd
+                and tok.liquidity_usd / pos.entry_liq < LIQ_RUG_RATIO):
             await self.close(mint, price, "liquidity-rug", sol_price)
         elif not pos.took_profit and pnl >= e.take_profit_pct:
             if await self.close(mint, price, "take-profit-half",
@@ -1032,6 +1055,29 @@ class Trader:
                 return 0.0
         return price
 
+    async def _reaper_verdict(self, pos: Position,
+                              sol_price: float) -> tuple[str, float]:
+        """A dead-token verdict needs live evidence. Returns:
+        ("alive", $/token or 0)  — Jupiter still quotes an exit for the stack
+        ("dead", 0)              — Jupiter reachable, no route: really dead
+        ("unknown", 0)           — Jupiter itself unreachable: feed outage,
+                                   never book a fake -100% on one of those."""
+        raw = int(pos.qty * 10 ** pos.decimals)
+        if raw <= 0:
+            return "dead", 0.0
+        quote = await S.jup_quote(pos.mint, SOL_MINT, raw,
+                                  self.cfg.copy.slippage_bps)
+        out = float((quote or {}).get("outAmount") or 0) / 1e9
+        if out > 0:
+            px = (out * sol_price / pos.qty) if (sol_price and pos.qty) else 0.0
+            return "alive", px
+        # control probe on a guaranteed-routable pair separates "no route for
+        # this token" from "Jupiter/network is down"
+        control = await S.jup_quote(SOL_MINT, USDC_MINT, 10 ** 9)
+        if not (control or {}).get("outAmount"):
+            return "unknown", 0.0
+        return "dead", 0.0
+
     async def tick(self, mint: str, price: float, tok: Token | None,
                    sol_price: float):
         """Tick-path exit check: fired by on-chain pool activity within
@@ -1056,11 +1102,22 @@ class Trader:
                 price = self._fresh_feed_exit_price(pos, tok, now)
             if not price:
                 # dead-token reaper: no price/route for too long = the exit is
-                # gone. Book the loss so breakers see reality, don't sit in limbo.
+                # gone. But a feed outage is not a dead token — before booking
+                # -100%, ask Jupiter directly whether an exit still routes.
                 last = self.last_price_at.get(mint, pos.opened)
                 if now - last >= e.dead_after_min * 60:
-                    await self.close(mint, 0.0, "dead-token", sol_price,
-                                     force=True)
+                    verdict, px = await self._reaper_verdict(pos, sol_price)
+                    if verdict == "alive":
+                        self.last_price_at[mint] = now
+                        if px:
+                            await self._exit_ladder(mint, pos, tok, px,
+                                                    sol_price, now)
+                    elif verdict == "dead":
+                        await self.close(mint, 0.0, "dead-token", sol_price,
+                                         force=True)
+                    else:               # Jupiter unreachable: nothing knowable
+                        self.audit.write("trade", "reaper_deferred", mint=mint,
+                                         decision="wait", reason="feed-outage")
                 continue
             self.last_price_at[mint] = now
             await self._exit_ladder(mint, pos, tok, price, sol_price, now)

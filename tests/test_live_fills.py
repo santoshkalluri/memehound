@@ -215,3 +215,37 @@ def test_fill_includes_our_tx_fee_in_cost_and_proceeds(cfg):
     fill = run(ex._fill("sig", "MEME", "SELL"))
     assert abs(fill["sol"] - 0.195) < 1e-9      # fee reduces OUR proceeds
     assert abs(fill["qty"] - 100.0) < 1e-9
+
+
+def test_concurrent_opens_on_different_mints_respect_position_cap(cfg):
+    cfg._d["copy"]["max_open_positions"] = 1
+    t = Trader(cfg, cfg.data_dir)
+
+    async def race():
+        await asyncio.gather(t.open(make_tok("MINT1"), 0.1, "a", "L1", 80.0),
+                             t.open(make_tok("MINT2"), 0.1, "b", "L2", 80.0))
+    run(race())
+    assert len(t.positions) == 1           # cap held even across mints
+
+
+def test_concurrent_opens_cannot_overspend_daily_budget(cfg):
+    cfg._d["copy"]["paper_daily_sol_budget"] = 0.15
+    t = Trader(cfg, cfg.data_dir)
+
+    async def race():
+        await asyncio.gather(t.open(make_tok("MINT1"), 0.1, "a", "L1", 80.0),
+                             t.open(make_tok("MINT2"), 0.1, "b", "L2", 80.0))
+    run(race())
+    assert t.day_spent_sol <= 0.15 + 1e-9  # second entry clamped, not stacked
+
+
+def test_liquidity_rug_exit_fires_with_conviction_disabled(cfg):
+    cfg._d["exits"]["conviction"] = False
+    t = Trader(cfg, cfg.data_dir)
+    run(t.open(make_tok(), 0.1, "test", "", 80.0))
+    t.positions["MINT1"].entry_liq = 50_000
+    drained = make_tok()
+    drained.liquidity_usd = 20_000          # pool lost 60% since entry
+    run(t.tick("MINT1", 1.0, drained, 80.0))
+    assert "MINT1" not in t.positions
+    assert t.closed[-1].exit_reason == "liquidity-rug"

@@ -61,7 +61,7 @@ DEFAULTS = {
         "min_organic_green": 40,    # tape below this can't go green (None = unknown, allowed)
     },
     "honeypot": {
-        "probe_sol": 0.05,
+        "probe_sol": 0.1,
         "min_roundtrip_pct": 70,
     },
     "tracker": {
