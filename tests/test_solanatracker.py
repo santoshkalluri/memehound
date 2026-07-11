@@ -49,6 +49,45 @@ def test_budget_month_roll_resets_the_counter(tmp_path):
     assert b.take(now=now + 35 * 86400)     # next month: fresh budget
 
 
+def test_daily_ration_blocks_visibly_and_rolls_at_utc_midnight(tmp_path):
+    said = []
+    b = st.StBudget(str(tmp_path / "b.json"), 100, say=said.append,
+                    daily_cap=3)
+    now = 1_753_000_000.0
+    assert b.take(3, now=now)               # today's ration
+    assert not b.take(now=now)              # blocked, month has room
+    assert not b.take(now=now)              # still blocked, says once
+    assert sum("daily ration" in s for s in said) == 1
+    assert b.take(now=now + 86400)          # next UTC day: fresh ration
+    assert b.calls == 4                     # monthly counter kept climbing
+
+
+def test_daily_ration_survives_a_restart(tmp_path):
+    path = str(tmp_path / "b.json")
+    now = 1_753_000_000.0
+    b = st.StBudget(path, 100, daily_cap=3)
+    assert b.take(3, now=now)
+    fresh = st.StBudget(path, 100, daily_cap=3)      # restart, same day
+    assert not fresh.take(now=now)
+    assert fresh.day_calls == 3
+
+
+def test_reserve_keeps_ration_back_for_the_leaderboard(tmp_path):
+    b = st.StBudget(str(tmp_path / "b.json"), 100, daily_cap=10)
+    now = 1_753_000_000.0
+    for _ in range(5):                      # bulk lane: stops at cap-5
+        assert b.take(now=now, reserve=5)
+    assert not b.take(now=now, reserve=5)
+    assert b.take(now=now)                  # unreserved lane still fits
+    assert b.day_calls == 6
+
+
+def test_budget_for_defaults_to_the_dashboard_tier(cfg):
+    b = st.budget_for(cfg)
+    assert b.monthly_cap == 2250            # 90% of the dashboard's 2.5k/mo
+    assert b.daily_cap == 75                # ~1 leaderboard + ~70 first-buyer
+
+
 # ------------------------------------------------------------ arming
 
 def test_enabled_requires_flag_and_key(cfg):

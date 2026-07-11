@@ -263,10 +263,14 @@ DEFAULTS = {
         "roster_sync_s": 60,        # reconcile subs to the tracker roster
     },
     "solanatracker_key": "",        # data API key (https://www.solanatracker.io
-                                    # /data-api, free 10k req/mo, no card)
+                                    # /data-api, free tier, no card)
     "solanatracker": {
         "enabled": False,           # needs solanatracker_key; slow path only
-        "monthly_call_budget": 9000,  # hard guard under the 10k free tier
+        "monthly_call_budget": 2250,  # hard guard at 90% of the free tier's
+                                    # 2,500 req/mo — the DASHBOARD number
+                                    # (2026-07-11); the docs' 10k is stale.
+                                    # ~75 calls/day ration: 1 leaderboard +
+                                    # up to ~70 first-buyer lookups
         "leaderboard": True,        # nightly /v2/pnl/leaderboard/top pull ->
                                     # grader candidates (chain grader judges)
         "leaderboard_every_h": 24,
@@ -275,15 +279,16 @@ DEFAULTS = {
         "first_buyers": True,       # first-buyer evidence on copy-path opens
         "first_buyers_ttl_h": 24,   # one lookup per mint per day
     },
-    "solscan_key": "",              # Solscan Pro API v2 keys — free tier
-    "solscan_key_2": "",            # (verified 2026-07-11): 10M CU/mo
-                                    # RECURRING per account, 1k req/60s,
-                                    # ~100 CU/req => ~100k req/mo per key;
-                                    # a second key shards the CU burn
+    "solscan_key": "",              # Solscan Pro API v2 keys. Re-verified
+    "solscan_key_2": "",            # 2026-07-11: there is NO usable free
+                                    # tier — keyed data access starts at the
+                                    # Lite plan ($49/mo, 20M CU); see
+                                    # solscan.py for the probe evidence
     "solscan": {
-        "enabled": False,           # needs >=1 solscan_key; slow path only
-        "monthly_call_budget": 90000,  # hard guard under one key's ~100k;
-                                    # ~180000 is safe with both keys
+        "enabled": False,           # needs a PAID plan (SKIP per budget
+                                    # doctrine); slow path only if ever armed
+        "monthly_call_budget": 90000,  # guard sized for a paid Lite key
+                                    # (20M CU ≈ 200k req/mo); moot while off
         "warden_holders": True,     # holder-count second source on OPEN
                                     # positions (evidence + mark, no gate)
         "holders_every_s": 600,     # per-mint pacing: 6 positions ~ 864
@@ -305,6 +310,9 @@ DEFAULTS = {
     "jupiter_key": "",              # free portal key (https://portal.jup.ag):
                                     # 1 rps vs keyless 0.5 — jup_* calls send
                                     # it as x-api-key on api.jup.ag when set
+    "jupiter_key_2": "",            # second portal key: calls shard round-
+                                    # robin across both (~2 rps effective,
+                                    # each key under its own 1 rps ceiling)
     "ghost": {                      # paper-on-paper A/B sidecar (ghost.py)
         "enabled": False,
         "moonshot_ladder": False,   # winner-study 2026-07-11 exit ladder:
@@ -378,4 +386,6 @@ def load(path: str = "config.yaml") -> Section:
         cfg["solscan_key"] = os.environ["MEMEHOUND_SOLSCAN_KEY"]
     if os.environ.get("MEMEHOUND_JUPITER_KEY"):
         cfg["jupiter_key"] = os.environ["MEMEHOUND_JUPITER_KEY"]
+    if os.environ.get("MEMEHOUND_JUPITER_KEY_2"):
+        cfg["jupiter_key_2"] = os.environ["MEMEHOUND_JUPITER_KEY_2"]
     return Section(cfg)

@@ -1,30 +1,40 @@
 """Solscan Pro API v2 — holder-count second source for the warden.
 
-Free tier verified 2026-07-11 (https://pro-api.solscan.io/pro-api-docs/
-v2.0/faq.md): 10,000,000 CU/month per account, RECURRING monthly reset
-(not one-time credits), 1,000 req/60s, v2 endpoints cost 100 CU each
-=> ~100,000 requests/month per key (~3,300/day). Two keys shard the CU
-burn (the alchemy-fleet pattern): rotation halves per-key spend while one
-shared monthly budget guard caps the total.
+STATUS 2026-07-11 (re-probed + re-researched): PARKED — there is NO
+usable free tier; the earlier "10M CU/month free" reading was wrong.
 
-Verdict map vs the existing stack (research style, 2026-07-11):
-  holder count  — WIRE-NOW: /v2.0/token/holders returns the TOTAL holder
-                  count, which the RPC top10 read cannot see. A collapsing
-                  holder count while we hold is a rug tell — wired as
-                  warden evidence + a risk MARK, never an exit gate.
-  token meta    — SKIP: duplicate of Helius DAS.
-  account txs   — SKIP: duplicate of Helius parsed-tx / the wallet feed.
-  defi acts     — SKIP: duplicate of the live tape + DexScreener.
+Live-probe evidence (both stored keys, JWT action "token-api"):
+  public-api.solscan.io/chaininfo          -> 200 (key authenticates;
+                                              401 "Token is missing"
+                                              without one)
+  every OTHER public-api path probed       -> 404 (token/holders,
+                                              token/meta, market/…: the
+                                              old v1 public data API is
+                                              retired)
+  pro-api.solscan.io/v2.0/token/holders    -> 401 {"success":false,
+  pro-api.solscan.io/v2.0/token/meta          "errors":{"code":401,
+  pro-api.solscan.io/v2.0/monitor/usage       "message":"Unauthorized:
+                                              Please upgrade your api
+                                              key level."}} — both keys,
+                                              every v2.0 endpoint.
+
+Docs truth (docs.solscan.io, July 2026): the cheapest keyed data plan is
+"Lite" at $49/month (20M CU, 1k req/60s, pro endpoints with exclusions);
+the FAQ's "Activate my API key" button only exists AFTER payment ("If
+your API account remains inactive after payment…") — which is why the
+user's free dashboard shows no such option. A free-account key reaches
+exactly one endpoint (chaininfo), which carries no holder data.
+
+Verdict: SKIP per the budget doctrine — $49/mo for a second-source
+holder count is not worth paying while the Helius top10 read + the live
+tape cover the rug tells. The wiring below stays intact and flag-off;
+if a paid key ever lands, flip solscan.enabled and it works as designed:
+  holder count  — /v2.0/token/holders TOTAL count as warden evidence +
+                  a risk MARK, never an exit gate.
+  token meta / account txs / defi acts — SKIP: duplicates of Helius DAS
+                  / parsed-tx / the live tape + DexScreener.
 Never the hot loop; Solscan is indexed-explorer data, not an execution
 feed (docs/solscan-api-rate-limits-2026-07-04.md).
-
-Live-probe note (2026-07-11): a freshly generated key authenticates
-(public-api chaininfo answers 200) but every pro-api v2.0 endpoint
-returns 401 "Please upgrade your api key level" until the account owner
-completes the dashboard's "Activate my API key" step for a plan — even
-the free one. A 401 is harmless here (get_json retries then returns
-None -> no evidence, no action) but burns budget, so the flag stays off
-until activation is verified.
 """
 from __future__ import annotations
 

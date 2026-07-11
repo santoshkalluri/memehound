@@ -16,7 +16,10 @@ HOST_RPS = {
     "api.rugcheck.xyz": 1.0,
     "lite-api.jup.ag": 3.0,
     "api.jup.ag": 0.9,                 # free portal key: 1 rps / 60 rpm hard
-    "data.solanatracker.io": 2.5,      # free tier: 3 rps hard, 10k req/mo
+                                       # (app raises to 1.8 when TWO keys
+                                       # round-robin — 0.9 rps each)
+    "data.solanatracker.io": 2.5,      # free tier: 3 rps hard; dashboard
+                                       # meters 2.5k req/mo (docs' 10k stale)
     "bundles.jito.wtf": 1.0,           # tip_floor poll; sendBundle is 5 rps
     "api.mainnet-beta.solana.com": 3.0,
     "mainnet.helius-rpc.com": 35.0,    # Developer plan (50 RPS) since 07-07;

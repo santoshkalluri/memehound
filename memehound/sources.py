@@ -24,19 +24,36 @@ RUG = "https://api.rugcheck.xyz/v1"
 JUP = "https://lite-api.jup.ag"        # keyless lite tier: 0.5 rps
 JUP_KEYED = "https://api.jup.ag"       # free portal key: 1 rps / 60 rpm
                                        # (https://developers.jup.ag/docs/portal/rate-limits)
-JUPITER_KEY = ""    # set from config at app startup; empty = keyless lite
+JUPITER_KEY = ""    # portal key slot 1 — set from config at app startup
+JUPITER_KEY_2 = ""  # portal key slot 2 — two free keys round-robin so the
+                    # pair carries ~2 rps (1 rps each; the alchemy-fleet
+                    # shard pattern). Empty slots = keyless lite tier.
 PUMP = "https://frontend-api.pump.fun"
+
+_jup_key_n = 0      # round-robin cursor across the configured key slots
+
+
+def _jup_keys() -> list[str]:
+    return [k for k in (JUPITER_KEY, JUPITER_KEY_2) if k]
 
 
 def _jup(path: str) -> str:
     """Jupiter URL on the keyed host when a portal key is set; the keyless
     lite host stays the fallback (identical paths on both hosts)."""
-    return (JUP_KEYED if JUPITER_KEY else JUP) + path
+    return (JUP_KEYED if _jup_keys() else JUP) + path
 
 
 def _jup_kw() -> dict:
-    """Documented auth header for portal keys: x-api-key."""
-    return {"headers": {"x-api-key": JUPITER_KEY}} if JUPITER_KEY else {}
+    """Documented auth header for portal keys: x-api-key. With two keys the
+    calls shard round-robin — each key stays under its own 1 rps portal
+    ceiling while the host pacer (http.py) is raised to carry the pair."""
+    global _jup_key_n
+    ks = _jup_keys()
+    if not ks:
+        return {}
+    key = ks[_jup_key_n % len(ks)]
+    _jup_key_n += 1
+    return {"headers": {"x-api-key": key}}
 
 JUP_PRICE_TTL_S = 30.0
 JUP_PRICE_MISS_TTL_S = 15.0

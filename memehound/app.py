@@ -1087,6 +1087,12 @@ class App:
         self.page = page
         S.BIRDEYE_KEY = getattr(cfg, "birdeye_key", "") or ""
         S.JUPITER_KEY = getattr(cfg, "jupiter_key", "") or ""
+        S.JUPITER_KEY_2 = getattr(cfg, "jupiter_key_2", "") or ""
+        if S.JUPITER_KEY and S.JUPITER_KEY_2:
+            # two portal keys round-robin: raise the api.jup.ag pacer so the
+            # pair carries ~1.8 rps total (0.9 per key, under 1 rps each)
+            from .http import HOST_RPS
+            HOST_RPS["api.jup.ag"] = 1.8
         S.GMGN_KEY = getattr(cfg, "gmgn_key", "") or ""
         gcfg = getattr(cfg, "gmgn", object())
         S.GMGN_CLI = getattr(gcfg, "cli", "gmgn-cli")
@@ -1897,7 +1903,8 @@ class App:
             the import channel (via=st-leader): the chain grader stays the
             judge, adopt_import_passers handles adoption. A state file keeps
             the nightly clock across restarts, and the shared monthly budget
-            guard caps the whole channel (10k free calls/mo)."""
+            guard caps the whole channel (free tier: 2.5k calls/mo per
+            the dashboard — first-buyers keeps 5/day back for this)."""
             from . import solanatracker as st_mod
             stcfg = getattr(self.cfg, "solanatracker", object())
             if not (st_mod.enabled(self.cfg)
