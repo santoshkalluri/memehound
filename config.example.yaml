@@ -213,6 +213,7 @@ tracked_wallets: []        # optional manual additions; `scout` fills data/track
 
 # alchemy:                 # optional free-tier keys — never the hot path
 #   failover_url: https://solana-mainnet.g.alchemy.com/v2/YOUR-KEY   # emergency rung under trading HTTP
-#   mirror_url: https://solana-mainnet.g.alchemy.com/v2/YOUR-KEY     # parallel wallet+pool websocket lane
+#   failover_url_2: https://solana-mainnet.g.alchemy.com/v2/YOUR-KEY # second emergency rung
+#   # mirror_url:          # only providers WITH websocket logsSubscribe (not alchemy free)
 #   batch_url: https://solana-mainnet.g.alchemy.com/v2/YOUR-KEY      # batch sweeps / experiments
 #   grader_url: https://solana-mainnet.g.alchemy.com/v2/YOUR-KEY     # holder reads + grading fallback

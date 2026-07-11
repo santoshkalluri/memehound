@@ -33,6 +33,7 @@ DEFAULTS = {
     },
     "alchemy": {           # free-tier keys (30M CU/mo each): never the hot path
         "failover_url": "",  # key 1: emergency rung under all trading HTTP
+        "failover_url_2": "",  # optional second rung
         "mirror_url": "",    # key 2: parallel wallet+pool WS lane
         "batch_url": "",     # key 3: sweeps/experiments (scripts read this)
         "grader_url": "",    # key 4: holder reads + grading fallback

@@ -1079,7 +1079,8 @@ class App:
                        say=self.log,
                        persist_path=os.path.join(cfg.data_dir,
                                                  "rpc-calls-today.json"),
-                       extra_fallbacks=[getattr(alch, "failover_url", "")]
+                       extra_fallbacks=[getattr(alch, "failover_url", ""),
+                                        getattr(alch, "failover_url_2", "")]
                        if alch else None)
         self.scanner = Scanner(cfg, self.rpc, audit=self.audit)
         self.tracker = Tracker(cfg, self.rpc, audit=self.audit)
