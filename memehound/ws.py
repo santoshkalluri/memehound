@@ -165,3 +165,31 @@ class WsFeed:
                 return
             except asyncio.TimeoutError:
                 self._backoff = min(self._backoff * 2, cap)
+
+
+class MirrorFeed:
+    """Two WsFeeds — the paid primary plus a free second-provider mirror —
+    watching the SAME subscriptions in parallel. Whichever provider pushes
+    an event first wins; downstream dedup (tracker sig-claims, pool tick
+    throttle) absorbs the double sightings. A provider flap stops costing
+    copy latency. Attribute reads (bytes_in, connected, ...) transparently
+    come from the primary so budgets/diagnostics meter Helius only."""
+
+    def __init__(self, primary: WsFeed, mirror: WsFeed):
+        self._primary = primary
+        self._mirror = mirror
+
+    def want(self, wallet: str, priority: int = 100):
+        self._primary.want(wallet, priority)
+        self._mirror.want(wallet, priority)
+
+    def unwant(self, wallet: str):
+        self._primary.unwant(wallet)
+        self._mirror.unwant(wallet)
+
+    async def run(self, stop):
+        import asyncio
+        await asyncio.gather(self._primary.run(stop), self._mirror.run(stop))
+
+    def __getattr__(self, name):
+        return getattr(self._primary, name)

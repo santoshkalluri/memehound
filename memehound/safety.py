@@ -36,6 +36,11 @@ class Enricher:
     def __init__(self, rpc: Rpc, cfg):
         self.rpc = rpc
         self.cfg = cfg
+        # holder-concentration reads ride a dedicated free key when one is
+        # configured: getTokenLargestAccounts starves on busy/public RPCs,
+        # and a starved read now scores as UNSAFE under fail-closed rules
+        grader_url = getattr(getattr(cfg, "alchemy", None), "grader_url", "")
+        self.holder_rpc = Rpc(grader_url) if grader_url else None
         self._mint: dict[str, dict] = {}          # immutable once fetched
         self._rug: dict[str, tuple[float, dict | None]] = {}
         self._trip: dict[str, tuple[float, float | None]] = {}
@@ -109,9 +114,10 @@ class Enricher:
                     setattr(tok, key, value)
 
             at, pct = self._top10.get(tok.mint, (0.0, None))
+            hrpc = self.holder_rpc or self.rpc
             if (now - at > HOLDER_TTL and tok.supply
-                    and not self.rpc.unavailable("getTokenLargestAccounts")):
-                pct = await self.rpc.top10_pct(tok.mint, tok.supply)
+                    and not hrpc.unavailable("getTokenLargestAccounts")):
+                pct = await hrpc.top10_pct(tok.mint, tok.supply)
                 self._top10[tok.mint] = (now, pct)
             tok.top10_pct = pct
             if tok.top10_pct is None and tok.gmgn_top10_holder_rate is not None:

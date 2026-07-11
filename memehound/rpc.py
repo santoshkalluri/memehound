@@ -19,13 +19,17 @@ PUBLIC_RPC = "https://api.mainnet-beta.solana.com"
 class Rpc:
     def __init__(self, url: str, fallback_url: str | None = None,
                  day_call_budget: int = 0, say=None,
-                 persist_path: str | None = None):
+                 persist_path: str | None = None,
+                 extra_fallbacks: list[str] | None = None):
         self.persist_path = persist_path   # day-calls survive restarts
         self.url = url
         # a keyed provider at its monthly cap answers EVERY call with
         # -32429 until reset — the public node is starved but alive
         self.fallback_url = (fallback_url if fallback_url is not None
                              else (PUBLIC_RPC if url != PUBLIC_RPC else None))
+        # rungs BETWEEN the named fallback and the public floor (e.g. an
+        # idle Alchemy key): a capped fallback advances here before public
+        self._ladder = [u for u in (extra_fallbacks or []) if u]
         self._id = 0
         self._method_down: dict[str, float] = {}  # method -> retry-after ts
         self._primary_down_until = 0.0
@@ -36,6 +40,15 @@ class Rpc:
         self.say = say or (lambda *_: None)
         self._day = None
         self._day_calls = 0
+
+    def _next_rung(self) -> str:
+        """The rung below the current fallback: remaining ladder entries
+        first, then the public floor."""
+        while self._ladder:
+            rung = self._ladder.pop(0)
+            if rung != self.fallback_url:
+                return rung
+        return PUBLIC_RPC
 
     def unavailable(self, method: str) -> bool:
         import time
@@ -121,8 +134,9 @@ class Rpc:
                     continue
                 if (capped and url == self.fallback_url
                         and self.fallback_url != PUBLIC_RPC):
-                    # the second key capped too — public node is the floor
-                    self.fallback_url = url = PUBLIC_RPC
+                    # this rung capped too — advance down the ladder; the
+                    # public node is always the final floor
+                    self.fallback_url = url = self._next_rung()
                     continue
                 if attempt == 0:
                     await asyncio.sleep(0.8 + random.random() * 0.4)

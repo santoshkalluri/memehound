@@ -146,3 +146,13 @@ def test_custom_fallback_then_public_floor(monkeypatch):
     run(rpc.call("getSlot", []))              # walks k1 -> k2 (both capped)
     assert run(rpc.call("getSlot", [])) == 5  # now floored on public
     assert rpc.fallback_url == PUBLIC_RPC
+
+
+def test_ladder_advances_through_extra_rungs_before_public():
+    from memehound.rpc import PUBLIC_RPC, Rpc
+
+    rpc = Rpc("https://primary/v2/k", fallback_url="https://fb/v2/k",
+              extra_fallbacks=["https://alchemy/v2/k", ""])
+    assert rpc._next_rung() == "https://alchemy/v2/k"   # rung below fb
+    rpc.fallback_url = "https://alchemy/v2/k"
+    assert rpc._next_rung() == PUBLIC_RPC               # then the floor

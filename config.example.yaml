@@ -210,3 +210,9 @@ tracked_wallets: []        # optional manual additions; `scout` fills data/track
 #   book_radar_max: 150  # cap per scan, strongest evidence first
 #   spine_shadow: true   # chain ears tee normalized events to data/v2/ears-<utc-day>.jsonl
 #                        # (contract-shaped spine journal, 7-day rotation)
+
+# alchemy:                 # optional free-tier keys — never the hot path
+#   failover_url: https://solana-mainnet.g.alchemy.com/v2/YOUR-KEY   # emergency rung under trading HTTP
+#   mirror_url: https://solana-mainnet.g.alchemy.com/v2/YOUR-KEY     # parallel wallet+pool websocket lane
+#   batch_url: https://solana-mainnet.g.alchemy.com/v2/YOUR-KEY      # batch sweeps / experiments
+#   grader_url: https://solana-mainnet.g.alchemy.com/v2/YOUR-KEY     # holder reads + grading fallback

@@ -1073,11 +1073,14 @@ class App:
             getattr(pcfg, "sol_failure_retry_s", S.SOL_PRICE_FAIL_RETRY_S)))
         self.audit = AuditTrail(cfg)
         set_default_bus(self.audit.bus)
+        alch = getattr(cfg, "alchemy", None)
         self.rpc = Rpc(cfg.rpc_url, fallback_url=(cfg.rpc_url_2 or None),
                        day_call_budget=getattr(cfg, "rpc_day_call_budget", 0),
                        say=self.log,
                        persist_path=os.path.join(cfg.data_dir,
-                                                 "rpc-calls-today.json"))
+                                                 "rpc-calls-today.json"),
+                       extra_fallbacks=[getattr(alch, "failover_url", "")]
+                       if alch else None)
         self.scanner = Scanner(cfg, self.rpc, audit=self.audit)
         self.tracker = Tracker(cfg, self.rpc, audit=self.audit)
         self.store = scout_mod.Store(cfg.data_dir)
@@ -1580,12 +1583,25 @@ class App:
             self.ws = WsFeed(self.cfg.rpc_url, self.tracker.enqueue_sig,
                              self.log, self.cfg.tracker.ws_max_subs,
                              name="wallet feed")
-            self.tracker.ws = self.ws
-            for w in self.tracker.wallets:
-                self.ws.want(w, priority=self.tracker.priorities.get(w, 100))
             self.poolfeed = WsFeed(self.cfg.rpc_url, self._on_pool_activity,
                                    lambda *_: None, max_subs=12,
                                    name="pool feed")
+            # parallel money-feed lane: a second provider mirrors the wallet
+            # and pool subscriptions so one provider's WS flap never costs
+            # copy latency or a late exit tick (plan 2026-07-11, key 2)
+            mirror_url = getattr(getattr(self.cfg, "alchemy", None),
+                                 "mirror_url", "") or ""
+            if mirror_url:
+                from .ws import MirrorFeed
+                self.ws = MirrorFeed(self.ws, WsFeed(
+                    mirror_url, self.tracker.enqueue_sig, self.log,
+                    self.cfg.tracker.ws_max_subs, name="wallet feed (mirror)"))
+                self.poolfeed = MirrorFeed(self.poolfeed, WsFeed(
+                    mirror_url, self._on_pool_activity, lambda *_: None,
+                    max_subs=12, name="pool feed (mirror)"))
+            self.tracker.ws = self.ws
+            for w in self.tracker.wallets:
+                self.ws.want(w, priority=self.tracker.priorities.get(w, 100))
             self._sync_pool_subs()              # restored positions subscribe now
 
         launchlane = programfeed = None
@@ -2495,7 +2511,10 @@ async def cmd_grade(app: App, path: str):
     wallets = [w for w in dict.fromkeys(rows) if w and not w.startswith("#")]
     gcfg = getattr(app.cfg, "grade", object())
     grade_url = getattr(gcfg, "rpc_url", "") or ""
-    rpc = Rpc(grade_url, fallback_url=None) if grade_url else app.rpc
+    alch_grader = getattr(getattr(app.cfg, "alchemy", None),
+                          "grader_url", "") or None
+    rpc = (Rpc(grade_url, fallback_url=alch_grader)
+           if grade_url else app.rpc)
     source = "separate grade RPC" if grade_url else "main app RPC"
     console.print(f"grading wallet import through {source}")
     console.print(f"grading {len(wallets)} wallet(s) on the 30-day ruler…")

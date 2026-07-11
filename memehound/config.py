@@ -31,6 +31,12 @@ DEFAULTS = {
         "db_retention_gmgn_max_rows": 250_000,
         "db_retention_archive_keep_days": 30,
     },
+    "alchemy": {           # free-tier keys (30M CU/mo each): never the hot path
+        "failover_url": "",  # key 1: emergency rung under all trading HTTP
+        "mirror_url": "",    # key 2: parallel wallet+pool WS lane
+        "batch_url": "",     # key 3: sweeps/experiments (scripts read this)
+        "grader_url": "",    # key 4: holder reads + grading fallback
+    },
     "event_bus": {
         "enabled": True,
         "subscriber_queue": 5000,

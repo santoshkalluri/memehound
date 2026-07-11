@@ -1,0 +1,9 @@
+[Unit]
+Description=memehound reject re-sweep, 1st and 15th at 05:10
+
+[Timer]
+OnCalendar=*-*-01,15 05:10
+Persistent=true
+
+[Install]
+WantedBy=timers.target

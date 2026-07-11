@@ -61,3 +61,18 @@ def test_shorten_addresses_compacts_base58_only():
     assert "BUY" in out and "0.12 SOL" in out
     assert ui.shorten_addresses("no addresses here 123") == \
         "no addresses here 123"
+
+
+def test_mirror_feed_fans_out_and_reads_from_primary():
+    from memehound.ws import MirrorFeed, WsFeed
+
+    a = WsFeed("https://p/x", lambda *a: None, lambda *a: None, name="p")
+    b = WsFeed("https://m/x", lambda *a: None, lambda *a: None, name="m")
+    m = MirrorFeed(a, b)
+    m.want("W1", priority=5)
+    assert "W1" in a.wanted and "W1" in b.wanted
+    assert a.priority["W1"] == b.priority["W1"] == 5
+    m.unwant("W1")
+    assert "W1" not in a.wanted and "W1" not in b.wanted
+    a.bytes_in = 123
+    assert m.bytes_in == 123          # budgets meter the primary only
