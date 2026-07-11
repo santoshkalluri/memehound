@@ -46,6 +46,26 @@ def test_archive_rolls_hourly_not_per_batch(tmp_path):
     assert name.startswith("events-20") and name.endswith(".jsonl.gz")
 
 
+def test_cached_row_count_stays_exact_across_purges(tmp_path):
+    """The 15M-cap raise (2026-07-11) made the per-write count(*) too hot, so
+    retention runs on an O(1) cached total. It must track reality exactly
+    through inserts, global purges, and stage purges."""
+    db = LogDB(str(tmp_path / "e.db"),
+               retention={"enabled": True, "max_rows": 100, "batch_rows": 30,
+                          "stage_max_rows": {"radar": 10},
+                          "archive_dir": str(tmp_path / "arch")})
+    db.write_events(rows("copy", 80))
+    db._stage_swept_at = -1e9                   # arm the stage sweep
+    db.write_events(rows("radar", 60))          # trips global AND radar caps
+    assert db._live_rows == db.con.execute(
+        "select count(*) from events").fetchone()[0]
+    # global cap still enforced through the cache (batch_rows per write)
+    db.write_events(rows("copy", 40))
+    assert db._live_rows == db.con.execute(
+        "select count(*) from events").fetchone()[0]
+    assert db.count() <= 100 + 40               # converging on the cap
+
+
 def test_archive_prune_deletes_expired_files(tmp_path):
     arch = tmp_path / "arch" / "2026-01"
     arch.mkdir(parents=True)

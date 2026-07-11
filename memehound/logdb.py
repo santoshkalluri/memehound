@@ -23,6 +23,13 @@ class LogDB:
         self._con: sqlite3.Connection | None = None
         self._stage_swept_at = 0.0
         self._archive_pruned_at = 0.0
+        # cached live row total for retention checks. A full count(*) per
+        # write batch was fine at the 2M cap (7ms measured at 636k rows,
+        # 2026-07-11) but extrapolates to ~165ms at the 15M cap — at the
+        # event bus's 4 flushes/s that is most of a core spent counting.
+        # All inserts/deletes go through this class, so exact O(1)
+        # bookkeeping is safe; the 30s stage sweep resyncs it anyway.
+        self._live_rows: int | None = None
 
     @property
     def con(self) -> sqlite3.Connection:
@@ -105,6 +112,8 @@ class LogDB:
             payloads,
         )
         self.con.commit()
+        if self._live_rows is not None:
+            self._live_rows += len(payloads)
         self._enforce_retention()
 
     def _retention_enabled(self) -> bool:
@@ -178,8 +187,9 @@ class LogDB:
         if not self._retention_enabled():
             return
         max_rows = self._retention_max_rows()
-        total = self.count()
-        over = total - max_rows
+        if self._live_rows is None:
+            self._live_rows = self.count()
+        over = self._live_rows - max_rows
         if over > 0:
             to_purge = min(over, self._retention_batch_rows())
             rows = self.con.execute(
@@ -193,6 +203,7 @@ class LogDB:
                     [(int(row[0]),) for row in rows],
                 )
                 self.con.commit()
+                self._live_rows -= len(rows)
         self._enforce_stage_caps()
         self._prune_archive()
 
@@ -207,6 +218,7 @@ class LogDB:
         if now - self._stage_swept_at < 30.0:
             return
         self._stage_swept_at = now
+        self._live_rows = self.count()      # periodic resync of the cache
         for stage, cap in caps.items():
             total = int(self.con.execute(
                 "select count(*) from events where stage = ?", (stage,)
@@ -227,6 +239,8 @@ class LogDB:
                 [(int(row[0]),) for row in rows],
             )
             self.con.commit()
+            if self._live_rows is not None:
+                self._live_rows -= len(rows)
 
     def _prune_archive(self) -> None:
         """Delete archive files older than archive_keep_days (0 = keep all).
@@ -272,6 +286,7 @@ class LogDB:
         if self._con is not None:
             self._con.close()
             self._con = None
+            self._live_rows = None
 
 
 def _cfg_get(obj, name: str, default=None):
