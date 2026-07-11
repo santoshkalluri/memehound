@@ -13,7 +13,7 @@ import time
 from collections.abc import Mapping
 
 from .eventbus import build_event_bus
-from .logdb import LogDB
+from .logdb import LogDB, retention_config
 
 AUDIT_FILE = "decisions.jsonl"
 
@@ -39,25 +39,7 @@ def _clean(value):
 
 
 def _db_retention_config(acfg, data_dir: str) -> dict:
-    enabled = bool(_get(acfg, "db_retention_enabled", False))
-    max_rows = int(_get(acfg, "db_retention_max_rows", 0) or 0)
-    root = _get(acfg, "db_retention_" "archive_dir",
-                "memehound-db-archive")
-    if root and not os.path.isabs(root):
-        root = os.path.join(data_dir, root)
-    stage_caps = {}
-    radar_cap = int(_get(acfg, "db_retention_radar_max_rows", 0) or 0)
-    if radar_cap > 0:
-        stage_caps["radar"] = radar_cap
-    return {
-        "enabled": enabled,
-        "max_rows": max_rows,
-        "archive_dir": root,
-        "batch_rows": int(_get(acfg, "db_retention_batch_rows", 10_000) or 10_000),
-        "stage_max_rows": stage_caps,
-        "archive_keep_days": int(
-            _get(acfg, "db_retention_archive_keep_days", 0) or 0),
-    }
+    return retention_config(acfg, data_dir)
 
 class AuditTrail:
     def __init__(self, cfg):

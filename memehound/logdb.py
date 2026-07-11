@@ -274,6 +274,43 @@ class LogDB:
             self._con = None
 
 
+def _cfg_get(obj, name: str, default=None):
+    try:
+        return getattr(obj, name)
+    except AttributeError:
+        return default
+
+
+def retention_config(acfg, data_dir: str) -> dict:
+    """The ONE builder of a LogDB retention dict from an audit config section.
+
+    Both consumers (AuditTrail's direct writer and the event bus's sqlite
+    subscriber) must use this — a private copy in one of them is how the
+    stage caps shipped armed in tests and dead in production (2026-07-10)."""
+    enabled = bool(_cfg_get(acfg, "db_retention_enabled", False)) if acfg else False
+    max_rows = (int(_cfg_get(acfg, "db_retention_max_rows", 0) or 0)
+                if acfg else 0)
+    root = (_cfg_get(acfg, "db_retention_" "archive_dir", "memehound-db-archive")
+            if acfg else "memehound-db-archive")
+    if root and not os.path.isabs(root):
+        root = os.path.join(data_dir, root)
+    stage_caps = {}
+    radar_cap = (int(_cfg_get(acfg, "db_retention_radar_max_rows", 0) or 0)
+                 if acfg else 0)
+    if radar_cap > 0:
+        stage_caps["radar"] = radar_cap
+    return {
+        "enabled": enabled,
+        "max_rows": max_rows,
+        "archive_dir": root,
+        "batch_rows": (int(_cfg_get(acfg, "db_retention_batch_rows", 10_000)
+                           or 10_000) if acfg else 10_000),
+        "stage_max_rows": stage_caps,
+        "archive_keep_days": (int(_cfg_get(acfg, "db_retention_archive_keep_days",
+                                           0) or 0) if acfg else 0),
+    }
+
+
 def db_file_size(path: str) -> int:
     total = 0
     for suffix in ("", "-wal", "-shm"):

@@ -200,3 +200,30 @@ def test_api_failure_publisher_records_status_and_sanitizes_url():
     assert row["status_code"] == 429
     assert "SECRET" not in row["url"]
     assert "BAD" not in row["url"]
+
+
+def test_bus_sqlite_subscriber_gets_full_retention_config(tmp_path):
+    # the PRODUCTION write path: audit rows reach SQLite via the bus, so the
+    # bus's LogDB must carry the same retention config as the direct writer —
+    # a private copy in eventbus.py shipped the stage caps armed in tests and
+    # dead in production (2026-07-10)
+    from memehound import config
+    from memehound.eventbus import build_event_bus
+
+    cfg = config.load(str(tmp_path / "nonexistent.yaml"))
+    cfg._d["data_dir"] = str(tmp_path / "data")
+    cfg._d["audit"]["db_retention_enabled"] = True
+    cfg._d["audit"]["db_retention_max_rows"] = 1000
+    cfg._d["audit"]["db_retention_radar_max_rows"] = 77
+    cfg._d["audit"]["db_retention_archive_keep_days"] = 9
+
+    bus = build_event_bus(cfg)
+    try:
+        sub = bus._subs["sqlite"]
+        ret = sub.handler.db.retention
+        assert ret["enabled"] is True
+        assert ret["max_rows"] == 1000
+        assert ret["stage_max_rows"] == {"radar": 77}
+        assert ret["archive_keep_days"] == 9
+    finally:
+        bus.close()

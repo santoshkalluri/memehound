@@ -17,7 +17,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from .logdb import LogDB
+from .logdb import LogDB, retention_config
 
 SECRET_QUERY_KEYS = {
     "api-key", "apikey", "api_key", "key", "token", "access_token",
@@ -233,22 +233,6 @@ class RawArchiveSubscriber:
 
 
 
-def _sqlite_retention_config(acfg, data_dir: str) -> dict:
-    enabled = bool(_get(acfg, "db_retention_enabled", False)) if acfg else False
-    max_rows = int(_get(acfg, "db_retention_max_rows", 0) or 0) if acfg else 0
-    root = (_get(acfg, "db_retention_" "archive_dir",
-                 "memehound-db-archive") if acfg
-            else "memehound-db-archive")
-    if root and not os.path.isabs(root):
-        root = os.path.join(data_dir, root)
-    return {
-        "enabled": enabled,
-        "max_rows": max_rows,
-        "archive_dir": root,
-        "batch_rows": int(_get(acfg, "db_retention_batch_rows", 10_000) or 10_000)
-        if acfg else 10_000,
-    }
-
 def build_event_bus(cfg) -> EventBus | None:
     ecfg = _get(cfg, "event_bus")
     if ecfg is not None and not bool(_get(ecfg, "enabled", True)):
@@ -265,7 +249,7 @@ def build_event_bus(cfg) -> EventBus | None:
             "sqlite",
             SQLiteEventSubscriber(
                 os.path.join(data_dir, db_name),
-                retention=_sqlite_retention_config(acfg, data_dir),
+                retention=retention_config(acfg, data_dir),
             ),
             max_queue=queue_size,
             batch_size=batch_size,
