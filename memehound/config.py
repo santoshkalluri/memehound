@@ -38,6 +38,12 @@ DEFAULTS = {
         "mirror_url": "",    # key 2: parallel wallet+pool WS lane
         "batch_url": "",     # key 3: sweeps/experiments (scripts read this)
         "grader_url": "",    # key 4: holder reads + grading fallback
+        "warden_url": "",    # position warden: held-coin safety re-checks
+                             # (~17M CU/mo at 6 positions — fits a free key)
+    },
+    "warden": {              # held-coin safety loop (positionwarden.py):
+        "enabled": False,    # entry safety is a snapshot; authorities and
+        "interval_s": 120,   # top10 concentration re-checked while we hold
     },
     "event_bus": {
         "enabled": True,

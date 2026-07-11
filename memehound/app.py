@@ -2050,6 +2050,17 @@ class App:
                  asyncio.create_task(scout_loop()),
                  asyncio.create_task(tick_loop()),
                  asyncio.create_task(ui_command_loop())]
+        # position warden (warden.enabled + alchemy.warden_url): re-verifies
+        # authorities/t22/top10 on HELD coins — entry safety is a snapshot.
+        # The "has positions" gate lives inside its loop (budget guard), so
+        # positions opened after startup are still warded.
+        from .positionwarden import PositionWarden
+        warden = PositionWarden(self.cfg, self.trader, self.log,
+                                audit=self.audit)
+        if warden.should_run:
+            tasks.append(asyncio.create_task(warden.run(stop)))
+            self.log(f"🛡 position warden on — held-coin safety re-checks "
+                     f"every {warden.interval_s:.0f}s on the warden key")
         if self.ws is not None:
             tasks.append(asyncio.create_task(self.ws.run(stop)))
             tasks.append(asyncio.create_task(key1_meter()))

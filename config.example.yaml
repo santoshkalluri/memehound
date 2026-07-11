@@ -230,3 +230,8 @@ tracked_wallets: []        # optional manual additions; `scout` fills data/track
 #   # mirror_url:          # only providers WITH websocket logsSubscribe (not alchemy free)
 #   batch_url: https://solana-mainnet.g.alchemy.com/v2/YOUR-KEY      # batch sweeps / experiments
 #   grader_url: https://solana-mainnet.g.alchemy.com/v2/YOUR-KEY     # holder reads + grading fallback
+#   warden_url: https://solana-mainnet.g.alchemy.com/v2/YOUR-KEY     # position warden held-coin re-checks
+
+# warden:                   # held-coin safety loop: re-verifies authorities,
+#   enabled: true           # t22 traps and top10 concentration on OPEN
+#   interval_s: 120         # positions (needs alchemy.warden_url)

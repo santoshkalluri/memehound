@@ -99,7 +99,9 @@ def load_gainers(path: str) -> list[dict]:
 # -- trading outcomes (capture + participation + giveback) --------------------------
 
 def load_trades(data_dir: str) -> dict[str, dict]:
-    """mint -> {opens, closes, pnl_usd} from the paper ledger."""
+    """mint -> {opens, closes, pnl_usd, entries[], exits[]} from the paper
+    ledger. entries/exits keep price + reason so the winner ledger can tell
+    the story ("out at -35% stop, then it did 10x"), not just the score."""
     out: dict[str, dict] = {}
     path = os.path.join(data_dir, "ledger.jsonl")
     if not os.path.exists(path):
@@ -113,12 +115,109 @@ def load_trades(data_dir: str) -> dict[str, dict]:
             mint = d.get("mint")
             if not mint:
                 continue
-            row = out.setdefault(mint, {"opens": 0, "closes": 0, "pnl_usd": 0.0})
+            row = out.setdefault(mint, {"opens": 0, "closes": 0, "pnl_usd": 0.0,
+                                        "entries": [], "exits": []})
             if d.get("kind") == "open":
                 row["opens"] += 1
+                row["entries"].append({"t": d.get("t"), "price": d.get("price"),
+                                       "reason": d.get("reason")})
             elif d.get("kind") == "close":
                 row["closes"] += 1
                 row["pnl_usd"] += float(d.get("pnl_usd") or 0.0)
+                row["exits"].append({"t": d.get("t"), "price": d.get("price"),
+                                     "reason": d.get("reason"),
+                                     "pnl_usd": d.get("pnl_usd")})
+    return out
+
+
+# -- winner ledger: the story behind each runner we touched --------------------
+
+def load_shadow_kinds(data_dir: str) -> dict[str, list[str]]:
+    """mint -> shadow mark kinds in first-mark order (green / copy-taken /
+    copy-skipped / kol-call / whale-fomo / second-look / ...). Each kind is
+    one measured chance we had to act on that mint."""
+    out: dict[str, list[str]] = {}
+    path = os.path.join(data_dir, "shadow-scored.jsonl")
+    if not os.path.exists(path):
+        return out
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            try:
+                d = json.loads(line)
+            except Exception:
+                continue
+            mint, kind = d.get("mint"), d.get("kind")
+            if not mint or not kind:
+                continue
+            kinds = out.setdefault(mint, [])
+            if kind not in kinds:
+                kinds.append(kind)
+    return out
+
+
+# copy/strategy/trade only: those stages have long retention, while radar
+# rows are capped (db_retention_radar_max_rows) and churn out within hours —
+# a radar excuse for yesterday's winner is usually already evicted
+EXCUSE_STAGES = ("copy", "strategy", "trade")
+
+
+def load_skip_excuses(data_dir: str, mints: list[str], per_mint: int = 5,
+                      db_file: str = "memehound.db") -> dict[str, list[dict]]:
+    """mint -> top (decision, reason) audit rows: the excuses we logged.
+
+    Opened READ-ONLY via the sqlite URI — the live daemon owns the write
+    lock and this runs beside it. Per-mint queries ride idx_events_mint_t."""
+    import sqlite3
+    out: dict[str, list[dict]] = {}
+    path = os.path.join(data_dir, db_file)
+    if not mints or not os.path.exists(path):
+        return out
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
+    except sqlite3.Error:
+        return out
+    try:
+        for mint in mints:
+            try:
+                rows = con.execute(
+                    "select decision, reason, count(*) from events"
+                    " where mint = ? and stage in (?, ?, ?)"
+                    " group by decision, reason order by count(*) desc"
+                    " limit ?", (mint, *EXCUSE_STAGES, per_mint)).fetchall()
+            except sqlite3.Error:
+                break
+            if rows:
+                out[mint] = [{"decision": d, "reason": r, "n": n}
+                             for d, r, n in rows]
+    finally:
+        con.close()
+    return out
+
+
+def winner_ledger(gainers: list[dict], trades: dict[str, dict],
+                  shadow: dict[str, list[str]],
+                  excuses: dict[str, list[dict]]) -> list[dict]:
+    """One story row per runner we TOUCHED: what we traded, what the shadow
+    lanes marked, and what excuse the audit trail recorded for not (fully)
+    acting. Untouched runners carry no story — rows[].missing_door already
+    answers for them."""
+    out: list[dict] = []
+    for g in gainers:
+        mint = g.get("mint")
+        tr = trades.get(mint)
+        marks = shadow.get(mint) or []
+        exc = excuses.get(mint) or []
+        touched = bool((tr and (tr["opens"] or tr["closes"])) or marks or exc)
+        if not touched:
+            continue
+        traded = None
+        if tr and (tr["opens"] or tr["closes"]):
+            traded = {"opens": tr["opens"], "closes": tr["closes"],
+                      "net_pnl_usd": round(tr["pnl_usd"], 2),
+                      "entries": tr["entries"], "exits": tr["exits"]}
+        out.append({"mint": mint, "symbol": g.get("symbol"),
+                    "chg_h24": g.get("chg_h24"), "traded": traded,
+                    "shadow_kinds": marks, "excuses": exc})
     return out
 
 
@@ -186,6 +285,35 @@ def autopsy(gainers: list[dict], seen: dict[str, dict],
             "rows": rows}
 
 
+def _px(p) -> str:
+    return f"${p:.8g}" if isinstance(p, (int, float)) else "?"
+
+
+def render_ledger(report: dict) -> list[str]:
+    """Per-winner story lines: which winners did we touch and what excuse
+    did we have."""
+    ledger = report.get("ledger") or []
+    if not ledger:
+        return []
+    lines = [f"  — winner ledger: {len(ledger)} touched —"]
+    for w in ledger:
+        tr = w.get("traded")
+        if tr:
+            ins = ", ".join(_px(e.get("price")) for e in tr["entries"]) or "?"
+            outs = ", ".join(f"{_px(e.get('price'))} ({e.get('reason')})"
+                             for e in tr["exits"]) or "still open"
+            lines.append(f"  📒 {w.get('symbol', '?'):<12} traded: in {ins} "
+                         f"→ out {outs}, net ${tr['net_pnl_usd']:+.2f}")
+        else:
+            lines.append(f"  📒 {w.get('symbol', '?'):<12} untraded")
+        if w.get("shadow_kinds"):
+            lines.append(f"       shadow: {', '.join(w['shadow_kinds'])}")
+        for e in (w.get("excuses") or [])[:3]:
+            lines.append(f"       excuse: {e['decision']}/{e['reason']} "
+                         f"×{e['n']}")
+    return lines
+
+
 def render(report: dict) -> str:
     lines = [f"MOONER AUTOPSY — runners {report['runners']}, "
              f"seen {report['seen']}, RECALL {report['recall']}, "
@@ -204,6 +332,7 @@ def render(report: dict) -> str:
                          f"last={r['last_decision']}")
         else:
             lines.append(f"  ❌ {r.get('symbol','?'):<12} MISS — {r['missing_door']}")
+    lines.extend(render_ledger(report))
     return "\n".join(lines)
 
 
@@ -224,8 +353,12 @@ def main() -> None:
         ap.error("need --gainers-file or --fetch")
 
     seen = load_seen(args.data)
-    report = autopsy(gainers, seen, trades=load_trades(args.data))
+    trades = load_trades(args.data)
+    report = autopsy(gainers, seen, trades=trades)
     report["giveback"] = giveback_stats(args.data)
+    report["ledger"] = winner_ledger(
+        gainers, trades, load_shadow_kinds(args.data),
+        load_skip_excuses(args.data, [g["mint"] for g in gainers]))
     print(render(report))
     if args.out:
         with open(args.out, "w", encoding="utf-8") as fh:
