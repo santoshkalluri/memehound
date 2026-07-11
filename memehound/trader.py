@@ -13,6 +13,7 @@ import time
 from datetime import date
 
 from .audit import NullAudit, token_snapshot
+from . import learnscore
 from . import sources as S
 from .conviction import LIQ_RUG_RATIO, ConvictionEngine
 from .models import Position, SOL_MINT, Token, USDC_MINT, WalletEvent
@@ -84,6 +85,12 @@ class Shadow:
     def __init__(self, persist_path: str | None = None):
         self.marks: list[dict] = []
         self.persist_path = persist_path
+        # offline learned scorer (scripts/train-scorer.py output) lives next
+        # to the evidence file; learnscore's cache makes a missing model cost
+        # one failed os.stat per mark — no model is ever in the hot path
+        self.learn_path = (os.path.join(os.path.dirname(persist_path),
+                                        "learned-scorer.json")
+                           if persist_path else None)
 
     def _persist(self, m: dict, **extra):
         """Append a finished mark to the evidence file. The RAM window spans
@@ -105,29 +112,34 @@ class Shadow:
                 return
         if tok.price_usd:
             # full feature snapshot rides along: this is the training data the
-            # future learned scorer will fit on — recorded from day one
+            # learned scorer fits on — recorded from day one
+            f = {"score": tok.score, "safety": tok.safety,
+                 "mom": tok.momentum,
+                 "liq": round(tok.liquidity_usd),
+                 "vol5": round(tok.vol_m5),
+                 "age": round(tok.age_min or -1, 1),
+                 "br": round(tok.buy_ratio_m5, 3),
+                 "trip": tok.roundtrip_pct,
+                 "tape": tok.tape_organic,
+                 "tape_src": tok.tape_src,
+                 "rug": tok.rug_score,
+                 "src": len(tok.sources),
+                 "shake": tok.shakeout,
+                 "whale": tok.whale_buy,
+                 "phase": tok.phase,
+                 "whale_net": tok.whale_net_sol,
+                 "large_buyers": tok.large_buyers,
+                 "meta": tok.meta_heat,
+                 "utc_h": time.gmtime(now).tm_hour,
+                 "trend": tok.trend}
+            # the offline model's prediction rides along too (None until a
+            # model exists) so every mark pairs prediction with reality —
+            # the model-vs-scorer comparison reads straight off the ledger
+            f["mlp"] = learnscore.probability(f, self.learn_path)
             self.marks.append({"mint": tok.mint, "symbol": tok.symbol,
                                "kind": kind, "t0": now, "p0": tok.price_usd,
                                "p15": None, "p60": None, "p240": None,
-                               "f": {"score": tok.score, "safety": tok.safety,
-                                     "mom": tok.momentum,
-                                     "liq": round(tok.liquidity_usd),
-                                     "vol5": round(tok.vol_m5),
-                                     "age": round(tok.age_min or -1, 1),
-                                     "br": round(tok.buy_ratio_m5, 3),
-                                     "trip": tok.roundtrip_pct,
-                                     "tape": tok.tape_organic,
-                                     "tape_src": tok.tape_src,
-                                     "rug": tok.rug_score,
-                                     "src": len(tok.sources),
-                                     "shake": tok.shakeout,
-                                     "whale": tok.whale_buy,
-                                     "phase": tok.phase,
-                                     "whale_net": tok.whale_net_sol,
-                                     "large_buyers": tok.large_buyers,
-                                     "meta": tok.meta_heat,
-                                     "utc_h": time.gmtime(now).tm_hour,
-                                     "trend": tok.trend}})
+                               "f": f})
             if len(self.marks) > SHADOW_MAX:
                 # evict fully-scored oldest first — an unscored mark is the
                 # ledger's future evidence and must reach +4h before dropping
