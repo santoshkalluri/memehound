@@ -275,6 +275,22 @@ DEFAULTS = {
         "first_buyers": True,       # first-buyer evidence on copy-path opens
         "first_buyers_ttl_h": 24,   # one lookup per mint per day
     },
+    "solscan_key": "",              # Solscan Pro API v2 keys — free tier
+    "solscan_key_2": "",            # (verified 2026-07-11): 10M CU/mo
+                                    # RECURRING per account, 1k req/60s,
+                                    # ~100 CU/req => ~100k req/mo per key;
+                                    # a second key shards the CU burn
+    "solscan": {
+        "enabled": False,           # needs >=1 solscan_key; slow path only
+        "monthly_call_budget": 90000,  # hard guard under one key's ~100k;
+                                    # ~180000 is safe with both keys
+        "warden_holders": True,     # holder-count second source on OPEN
+                                    # positions (evidence + mark, no gate)
+        "holders_every_s": 600,     # per-mint pacing: 6 positions ~ 864
+                                    # calls/day, far under the guard
+        "holder_drain_pct": 30.0,   # mark warden-holder-drain when holders
+                                    # drop this far below the first pass
+    },
     "fees": {
         "priority_estimate": False, # record Helius getPriorityFeeEstimate
                                     # (recommended) on each paper fill —
@@ -358,6 +374,8 @@ def load(path: str = "config.yaml") -> Section:
         cfg["gmgn_key"] = os.environ["GMGN_API_KEY"]
     if os.environ.get("MEMEHOUND_SOLANATRACKER_KEY"):
         cfg["solanatracker_key"] = os.environ["MEMEHOUND_SOLANATRACKER_KEY"]
+    if os.environ.get("MEMEHOUND_SOLSCAN_KEY"):
+        cfg["solscan_key"] = os.environ["MEMEHOUND_SOLSCAN_KEY"]
     if os.environ.get("MEMEHOUND_JUPITER_KEY"):
         cfg["jupiter_key"] = os.environ["MEMEHOUND_JUPITER_KEY"]
     return Section(cfg)

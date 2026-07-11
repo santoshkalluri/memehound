@@ -62,6 +62,12 @@ Sources: https://blog.bubblemaps.io/get-started-with-bubblemaps-api/ · https://
 
 ---
 
+## Addendum 2026-07-11 (late): user-questioned facts re-verified + Solscan
+
+- **Jupiter key question:** keyless is NOT the whole free model. Re-verified at developers.jup.ag/docs/portal/rate-limits: keyless lite-api = **0.5 RPS / 30 RPM**, free portal key = **1 RPS / 60 RPM** on api.jup.ag (60s sliding window, limits per organisation). The free key still doubles throughput — worth signing up; keyless fallback stays the wired default.
+- **SolanaTracker quota question:** the free 10k is a **recurring monthly allowance** ("Requests / month" on docs.solanatracker.io/pricing), not one-time credits. The month-roll budget in `memehound/solanatracker.py` is correct as built; 9k guard = a sustainable ~300 calls/day.
+- **Solscan Pro API v2 free tier** (user signed up, two keys stored in config.yaml): FAQ-verified **10M CU/month per account, recurring, 1,000 req/60s, v2 endpoints 100 CU** => ~100k req/mo per key, ~200k/mo across both. Verdicts: **holder count** (`/v2.0/token/holders` returns TOTAL holders — the rug tell the RPC top10 read can't see) = **WIRE-NOW**, wired flag-off as the warden's second source (`memehound/solscan.py`, evidence + `warden-holder-drain` mark, never a gate); token meta / account txs / defi activities = **SKIP** (dup of Helius DAS / parsed-tx / DexScreener + tape). **Blocker found by live probe:** fresh keys authenticate (public-api `/chaininfo` 200) but every pro-api v2.0 endpoint answers 401 "Please upgrade your api key level" until the dashboard's **"Activate my API key"** step (free plan, Stripe) is completed on each account — flag stays off until then.
+
 ## Category gaps closed / still open
 
 - **Wallet-copy mirror (free logsSubscribe equivalent):** PumpPortal `subscribeAccountTrade` (near-free, pre-parsed) + dRPC free WS (raw). Gap closable at $0.

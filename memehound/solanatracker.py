@@ -2,8 +2,11 @@
 
 Free tier verified 2026-07-11 (docs/data-source-research-2026-07-11.md,
 https://docs.solanatracker.io/pricing): 10,000 req/mo, 3 req/s, key
-required (signup at https://www.solanatracker.io/data-api). Two uses only,
-never the hot loop:
+required (signup at https://www.solanatracker.io/data-api). Re-verified
+2026-07-11 against the pricing page's own wording ("Requests / month"):
+the 10k quota is a RECURRING monthly allowance, not one-time credits —
+the month-roll reset below is correct, and the 9k default budget is a
+sustainable ~300 calls/day. Two uses only, never the hot loop:
 
   leaderboard   — /v2/pnl/leaderboard/top nominates trader wallets into the
                   scout's import channel; the CHAIN GRADER stays the judge

@@ -225,7 +225,9 @@ solanatracker_key: ""      # SolanaTracker Data API key — free tier is 10,000
                            # the key here (or MEMEHOUND_SOLANATRACKER_KEY)
 solanatracker:
   enabled: false           # needs solanatracker_key; slow-path intel only
-  monthly_call_budget: 9000  # hard monthly guard (carry file survives restarts)
+  monthly_call_budget: 9000  # hard monthly guard (carry file survives
+                           # restarts); the 10k free quota RECURS monthly
+                           # (verified 2026-07-11) => ~300 calls/day forever
   leaderboard: true        # nightly /v2/pnl/leaderboard/top pull nominates
                            # trader wallets into the scout's import channel —
                            # the chain grader stays the judge
@@ -235,6 +237,26 @@ solanatracker:
   first_buyers: true       # first-buyer/insider evidence on copy-path opens
                            # (audit + token fields; deliberately NOT a gate)
   first_buyers_ttl_h: 24
+
+solscan_key: ""            # Solscan Pro API v2 key(s) — free tier verified
+solscan_key_2: ""          # 2026-07-11: 10M CU/mo PER ACCOUNT, recurring
+                           # monthly, 1,000 req/60s, v2 endpoints 100 CU
+                           # => ~100k req/mo per key. A second key shards
+                           # the burn (or MEMEHOUND_SOLSCAN_KEY for slot 1).
+solscan:
+  enabled: false           # needs >=1 ACTIVATED key (generate the key AND
+                           # click "Activate my API key" for a plan — even
+                           # the free one — at https://solscan.io/apis;
+                           # unactivated keys 401 on every v2 endpoint);
+                           # slow path only, never a gate
+  monthly_call_budget: 90000  # hard guard (carry file survives restarts);
+                           # ~180000 is safe when both key slots are filled
+  warden_holders: true     # warden reads TOTAL holder count on open
+                           # positions — a collapsing count is a rug tell
+                           # the top10 RPC read can't see (evidence + a
+                           # warden-holder-drain mark, never an exit gate)
+  holders_every_s: 600     # per-mint pacing: 6 positions ~ 864 calls/day
+  holder_drain_pct: 30.0   # mark when holders drop this far below baseline
 
 fees:
   priority_estimate: false # record Helius getPriorityFeeEstimate (recommended
@@ -253,9 +275,12 @@ jito:
 
 jupiter_key: ""            # optional free Jupiter portal key: sign up at
                            # https://portal.jup.ag — raises jup_* calls from
-                           # keyless 0.5 rps (lite-api.jup.ag) to 1 rps on
-                           # api.jup.ag; sent as the x-api-key header. Empty
-                           # keeps the keyless lite tier.
+                           # keyless 0.5 rps/30 rpm (lite-api.jup.ag) to
+                           # 1 rps/60 rpm on api.jup.ag; sent as the
+                           # x-api-key header. Empty keeps the keyless lite
+                           # tier, which works fine — the key just doubles
+                           # the rate (re-verified 2026-07-11 against
+                           # developers.jup.ag/docs/portal/rate-limits).
 
 # LIVE TRADING stays off unless ALL THREE: this flag + --live on the CLI +
 # MEMEHOUND_PRIVATE_KEY in the environment. Paper mode needs none of them.
