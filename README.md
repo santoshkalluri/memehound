@@ -136,9 +136,13 @@ five signals: net SOL flow of ALL tracked wallets in the mint (any smart
 seller hurts, the copied leader most), live tape pressure, pool liquidity vs
 entry (the rug precursor), token score vs entry (thesis decay), and drawdown
 from peak. As conviction degrades the exit is *graduated*: trim 25% → sell
-half → full exit, each stage once. Reflexes still override judgment: hard
+half → full exit, each stage once — and trims/fades only ever take
+profit (360 measured red fades netted pennies and shook us out of
+later winners; losing positions belong to the hard reflexes). Reflexes still override judgment: hard
 stop-loss, liquidity-rug (pool lost half its depth → out now), break-even
-lock (once +50%, never red), take-profit-half + trailing moonbag, max-hold,
+lock (once +50%, never red), take-profit-quarter at +40% (most peaks
+never see +100% — bank the mid-size run), take-profit-half + trailing
+moonbag, max-hold,
 and the **dead-token reaper** — no price/route for 10 minutes books the loss
 for real so the breakers see the truth. `follow_leader_sell: soft|hard|off`
 sets whether the leader's exit is one input (default) or a hard trigger.

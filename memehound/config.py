@@ -131,6 +131,13 @@ DEFAULTS = {
     },
     "exits": {
         "take_profit_pct": 100,
+        # most winners peak below +100% and banked NOTHING (capture-of-peak
+        # 0.15, autopsy 07-10): an earlier quarter banks the mid-size runs
+        "early_tp_pct": 40,
+        "early_tp_frac": 0.25,
+        # conviction trim/fade may only take profit — selling red on "fading
+        # conviction" locked in noise losses (febu: 3 red fades, then 10x)
+        "fade_in_profit_only": True,
         "trail_pct": 30,
         "stop_loss_pct": -35,
         "max_hold_min": 360,

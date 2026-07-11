@@ -1004,6 +1004,18 @@ class Trader:
                                 sol_price, 0.5):
                 pos.took_profit = True           # only after a booked fill
                 self.save()
+        elif (not pos.took_early and not pos.took_profit
+              and getattr(e, "early_tp_pct", 0)
+              and pnl >= e.early_tp_pct):
+            # mid-size winners were banking NOTHING (capture-of-peak 0.15):
+            # most peaks never reach the +100% half, so a quarter comes off
+            # earlier — mechanical profit-taking is the family that earns
+            if await self.close(mint, price, "take-profit-quarter",
+                                sol_price, float(getattr(e, "early_tp_frac",
+                                                         0.25))):
+                if mint in self.positions:
+                    self.positions[mint].took_early = True
+                    self.save()
         elif (pos.took_profit
               and price <= pos.peak_price * (1 - e.trail_pct / 100)):
             await self.close(mint, price, "trailing-stop", sol_price)
@@ -1011,13 +1023,18 @@ class Trader:
             await self.close(mint, price, "break-even-stop", sol_price)
         elif v is not None and v.action == "exit":
             await self.close(mint, price, "conviction-collapse", sol_price)
-        elif v is not None and v.action == "half":
+        elif (v is not None and v.action == "half"
+              and (pnl > 0 or not getattr(e, "fade_in_profit_only", True))):
+            # fading conviction may take profit, never lock in a noise loss —
+            # red positions belong to the hard defenses (stop/rug/dev-sold/
+            # momentum-fade), which keep full authority below
             if await self.close(mint, price, "conviction-fade",
                                 sol_price, 0.5):
                 if mint in self.positions:
                     self.positions[mint].conv_half = True
                     self.save()
-        elif v is not None and v.action == "trim":
+        elif (v is not None and v.action == "trim"
+              and (pnl > 0 or not getattr(e, "fade_in_profit_only", True))):
             if await self.close(mint, price, "conviction-trim",
                                 sol_price, 0.25):
                 if mint in self.positions:

@@ -120,6 +120,9 @@ copy:
 
 exits:
   take_profit_pct: 100     # at +100%: sell half, trail the rest (moonbag)
+  early_tp_pct: 40         # at +40%: bank a quarter — most peaks never reach +100%
+  early_tp_frac: 0.25
+  fade_in_profit_only: true # conviction trim/fade only in profit; reds go to hard defenses
   trail_pct: 30            # trailing stop distance from peak
   stop_loss_pct: -35
   max_hold_min: 360

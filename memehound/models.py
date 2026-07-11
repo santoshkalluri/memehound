@@ -173,6 +173,7 @@ class Position:
     leader: str = ""
     peak_price: float = 0.0
     took_profit: bool = False    # sold half at TP, trailing the rest
+    took_early: bool = False     # banked the early quarter (mid-size winners)
     be_armed: bool = False       # hit +breakeven_at_pct once; never let it go red
     decimals: int = 6            # token decimals captured at entry (live sells)
     pair_address: str = ""       # pool address (tick-level exit subscription)

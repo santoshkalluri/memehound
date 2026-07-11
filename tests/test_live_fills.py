@@ -249,3 +249,31 @@ def test_liquidity_rug_exit_fires_with_conviction_disabled(cfg):
     run(t.tick("MINT1", 1.0, drained, 80.0))
     assert "MINT1" not in t.positions
     assert t.closed[-1].exit_reason == "liquidity-rug"
+
+
+def test_early_quarter_banks_midsize_winners(cfg):
+    t = Trader(cfg, cfg.data_dir)
+    run(t.open(make_tok(), 0.1, "test", "", 80.0))
+    qty0 = t.positions["MINT1"].qty
+    run(t.tick("MINT1", 1.5, make_tok(price=1.5), 80.0))     # +50% peak
+    pos = t.positions["MINT1"]
+    assert pos.took_early and not pos.took_profit
+    assert abs(pos.qty - qty0 * 0.75) < 1e-9                 # quarter banked
+    run(t.tick("MINT1", 1.55, make_tok(price=1.55), 80.0))   # fires only once
+    assert abs(t.positions["MINT1"].qty - qty0 * 0.75) < 1e-9
+    run(t.tick("MINT1", 2.2, make_tok(price=2.2), 80.0))     # +120%: half rung
+    assert t.positions["MINT1"].took_profit
+
+
+def test_conviction_fade_never_sells_red(cfg, monkeypatch):
+    from memehound.conviction import Verdict
+
+    t = Trader(cfg, cfg.data_dir)
+    run(t.open(make_tok(), 0.1, "test", "", 80.0))
+    qty0 = t.positions["MINT1"].qty
+    monkeypatch.setattr(t.conviction, "evaluate",
+                        lambda *a, **k: Verdict(20.0, "half", 0.9, "fading"))
+    run(t.tick("MINT1", 0.9, make_tok(price=0.9), 80.0))     # -10%: red
+    assert abs(t.positions["MINT1"].qty - qty0) < 1e-9       # no red fade
+    run(t.tick("MINT1", 1.2, make_tok(price=1.2), 80.0))     # +20%: allowed
+    assert t.positions["MINT1"].qty < qty0                   # profit fade ok
