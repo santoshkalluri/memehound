@@ -91,17 +91,26 @@ class LiveExecutor:
         """Chain-truth fill: what the wallet ACTUALLY paid/received, read from
         the confirmed tx's balance diffs with the same parser the wallet
         tracker trusts. The quote is a hope; this is the fill. None only when
-        the tx can't be fetched/parsed inside the window."""
+        the tx can't be fetched/parsed inside the window.
+
+        parse_swaps adds the tx fee back (right for classifying LEADER swaps,
+        where the fee is not part of the swap price) — but OUR fee is real
+        cost, so it goes back in here: a buy cost fee more SOL than the swap
+        leg, a sell returned fee less. With prioritizationFeeLamports "auto",
+        congestion fees are material and the PnL/breaker must see them."""
         from .rpc import parse_swaps
         wallet = str(self.kp.pubkey())
         for _ in range(6):
             tx = await self.rpc.transaction(sig)
             if tx:
+                fee = ((tx.get("meta") or {}).get("fee") or 0) / 1e9
                 for ev in parse_swaps(tx, wallet):
                     if (ev["mint"] == mint and ev["side"] == side
                             and ev["sol_amount"] and ev["token_amount"]):
+                        sol = (ev["sol_amount"] + fee if side == "BUY"
+                               else max(ev["sol_amount"] - fee, 0.0))
                         return {"qty": ev["token_amount"],
-                                "sol": ev["sol_amount"], "src": "chain"}
+                                "sol": sol, "src": "chain"}
                 return None       # parsed, no matching leg — don't spin
             await asyncio.sleep(2)
         return None

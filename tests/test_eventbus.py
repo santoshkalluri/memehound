@@ -215,6 +215,8 @@ def test_bus_sqlite_subscriber_gets_full_retention_config(tmp_path):
     cfg._d["audit"]["db_retention_enabled"] = True
     cfg._d["audit"]["db_retention_max_rows"] = 1000
     cfg._d["audit"]["db_retention_radar_max_rows"] = 77
+    cfg._d["audit"]["db_retention_api_max_rows"] = 88
+    cfg._d["audit"]["db_retention_gmgn_max_rows"] = 99
     cfg._d["audit"]["db_retention_archive_keep_days"] = 9
 
     bus = build_event_bus(cfg)
@@ -223,7 +225,7 @@ def test_bus_sqlite_subscriber_gets_full_retention_config(tmp_path):
         ret = sub.handler.db.retention
         assert ret["enabled"] is True
         assert ret["max_rows"] == 1000
-        assert ret["stage_max_rows"] == {"radar": 77}
+        assert ret["stage_max_rows"] == {"radar": 77, "api": 88, "gmgn": 99}
         assert ret["archive_keep_days"] == 9
     finally:
         bus.close()

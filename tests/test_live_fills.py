@@ -169,3 +169,49 @@ def test_green_requires_affirmative_onchain_evidence(cfg):
             setattr(tok, k, v)
         safety.score(tok, cfg)
         assert tok.verdict != "🟢", hole
+
+
+class _KP:
+    def pubkey(self):
+        return "MYWALLET"
+
+
+class _Rpc:
+    def __init__(self, tx):
+        self.tx = tx
+
+    async def transaction(self, _sig):
+        return self.tx
+
+
+def _tx(pre_sol, post_sol, pre_tok, post_tok, fee=5_000_000):
+    return {
+        "blockTime": 1000.0,
+        "meta": {
+            "err": None, "fee": fee,
+            "preBalances": [pre_sol, 0], "postBalances": [post_sol, 0],
+            "preTokenBalances": [{"owner": "MYWALLET", "mint": "MEME",
+                                  "uiTokenAmount": {"uiAmount": pre_tok}}],
+            "postTokenBalances": [{"owner": "MYWALLET", "mint": "MEME",
+                                   "uiTokenAmount": {"uiAmount": post_tok}}],
+        },
+        "transaction": {"message": {"accountKeys": [
+            {"pubkey": "MYWALLET"}, {"pubkey": "POOL"}]}},
+    }
+
+
+def test_fill_includes_our_tx_fee_in_cost_and_proceeds(cfg):
+    from memehound.live import LiveExecutor
+
+    # BUY: wallet lost 0.100 SOL total (0.095 swap + 0.005 fee) for 100 MEME
+    ex = LiveExecutor(cfg, _Rpc(_tx(1_000_000_000, 900_000_000, 0, 100)), _KP())
+    fill = run(ex._fill("sig", "MEME", "BUY"))
+    assert fill["src"] == "chain"
+    assert abs(fill["sol"] - 0.1) < 1e-9        # fee is part of OUR cost
+    assert abs(fill["qty"] - 100.0) < 1e-9
+
+    # SELL: wallet gained 0.195 SOL net after the 0.005 fee for 100 MEME
+    ex = LiveExecutor(cfg, _Rpc(_tx(900_000_000, 1_095_000_000, 100, 0)), _KP())
+    fill = run(ex._fill("sig", "MEME", "SELL"))
+    assert abs(fill["sol"] - 0.195) < 1e-9      # fee reduces OUR proceeds
+    assert abs(fill["qty"] - 100.0) < 1e-9

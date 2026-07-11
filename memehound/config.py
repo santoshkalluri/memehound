@@ -27,6 +27,8 @@ DEFAULTS = {
         # radar-gate rows are ~85% of production volume; without their own
         # cap they evict the copy/scout/wallet decision trail in hours
         "db_retention_radar_max_rows": 250_000,
+        "db_retention_api_max_rows": 250_000,
+        "db_retention_gmgn_max_rows": 250_000,
         "db_retention_archive_keep_days": 30,
     },
     "event_bus": {

@@ -294,11 +294,16 @@ def retention_config(acfg, data_dir: str) -> dict:
             if acfg else "memehound-db-archive")
     if root and not os.path.isabs(root):
         root = os.path.join(data_dir, root)
+    # every firehose stage needs its own cap: with only radar capped, the
+    # api+gmgn streams (~535k rows/day) refill the global ceiling in ~3 days
+    # and the stage-blind global purge evicts the sparse decision-trail rows
+    # (copy/scout/trade/wallet) all over again
     stage_caps = {}
-    radar_cap = (int(_cfg_get(acfg, "db_retention_radar_max_rows", 0) or 0)
-                 if acfg else 0)
-    if radar_cap > 0:
-        stage_caps["radar"] = radar_cap
+    for stage in ("radar", "api", "gmgn"):
+        cap = (int(_cfg_get(acfg, f"db_retention_{stage}_max_rows", 0) or 0)
+               if acfg else 0)
+        if cap > 0:
+            stage_caps[stage] = cap
     return {
         "enabled": enabled,
         "max_rows": max_rows,
