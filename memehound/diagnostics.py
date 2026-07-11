@@ -66,7 +66,20 @@ def _read_json_count(path: str) -> tuple[str, str]:
     return "WARN", type(data).__name__
 
 
-def _dir_size(path: str) -> int:
+# data-dir size is display-only garnish, but walking it was the single
+# hottest call in the dashboard: measured 2026-07-11 at ~2.2 s per walk with
+# 557k files (memehound-db-archive/ alone holds 555k) — and passive_snapshot
+# ran it on EVERY top tick, stretching the 1 s render loop to ~3.7 s.  A 60 s
+# TTL cache keeps the row honest (sizes drift slowly) at ~0 ms per tick.
+_DIR_SIZE_TTL_S = 60.0
+_dir_size_cache: dict[str, tuple[float, int]] = {}
+
+
+def _dir_size(path: str, *, now: float | None = None) -> int:
+    now = time.time() if now is None else now
+    hit = _dir_size_cache.get(path)
+    if hit is not None and now - hit[0] < _DIR_SIZE_TTL_S:
+        return hit[1]
     total = 0
     for root, _dirs, files in os.walk(path):
         for name in files:
@@ -74,6 +87,7 @@ def _dir_size(path: str) -> int:
                 total += os.path.getsize(os.path.join(root, name))
             except OSError:
                 pass
+    _dir_size_cache[path] = (now, total)
     return total
 
 

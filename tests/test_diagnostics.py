@@ -127,3 +127,19 @@ def test_diagnostics_panel_renders_rows():
     assert "slot 123" in out
     assert "radar" in out
     assert "WARN" in out
+
+
+def test_dir_size_cached_within_ttl_recomputed_after(tmp_path):
+    # walking the data dir was measured at ~2.2 s with 557k archived files
+    # (2026-07-11) and used to run on every top render tick — the size row
+    # must come from the TTL cache between walks
+    from memehound import diagnostics as d
+
+    (tmp_path / "a.bin").write_bytes(b"x" * 100)
+    assert d._dir_size(str(tmp_path), now=1000.0) == 100
+
+    (tmp_path / "b.bin").write_bytes(b"y" * 50)
+    # inside the TTL: served from cache, no re-walk
+    assert d._dir_size(str(tmp_path), now=1000.0 + d._DIR_SIZE_TTL_S - 1) == 100
+    # past the TTL: re-walked, new file counted
+    assert d._dir_size(str(tmp_path), now=1000.0 + d._DIR_SIZE_TTL_S + 1) == 150

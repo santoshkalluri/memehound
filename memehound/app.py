@@ -129,13 +129,27 @@ def _pid_is_watch(pid: int) -> bool:
     return _watch_cmdline(argv)
 
 
+# last verified pid per data_dir: under systemd there is no watch.pid, so
+# every daemon_pid() fell through to a pgrep subprocess — measured 2026-07-11
+# at ~36 ms per call, and the top viewer runs it on every render tick.  A pid
+# we already found is re-verified via /proc (microseconds); pgrep only runs
+# again once that pid is gone.
+_daemon_pid_cache: dict[str, int] = {}
+
+
 def daemon_pid(data_dir: str) -> int | None:
     """The running watch daemon's pid — via pid file (start.sh) or process
     table (systemd service), whichever answers."""
+    cached = _daemon_pid_cache.get(data_dir)
+    if cached is not None:
+        if _pid_is_watch(cached):
+            return cached
+        del _daemon_pid_cache[data_dir]
     try:
         with open(os.path.join(data_dir, "watch.pid"), encoding="utf-8") as f:
             pid = int(f.read().split()[0])
         if _pid_is_watch(pid):
+            _daemon_pid_cache[data_dir] = pid
             return pid
     except (OSError, ValueError):
         pass
@@ -145,7 +159,10 @@ def daemon_pid(data_dir: str) -> int | None:
                              capture_output=True, text=True, timeout=5)
         pids = [int(p) for p in out.stdout.split() if p.strip()]
         pids = [p for p in pids if p != os.getpid() and _pid_is_watch(p)]
-        return pids[0] if pids else None
+        if pids:
+            _daemon_pid_cache[data_dir] = pids[0]
+            return pids[0]
+        return None
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
 
@@ -674,6 +691,19 @@ class _TopKeyboard:
         import termios
 
         termios.tcsetattr(self.fd, termios.TCSADRAIN, self._old_attrs)
+
+    def pending(self) -> bool:
+        """True when at least one byte of input is waiting (nothing consumed).
+
+        Lets the viewer's tick sleep wake early on a keypress instead of
+        holding it until the next scheduled render — worst-case key-to-screen
+        latency drops from a full tick to one poll interval."""
+        if self.fd is None:
+            return False
+        import select
+
+        ready, _, _ = select.select([self.fd], [], [], 0)
+        return bool(ready)
 
     def read_key(self) -> str:
         if self.fd is None:
@@ -2328,6 +2358,43 @@ async def cmd_scan(app: App):
                   f"api errors {HTTP.errors or 'none'}[/]")
 
 
+class _PassiveTraderCache:
+    """Rebuild the read-only Trader only when its files change on disk.
+
+    cmd_top used to construct a fresh Trader on every render tick AND up to
+    three more per keypress — each one a full parse of trader_state.json
+    (2.1 MB, ~20 ms measured 2026-07-11) plus ghost state.  The daemon owns
+    those files; between writes the parsed object cannot differ, so a
+    (mtime_ns, size) stamp over the state files is an exact invalidator.
+    """
+
+    _FILES = ("trader_state.json", "ghost_state.json")
+
+    def __init__(self, cfg, data_dir: str):
+        self.cfg = cfg
+        self.data_dir = data_dir
+        self._stamp: tuple | None = None
+        self._trader = None
+
+    def _current_stamp(self) -> tuple:
+        stamp = []
+        for name in self._FILES:
+            try:
+                st = os.stat(os.path.join(self.data_dir, name))
+                stamp.append((st.st_mtime_ns, st.st_size))
+            except OSError:
+                stamp.append(None)
+        return tuple(stamp)
+
+    def get(self):
+        stamp = self._current_stamp()
+        if self._trader is None or stamp != self._stamp:
+            from .trader import Trader
+            self._trader = Trader(self.cfg, self.data_dir)
+            self._stamp = stamp
+        return self._trader
+
+
 async def cmd_top(app: App):
     """Read-only live dashboard attached to the running watch daemon.
 
@@ -2337,8 +2404,8 @@ async def cmd_top(app: App):
     """
     from rich.live import Live
 
-    from .trader import Trader as _Trader
     data = app.cfg.data_dir
+    trader_cache = _PassiveTraderCache(app.cfg, data)
     logpath = os.path.join(data, "watch.log")
     prices: dict[str, float] = {}
     solp = 0.0
@@ -2360,7 +2427,7 @@ async def cmd_top(app: App):
             solp = await S.sol_price()
         except Exception:
             pass
-        mints = list(_Trader(app.cfg, data).positions)
+        mints = list(trader_cache.get().positions)
         if mints:
             try:
                 prices.update(await S.jup_prices(mints))
@@ -2389,11 +2456,31 @@ async def cmd_top(app: App):
             position_scroll = position_cursor - max_rows + 1
         return mints[position_cursor]
 
+    # ledger closes only change when the ledger file does — cache the parsed
+    # rows on its (mtime_ns, size) instead of re-reading ~1 MB every tick
+    # (~12 ms measured 2026-07-11)
+    ledger_unset = object()
+    ledger_stamp: object = ledger_unset
+    ledger_rows: list[dict] = []
+
+    def ledger_closes(t) -> list[dict]:
+        nonlocal ledger_stamp, ledger_rows
+        from .trader import LEDGER
+        try:
+            st = os.stat(os.path.join(data, LEDGER))
+            stamp = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            stamp = None
+        if stamp != ledger_stamp:
+            ledger_rows = t.recent_close_rows()
+            ledger_stamp = stamp
+        return ledger_rows
+
     def render():
         if ui.page_key(app.page) == "pulse":
             from .pulse import build_pulse     # passive page: files only
             return build_pulse(data, app.cfg, height=console.height)
-        t = _Trader(app.cfg, data)             # fresh read of state files
+        t = trader_cache.get()                 # reparsed only when files change
         selected_mint = selected_mint_for(t)
         ranked, meta = load_radar(os.path.join(data, RADAR_FILE))
         try:
@@ -2433,7 +2520,7 @@ async def cmd_top(app: App):
             trades_scroll=trades_scroll,
             memehound_scroll=memehound_scroll,
             wallets_scroll=wallets_scroll,
-            ledger_closes=t.recent_close_rows(),
+            ledger_closes=ledger_closes(t),
             selected_position_mint=selected_mint,
             position_scroll=position_scroll,
             lanes=lanes_snapshot(app.cfg, t, lane_reasons.get(app.cfg)),
@@ -2459,18 +2546,18 @@ async def cmd_top(app: App):
                         wallets_scroll = 0
                     elif ui.page_key(app.page) == "trade" and key in ("j", "J"):
                         mints = [pos.mint for pos in ui.ordered_positions_by_pnl(
-                            _Trader(app.cfg, data).positions, prices)]
+                            trader_cache.get().positions, prices)]
                         if mints:
                             position_cursor = (position_cursor + 1) % len(mints)
-                            selected_mint_for(_Trader(app.cfg, data))
+                            selected_mint_for(trader_cache.get())
                     elif ui.page_key(app.page) == "trade" and key in ("k", "K"):
                         mints = [pos.mint for pos in ui.ordered_positions_by_pnl(
-                            _Trader(app.cfg, data).positions, prices)]
+                            trader_cache.get().positions, prices)]
                         if mints:
                             position_cursor = (position_cursor - 1) % len(mints)
-                            selected_mint_for(_Trader(app.cfg, data))
+                            selected_mint_for(trader_cache.get())
                     else:
-                        top_trader = _Trader(app.cfg, data)
+                        top_trader = trader_cache.get()
                         action, mouse_handled = _trade_mouse_action_after_key(
                             app.page, key, console.width, console.height,
                             len(top_trader.positions),
@@ -2527,7 +2614,12 @@ async def cmd_top(app: App):
                 if time.time() - last_px > 10:
                     await refresh_prices()
                 live.update(render())
-                await asyncio.sleep(1)
+                # data cadence stays ~1 s, but wake early the moment a key
+                # arrives so page switches feel immediate instead of waiting
+                # out the sleep (worst-case key latency was tick + render)
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline and not keys.pending():
+                    await asyncio.sleep(0.05)
     except KeyboardInterrupt:
         pass
 
