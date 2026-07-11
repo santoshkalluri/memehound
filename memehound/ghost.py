@@ -12,6 +12,11 @@ Positions the real bot closes before confirmation are mirror-closed at the
 same fill, so the A/B isolates exactly one variable: what happens to
 runners. OFF unless `ghost: {enabled: true}`. Every entry point is
 exception-guarded — the ghost can die, trading cannot.
+
+`ghost: {moonshot_ladder: true}` swaps the exit policy for the winner-study
+ladder (2026-07-11): bank 25% at +50% (50% on a blow-off tape), trail the
+rest 50%-wide until 5x, then 30%. Positions opened under one policy finish
+under it — a flag flip mid-flight must not contaminate the measurement.
 """
 from __future__ import annotations
 
@@ -33,11 +38,43 @@ MOONBAG = 0.12         # fraction of the run that never sells (locked #4)
 DEAD_AFTER_S = 24 * 3600
 SAVE_EVERY_S = 5.0
 
+# --- moonshot exit ladder (ghost.moonshot_ladder) ---------------------------
+# Winner study 2026-07-11 (859 shadow marks, 62 dense price paths): once a
+# mark tags +50%, NOTHING died within 4h but 48% round-tripped — the enemy
+# is the round-trip, not the rug. Eventual 5x+ elites dipped median 50%,
+# p90 91% from peak mid-run (febu: -91% mid-8.9x) and reclaimed; the killer
+# shakeout sits in the 2.3x-4x band at 40-70% deep. Wide-then-tight kept
+# 7/7 elites above 5x in-sample: 2.96x avg vs 2.25x hold-4h, and the edge
+# survives dropping the top-2 outlier paths (2.30x vs 2.03/2.10 for flat
+# trails). Widths are a prior from 4 days / 7 elite paths, not a fit —
+# re-run the study after 2-3 more weeks of marks.
+LADDER_BANK_X = 1.5          # the +50% checkpoint arms the ladder
+LADDER_BANK_FRAC = 0.25      # bank a quarter (not half): <0.9x finishes drop
+                             # 39% -> ~5% while 5x+ tails stay intact
+LADDER_TRAIL_KEEP = 0.50     # wide 50% trail: elites' median dip IS 50%; a
+                             # 25-30% trail there amputates most 5x runs
+LADDER_TIGHT_X = 5.0         # past 5x from entry...
+LADDER_TIGHT_KEEP = 0.70     # ...tighten to 30% — kept 7/7 elites in-sample
+# Blow-off override: a +50% print on vol5>=50k / br>=0.60 / trend>=10 had
+# ZERO 3x+ continuation (vol5>=50k fired on 13 hit50 marks: 0/24 winners,
+# 8 round-trips; br>=0.60 hit 11% vs 17% base) — treat that +50% as the
+# exit, not the free-roll: bank half and trail tight immediately.
+BLOWOFF_VOL5 = 50_000.0
+BLOWOFF_BR = 0.60
+BLOWOFF_TREND = 10.0
+LADDER_BANK_FRAC_BLOWOFF = 0.50
+LADDER_BLOWOFF_KEEP = 0.75   # tight 25% trail from the bank onward
+FEAT_FRESH_S = 600           # mark-time features stick this long (like cond);
+                             # stale/missing features default to the WIDE path
+
 
 class Ghost:
     def __init__(self, cfg, data_dir: str, log=None):
         g = getattr(cfg, "ghost", None)
         self.enabled = bool(getattr(g, "enabled", False)) if g else False
+        # new opens follow this policy; in-flight positions keep the policy
+        # they opened under (recorded per-position as p["policy"])
+        self.moonshot = bool(getattr(g, "moonshot_ladder", False)) if g else False
         self.log = log or (lambda *_: None)
         self.state_path = os.path.join(data_dir, "ghost_state.json")
         self.ledger_path = os.path.join(data_dir, "ghost-ledger.jsonl")
@@ -68,6 +105,7 @@ class Ghost:
                 "thin": bool(entry_liq and entry_liq < THIN_LIQ_USD),
                 "state": "open", "opened": now, "last_px_t": now,
                 "last_px": price,
+                "policy": "ladder" if self.moonshot else "classic",
             }
             self._ledger({"t": now, "ev": "open", "mint": mint,
                           "symbol": symbol, "price": price, "usd": usd})
@@ -96,19 +134,23 @@ class Ghost:
                 del self.pos[m]
 
     def on_price(self, mint: str, price: float, now: float | None = None,
-                 cond: int | None = None, veto: bool | None = None):
+                 cond: int | None = None, veto: bool | None = None,
+                 feats: tuple | None = None):
         """cond/veto are the monster-condition readings computed by the
         trader when token context exists; they stick for COND_FRESH_S so
-        tick-path calls without context still see the last reading."""
+        tick-path calls without context still see the last reading.
+        feats = (vol_m5, buy_ratio_m5, trend) — the blow-off tells the
+        winner study measured at the +50% mark; sticky like cond."""
         if not self.enabled or not price:
             return
         try:
-            self._on_price(mint, price, now or time.time(), cond, veto)
+            self._on_price(mint, price, now or time.time(), cond, veto, feats)
         except Exception:
             self.errors += 1
 
     def _on_price(self, mint: str, price: float, now: float,
-                  cond: int | None, veto: bool | None):
+                  cond: int | None, veto: bool | None,
+                  feats: tuple | None = None):
         p = self.pos.get(mint)
         if not p or p["state"] not in ("open", "moonbag"):
             return
@@ -117,7 +159,14 @@ class Ghost:
         p["peak"] = max(p["peak"], price)
         if cond is not None:
             p["cond"], p["cond_t"], p["veto"] = cond, now, bool(veto)
+        if feats is not None:
+            p["vol5"], p["br"], p["trendf"] = feats
+            p["feat_t"] = now
         if p["state"] == "moonbag":
+            self._save(now)
+            return
+        if p.get("policy") == "ladder":
+            self._ladder(p, price, now)
             self._save(now)
             return
         x = price / p["e"]
@@ -148,10 +197,85 @@ class Ghost:
             p["banked"] += run * price
             p["tokens"] -= run
             p["state"] = "moonbag"
+            # peak+banked ride along so the nightly autopsy can grade
+            # capture-of-peak straight off the ledger (stuck at 0.14-0.15
+            # of peak on the REAL book for three straight days, 07-10)
             self._ledger({"t": now, "ev": "trail-close", "mint": mint,
                           "price": price, "usd": round(run * price, 2),
+                          "peak": p["peak"], "banked": round(p["banked"], 2),
                           "pnl": round(p["banked"] - p["invested"], 2)})
         self._save(now)
+
+    # ------------------------------------------------------- moonshot ladder
+    def _ladder(self, p: dict, price: float, now: float):
+        """Winner-study exit ladder (2026-07-11). After the +50% bank there
+        is deliberately NO stop-loss / max-hold / conviction exit on the bag
+        — only the peak trail below and the dead-route reap: the study's
+        hit50 cohort had zero 4h deaths, and its 5x+ elites survived median
+        50% (p90 91%) drawdowns before reclaiming."""
+        x = price / p["e"]
+        mint = p["mint"]
+        if not p.get("lb_done") and x >= LADDER_BANK_X:
+            # bank once at +50%. Blow-off character at the mark = de-risk
+            # now (0/24 such marks continued to 3x); a fresh feature reading
+            # is required — stale/missing defaults to the wide path.
+            blow = (now - p.get("feat_t", 0) < FEAT_FRESH_S
+                    and ((p.get("vol5") or 0) >= BLOWOFF_VOL5
+                         or (p.get("br") or 0) >= BLOWOFF_BR
+                         or (p.get("trendf") or 0) >= BLOWOFF_TREND))
+            frac = LADDER_BANK_FRAC_BLOWOFF if blow else LADDER_BANK_FRAC
+            sell = p["tokens"] * frac
+            p["tokens"] -= sell
+            p["banked"] += sell * price
+            p["lb_done"], p["blowoff"] = True, blow
+            self._ledger({"t": now, "ev": "ladder-bank", "mint": mint,
+                          "price": price, "frac": frac, "blowoff": blow,
+                          "usd": round(sell * price, 2)})
+        # monster-condition adds survive under the ladder, but spend is
+        # capped at banked proceeds — the ghost bag never sinks new money
+        # beyond the probe (task bar 2026-07-11)
+        armed = (p.get("cond", 0) >= ADD_MIN_COND
+                 and now - p.get("cond_t", 0) < COND_FRESH_S
+                 and not p.get("veto")
+                 and price >= NEAR_PEAK * p["peak"])
+        if armed and p["adds"] == 0 and x >= CONFIRM1_X:
+            self._ladder_add(p, 2 * p["probe"], price, now, "add-1")
+        elif armed and p["adds"] == 1 and x >= CONFIRM2_X:
+            self._ladder_add(p, 3 * p["probe"], price, now, "add-2")
+        # peak trail on the remainder: wide 50% until 5x, then 30%; blow-off
+        # entries trail tight 25% from the bank. Two consecutive breaching
+        # ticks confirm — the study's calibration used 2-tick confirmation
+        # (radar mcap sightings spike; one bad print must not eject a run).
+        # Full exit, no moonbag: the ladder measures exactly the studied
+        # policy, and its own wide trail already holds the moonshot tail.
+        if p.get("lb_done") and p["tokens"] > 0:
+            keep = (LADDER_BLOWOFF_KEEP if p.get("blowoff")
+                    else LADDER_TIGHT_KEEP
+                    if p["peak"] >= LADDER_TIGHT_X * p["e"]
+                    else LADDER_TRAIL_KEEP)
+            if price <= keep * p["peak"]:
+                if p.get("breach"):
+                    p["banked"] += p["tokens"] * price
+                    p["tokens"] = 0.0
+                    p["state"] = "closed"
+                    self._ledger({"t": now, "ev": "ladder-trail-close",
+                                  "mint": mint, "price": price,
+                                  "peak": p["peak"], "keep": keep,
+                                  "banked": round(p["banked"], 2),
+                                  "pnl": round(p["banked"] - p["invested"], 2)})
+                else:
+                    p["breach"] = True
+            else:
+                p["breach"] = False
+
+    def _ladder_add(self, p: dict, usd: float, price: float, now: float,
+                    ev: str):
+        room = p["banked"] - p.get("adds_spent", 0.0)
+        usd = min(usd, room)
+        if usd < 1.0:               # no room yet: retry while armed, skip dust
+            return
+        p["adds_spent"] = p.get("adds_spent", 0.0) + usd
+        self._buy(p, usd, price, now, ev)
 
     def on_prices(self, prices: dict, now: float | None = None,
                   exclude: set | None = None):
@@ -178,14 +302,20 @@ class Ghost:
             p = self.pos.get(mint)
             if not p or p["state"] != "open":
                 return
-            if p["peak"] < CONFIRM1_X * p["e"]:
+            # "confirmed" = the policy's first divergence point: the +50%
+            # bank for the ladder, add-1 (1.75x) for the classic policy —
+            # so each A/B isolates behavior past its own checkpoint
+            bar = (LADDER_BANK_X if p.get("policy") == "ladder"
+                   else CONFIRM1_X)
+            if p["peak"] < bar * p["e"]:
                 now = now or time.time()
                 px = price or 0.0
                 p["banked"] += p["tokens"] * px
                 p["tokens"] = 0.0
                 p["state"] = "closed"
                 self._ledger({"t": now, "ev": "mirror-close", "mint": mint,
-                              "price": px,
+                              "price": px, "peak": p["peak"],
+                              "banked": round(p["banked"], 2),
                               "pnl": round(p["banked"] - p["invested"], 2)})
                 self._save(now, force=True)
         except Exception:
@@ -203,6 +333,8 @@ class Ghost:
                     p["tokens"] = 0.0
                     p["state"] = "closed"
                     self._ledger({"t": now, "ev": "dead", "mint": p["mint"],
+                                  "peak": p["peak"],
+                                  "banked": round(p["banked"], 2),
                                   "pnl": round(p["banked"] - p["invested"], 2)})
             self._save(now)
         except Exception:

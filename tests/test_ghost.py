@@ -165,3 +165,139 @@ def test_on_prices_excludes_ladder_fed_mints(tmp_path):
     assert g.pos["M"]["peak"] == 1.0                # untouched
     g.on_prices({"M": 2.0}, now=6)
     assert g.pos["M"]["peak"] == 2.0
+
+
+# --------------------------------------------------------- moonshot ladder
+# Winner-study exit ladder (2026-07-11): bank 25% at +50% (50% on blow-off),
+# trail the rest 50%-wide until 5x then 30%, 2-tick confirmation, full exit.
+
+def make_moon(tmp_path):
+    return Ghost(Section({"ghost": {"enabled": True,
+                                    "moonshot_ladder": True}}), str(tmp_path))
+
+
+def test_moonshot_flag_defaults_off(tmp_path):
+    from memehound.config import DEFAULTS
+    assert DEFAULTS["ghost"] == {"enabled": False, "moonshot_ladder": False}
+    g = Ghost(Section({"ghost": {"enabled": True}}), str(tmp_path))
+    assert g.moonshot is False
+
+
+def test_ladder_banks_quarter_once_at_150(tmp_path):
+    g = make_moon(tmp_path)
+    g.on_open("M", "M", 1.0, 10.0)                  # 10 tokens
+    g.on_price("M", 1.5, now=1)
+    p = g.pos["M"]
+    assert round(p["tokens"], 6) == 7.5             # 25% banked, once
+    assert round(p["banked"], 4) == 3.75
+    g.on_price("M", 1.6, now=2)
+    assert round(p["tokens"], 6) == 7.5             # no second bank
+    row = next(r for r in rows(tmp_path) if r["ev"] == "ladder-bank")
+    assert row["frac"] == 0.25 and row["blowoff"] is False
+
+
+def test_ladder_blowoff_banks_half_and_trails_tight(tmp_path):
+    g = make_moon(tmp_path)
+    g.on_open("M", "M", 1.0, 10.0)
+    g.on_price("M", 1.2, now=1, feats=(60_000.0, 0.5, 0.0))  # vol5 blow-off
+    g.on_price("M", 1.5, now=2)                     # bank on fresh reading
+    p = g.pos["M"]
+    assert round(p["tokens"], 6) == 5.0             # 50% banked
+    assert p["blowoff"] is True
+    g.on_price("M", 2.0, now=3)                     # peak
+    g.on_price("M", 1.45, now=4)                    # <= 0.75*peak: breach 1
+    assert p["state"] == "open"
+    g.on_price("M", 1.45, now=5)                    # breach 2 -> full exit
+    assert p["state"] == "closed" and p["tokens"] == 0.0
+
+
+def test_ladder_stale_feats_default_wide(tmp_path):
+    from memehound.ghost import FEAT_FRESH_S
+    g = make_moon(tmp_path)
+    g.on_open("M", "M", 1.0, 10.0)
+    g.on_price("M", 1.2, now=1, feats=(60_000.0, 0.5, 0.0))
+    g.on_price("M", 1.5, now=1 + FEAT_FRESH_S + 5)  # reading long stale
+    assert g.pos["M"]["blowoff"] is False           # wide path by default
+    assert round(g.pos["M"]["tokens"], 6) == 7.5
+
+
+def test_ladder_wide_trail_survives_elite_dip_then_tightens(tmp_path):
+    """Elites dipped median 50% (febu: 91% mid-8.9x); classic 40% trail
+    would eject them. Wide 50% holds, then 30% past 5x locks the run."""
+    g = make_moon(tmp_path)
+    g.on_open("M", "M", 1.0, 10.0)
+    g.on_price("M", 1.5, now=1)                     # bank
+    g.on_price("M", 4.0, now=2)                     # peak
+    g.on_price("M", 2.1, now=3)                     # -47.5% dip: inside 50%
+    g.on_price("M", 2.1, now=4)                     # (classic closes at 0.6)
+    p = g.pos["M"]
+    assert p["state"] == "open"                     # rode the shakeout
+    g.on_price("M", 6.0, now=5)                     # reclaims: >= 5x tightens
+    g.on_price("M", 4.1, now=6)                     # <= 0.70*peak: breach 1
+    g.on_price("M", 4.1, now=7)                     # breach 2 -> full exit
+    assert p["state"] == "closed" and p["tokens"] == 0.0
+    row = next(r for r in rows(tmp_path) if r["ev"] == "ladder-trail-close")
+    assert row["peak"] == 6.0 and row["keep"] == 0.70
+    assert "banked" in row                          # capture-of-peak grading
+    assert p["banked"] - p["invested"] > 0
+
+
+def test_ladder_trail_needs_two_consecutive_ticks(tmp_path):
+    g = make_moon(tmp_path)
+    g.on_open("M", "M", 1.0, 10.0)
+    g.on_price("M", 1.5, now=1)
+    g.on_price("M", 4.0, now=2)
+    g.on_price("M", 1.9, now=3)                     # spike below: breach 1
+    g.on_price("M", 3.8, now=4)                     # reclaim clears it
+    g.on_price("M", 1.9, now=5)                     # breach 1 again
+    assert g.pos["M"]["state"] == "open"            # one tick never closes
+    g.on_price("M", 1.9, now=6)
+    assert g.pos["M"]["state"] == "closed"
+
+
+def test_ladder_adds_capped_at_banked_proceeds(tmp_path):
+    g = make_moon(tmp_path)
+    g.on_open("M", "M", 1.0, 10.0)
+    g.on_price("M", 1.5, now=1)                     # banked 3.75
+    g.on_price("M", 1.8, now=2, cond=4)             # add-1 wants $20
+    p = g.pos["M"]
+    assert p["adds"] == 1
+    assert round(p["invested"], 4) == 13.75         # capped at banked 3.75
+    assert round(p["adds_spent"], 4) == 3.75
+
+
+def test_ladder_mirror_close_bar_is_the_bank(tmp_path):
+    g = make_moon(tmp_path)
+    g.on_open("A", "A", 1.0, 10.0)
+    g.on_price("A", 1.4, now=1)                     # never banked
+    g.on_real_close("A", 1.3)
+    assert g.pos["A"]["state"] == "closed"          # mirrors the real close
+    g.on_open("B", "B", 1.0, 10.0)
+    g.on_price("B", 1.6, now=2)                     # banked -> confirmed
+    g.on_real_close("B", 1.2)
+    assert g.pos["B"]["state"] == "open"            # ghost keeps riding
+
+
+def test_ladder_position_finishes_under_entry_policy(tmp_path):
+    """A flag flip mid-flight must not contaminate the A/B: classic
+    positions reloaded under moonshot=true still exit classic."""
+    g = make(tmp_path)                              # classic ghost
+    g.on_open("M", "M", 1.0, 10.0)
+    g.on_price("M", 2.5, now=1)                     # freerolled (classic)
+    g._save(999.0, force=True)
+    g2 = make_moon(tmp_path)                        # restart, ladder ON
+    g2.on_price("M", 5.0, now=2)
+    g2.on_price("M", 2.9, now=3)                    # classic 0.6 trail fires
+    p = g2.pos["M"]
+    assert p["state"] == "moonbag"                  # classic exit, not ladder
+    assert not any(r["ev"].startswith("ladder") for r in rows(tmp_path))
+
+
+def test_ladder_no_exit_before_bank_besides_mirror(tmp_path):
+    """Below +50% the ladder has no stop: a -40% mark just rides (the real
+    book's mirror-close covers abandonment; reap covers dead routes)."""
+    g = make_moon(tmp_path)
+    g.on_open("M", "M", 1.0, 10.0)
+    g.on_price("M", 0.6, now=1)
+    g.on_price("M", 0.6, now=2)
+    assert g.pos["M"]["state"] == "open"

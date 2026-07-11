@@ -1097,11 +1097,15 @@ class Trader:
         sweep (45s) and the tick feed (~2s on pool activity)."""
         e = self.cfg.exits
         record_path(pos, now, price)
-        cond = veto = None
+        cond = veto = feats = None
         if tok is not None:
             cond, veto = monster_conditions(pos, tok,
                                             self._wave_verdict(pos.symbol, now))
-        self.ghost.on_price(mint, price, now, cond=cond, veto=veto)
+            # mark-time blow-off tells for the ghost's moonshot ladder
+            # (winner study 2026-07-11): m5 volume, m5 buy ratio, trend
+            feats = (tok.vol_m5, tok.buy_ratio_m5, tok.trend)
+        self.ghost.on_price(mint, price, now, cond=cond, veto=veto,
+                            feats=feats)
         pos.peak_price = max(pos.peak_price, price)
         pnl = pos.pnl_pct(price)
         held_min = (now - pos.opened) / 60

@@ -235,3 +235,12 @@ tracked_wallets: []        # optional manual additions; `scout` fills data/track
 # warden:                   # held-coin safety loop: re-verifies authorities,
 #   enabled: true           # t22 traps and top10 concentration on OPEN
 #   interval_s: 120         # positions (needs alchemy.warden_url)
+
+# ghost:                    # paper-on-paper A/B sidecar: mirrors real entries,
+#   enabled: true           # simulates its own exit policy on the live market
+#   moonshot_ladder: true   # winner-study 2026-07-11 ladder instead of the
+#                           # classic conviction policy: bank 25% at +50%
+#                           # (50% when the mark prints on a blow-off tape:
+#                           # vol5>=50k / buy-ratio>=0.60 / trend>=10), trail
+#                           # the rest 50%-wide until 5x, then 30%; no other
+#                           # exits after the bank. New opens only.

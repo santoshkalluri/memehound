@@ -252,6 +252,12 @@ DEFAULTS = {
     },
     "pumpportal_key": "",           # optional: keyed data connection now;
                                     # Lightning execution option for live probes
+    "ghost": {                      # paper-on-paper A/B sidecar (ghost.py)
+        "enabled": False,
+        "moonshot_ladder": False,   # winner-study 2026-07-11 exit ladder:
+                                    # bank 25% at +50% (50% on blow-off tape),
+                                    # trail 50%-wide until 5x, then 30%
+    },
     "live_trading": False,
     "tracked_wallets": [],
 }
