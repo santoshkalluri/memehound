@@ -17,12 +17,22 @@ exception-guarded — the ghost can die, trading cannot.
 ladder (2026-07-11): bank 25% at +50% (50% on a blow-off tape), trail the
 rest 50%-wide until 5x, then 30%. Positions opened under one policy finish
 under it — a flag flip mid-flight must not contaminate the measurement.
+
+`ghost: {diamond_bag: true}` answers the standing complaint (2026-07-11):
+the bot always sells EVERYTHING — no position ever diamond-hands, so a coin
+running 2M→100M after our exit earns us nothing. When the ladder's trailing
+stop fires the FINAL close on a winner, only 80% sells; the other 20%
+becomes a DIAMOND BAG in the vault (vault.py, data/ghost_vault.json) —
+no trail, no stop, no max-hold, exits only on the warden's rug reflex or
+the catastrophic floor.
 """
 from __future__ import annotations
 
 import json
 import os
 import time
+
+from .vault import GhostVault
 
 CONFIRM1_X = 1.75      # price multiple that unlocks add #1 (sized 2x probe)
 CONFIRM2_X = 3.0       # price multiple that unlocks add #2 (sized 3x probe)
@@ -66,6 +76,12 @@ LADDER_BANK_FRAC_BLOWOFF = 0.50
 LADDER_BLOWOFF_KEEP = 0.75   # tight 25% trail from the bank onward
 FEAT_FRESH_S = 600           # mark-time features stick this long (like cond);
                              # stale/missing features default to the WIDE path
+# --- diamond bag (ghost.diamond_bag) ----------------------------------------
+# The ladder's trail close on a winner keeps this fraction as a vault bag
+# (user chose 20%, 2026-07-11) instead of selling everything — the answer to
+# "we sold the lot and it went 2M→100M without us". Winners only: a shallow
+# bank plus a deep trail CAN print a small loser, and losers never bag.
+BAG_FRAC = 0.20
 
 
 class Ghost:
@@ -75,14 +91,19 @@ class Ghost:
         # new opens follow this policy; in-flight positions keep the policy
         # they opened under (recorded per-position as p["policy"])
         self.moonshot = bool(getattr(g, "moonshot_ladder", False)) if g else False
+        self.diamond = bool(getattr(g, "diamond_bag", False)) if g else False
         self.log = log or (lambda *_: None)
         self.state_path = os.path.join(data_dir, "ghost_state.json")
         self.ledger_path = os.path.join(data_dir, "ghost-ledger.jsonl")
         self.pos: dict[str, dict] = {}
         self.errors = 0
         self._last_save = 0.0
+        # the vault exists whenever the ghost runs (not only when diamond_bag
+        # is on): bags vaulted before a flag flip must keep being managed
+        self.vault: GhostVault | None = None
         if self.enabled:
             self._load()
+            self.vault = GhostVault(cfg, data_dir, self._ledger, self.log)
 
     # ---------------------------------------------------------------- intake
     def on_open(self, mint: str, symbol: str, price: float, usd: float,
@@ -135,22 +156,25 @@ class Ghost:
 
     def on_price(self, mint: str, price: float, now: float | None = None,
                  cond: int | None = None, veto: bool | None = None,
-                 feats: tuple | None = None):
+                 feats: tuple | None = None, mcap: float | None = None):
         """cond/veto are the monster-condition readings computed by the
         trader when token context exists; they stick for COND_FRESH_S so
         tick-path calls without context still see the last reading.
         feats = (vol_m5, buy_ratio_m5, trend) — the blow-off tells the
-        winner study measured at the +50% mark; sticky like cond."""
+        winner study measured at the +50% mark; sticky like cond.
+        mcap is best-effort context for the diamond bag's vault record
+        (mcap-at-vaulting): sticky, last reading wins, 0 when never seen."""
         if not self.enabled or not price:
             return
         try:
-            self._on_price(mint, price, now or time.time(), cond, veto, feats)
+            self._on_price(mint, price, now or time.time(), cond, veto,
+                           feats, mcap)
         except Exception:
             self.errors += 1
 
     def _on_price(self, mint: str, price: float, now: float,
                   cond: int | None, veto: bool | None,
-                  feats: tuple | None = None):
+                  feats: tuple | None = None, mcap: float | None = None):
         p = self.pos.get(mint)
         if not p or p["state"] not in ("open", "moonbag"):
             return
@@ -162,6 +186,8 @@ class Ghost:
         if feats is not None:
             p["vol5"], p["br"], p["trendf"] = feats
             p["feat_t"] = now
+        if mcap:
+            p["mcap"] = mcap
         if p["state"] == "moonbag":
             self._save(now)
             return
@@ -255,12 +281,26 @@ class Ghost:
                     else LADDER_TRAIL_KEEP)
             if price <= keep * p["peak"]:
                 if p.get("breach"):
-                    p["banked"] += p["tokens"] * price
+                    # DIAMOND BAG (2026-07-11): on the ladder's FINAL close
+                    # of a WINNER, sell only 80% — 20% vaults as a lottery
+                    # ticket (vault.py). Post-bank this close is a winner by
+                    # construction ALMOST always; the explicit profit check
+                    # keeps the rare shallow-bank/deep-trail loser bagless.
+                    bag = 0.0
+                    if (self.diamond and self.vault is not None
+                            and p["banked"] + p["tokens"] * price
+                            > p["invested"]):
+                        bag = p["tokens"] * BAG_FRAC
+                        self.vault.add_bag(mint, p["symbol"], bag, price,
+                                           p["e"], p["peak"],
+                                           p.get("mcap") or 0.0, now)
+                    p["banked"] += (p["tokens"] - bag) * price
                     p["tokens"] = 0.0
                     p["state"] = "closed"
                     self._ledger({"t": now, "ev": "ladder-trail-close",
                                   "mint": mint, "price": price,
                                   "peak": p["peak"], "keep": keep,
+                                  "bag_usd": round(bag * price, 2),
                                   "banked": round(p["banked"], 2),
                                   "pnl": round(p["banked"] - p["invested"], 2)})
                 else:
@@ -291,6 +331,18 @@ class Ghost:
             px = prices.get(mint)
             if px:
                 self.on_price(mint, px, now)
+        # vault bags re-price on the same sweep, best-effort (task point 4);
+        # the clock-only sweep runs regardless so the catastrophic floor
+        # books bags whose route died mid-drawdown
+        if self.vault is not None:
+            try:
+                for mint in self.vault.held_mints():
+                    px = prices.get(mint)
+                    if px:
+                        self.vault.on_price(mint, px, now)
+                self.vault.sweep(now)
+            except Exception:
+                self.errors += 1
 
     def on_real_close(self, mint: str, price: float | None,
                       now: float | None = None):
@@ -344,8 +396,13 @@ class Ghost:
     def pending_mints(self) -> set[str]:
         if not self.enabled:
             return set()
-        return {m for m, p in self.pos.items()
-                if p["state"] in ("open", "moonbag")}
+        out = {m for m, p in self.pos.items()
+               if p["state"] in ("open", "moonbag")}
+        if self.vault is not None:
+            # held bags want quotes too — a handful of extra free Jupiter
+            # lookups on the sweep that already runs
+            out |= self.vault.held_mints()
+        return out
 
     def stats(self) -> dict:
         states = {}
@@ -359,11 +416,16 @@ class Ghost:
                 # moonbag tail counts ZERO and the scoreboard is biased
                 # against the very thesis under test (audit finding #5)
                 riding += p["tokens"] * (p.get("last_px") or 0)
-        return {"enabled": self.enabled, "positions": len(self.pos),
-                "states": states, "invested": round(invested, 2),
-                "banked": round(banked, 2), "riding_usd": round(riding, 2),
-                "pnl_marked": round(banked + riding - invested, 2),
-                "errors": self.errors}
+        out = {"enabled": self.enabled, "positions": len(self.pos),
+               "states": states, "invested": round(invested, 2),
+               "banked": round(banked, 2), "riding_usd": round(riding, 2),
+               "pnl_marked": round(banked + riding - invested, 2),
+               "errors": self.errors}
+        if self.vault is not None:
+            # the lottery tickets in the morning report: count, banked
+            # profit forgone, mark-to-market, best bag (task point 4)
+            out["vault"] = self.vault.stats()
+        return out
 
     # ---------------------------------------------------------------- plumbing
     def _buy(self, p: dict, usd: float, price: float, now: float, ev: str):

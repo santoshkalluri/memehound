@@ -6,6 +6,14 @@ Every warden.interval_s the warden re-reads mint_info + top10 for each open
 position on the dedicated alchemy warden key: at 6 positions max that is
 ~17M CU/mo, comfortably inside one free key, and it never competes with the
 Helius hot path (the warden Rpc's only fallback is the public node).
+
+The same cycle also sweeps the ghost's diamond-bag vault mints
+(ghost.diamond_bag, vault.py): the rug reflex is one of only two doors out
+of the vault, and it reuses these exact checks on the same key — a handful
+of bags adds two calls each per pass, cheap. Market insight behind the low
+alert rate (user, 2026-07-11): pool drains and authority games rarely
+happen above $500k mcap, and bags are high-mcap winners by definition —
+they mostly just ride.
 """
 from __future__ import annotations
 
@@ -61,16 +69,63 @@ class PositionWarden:
     async def check_once(self):
         self._roll_day()
         mints = list(self.trader.positions)
-        # budget guard: an empty book spends nothing
-        if not mints:
-            self.baselines.clear()
-            return
         # closed positions stop being re-baselined on a later re-entry
+        # (an empty book clears every baseline and spends nothing below)
         for stale in set(self.baselines) - set(mints):
             self.baselines.pop(stale, None)
         for mint in mints:
             if mint in self.trader.positions:         # may close mid-pass
                 await self._check_mint(mint)
+        await self._check_vault_bags()
+
+    def _severe(self, info: dict, top10: float | None) -> list[str]:
+        """The severe lines, shared by positions and vault bags."""
+        severe: list[str] = []
+        if info.get("mint_renounced") is False:
+            severe.append("mint-authority-reinstated")
+        if info.get("freeze_renounced") is False:
+            severe.append("freeze-authority-reinstated")
+        # the entry gates reject trapped mints (score_reasons:
+        # token2022-trap), so any trap seen while holding is NEW by definition
+        traps = info.get("t22_traps") or []
+        if traps:
+            severe.append("t22-trap:" + ",".join(traps))
+        if top10 is not None and top10 > TOP10_SEVERE_PCT:
+            severe.append(f"top10-{top10:.0f}pct")
+        return severe
+
+    async def _check_vault_bags(self):
+        """Rug reflex for diamond bags: the vault's only FAST door out (the
+        catastrophic floor is the slow one — vault.py). Same two reads,
+        same severe lines; no baseline/drift lane because a bag has no
+        conviction to feed. Booked at last swept price by the vault: the
+        on-chain tell precedes the drain, so that is the honest paper fill."""
+        vault = getattr(getattr(self.trader, "ghost", None), "vault", None)
+        if vault is None or self.rpc is None:
+            return
+        for mint in sorted(vault.held_mints()):
+            bag = vault.bags.get(mint)
+            info = await self.rpc.mint_info(mint)
+            self._calls += 1
+            if info is None or bag is None:
+                continue                 # RPC miss: no evidence, no action
+            top10 = await self.rpc.top10_pct(mint, info.get("supply") or 0.0)
+            self._calls += 1
+            severe = self._severe(info, top10)
+            if not severe:
+                continue
+            self.log(f"🚨 warden: vault bag {bag.get('symbol')} "
+                     f"{'+'.join(severe)} — booking at last price")
+            vault.rug_close(mint, "+".join(severe))
+            self.audit.write(
+                "trade", "warden_vault_rug", decision="close",
+                reason="+".join(severe), mint=mint,
+                symbol=bag.get("symbol"),
+                evidence={"mint_renounced": info.get("mint_renounced"),
+                          "freeze_renounced": info.get("freeze_renounced"),
+                          "t22_traps": info.get("t22_traps") or [],
+                          "top10_pct": (round(top10, 2)
+                                        if top10 is not None else None)})
 
     async def _check_mint(self, mint: str):
         pos = self.trader.positions.get(mint)
@@ -85,22 +140,11 @@ class PositionWarden:
             self.baselines[mint] = top10
         baseline = self.baselines.get(mint)
 
-        severe: list[str] = []
-        if info.get("mint_renounced") is False:
-            severe.append("mint-authority-reinstated")
-        if info.get("freeze_renounced") is False:
-            severe.append("freeze-authority-reinstated")
-        # the entry gates reject trapped mints (score_reasons:
-        # token2022-trap), so any trap seen while holding is NEW by definition
-        traps = info.get("t22_traps") or []
-        if traps:
-            severe.append("t22-trap:" + ",".join(traps))
-        if top10 is not None and top10 > TOP10_SEVERE_PCT:
-            severe.append(f"top10-{top10:.0f}pct")
+        severe = self._severe(info, top10)
 
         evidence = {"mint_renounced": info.get("mint_renounced"),
                     "freeze_renounced": info.get("freeze_renounced"),
-                    "t22_traps": traps,
+                    "t22_traps": info.get("t22_traps") or [],
                     "top10_pct": round(top10, 2) if top10 is not None else None,
                     "baseline_top10": (round(baseline, 2)
                                        if baseline is not None else None)}

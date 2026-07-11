@@ -178,9 +178,11 @@ def make_moon(tmp_path):
 
 def test_moonshot_flag_defaults_off(tmp_path):
     from memehound.config import DEFAULTS
-    assert DEFAULTS["ghost"] == {"enabled": False, "moonshot_ladder": False}
+    assert DEFAULTS["ghost"] == {"enabled": False, "moonshot_ladder": False,
+                                 "diamond_bag": False}
     g = Ghost(Section({"ghost": {"enabled": True}}), str(tmp_path))
     assert g.moonshot is False
+    assert g.diamond is False
 
 
 def test_ladder_banks_quarter_once_at_150(tmp_path):

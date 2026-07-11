@@ -156,3 +156,56 @@ def test_empty_book_spends_no_calls_and_drops_baselines(cfg):
     w.baselines["GONE"] = 25.0                   # left over from a closed pos
     run(w.check_once())
     assert rpc.calls == 0 and w.baselines == {}
+
+
+# -- diamond-bag vault sweep (ghost.diamond_bag, vault.py) -----------------------
+# The rug reflex is one of only two doors out of the vault: the warden's
+# cycle re-uses its severe checks on vault mints, same key, two calls a bag.
+
+def make_vault_trader(cfg):
+    import os
+    cfg._d["ghost"] = {"enabled": True, "moonshot_ladder": True,
+                       "diamond_bag": True}
+    os.makedirs(cfg.data_dir, exist_ok=True)     # ghost ledger lives here
+    t = Trader(warden_cfg(cfg), cfg.data_dir)
+    t.ghost.vault.add_bag("BAG1", "B", 100.0, 0.5, 0.1, 1.0, 900_000.0,
+                          now=1.0)
+    return t
+
+
+def test_warden_severe_books_vault_bag(cfg):
+    audit = RecordingAudit()
+    t = make_vault_trader(cfg)
+    rpc = FakeRpc([good_info(freeze_renounced=False)], [20.0])
+    w = PositionWarden(cfg, t, lambda *_: None, audit=audit, rpc=rpc)
+    run(w.check_once())                          # empty book, one bag: 2 calls
+    assert rpc.calls == 2
+    b = t.ghost.vault.bags["BAG1"]
+    assert b["state"] == "rugged"
+    assert b["realized_usd"] == 50.0             # 100 tokens at last_px 0.5
+    row = [r for r in audit.rows if r["action"] == "warden_vault_rug"][-1]
+    assert row["decision"] == "close"
+    assert "freeze-authority-reinstated" in row["reason"]
+    assert row["evidence"]["freeze_renounced"] is False
+    run(w.check_once())                          # booked bags leave the sweep
+    assert rpc.calls == 2
+
+
+def test_warden_healthy_bag_keeps_riding(cfg):
+    t = make_vault_trader(cfg)
+    rpc = FakeRpc([good_info()], [20.0])
+    w = PositionWarden(cfg, t, lambda *_: None, rpc=rpc)
+    run(w.check_once())
+    assert rpc.calls == 2                        # checked, not touched
+    assert t.ghost.vault.bags["BAG1"]["state"] == "held"
+
+
+def test_warden_top10_severe_books_vault_bag(cfg):
+    audit = RecordingAudit()
+    t = make_vault_trader(cfg)
+    w = PositionWarden(cfg, t, lambda *_: None, audit=audit,
+                       rpc=FakeRpc([good_info()], [72.0]))
+    run(w.check_once())
+    assert t.ghost.vault.bags["BAG1"]["state"] == "rugged"
+    row = [r for r in audit.rows if r["action"] == "warden_vault_rug"][-1]
+    assert "top10-72pct" in row["reason"]

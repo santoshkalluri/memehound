@@ -292,3 +292,13 @@ tracked_wallets: []        # optional manual additions; `scout` fills data/track
 #                           # vol5>=50k / buy-ratio>=0.60 / trend>=10), trail
 #                           # the rest 50%-wide until 5x, then 30%; no other
 #                           # exits after the bank. New opens only.
+#   diamond_bag: true       # the ladder's trail-close on a WINNER sells only
+#                           # 80% — 20% moves to the vault (data/ghost_vault
+#                           # .json) as a diamond bag: no trail, no stop, no
+#                           # max-hold, no conviction. Exits only via the
+#                           # warden rug reflex or the vault floor below.
+
+# vault:                    # diamond-bag catastrophic floor (placeholders —
+#   floor_frac: 0.25        # the pending mcap study tunes them): a bag whose
+#   floor_hours: 48         # price/mcap holds under floor_frac of its
+#                           # vaulting level for floor_hours books dead.

@@ -294,6 +294,18 @@ DEFAULTS = {
         "moonshot_ladder": False,   # winner-study 2026-07-11 exit ladder:
                                     # bank 25% at +50% (50% on blow-off tape),
                                     # trail 50%-wide until 5x, then 30%
+        "diamond_bag": False,       # ladder trail-close on a WINNER sells 80%
+                                    # and vaults 20% as a diamond bag
+                                    # (vault.py) — the fix for "we sold the
+                                    # lot and it ran 2M→100M without us"
+    },
+    "vault": {                      # diamond-bag book (vault.py). Only exits:
+                                    # warden rug reflex + this catastrophic
+                                    # floor — a bag whose price (mcap proxy:
+                                    # supply fixed once renounced) holds under
+        "floor_frac": 0.25,         # floor_frac of its vaulting price for
+        "floor_hours": 48,          # floor_hours books dead at market.
+                                    # Placeholders — pending mcap study tunes.
     },
     "live_trading": False,
     "tracked_wallets": [],

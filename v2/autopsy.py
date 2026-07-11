@@ -221,6 +221,35 @@ def winner_ledger(gainers: list[dict], trades: dict[str, dict],
     return out
 
 
+def vault_stats(data_dir: str) -> dict:
+    """Diamond-bag vault mark-to-market: the lottery tickets the ghost kept
+    on winners (ghost.diamond_bag, memehound/vault.py). Cost is the banked
+    profit forgone at vaulting — never new money — value marks held bags at
+    the last swept price. This is the morning-report answer to 'we sold the
+    lot and it ran 2M→100M without us'."""
+    path = os.path.join(data_dir, "ghost_vault.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            bags = list((json.load(fh).get("bags") or {}).values())
+    except (OSError, ValueError):
+        return {"held": 0, "dead": 0}
+    held = [b for b in bags if b.get("state") == "held"]
+    gone = [b for b in bags if b.get("state") != "held"]
+
+    def mark(b):
+        return (b.get("qty") or 0.0) * (b.get("last_px") or 0.0)
+
+    best = max(held, key=mark, default=None)
+    return {"held": len(held), "dead": len(gone),
+            "cost_usd": round(sum(b.get("forgone_usd") or 0.0
+                                  for b in held), 2),
+            "value_usd": round(sum(mark(b) for b in held), 2),
+            "best": ({"symbol": best.get("symbol"), "mint": best.get("mint"),
+                      "value_usd": round(mark(best), 2)} if best else None),
+            "dead_realized_usd": round(sum(b.get("realized_usd") or 0.0
+                                           for b in gone), 2)}
+
+
 def giveback_stats(data_dir: str) -> dict:
     """Banked vs peak on closed positions (the SAPIJIJU number): of the
     profit that existed at peak, how much did we keep?"""
@@ -325,6 +354,18 @@ def render(report: dict) -> str:
                      f"${gb['peak_profit_usd']} peak "
                      f"(capture_ratio {gb['capture_ratio']}, "
                      f"{gb['peaked_winners']} peaked winners)")
+    va = report.get("vault") or {}
+    if va.get("held") or va.get("dead"):
+        line = (f"  vault: {va['held']} diamond bags — cost "
+                f"${va.get('cost_usd', 0)} banked profit forgone, "
+                f"marked ${va.get('value_usd', 0)}")
+        best = va.get("best")
+        if best:
+            line += f", best {best['symbol']} ${best['value_usd']}"
+        if va.get("dead"):
+            line += (f"; {va['dead']} dead/rugged "
+                     f"(${va.get('dead_realized_usd', 0)} realized)")
+        lines.append(line)
     for r in report["rows"]:
         if r["seen"]:
             lines.append(f"  ✅ {r.get('symbol','?'):<12} lead {r['lead_time_h']}h "
@@ -356,6 +397,7 @@ def main() -> None:
     trades = load_trades(args.data)
     report = autopsy(gainers, seen, trades=trades)
     report["giveback"] = giveback_stats(args.data)
+    report["vault"] = vault_stats(args.data)
     report["ledger"] = winner_ledger(
         gainers, trades, load_shadow_kinds(args.data),
         load_skip_excuses(args.data, [g["mint"] for g in gainers]))
