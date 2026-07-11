@@ -150,8 +150,13 @@ def grade(events: list[WalletEvent], wallet: str) -> WalletGrade:
         frac = matched / d["bq"]
         cost = d["bs"] * frac
         proceeds = d["ss"] * (matched / d["sq"]) if d["sq"] > 0 else 0.0
-        if frac >= 0.9:
-            pnl = proceeds - cost
+        pnl = proceeds - cost
+        if frac >= 0.9 or (frac >= 0.25 and cost >= 0.05):
+            # full exits AND meaningful partials count: a wallet that banks
+            # half of ten winners has a track record, not zero trades.
+            # Measured 2026-07-11: with partials + a 30d window, 20% of
+            # rejected-but-active wallets turn out to pass (8/40, one at
+            # +36.7 SOL realized) vs 2% under full-close-only grading.
             g.closed_trades += 1
             g.wins += pnl > 0
             g.net_sol += pnl
@@ -162,7 +167,7 @@ def grade(events: list[WalletEvent], wallet: str) -> WalletGrade:
         elif frac <= 0.1:
             g.open_positions += 1
         else:
-            g.net_sol += proceeds - cost    # partial exit: count the realized part
+            g.net_sol += pnl    # sub-25% trim: count the realized part only
     g.net_sol = round(g.net_sol, 3)
     g.best_multiple = round(g.best_multiple, 2)
     g.median_hold_min = round(statistics.median(holds), 1) if holds else 0.0
@@ -352,8 +357,10 @@ async def revalidate(cfg, rpc: Rpc, store: Store,
     cache = walletcache.for_cfg(cfg)
     for w in due:
         depth = scfg.swaps_per_wallet * 2
+        # same 30-day ruler as grading — revalidating a tracked wallet on a
+        # 3-day window would demote every patient trader we just admitted
         events = await wallet_history(rpc, w, depth, max_tx=depth + 10,
-                                      cache=cache)
+                                      max_age_s=30 * 86400, cache=cache)
         g = grade(events, w)
         row = store.wallets[w]
         row["size_class"] = wallet_class(events)
@@ -470,11 +477,14 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
         # in 20 swaps ≠ evidence)
         slow = via.get(w) == "position"
         depth = scfg.swaps_per_wallet * (
-            2 if slow or via.get(w) in ("winner", "launchwin") else 1)
+            3 if slow or via.get(w) in ("winner", "launchwin") else 2)
         async with sem:
+            # 30-day horizon for EVERYONE: a 3-day ruler only measures
+            # hyperactive bots — patient traders' round-trips simply didn't
+            # exist on it (2026-07-11 false-negative experiment)
             events = await wallet_history(
                 rpc, w, depth, max_tx=depth + 10,
-                max_age_s=(30 * 86400 if slow else 3 * 86400),
+                max_age_s=30 * 86400,
                 cache=walletcache.for_cfg(cfg))
         g = grade(events, w)
         # position wallets are grade-only: their tiers feed the smart-money

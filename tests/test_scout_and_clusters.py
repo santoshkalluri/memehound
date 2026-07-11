@@ -336,3 +336,28 @@ def test_fast_wallet_history_paginates_past_100(monkeypatch):
     assert rpc.pages == 2                        # paginated past page one
     assert out == []                             # no swaps in empty txs, but
                                                  # both pages were consumed
+
+
+def test_grade_counts_meaningful_partial_exits_as_trades():
+    """A wallet banking half of each winner has a track record — zero
+    'closed trades' was the grader's biggest false-negative (2026-07-11)."""
+    from memehound.models import WalletEvent
+    from memehound.scout import grade
+
+    def ev(side, mint, qty, sol, ts):
+        return WalletEvent(wallet="W", side=side, mint=mint, token_amount=qty,
+                           sol_amount=sol, sig=f"s{ts}", ts=ts)
+
+    events = [
+        # sold 50%: counts as a closed WIN (cost 0.5, proceeds 1.5)
+        ev("BUY", "M1", 100, 1.0, 1000), ev("SELL", "M1", 50, 1.5, 2000),
+        # sold 30% but cost of matched part is dust (< 0.05 SOL): no trade
+        ev("BUY", "M2", 100, 0.04, 1000), ev("SELL", "M2", 30, 0.05, 2000),
+        # sold 15%: below the 25% bar — realized part counts, trade doesn't
+        ev("BUY", "M3", 100, 1.0, 1000), ev("SELL", "M3", 15, 0.3, 2000),
+    ]
+    g = grade(events, "W")
+    assert g.closed_trades == 1
+    assert g.wins == 1
+    # M1 +1.0 (trade), M2 +0.038 and M3 +0.15 (realized-only, no trade)
+    assert abs(g.net_sol - (1.0 + 0.038 + 0.15)) < 0.01
