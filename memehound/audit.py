@@ -192,7 +192,11 @@ def radar_gate(tok, cfg, now: float | None = None) -> tuple[bool, list[str]]:
     if tok.vol_m5 < r.min_vol_m5_usd:
         reasons.append("low-m5-volume")
     age = tok.age_min
-    if age is not None and age > r.max_age_min:
+    if (age is not None and age > r.max_age_min
+            # Token Book re-promotions (v2 hot tier) earned their way back
+            # with FRESH evidence — kol/cto/overlap/surge. Age is the wrong
+            # test for them; liquidity/volume gates above still apply.
+            and not any(s.startswith("v2:") for s in tok.sources)):
         reasons.append("too-old")
     return not reasons, reasons
 

@@ -76,3 +76,40 @@ def test_own_ws_roster_reads_and_gates(tmp_path):
     missing = OwnWsRoster(Section({"data_dir": str(tmp_path / "nope"),
                                    "v2": {"own_ws_sensors": True}}))
     assert missing.wallets() == set()                # missing file = empty
+
+
+def test_hotfeed_caps_to_strongest_reasons(tmp_path):
+    import json as _json
+
+    from memehound.config import Section
+    from memehound.v2gate import HotFeed
+
+    v2dir = tmp_path / "v2"
+    v2dir.mkdir()
+    hot = {f"PAID{i}": "paid_dex_update" for i in range(10)}
+    hot["KOL1"] = "kol_buy"
+    hot["CTO1"] = "cto_signal"
+    (v2dir / "hot.json").write_text(_json.dumps(hot))
+    cfg = Section({"data_dir": str(tmp_path),
+                   "v2": {"book_radar": True, "book_radar_max": 3}})
+    feed = HotFeed(cfg)
+    out = feed.mints()
+    assert len(out) == 3
+    assert "KOL1" in out and "CTO1" in out       # strongest evidence kept
+
+
+def test_radar_age_gate_exempts_token_book_repromotions(cfg):
+    import time as _t
+
+    from memehound.audit import radar_gate
+    from memehound.models import Token
+
+    old_ms = int((_t.time() - 3 * 86400) * 1000)   # 3 days old
+    seen = _t.time()
+    stale = Token(mint="M", symbol="T", liquidity_usd=60_000, vol_m5=5_000,
+                  pair_created_ms=old_ms, seen_at=seen)
+    ok, reasons = radar_gate(stale, cfg)
+    assert "too-old" in reasons                    # normal path: age rejected
+    stale.sources.add("v2:kol_buy")                # Token Book re-promotion
+    ok, reasons = radar_gate(stale, cfg)
+    assert "too-old" not in reasons                # fresh evidence beats age
