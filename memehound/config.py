@@ -31,6 +31,7 @@ DEFAULTS = {
         "db_retention_gmgn_max_rows": 250_000,
         "db_retention_archive_keep_days": 30,
     },
+    "mirror_ws_url": "",   # logsSubscribe-capable 2nd provider (e.g. QN)
     "alchemy": {           # free-tier keys (30M CU/mo each): never the hot path
         "failover_url": "",  # key 1: emergency rung under all trading HTTP
         "failover_url_2": "",  # optional second rung
@@ -99,6 +100,7 @@ DEFAULTS = {
         "pairs_to_sample": 3,
         "traders_per_pair": 12,
         "grade_per_run": 16,
+        "wide_per_run": 0,
         "swaps_per_wallet": 20,
         "min_closed_trades": 4,
         "min_win_rate": 0.55,

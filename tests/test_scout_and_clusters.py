@@ -361,3 +361,22 @@ def test_grade_counts_meaningful_partial_exits_as_trades():
     assert g.wins == 1
     # M1 +1.0 (trade), M2 +0.038 and M3 +0.15 (realized-only, no trade)
     assert abs(g.net_sol - (1.0 + 0.038 + 0.15)) < 0.01
+
+
+def test_adopt_import_passers_a_tier_only(cfg, tmp_path):
+    from memehound.scout import Store, adopt_import_passers
+
+    store = Store(str(tmp_path))
+    store.graded = {
+        "GOODWALLET": {"passed": True, "via": "import", "closed_trades": 6,
+                       "wins": 4, "net_sol": 5.2, "swaps_seen": 30},
+        "WEAKPASSER": {"passed": True, "via": "import", "closed_trades": 4,
+                       "wins": 3, "net_sol": 0.8, "swaps_seen": 20},  # < A bar
+        "SCOUTFIND": {"passed": True, "via": "winner", "closed_trades": 6,
+                      "wins": 4, "net_sol": 9.0},   # not import channel
+    }
+    n = adopt_import_passers(store, cfg.scout)
+    assert n == 1
+    assert "GOODWALLET" in store.wallets
+    assert "WEAKPASSER" not in store.wallets
+    assert "SCOUTFIND" not in store.wallets

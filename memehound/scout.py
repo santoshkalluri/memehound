@@ -397,6 +397,13 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
     audit = audit or NullAudit()
     via: dict[str, str] = {}
     cands: list[str] = []
+    # wide grader (alchemy key 4, approved 2026-07-11): overflow candidates
+    # ride a free key, so grading throughput stops being capped by the hos
+    # credit pool - same channels, same bar, just more of the funnel graded
+    _wide_url = getattr(getattr(cfg, "alchemy", None), "grader_url", "") or ""
+    wide_n = int(getattr(scfg, "wide_per_run", 0) or 0) if _wide_url else 0
+    budget = scfg.grade_per_run + wide_n
+    wide_rpc = Rpc(_wide_url) if wide_n else None
     if winners:
         say(f"hunting profit-takers on {len(winners)} recent winner(s): "
             + ", ".join(t.symbol for t in winners))
@@ -404,7 +411,7 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
                                         progress):
             via[w] = "winner"
             cands.append(w)
-    if launch_buyers and len(cands) < scfg.grade_per_run:
+    if launch_buyers and len(cands) < budget:
         # nominated by the launch tape: they bought a token BEFORE it
         # graduated — early pickers, a profile winner-sellers can't surface
         fresh = [w for w in launch_buyers if w not in via]
@@ -414,7 +421,7 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
             via[w] = "launchwin"
             cands.append(w)
     global _last_birdeye
-    if (S.BIRDEYE_KEY and len(cands) < scfg.grade_per_run
+    if (S.BIRDEYE_KEY and len(cands) < budget
             and time.time() - _last_birdeye > scfg.birdeye_every_min * 60):
         _last_birdeye = time.time()
         bd = list(await S.birdeye_gainers())
@@ -430,7 +437,7 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
             cands.append(w)
     global _last_gmgn
     gcfg = getattr(cfg, "gmgn", None)
-    if (getattr(gcfg, "enabled", False) and len(cands) < scfg.grade_per_run
+    if (getattr(gcfg, "enabled", False) and len(cands) < budget
             and time.time() - _last_gmgn > scfg.gmgn_every_min * 60):
         _last_gmgn = time.time()
         rows = await S.gmgn_track_wallets(gcfg)
@@ -440,7 +447,7 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
         for w, src in fresh:
             via[w] = src
             cands.append(w)
-    if pair_addrs and len(cands) < scfg.grade_per_run:
+    if pair_addrs and len(cands) < budget:
         say(f"padding with traders on {len(pair_addrs)} hot pairs…")
         for w in await discover(rpc, pair_addrs, scfg.traders_per_pair,
                                 progress):
@@ -463,7 +470,8 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
     cands = [w for w in cands
              if w not in store.wallets
              and not store.graded_recently(w, scfg.regrade_after_h)
-             ][: scfg.grade_per_run]
+             ][: budget]
+    wide_set = set(cands[scfg.grade_per_run:])
     say(f"grading {len(cands)} candidates in parallel "
         f"({skipped} already known)…")
 
@@ -482,8 +490,9 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
             # 30-day horizon for EVERYONE: a 3-day ruler only measures
             # hyperactive bots — patient traders' round-trips simply didn't
             # exist on it (2026-07-11 false-negative experiment)
+            grpc = wide_rpc if w in wide_set else rpc
             events = await wallet_history(
-                rpc, w, depth, max_tx=depth + 10,
+                grpc, w, depth, max_tx=depth + 10,
                 max_age_s=30 * 86400,
                 cache=walletcache.for_cfg(cfg))
         g = grade(events, w)
@@ -523,5 +532,40 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
         return g
 
     grades = list(await asyncio.gather(*(grade_one(w) for w in cands)))
+    adopted = adopt_import_passers(store, scfg, say=say, audit=audit)
     store.save()
     return grades
+
+
+def adopt_import_passers(store: Store, scfg, say=None, audit=None) -> int:
+    """Import-channel passers with an A-tier-or-better record earn roster
+    spots through the SAME Store.add path as discovery passers - same cap,
+    same 6h revalidation, same demotion (approved 2026-07-11). Runs inside
+    the daemon's scout loop, so there is no CLI-vs-daemon state race."""
+    say = say or (lambda *_: None)
+    audit = audit or NullAudit()
+    adopted = 0
+    for w, row in list(getattr(store, "graded", {}).items()):
+        if (not row.get("passed") or row.get("via") != "import"
+                or w in store.wallets):
+            continue
+        closed = int(row.get("closed_trades") or 0)
+        wins = int(row.get("wins") or 0)
+        net = float(row.get("net_sol") or 0.0)
+        wr = wins / closed if closed else 0.0
+        if not (net >= 3.0 and wr >= 0.6):       # A tier or better
+            continue
+        g = WalletGrade(wallet=w, closed_trades=closed, wins=wins,
+                        net_sol=net,
+                        best_multiple=float(row.get("best_multiple") or 0.0),
+                        median_hold_min=float(row.get("median_hold_min")
+                                              or 0.0),
+                        swaps_seen=int(row.get("swaps_seen") or 0))
+        store.add(g, scfg.max_wallets, "import")
+        adopted += 1
+        audit.write("scout", "adopt-import", wallet=w, decision="track",
+                    reason="import-passer-a-tier",
+                    evidence=wallet_grade_snapshot(g))
+        say(f"import passer {w[:6]} joins the roster "
+            f"({label_for(g, 'import')})")
+    return adopted

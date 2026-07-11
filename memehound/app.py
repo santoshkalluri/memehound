@@ -1590,8 +1590,7 @@ class App:
             # parallel money-feed lane: a second provider mirrors the wallet
             # and pool subscriptions so one provider's WS flap never costs
             # copy latency or a late exit tick (plan 2026-07-11, key 2)
-            mirror_url = getattr(getattr(self.cfg, "alchemy", None),
-                                 "mirror_url", "") or ""
+            mirror_url = getattr(self.cfg, "mirror_ws_url", "") or ""
             if mirror_url:
                 from .ws import MirrorFeed
                 self.ws = MirrorFeed(self.ws, WsFeed(
