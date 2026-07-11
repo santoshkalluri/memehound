@@ -97,8 +97,10 @@ class Enricher:
                     continue
                 if pair_market_fresh and key in GMGN_MARKET_FIELDS:
                     continue
-                if (key in ("mint_renounced", "freeze_renounced")
-                        and getattr(tok, key) is not None):
+                if key in ("mint_renounced", "freeze_renounced"):
+                    # authorities are CHAIN-ONLY: gmgn "renounced" during an
+                    # RPC outage must never satisfy the fail-closed gates —
+                    # enrich reads the mint account itself for every token
                     continue
                 if key == "gmgn_signal_types":
                     tok.gmgn_signal_types |= set(value)

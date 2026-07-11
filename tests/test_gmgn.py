@@ -563,3 +563,29 @@ def test_scanner_caps_gmgn_deep_checks_per_scan(cfg, monkeypatch):
 
     assert len(seen) == 3
     assert all(len(allowed) == 1 for _mint, allowed in seen)
+
+
+def test_gmgn_cannot_vouch_for_authorities(cfg, monkeypatch):
+    """Authorities are chain-only: gmgn saying 'renounced' during an RPC
+    outage must not satisfy the fail-closed gates (review 2026-07-11)."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from memehound.safety import Enricher
+
+    async def none(*_a, **_k):
+        return None
+
+    async def deep(*_a, **_k):
+        return {"mint_renounced": True, "freeze_renounced": True,
+                "gmgn_rug_ratio": 0.05}
+
+    monkeypatch.setattr("memehound.safety.S.rug_summary", none)
+    monkeypatch.setattr("memehound.safety.S.roundtrip_pct", none)
+    monkeypatch.setattr("memehound.safety.S.gmgn_token_deep", deep)
+    e = Enricher(SimpleNamespace(mint_info=none), cfg)
+    tok = Token(mint="M", symbol="T")
+    asyncio.new_event_loop().run_until_complete(e.enrich(tok))
+    assert tok.mint_renounced is None            # gmgn can't vouch
+    assert tok.freeze_renounced is None
+    assert tok.gmgn_rug_ratio == 0.05            # other gmgn fields merge

@@ -229,3 +229,19 @@ def test_bus_sqlite_subscriber_gets_full_retention_config(tmp_path):
         assert ret["archive_keep_days"] == 9
     finally:
         bus.close()
+
+
+def test_raw_archive_prunes_old_days(tmp_path):
+    import time as _t
+
+    from memehound.eventbus import RawArchiveSubscriber
+
+    root = tmp_path / "raw"
+    old = root / "2026-01-01"
+    old.mkdir(parents=True)
+    (old / "00.jsonl.gz").write_bytes(b"")
+    sub = RawArchiveSubscriber(str(root), keep_days=7)
+    sub._pruned_at = -1e9                        # bypass hourly throttle
+    sub([{"row": {"t": _t.time()}, "raw": {"x": 1}}])
+    assert not old.exists()                      # expired day removed
+    assert (root / _t.strftime("%Y-%m-%d")).exists()   # today's write landed

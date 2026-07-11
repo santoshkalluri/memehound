@@ -191,9 +191,39 @@ class SQLiteEventSubscriber:
 
 
 class RawArchiveSubscriber:
-    def __init__(self, root: str, max_payload_bytes: int = 2_000_000):
+    def __init__(self, root: str, max_payload_bytes: int = 2_000_000,
+                 keep_days: int = 0):
         self.root = root
         self.max_payload_bytes = int(max_payload_bytes)
+        self.keep_days = int(keep_days or 0)     # 0 = keep forever
+        self._pruned_at = 0.0
+
+    def _prune(self) -> None:
+        """Drop whole day-directories older than keep_days (day names are
+        %Y-%m-%d, so string compare == date compare). Hourly throttle —
+        this was 8.5GB of unbounded growth inside every nightly backup."""
+        if not self.keep_days:
+            return
+        now = time.monotonic()
+        if now - self._pruned_at < 3600.0:
+            return
+        self._pruned_at = now
+        cutoff = time.strftime(
+            "%Y-%m-%d", time.localtime(time.time() - self.keep_days * 86400))
+        try:
+            days = os.listdir(self.root)
+        except OSError:
+            return
+        for day in days:
+            if not (len(day) == 10 and day < cutoff):
+                continue
+            ddir = os.path.join(self.root, day)
+            try:
+                for name in os.listdir(ddir):
+                    os.remove(os.path.join(ddir, name))
+                os.rmdir(ddir)
+            except OSError:
+                pass
 
     def _path(self, ts: float) -> str:
         day = time.strftime("%Y-%m-%d", time.localtime(ts))
@@ -217,6 +247,7 @@ class RawArchiveSubscriber:
         }
 
     def __call__(self, batch: list[dict]) -> None:
+        self._prune()
         by_path: dict[str, list[dict]] = {}
         for event in batch:
             if event.get("raw") is None:
@@ -265,6 +296,7 @@ def build_event_bus(cfg) -> EventBus | None:
                 raw_dir,
                 max_payload_bytes=int(
                     _get(ecfg, "raw_archive_max_payload_bytes", 2_000_000)),
+                keep_days=int(_get(ecfg, "raw_archive_keep_days", 14) or 0),
             ),
             max_queue=queue_size,
             batch_size=int(_get(ecfg, "raw_batch_size", 50)),

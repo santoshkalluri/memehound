@@ -35,6 +35,7 @@ DEFAULTS = {
         "enabled": True,
         "subscriber_queue": 5000,
         "db_batch_size": 100,
+        "raw_archive_keep_days": 14,
         "raw_batch_size": 50,
         "flush_interval_s": 0.25,
         "raw_archive_enabled": True,

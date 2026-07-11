@@ -125,3 +125,21 @@ def test_book_snapshot_is_dirty_gated_and_slower_than_light(tmp_path):
     bridge.drain_once()
     assert saves["book"] == 1                  # full: book + cursors together
     assert bridge._dirty == 0
+
+
+def test_double_rotation_drains_both_generations(tmp_path):
+    # bridge down across TWO rotations: v1 keeps .old.1 + .old now, and the
+    # bridge must drain its cursor tail plus every newer generation
+    data, bridge = make(tmp_path)
+    path = data / "decisions.jsonl"
+    write_rows(path, [{"mint": "M1", "ts": T0, "kind": "x"}])
+    assert bridge.drain_once() == 1
+    write_rows(path, [{"mint": "M2", "ts": T0 + 1, "kind": "x"}])
+    os.replace(path, str(path) + ".old")                     # rotation 1
+    write_rows(path, [{"mint": "M3", "ts": T0 + 2, "kind": "x"}])
+    os.replace(str(path) + ".old", str(path) + ".old.1")     # rotation 2
+    os.replace(path, str(path) + ".old")
+    write_rows(path, [{"mint": "M4", "ts": T0 + 3, "kind": "x"}])
+    assert bridge.drain_once() == 3
+    for mint in ("M2", "M3", "M4"):
+        assert bridge.book.get(mint) is not None, mint

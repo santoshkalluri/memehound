@@ -96,18 +96,39 @@ class Tail:
                     yield line
 
     def _drain_rotated(self):
-        """Yield the unread remainder of `<path>.old` when it is the file our
-        cursor was tracking (matching inode). The file is final — read to EOF,
-        no torn-tail retry."""
-        old = self.path + ".old"
+        """Drain rotated-out generations before resetting the cursor. v1 now
+        keeps two (.old.1 older, .old newer). Wherever our tracked inode is
+        found, read its tail from the cursor, then every newer generation in
+        full. If the tracked file is gone (3+ rotations missed), fall back to
+        the reread-from-zero doctrine — spine dedup absorbs the overlap."""
+        tracked = self.state.get("inode")
+        offset = self.state.get("offset", 0)
+        old1, old = self.path + ".old.1", self.path + ".old"
+
+        def ino(p):
+            try:
+                return os.stat(p).st_ino
+            except OSError:
+                return None
+
+        if ino(old) == tracked:
+            yield from self._read_final(old, offset)
+        elif ino(old1) == tracked:
+            yield from self._read_final(old1, offset)
+            yield from self._read_final(old, 0)
+        elif tracked is not None:
+            yield from self._read_final(old1, 0)
+            yield from self._read_final(old, 0)
+
+    @staticmethod
+    def _read_final(path, offset):
+        """Read a finished (rotated) file from offset — no torn-tail retry."""
         try:
-            ost = os.stat(old)
+            if os.stat(path).st_size <= offset:
+                return
         except OSError:
             return
-        offset = self.state.get("offset", 0)
-        if ost.st_ino != self.state.get("inode") or ost.st_size <= offset:
-            return
-        with open(old, encoding="utf-8", errors="replace") as fh:
+        with open(path, encoding="utf-8", errors="replace") as fh:
             fh.seek(offset)
             for line in fh:
                 line = line.strip()

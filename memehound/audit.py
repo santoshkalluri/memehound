@@ -77,6 +77,11 @@ class AuditTrail:
             os.makedirs(os.path.dirname(self.path), exist_ok=True)
             if (self.max_bytes > 0 and os.path.exists(self.path)
                     and os.path.getsize(self.path) > self.max_bytes):
+                # keep TWO generations: the v2 bridge tails this file, and a
+                # single .old meant a bridge outage across two rotations
+                # (~15 min at production write rate) silently lost data
+                if os.path.exists(self.path + ".old"):
+                    os.replace(self.path + ".old", self.path + ".old.1")
                 os.replace(self.path, self.path + ".old")
             with open(self.path, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(row, separators=(",", ":")) + "\n")
