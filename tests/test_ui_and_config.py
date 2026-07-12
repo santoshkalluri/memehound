@@ -28,6 +28,51 @@ def test_fmt_usd_and_age():
     assert ui.fmt_age(None) == "?"
 
 
+class _McapTrader:
+    """Minimal trader stub for rendering the positions panel."""
+
+    def __init__(self, positions):
+        self.positions = positions
+        self.conv_scores = {}
+
+
+def _mcap_position(mint, symbol):
+    return Position(mint=mint, symbol=symbol, entry_price=1.0, qty=10.0,
+                    sol_in=0.1, usd_in=10.0, opened=0.0, reason="copy:leader")
+
+
+def _render_positions(trader, prices, registry, width=120):
+    console = Console(record=True, width=width, height=25)
+    console.print(ui.positions_panel(trader, prices, now=0.0,
+                                     token_registry=registry))
+    return console.export_text()
+
+
+def test_positions_panel_shows_mcap_column_and_humanizes():
+    pos = _mcap_position("RUNNER", "BIG")
+    trader = _McapTrader({"RUNNER": pos})
+    registry = {"RUNNER": Token(mint="RUNNER", symbol="BIG",
+                                market_cap_usd=3_900_000.0)}
+
+    out = _render_positions(trader, {"RUNNER": 1.0}, registry)
+
+    assert "mcap" in out          # column header present
+    assert "3.9M" in out          # humanized market cap on the row
+
+
+def test_positions_panel_mcap_falls_back_to_fdv_then_placeholder():
+    known = _mcap_position("TICKET", "SML")
+    unknown = _mcap_position("GHOST", "UNK")
+    trader = _McapTrader({"TICKET": known, "GHOST": unknown})
+    # market_cap_usd unset -> FDV fallback; GHOST is not on the board at all.
+    registry = {"TICKET": Token(mint="TICKET", symbol="SML", fdv=21_600.0)}
+
+    out = _render_positions(trader, {"TICKET": 1.0, "GHOST": 1.0}, registry)
+
+    assert "21.6k" in out         # FDV fallback humanized
+    assert "·" in out        # dim placeholder for the unknown mint
+
+
 def test_move_cell_uses_column_safe_percent_text():
     assert ui.move_cell(3).plain == "↗3%"
     assert ui.move_cell(236).plain == "↑236%"

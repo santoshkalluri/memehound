@@ -1665,6 +1665,7 @@ class App:
             position_scroll=self.position_scroll,
             lanes=lanes_snapshot(self.cfg, self.trader,
                                  self._lane_reasons.get(self.cfg)),
+            token_registry=self.scanner.tokens,
         )
 
     async def watch(self, minutes: float | None = None):

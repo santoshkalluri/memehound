@@ -639,6 +639,23 @@ def position_risk_cell(pos, score) -> Text:
     return position_meter(score)
 
 
+def position_mcap_cell(pos, registry: dict | None) -> Text:
+    """Market cap for the bag, read from the in-memory token registry only.
+
+    mcap-staged trading needs the stage legible at a glance ($21.6k lottery
+    ticket vs a $3.9M runner). Falls back to FDV, then a dim placeholder when
+    the token is not on the board (no network calls on the render path).
+    """
+    tok = (registry or {}).get(getattr(pos, "mint", None))
+    cap = 0.0
+    if tok is not None:
+        cap = (float(getattr(tok, "market_cap_usd", 0.0) or 0.0)
+               or float(getattr(tok, "fdv", 0.0) or 0.0))
+    if cap > 0:
+        return Text(fmt_usd(cap), style="cyan")
+    return Text("·", style="bright_black")
+
+
 def position_sell_buttons() -> Text:
     actions = Text()
     actions.append("[25]", style="yellow")
@@ -996,12 +1013,14 @@ def positions_panel(trader, prices: dict, now: float | None = None,
                     roster: dict | None = None,
                     selected_mint: str | None = None,
                     max_rows: int | None = None,
-                    scroll: int = 0) -> Group:
+                    scroll: int = 0,
+                    token_registry: dict | None = None) -> Group:
     t = Table(box=box.SIMPLE_HEAD, expand=True, pad_edge=False,
               padding=(0, 0), header_style="bold bright_black")
     via_width = 14 if roster else 6
     cols = (("token", "left", 10), ("via", "left", via_width),
-            ("conv", "left", 8), ("SOL", "right", 5),
+            ("conv", "left", 8), ("mcap", "right", 7),
+            ("SOL", "right", 5),
             ("left", "right", 5),
             ("entry", "right", 9), ("now", "right", 9),
             ("pnl", "right", 6), ("net$", "right", 8),
@@ -1032,6 +1051,7 @@ def positions_panel(trader, prices: dict, now: float | None = None,
         t.add_row(Text(symbol[:10], style="bold"),
                   position_via_text(pos.reason, roster),
                   position_risk_cell(pos, c),
+                  position_mcap_cell(pos, token_registry),
                   f"{position_remaining_sol(pos):.2f}",
                   Text(left_label, style="yellow"),
                   fmt_price(pos.entry_price),
@@ -1042,7 +1062,7 @@ def positions_panel(trader, prices: dict, now: float | None = None,
         t.add_row(Text("no open", style="dim"),
                   Text("positions", style="dim"),
                   Text("hunting", style="dim"),
-                  "", "", "", "", "", "", "")
+                  "", "", "", "", "", "", "", "")
     return Group(position_trade_controls(
         selected_pos, prices, scroll=scroll, visible=len(visible_positions),
         total=total_positions), t)
@@ -1618,8 +1638,13 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
           ledger_closes=None,
           selected_position_mint: str | None = None,
           position_scroll: int = 0,
-          lanes: dict | None = None) -> Layout:
+          lanes: dict | None = None,
+          token_registry: dict | None = None) -> Layout:
     page = page_key(page)
+    # mcap for open bags is read from the in-memory token board only; when the
+    # caller has no dedicated registry, index the ranked tokens we already hold.
+    if token_registry is None:
+        token_registry = {getattr(t, "mint", None): t for t in (tokens or [])}
     feed_scroll = max(0, int(feed_scroll or 0))
     trades_scroll = max(0, int(trades_scroll or 0))
     memehound_scroll = (
@@ -1766,7 +1791,8 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
                             selected_mint=selected_position_mint,
                             max_rows=trade_position_max_rows(
                                 console.width, console.height),
-                            scroll=position_scroll),
+                            scroll=position_scroll,
+                            token_registry=token_registry),
             title=f"[bold]POSITIONS[/] [bright_black]open {s['open']} · "
                   f"closed {s['closed']} · unrl pnl ${unrealized_pnl:+.2f} · "
                   f"banked ${open_banked:+.2f}[/]",
