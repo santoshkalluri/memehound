@@ -14,6 +14,7 @@ from collections.abc import Mapping
 
 from .eventbus import build_event_bus
 from .logdb import LogDB, retention_config
+from .models import is_curve_dex
 
 AUDIT_FILE = "decisions.jsonl"
 
@@ -136,6 +137,10 @@ def token_snapshot(tok) -> dict:
         "chg_h1": round(tok.chg_h1, 2),
         "chg_h24": round(tok.chg_h24, 2),
         "age_min": round(age, 2) if age is not None else None,
+        "trade_age_min": (round(tok.trade_age_min, 2)
+                          if getattr(tok, "trade_age_min", None) is not None
+                          else None),
+        "graduated_at": getattr(tok, "graduated_at", 0.0) or 0.0,
         "sources": sorted(tok.sources),
         "pair_address": tok.pair_address,
         "dex": tok.dex,
@@ -194,7 +199,13 @@ def radar_gate(tok, cfg, now: float | None = None) -> tuple[bool, list[str]]:
     reasons: list[str] = []
     if market_data_stale(tok, cfg, now):
         reasons.append("stale-market")
-    if tok.liquidity_usd < r.min_liquidity_usd:
+    # curve-phase pairs read liquidity 0 from pair sources (no pool reserve
+    # exists yet) — that zero is UNKNOWN, not thin. Keep the candidate under
+    # watch instead of discarding it; entry gates still demand a real
+    # liquidity reading before any spend (trader-side guard).
+    curve_liq_unknown = (tok.liquidity_usd <= 0
+                         and is_curve_dex(getattr(tok, "dex", "")))
+    if tok.liquidity_usd < r.min_liquidity_usd and not curve_liq_unknown:
         reasons.append("low-liquidity")
     if tok.vol_m5 < r.min_vol_m5_usd:
         reasons.append("low-m5-volume")

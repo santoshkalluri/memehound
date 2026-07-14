@@ -9,7 +9,7 @@ from collections import deque
 
 from . import safety, sources as S
 from .audit import NullAudit, radar_gate, score_reasons, token_snapshot
-from .models import Token
+from .models import Token, is_curve_dex
 from .rpc import Rpc
 from .v2gate import HotFeed
 
@@ -195,14 +195,34 @@ def merge_pair_fields(tok: Token, fields: dict,
         if _implausible_pair_switch(tok, fields):
             return False
     same = bool(new_pair) and new_pair == tok.pair_address
+    prev_dex = tok.dex
+    prev_created_ms = tok.pair_created_ms
     applied = False
     for k, v in fields.items():
+        if (k == "liquidity_usd" and not v and same
+                and is_curve_dex(fields.get("dex") or tok.dex)):
+            # curve-phase pairs have no pool reserve for pair sources to
+            # read — their zero is "no data", not a drain. Zeroing here
+            # erased gmgn's real reading every scan and got curve coins
+            # rejected "low-liquidity" for their whole curve life (HOPIUM).
+            # Graduated pools keep the rule: a same-pair zero IS the rug.
+            continue
         if (v or k in ("chg_m5", "chg_m30", "chg_h1", "chg_h24")
                 or (same and k in ("liquidity_usd", "price_usd",
                                    "vol_m5", "vol_h1"))
                 or k == "market_cap_usd"):
             setattr(tok, k, v)      # a same-pair zero IS the rug signal
             applied = True
+    if (applied and is_curve_dex(prev_dex) and tok.dex
+            and not is_curve_dex(tok.dex) and not tok.graduated_at):
+        # curve → real pool observed live: this is the moment the coin
+        # became a properly-priced market. Prefer the new pair's created
+        # stamp when it's sane (after the curve pair, not in the future).
+        now = time.time()
+        created = (fields.get("pair_created_ms") or 0) / 1000
+        prev_created = (prev_created_ms or 0) / 1000
+        tok.graduated_at = (created if prev_created < created <= now + 60
+                            else now)
     return applied
 
 

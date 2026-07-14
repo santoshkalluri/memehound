@@ -9,6 +9,16 @@ USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 USDT_MINT = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB"
 QUOTE_MINTS = {SOL_MINT, USDC_MINT, USDT_MINT}  # the "money" side of a swap
 
+# launchpad bonding-curve "dexes": tradeable from birth, but pair sources
+# report their liquidity as 0/None until the coin graduates to a real pool
+# (HOPIUM 2026-07-14: rejected "low-liquidity" on a false zero for its whole
+# curve life, then "age" 2.6min after graduating — structurally unbuyable)
+CURVE_DEXES = frozenset({"pumpfun", "pump"})
+
+
+def is_curve_dex(dex: str | None) -> bool:
+    return (dex or "").lower() in CURVE_DEXES
+
 
 @dataclass
 class Token:
@@ -34,6 +44,9 @@ class Token:
     pair_created_ms: int = 0
     pair_address: str = ""
     dex: str = ""
+    graduated_at: float = 0.0  # when the scanner SAW the curve→pool flip
+                               # (0 = never observed; coins first seen already
+                               # graduated keep birth-age semantics)
     sources: set = field(default_factory=set)
     socials: int = 0
     websites: int = 0
@@ -127,6 +140,20 @@ class Token:
         if not self.pair_created_ms:
             return None
         return max(0.0, (time.time() - self.pair_created_ms / 1000) / 60)
+
+    @property
+    def trade_age_min(self) -> float | None:
+        """Age since the coin became a graduated, properly-priced market.
+        Falls back to birth age when no graduation was observed — a coin
+        first seen post-graduation keeps its (older) birth age, so this can
+        loosen the fresh gate only for migrations we actually watched."""
+        if self.graduated_at:
+            return max(0.0, (time.time() - self.graduated_at) / 60)
+        return self.age_min
+
+    @property
+    def on_curve(self) -> bool:
+        return is_curve_dex(self.dex)
 
     @property
     def buy_ratio_m5(self) -> float:
