@@ -561,6 +561,15 @@ def adopt_import_passers(store: Store, scfg, say=None, audit=None) -> int:
         wr = wins / closed if closed else 0.0
         if not (net >= 3.0 and wr >= 0.6):       # A tier or better
             continue
+        if len(store.wallets) >= int(scfg.max_wallets):
+            # full roster: a candidate at-or-below the floor would be
+            # adopted and instantly cap-evicted by Store.add — every scout
+            # run, forever (measured: 53 such passers x ~46 runs/day of
+            # save+audit churn). Skip until it actually outranks someone.
+            floor = min((float(v.get("net_sol") or 0.0)
+                         for v in store.wallets.values()), default=0.0)
+            if net <= floor:
+                continue
         g = WalletGrade(wallet=w, closed_trades=closed, wins=wins,
                         net_sol=net,
                         best_multiple=float(row.get("best_multiple") or 0.0),

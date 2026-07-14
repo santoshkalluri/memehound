@@ -206,3 +206,25 @@ def test_st_leader_below_a_tier_stays_grade_only(cfg):
         "best_multiple": 2.0, "median_hold_min": 30.0, "swaps_seen": 40}
     assert adopt_import_passers(store, cfg.scout) == 0
     assert not store.wallets
+
+
+def test_below_floor_passer_skipped_when_roster_full(cfg):
+    # a passer at/below a full roster's net_sol floor would be adopted and
+    # instantly cap-evicted by Store.add on EVERY scout run — pure churn
+    os.makedirs(cfg.data_dir, exist_ok=True)
+    store = Store(cfg.data_dir)
+    cfg._d.setdefault("scout", {})["max_wallets"] = 2
+    assert cfg.scout.max_wallets == 2
+    for i, net in enumerate((20.0, 15.0)):      # full roster, floor 15
+        store.wallets[f"R{i}" + "r" * 38] = {"net_sol": net}
+    store.graded["L" * 40] = {
+        "passed": True, "via": "import", "at": 1.0,
+        "closed_trades": 10, "wins": 8, "net_sol": 5.0,   # below floor
+        "best_multiple": 3.0, "median_hold_min": 30.0, "swaps_seen": 40}
+    store.graded["H" * 40] = {
+        "passed": True, "via": "import", "at": 1.0,
+        "closed_trades": 10, "wins": 8, "net_sol": 16.0,  # beats floor
+        "best_multiple": 3.0, "median_hold_min": 30.0, "swaps_seen": 40}
+    assert adopt_import_passers(store, cfg.scout) == 1
+    assert "H" * 40 in store.wallets            # outranks: adopted for real
+    assert "L" * 40 not in store.wallets        # below floor: never churned
