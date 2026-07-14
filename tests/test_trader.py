@@ -425,7 +425,7 @@ def test_shadow_scores_dead_tokens_as_zero(cfg):
     sh = T.Shadow()
     sh.mark("launch", make_tok(mint="DEAD", price=0.001))
     sh.marks[0]["t0"] = _t.time() - 3 * 3600      # 3h old, never routable
-    sh.fill({})                                   # no price anywhere
+    sh.fill({"OTHER": 1.0})       # feed alive, this mint routes nowhere
     m = sh.marks[0]
     assert m["p15"] == 0.0 and m["p60"] == 0.0    # dead = miss, not missing
     assert m["p240"] is None                      # 4h checkpoint not due yet
