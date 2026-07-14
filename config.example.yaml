@@ -126,6 +126,8 @@ copy:
   breakeven_at_pct: 50     # once up 50%, stop-out at entry — winners never go red
   fresh_green_paper: true  # PAPER-ONLY strategy: half-size entries on new greens
   fresh_green_max_age_min: 30
+  fresh_green_symbol_cooldown_h: 4  # a fresh-green LOSS on ticker X blocks new
+                           # mints with the same ticker (relaunch-wave guard)
   strategy_timeout_s: 20   # cap slow entry checks so radar keeps publishing
   regime_min_hit: 0.35     # autonomous lane parks below this hit rate
   regime_lookback: 12      # ...measured over this many recent signals
@@ -140,6 +142,8 @@ exits:
   stop_loss_pct: -35
   max_hold_min: 360
   momentum_fade_exit: true # exit if sells overwhelm buys while underwater
+  momentum_fade_grace_min: 3  # no fade before this hold age — the entry
+                           # haircut makes pnl<0 at t=0 (1s churn guard)
   conviction: true         # graduated exits from smart flow/tape/liquidity/thesis
   follow_leader_sell: soft # soft: leader sell feeds conviction; hard: instant exit; off: ignore
   dead_after_min: 10       # no price/route this long -> write the loss off for real

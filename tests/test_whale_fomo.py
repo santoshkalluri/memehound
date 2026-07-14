@@ -48,7 +48,8 @@ def test_whale_fomo_flag_gates_the_lane(cfg):
     t = Trader(cfg, cfg.data_dir)
     run(t.maybe_whale_fomo(fomo_tok(), 80.0))
     assert not t.positions
-    assert not t.shadow.marks
+    # parked lanes keep scoring (2026-07-12): the mark accrues, the spend doesn't
+    assert any(m["kind"] == "whale-fomo" for m in t.shadow.marks)
 
 
 def test_whale_fomo_demands_every_condition(cfg):

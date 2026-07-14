@@ -753,7 +753,11 @@ def position_window(rows: list, selected_mint: str | None,
 def selected_position_summary(selected_pos, prices: dict,
                               scroll: int = 0, visible: int = 0,
                               total: int = 0) -> Text:
-    out = Text("selected ", style="bright_black")
+    # ✋HOLD replaces (not extends) the prefix: this cell ellipsizes at
+    # narrow widths and the buttons cell is hitbox-mapped — no growth here
+    held = selected_pos is not None and getattr(selected_pos, "hold", False)
+    out = (Text("✋HOLD ", style="bold yellow") if held
+           else Text("selected ", style="bright_black"))
     if selected_pos is None:
         out.append("none", style="dim")
         return out
@@ -858,7 +862,10 @@ def lanes_panel(lanes: dict) -> Group:
     budget = float(book.get("budget", 0.0))
     line.append(f"{spent:.1f}/{budget:.0f} SOL",
                 style="yellow" if budget and spent >= budget else "bold")
-    return Group(t, line)
+    # side panel is hitbox-free: the safe home for the keymap hint
+    hint = Text(" h ", style="bold yellow")
+    hint.append("✋hold selected — bot exits stand down", style="bright_black")
+    return Group(t, line, hint)
 
 
 def trade_position_max_rows(width: int, height: int) -> int:
@@ -1046,9 +1053,13 @@ def positions_panel(trader, prices: dict, now: float | None = None,
         pnl_style = "red" if risk_flags else (
             "green" if row_pnl >= 0 else "red")
         symbol = f">{pos.symbol}" if pos.mint == selected_mint else pos.symbol
+        if getattr(pos, "hold", False):
+            symbol = f"✋{symbol}"        # operator HOLD: bot exits stand down
         remaining = position_remaining_fraction(pos)
         left_label = f"{remaining:.0%}" if remaining < 0.999 else ""
-        t.add_row(Text(symbol[:10], style="bold"),
+        t.add_row(Text(symbol[:10],
+                       style="bold yellow" if getattr(pos, "hold", False)
+                       else "bold"),
                   position_via_text(pos.reason, roster),
                   position_risk_cell(pos, c),
                   position_mcap_cell(pos, token_registry),

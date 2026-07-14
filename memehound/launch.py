@@ -894,8 +894,10 @@ class LaunchLane:
                 self.log(f"🚀 {'☀ launch lane re-armed' if lane_ok else '🌧 launch lane parked'}: "
                          f"{rate:.0%} hit over last {n} scored")
             lane_ok = self._lane_ok
+            # startswith: launch-smart positions occupy the same lane budget
+            # (audit 2026-07-06 flagged `==` letting them bypass the cap)
             open_launch = sum(1 for p in self.trader.positions.values()
-                              if p.reason == "launch")
+                              if p.reason.startswith("launch"))
             launch_block = None
             if not lcfg.enabled:
                 launch_block = "disabled"

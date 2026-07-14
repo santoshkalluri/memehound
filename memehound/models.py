@@ -190,6 +190,9 @@ class Position:
     entry_score: float = 0.0     # token score at entry (conviction: thesis decay)
     conv_trim: bool = False      # conviction ladder stages, each fires once
     conv_half: bool = False
+    hold: bool = False           # operator HOLD: judgment exits stand down;
+                                 # only rug reflexes / reaper / manual sells
+                                 # may close (h key, run.py hold <mint>)
     closed: float = 0.0
     exit_price: float = 0.0
     exit_reason: str = ""

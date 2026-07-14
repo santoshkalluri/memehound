@@ -158,6 +158,10 @@ DEFAULTS = {
         "breakeven_at_pct": 50,     # once up this much, stop-out at entry, not -35%
         "fresh_green_paper": True,  # paper-only strategy: buy brand-new greens
         "fresh_green_max_age_min": 30,
+        "fresh_green_symbol_cooldown_h": 4,  # a fresh-green loss on ticker X
+                                    # blocks new mints with the same ticker:
+                                    # relaunch waves (USOH x8 distinct mints,
+                                    # 2026-07-12) are per-mint-cooldown blind
         "strategy_timeout_s": 20,   # a slow entry check must not stall radar
         "regime_min_hit": 0.35,     # autonomous lane parks below this hit rate
         "regime_lookback": 12,      # ...measured over this many recent signals
@@ -176,6 +180,10 @@ DEFAULTS = {
         "stop_loss_pct": -35,
         "max_hold_min": 360,
         "momentum_fade_exit": True,
+        "momentum_fade_grace_min": 3,  # no momentum-fade before this hold age:
+                                       # the entry haircut makes pnl<0 at t=0,
+                                       # so a sell-heavy tape closed positions
+                                       # 1s after open (2 haircuts for nothing)
         "conviction": True,            # graduated conviction-engine exits
         "follow_leader_sell": "soft",  # soft: feeds conviction · hard: instant
                                        # full exit · off: ignore the leader

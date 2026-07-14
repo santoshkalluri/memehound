@@ -16,7 +16,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from . import (__version__, config, diagnostics as diag_mod,
+from . import (__version__, brief, config, diagnostics as diag_mod,
                scout as scout_mod, sources as S, ui, wallet_control,
                walletcache)
 from .audit import AuditTrail, token_snapshot
@@ -165,6 +165,31 @@ def daemon_pid(data_dir: str) -> int | None:
         return None
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
+
+
+def acquire_watch_lock(data_dir: str) -> int:
+    """Single-instance guard: hold an flock for the daemon's lifetime.
+
+    Two watch daemons on one data_dir double-trade and double-book the
+    ledger (happened 2026-07-11/12: a stray pre-systemd daemon ran beside
+    the service). flock dies with the process, so a crash never leaves a
+    stale lock; the pid inside the file is a courtesy note, not the guard.
+    """
+    import fcntl
+    fd = os.open(os.path.join(data_dir, "watch.lock"),
+                 os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        holder = daemon_pid(data_dir)
+        raise SystemExit(
+            f"another watch daemon already runs on {data_dir}"
+            f" (pid {holder if holder else 'unknown'}) — refusing to"
+            " double-trade; stop it first (systemctl --user stop memehound)")
+    os.ftruncate(fd, 0)
+    os.write(fd, f"{os.getpid()}\n".encode())
+    return fd
 
 
 def activity_summary(data_dir: str) -> dict[str, int]:
@@ -349,6 +374,8 @@ def _watch_trade_action_after_key(page: str | int | None, sell_pending: bool,
         return None, True, True
     if low == "b":
         return ("buy", None, ""), False, True
+    if low == "h":
+        return ("hold", None, ""), False, True   # toggle HOLD on selection
     if low == "s":
         return None, True, True
     return None, sell_pending, False
@@ -564,6 +591,9 @@ def _normalize_ui_command(command) -> dict | None:
     kind = str(command.get("kind") or command.get("action") or "").lower()
     if kind == "buy":
         return {"kind": "buy"}
+    if kind == "hold":
+        mint = str(command.get("mint") or "").strip()
+        return {"kind": "hold", "mint": mint} if mint else None
     if kind != "sell":
         return None
     mint = str(command.get("mint") or "").strip()
@@ -588,6 +618,8 @@ def _ui_command_for_trade_action(action, selected_mint: str | None):
     kind, value, label = action
     if kind == "buy":
         return {"kind": "buy"}
+    if kind == "hold" and selected_mint:
+        return {"kind": "hold", "mint": selected_mint}
     if kind == "sell" and selected_mint:
         return {
             "kind": "sell",
@@ -1397,10 +1429,29 @@ class App:
             return False
         if command["kind"] == "buy":
             return await self.manual_buy_top()
+        if command["kind"] == "hold":
+            return self.toggle_hold(command["mint"])
         if command["kind"] == "sell":
             return await self.manual_sell_mint(
                 command["mint"], command["fraction"], command["label"])
         return False
+
+    def toggle_hold(self, mint: str | None) -> bool:
+        """Flip the operator-HOLD flag on an open position: judgment exits
+        stand down (only rug reflexes / reaper / manual sells may close)."""
+        pos = self.trader.positions.get(mint or "")
+        if pos is None:
+            self.log(f"✋ hold: no open position for {str(mint)[:8]}")
+            return False
+        pos.hold = not getattr(pos, "hold", False)
+        state = "ON — bot exits stand down" if pos.hold else "off — normal exits resume"
+        self.alert(f"✋ HOLD {state}: {pos.symbol}")
+        self.audit.write("trade", "hold-toggle", mint=pos.mint,
+                         symbol=pos.symbol,
+                         decision="hold" if pos.hold else "release",
+                         reason="operator")
+        self.trader.save()
+        return True
 
     def _publish_radar(self):
         if not self.trader.persist:
@@ -2314,6 +2365,9 @@ class App:
                                     kind, value, label = action
                                     if kind == "buy":
                                         await self.manual_buy_top()
+                                    elif kind == "hold":
+                                        self.toggle_hold(
+                                            self.selected_position_mint())
                                     elif kind == "sell":
                                         await self.manual_sell_selected(
                                             value, label)
@@ -2564,6 +2618,11 @@ async def cmd_top(app: App):
                         if mints:
                             position_cursor = (position_cursor - 1) % len(mints)
                             selected_mint_for(trader_cache.get())
+                    elif ui.page_key(app.page) == "trade" and key in ("h", "H"):
+                        mint = selected_mint_for(trader_cache.get())
+                        if mint and daemon_alive():
+                            append_ui_command(data, {"kind": "hold",
+                                                     "mint": mint})
                     else:
                         top_trader = trader_cache.get()
                         action, mouse_handled = _trade_mouse_action_after_key(
@@ -2992,9 +3051,11 @@ async def cmd_report(app: App):
     total_pnl = s.get("total_pnl_usd",
                       s["realized_usd"] + s["unrealized_usd"])
     console.print(Panel(
-        f"open {s['open']} · closed {s['closed']} · "
+        # closed/win-rate come from the persisted window (last ~200), not
+        # lifetime — say so, the mislabel cost a day of confusion 07-12
+        f"open {s['open']} · recent window: {s['closed']} closes · "
         f"win rate {s['win_rate'] if s['win_rate'] is not None else '—'}\n"
-        f"realized ${s['realized_usd']:+.2f} · "
+        f"lifetime realized ${s['realized_usd']:+.2f} · "
         f"unrealized ${s['unrealized_usd']:+.2f} · "
         f"open banked ${open_banked:+.2f} · "
         f"open net ${open_net:+.2f} · "
@@ -3004,6 +3065,70 @@ async def cmd_report(app: App):
         f"scout channels: {scout_line}\n"
         f"trader db: {app.traderdb.counts()}",
         title="performance", border_style="dim"))
+    lanes = brief.lane_split(os.path.join(app.cfg.data_dir, "ledger.jsonl"))
+    status = brief.lane_status(app.cfg)
+    earning = list(brief.EARNING_LANES)
+    experiment = sorted(n for n in set(lanes) | set(status)
+                        if n not in brief.EARNING_LANES)
+
+    def lane_lines(names):
+        out = []
+        for n in names:
+            ls = lanes.get(n, {"closes": 0, "pnl_usd": 0.0,
+                               "day_pnl_usd": 0.0})
+            out.append(f"{n:12s} {ls['closes']:5d} closes · "
+                       f"today ${ls['day_pnl_usd']:+8.2f} · "
+                       f"lifetime ${ls['pnl_usd']:+8.2f} · "
+                       f"{status.get(n, 'on')}")
+        return out
+
+    def lane_total(names):
+        return sum(lanes.get(n, {}).get("pnl_usd", 0.0) for n in names)
+
+    console.print(Panel(
+        "\n".join(lane_lines(earning)),
+        title=f"earning lanes (proven wallets) ${lane_total(earning):+.2f}",
+        border_style="green"))
+    console.print(Panel(
+        "\n".join(lane_lines(experiment)),
+        title=f"experiment lanes (paper R&D) ${lane_total(experiment):+.2f}",
+        border_style="yellow"))
+
+
+def cmd_hold(cfg, needle: str) -> int:
+    """Toggle operator-HOLD on an open position from the CLI. The flip is
+    delivered through the ui-command queue so the DAEMON mutates its own
+    book (two engines must never share one book — make_passive doctrine)."""
+    needle = (needle or "").strip()
+    try:
+        with open(os.path.join(cfg.data_dir, "trader_state.json"),
+                  encoding="utf-8") as f:
+            positions = json.load(f).get("positions") or {}
+    except (OSError, ValueError):
+        positions = {}
+    matches = [(m, p) for m, p in positions.items()
+               if m == needle or m.startswith(needle)
+               or str(p.get("symbol", "")).upper() == needle.upper()]
+    if not matches:
+        console.print(f"no open position matches {needle!r} "
+                      f"(open: {', '.join(p.get('symbol', '?') for p in positions.values()) or 'none'})")
+        return 1
+    if len(matches) > 1:
+        console.print(f"ambiguous: {needle!r} matches "
+                      + ", ".join(f"{p.get('symbol')}@{m[:8]}"
+                                  for m, p in matches))
+        return 1
+    mint, pos = matches[0]
+    if daemon_pid(cfg.data_dir) is None:
+        console.print("no watch daemon running — hold only matters while "
+                      "the daemon manages exits; start it first")
+        return 1
+    append_ui_command(cfg.data_dir, {"kind": "hold", "mint": mint})
+    now_hold = not bool(pos.get("hold"))
+    console.print(f"✋ hold toggle queued for {pos.get('symbol')}@{mint[:8]} "
+                  f"(→ {'HOLD: bot exits stand down' if now_hold else 'released: normal exits resume'}; "
+                  f"daemon applies it within ~1s; check the dashboard ✋)")
+    return 0
 
 
 def _add_wallet_control_runtime_args(parser: argparse.ArgumentParser) -> None:
@@ -3110,6 +3235,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="dashboard page: 1/trade, 2/intel, 3/flow, "
                         "4/diag, 5/pulse")
     sub.add_parser("report", help="PnL + shadow-ledger signal quality")
+    sub.add_parser("brief", help="write data/briefs/<date>.md morning brief")
+    p = sub.add_parser("hold", help="toggle operator-HOLD on an open position"
+                                    " — bot exits stand down until released"
+                                    " (the h key on the dashboard does the"
+                                    " same)")
+    p.add_argument("mint_or_symbol")
     sub.add_parser("status", help="health check (exit 0 healthy, 1 attention)")
     p = sub.add_parser("trade-watchdog",
                        help="check whether entries were placed recently; "
@@ -3237,9 +3368,15 @@ def main(argv=None):
             elif args.cmd == "grade":
                 await cmd_grade(app, args.file)
             elif args.cmd == "watch":
+                # fd intentionally held (never closed) for process lifetime
+                acquire_watch_lock(app.cfg.data_dir)
                 await app.watch(args.minutes)
             elif args.cmd == "report":
                 await cmd_report(app)
+            elif args.cmd == "brief":
+                console.print(brief.write_brief(app.cfg))
+            elif args.cmd == "hold":
+                raise SystemExit(cmd_hold(app.cfg, args.mint_or_symbol))
             elif args.cmd == "status":
                 raise SystemExit(await cmd_status(app))
             elif args.cmd == "trade-watchdog":

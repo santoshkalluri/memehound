@@ -342,9 +342,10 @@ def test_fresh_green_regime_gate_and_reentry_cooldown(cfg):
                                "p60": 1.5 if i == 0 else 0.5, "p240": 1.0})
     run(t.maybe_fresh_green(tok, 80.0))
     assert "FRESH" not in t.positions           # parked by regime gate
-    # good regime -> trades
+    # good regime -> trades (path-aware: the 4h leg must clear entry too)
     for m in t.shadow.marks:
         m["p60"] = 1.5
+        m["p240"] = 1.5
     run(t.maybe_fresh_green(tok, 80.0))
     assert "FRESH" in t.positions
     # re-entry cooldown after a close

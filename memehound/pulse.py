@@ -195,20 +195,35 @@ def _waves(data_dir: str, max_rows: int = 6) -> Panel:
 
 
 def _experiments(data_dir: str, top_n: int = 12) -> Panel:
+    # hit60 alone flatters spike-then-dump signals (inflow showed "70%"
+    # while losing 88% of its trades, 2026-07-12): hit4h is the path truth
     st = _json(os.path.join(data_dir, "trader_state.json"), {})
     kinds: dict[str, list] = {}
     for m in st.get("shadow") or []:
         if m.get("p60") is not None and m.get("p0"):
-            kinds.setdefault(m["kind"], []).append(m["p60"] / m["p0"])
+            kinds.setdefault(m["kind"], []).append(
+                (m["p60"] / m["p0"],
+                 m["p240"] / m["p0"] if m.get("p240") is not None else None))
     t = Table(box=box.SIMPLE_HEAD, expand=True, pad_edge=False)
     t.add_column("signal", ratio=1)
     t.add_column("hit60", justify="right")
+    t.add_column("hit4h", justify="right")
     t.add_column("n", justify="right", style="dim")
+
+    def hit_text(frac):
+        if frac is None:
+            return Text("—", style="dim")
+        style = ("green" if frac >= 0.5 else "yellow" if frac >= 0.3
+                 else "red")
+        return Text(f"{frac:.0%}", style=style)
+
     for k in sorted(kinds, key=lambda k: -len(kinds[k]))[:max(1, top_n)]:
         xs = kinds[k]
-        hit = sum(1 for x in xs if x > 1) / len(xs)
-        style = "green" if hit >= 0.5 else "yellow" if hit >= 0.3 else "red"
-        t.add_row(k, Text(f"{hit:.0%}", style=style), str(len(xs)))
+        hit = sum(1 for x, _ in xs if x > 1) / len(xs)
+        scored4 = [x4 for _, x4 in xs if x4 is not None]
+        hit4 = (sum(1 for x4 in scored4 if x4 > 1) / len(scored4)
+                if scored4 else None)
+        t.add_row(k, hit_text(hit), hit_text(hit4), str(len(xs)))
     return Panel(t, box=box.ROUNDED,
                  title="[bold]EXPERIMENTS[/] [bright_black]hit rates · 9h[/]",
                  title_align="left", border_style="cyan")

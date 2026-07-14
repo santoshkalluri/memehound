@@ -38,6 +38,10 @@ WHALE_FOMO_MIN_LARGE_BUYERS = 2     # distinct whales/dolphins, cluster-deduped
 WHALE_FOMO_MIN_NET_SOL = 8.0        # net whale flow in the tape window
 WHALE_FOMO_MIN_BREADTH = 12         # distinct buyers, all sizes
 WHALE_FOMO_MIN_ORGANIC = 40         # tape must be known AND organic (None fails)
+# exits allowed to close an operator-HELD position: rug reflexes and the
+# reaper (a dead route is a fact, not a judgment); manual-* passes by prefix
+HOLD_EXEMPT_REASONS = {"rug-risk", "liquidity-rug", "warden-rug",
+                       "dead-token", "dev-sold"}
 
 
 def trade_label(symbol: str, mint: str) -> str:
@@ -173,15 +177,29 @@ class Shadow:
                     self._persist(m)    # fully scored — evidence banked
 
     def recent_hit_rate(self, kinds=("green", "fresh-green"),
-                        lookback: int = 12) -> tuple[float, int]:
+                        lookback: int = 12,
+                        path_aware: bool = False) -> tuple[float, int]:
         """Hit rate over the most recent `lookback` scored signals — the live
-        market-regime reading. Returns (rate, sample_count)."""
+        market-regime reading. Returns (rate, sample_count).
+
+        p60 of 0.0 means "scored dead" — that is a MISS, not a missing row
+        (truthiness silently excluded them: survivor bias in the gate).
+
+        path_aware: a hit needs p60 AND p240 above entry. A p60 point-sample
+        lands on the spike of a spike-then-dump and held the fresh-green gate
+        open at "75%" through the 2026-07-12 relaunch bleed; requiring the 4h
+        checkpoint too costs sample lag but reads the path, not the instant."""
         rows = sorted((m for m in self.marks
-                       if m["kind"] in kinds and m["p60"]),
+                       if m["kind"] in kinds and m["p60"] is not None
+                       and (not path_aware or m["p240"] is not None)),
                       key=lambda m: m["t0"])[-lookback:]
         if not rows:
             return 0.5, 0
-        hits = sum(1 for m in rows if m["p60"] > m["p0"])
+        if path_aware:
+            hits = sum(1 for m in rows
+                       if m["p60"] > m["p0"] and m["p240"] > m["p0"])
+        else:
+            hits = sum(1 for m in rows if m["p60"] > m["p0"])
         return hits / len(rows), len(rows)
 
     def stats(self) -> dict:
@@ -229,6 +247,9 @@ class Trader:
         self.second_look: dict[str, dict] = {}    # mint -> {leader_px, t, wallet}
         self.last_price_at: dict[str, float] = {}            # mint -> ts (reaper)
         self.recently_closed: dict[str, float] = {}
+        # ticker-level relaunch guard: fresh-green LOSSES block the SYMBOL,
+        # not just the mint — relaunch waves mint a fresh address every time
+        self.fresh_symbol_block: dict[str, float] = {}
         self.leader_stats: dict[str, list] = {}   # leader -> [[ts, pnl_usd] x8]
         self._inflight: set[str] = set()          # mints mid-open/close
         self._opening: set[str] = set()           # entries in flight (slot cap)
@@ -311,6 +332,7 @@ class Trader:
         self.consec_losses = st.get("consec_losses", 0)
         self.cooldown_until = st.get("cooldown_until", 0.0)
         self.leader_stats = st.get("leader_stats", {}) or {}
+        self.fresh_symbol_block = st.get("fresh_symbol_block", {}) or {}
         # restored positions get fresh reaper grace: one transient price miss
         # right after a restart must not write a healthy position off at -100%
         now = time.time()
@@ -333,7 +355,8 @@ class Trader:
               "overall_spent_usd": self.overall_spent_usd,
               "consec_losses": self.consec_losses,
               "cooldown_until": self.cooldown_until,
-              "leader_stats": self.leader_stats}
+              "leader_stats": self.leader_stats,
+              "fresh_symbol_block": self.fresh_symbol_block}
         path = os.path.join(self.data_dir, STATE)
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -643,16 +666,17 @@ class Trader:
             self.log(f"🔁 second look {tok.symbol}: price held above "
                      f"{rec['wallet'][:6]}…'s fill after {age / 60:.0f}m — "
                      f"half-size entry")
+            ok = await self.open(tok, sol, "second-look", rec["wallet"],
+                                 sol_price)
             self.audit.write(
                 "strategy", "second-look",
                 mint=mint,
-                decision="enter",
-                reason="skip-disproved",
+                decision="enter" if ok else "blocked",
+                reason="skip-disproved" if ok else "entry-gate",
                 evidence={"leader_px": rec["leader_px"],
                           "wait_min": round(age / 60, 1),
                           "size_sol": sol, "token": token_snapshot(tok)},
             )
-            await self.open(tok, sol, "second-look", rec["wallet"], sol_price)
 
     async def on_wallet_event(self, ev: WalletEvent, sol_price: float,
                               copy_allowed: bool = True):
@@ -881,7 +905,10 @@ class Trader:
         await self.open(tok, sol, reason, ev.wallet, sol_price)
 
     async def open(self, tok: Token, sol: float, reason: str,
-                   leader: str, sol_price: float):
+                   leader: str, sol_price: float) -> bool:
+        """Returns True when a position was actually booked (or a live race
+        merged) — callers audit their `enter` on the RESULT, so a gate
+        refusal in here can no longer print phantom enter rows."""
         self._rollover()
         c = self.cfg.copy
         # re-check the gate here: an await ran between the caller's check and
@@ -891,26 +918,26 @@ class Trader:
         if (tok.mint in self.positions or tok.mint in self._inflight
                 or len(self.positions) + len(self._opening)
                 >= c.max_open_positions):
-            return
+            return False
         budget = (float(getattr(c, "paper_daily_sol_budget",
                                 c.daily_sol_budget))
                   if self.executor is None else float(c.daily_sol_budget))
         sol = min(sol, max(0.0, budget - self.day_spent_sol
                            - self.day_reserved_sol))
         if sol < 0.01:
-            return
+            return False
         self._inflight.add(tok.mint)
         self._opening.add(tok.mint)
         self.day_reserved_sol += sol
         try:
-            await self._open(tok, sol, reason, leader, sol_price)
+            return await self._open(tok, sol, reason, leader, sol_price)
         finally:
             self._inflight.discard(tok.mint)
             self._opening.discard(tok.mint)
             self.day_reserved_sol = max(0.0, self.day_reserved_sol - sol)
 
     async def _open(self, tok: Token, sol: float, reason: str,
-                    leader: str, sol_price: float):
+                    leader: str, sol_price: float) -> bool:
         # v2 seam #1: rug-lineage vetoes are token-level and shared by EVERY
         # buy path — a mint the launch/radar lane vetoed can no longer be
         # bought by the copy lane (the EVA -91% case)
@@ -920,7 +947,7 @@ class Trader:
             self.audit.write("trade", "entry_blocked_lineage", mint=tok.mint,
                              decision="skip", reason=blocked,
                              evidence={"entry_reason": reason, "leader": leader})
-            return
+            return False
         price = tok.price_usd
         # confirm the print against Jupiter's routed price: a parasite pool's
         # fantasy tick must never become an entry (observed: feed $1.43 vs
@@ -941,7 +968,7 @@ class Trader:
                               "reason": reason,
                               "token": token_snapshot(tok)},
                 )
-                return
+                return False
         fill = None
         if self.executor is not None:
             # fail CLOSED: real money never buys a mint whose authorities we
@@ -956,12 +983,12 @@ class Trader:
                                  reason="authorities-unverified",
                                  evidence={"entry_reason": reason,
                                            "token": token_snapshot(tok)})
-                return
+                return False
             ok, detail, fill = await self.executor.buy(tok, sol)
             if not ok:
                 self.log(f"❌ live buy failed {tok.symbol}: {detail}")
                 self.journal("live_buy_failed", mint=tok.mint, error=str(detail))
-                return
+                return False
             if tok.mint in self.positions:
                 # lost a race during the buy (unreachable via open()'s
                 # _inflight guard) — merge the real fill, never orphan tokens
@@ -983,7 +1010,7 @@ class Trader:
                 self.journal("live_buy_merged", mint=tok.mint, sig=detail,
                              qty=fill["qty"], sol=fill["sol"])
                 self.save()
-                return
+                return True
         haircut = self.cfg.copy.sim_haircut_pct / 100.0
         if fill is not None:
             # LIVE: cost basis is the chain truth — what was actually paid for
@@ -1000,7 +1027,7 @@ class Trader:
             usd_in = sol * sol_price
             qty = usd_in / entry if entry else 0.0
         if not qty or not entry:
-            return
+            return False
         pos = Position(mint=tok.mint, symbol=tok.symbol, entry_price=entry,
                        qty=qty, sol_in=sol, usd_in=usd_in, opened=time.time(),
                        reason=reason, leader=leader, peak_price=entry,
@@ -1021,6 +1048,7 @@ class Trader:
                      prio_fee=await self._prio_fee())
         self._spawn_token_intel(tok)
         self.save()
+        return True
 
     # ------------------------------------------------------------ exits
 
@@ -1042,6 +1070,11 @@ class Trader:
         pos = self.positions.get(mint)
         if not pos:
             return False
+        if (getattr(pos, "hold", False) and not force
+                and why not in HOLD_EXEMPT_REASONS
+                and not why.startswith("manual-")):
+            return False    # operator HOLD: backstop for direct close()
+                            # callers (leader-sold etc.), not just the ladder
         self._rollover()
         # unknown price books at ENTRY — never at peak, which would flatter
         # every leader-sold exit with its best-case number
@@ -1082,6 +1115,15 @@ class Trader:
             self.conv_scores.pop(mint, None)
             self.last_price_at.pop(mint, None)
             self.recently_closed[mint] = time.time()
+            if (pos.reason == "fresh-green" and pos.realized_usd < 0
+                    and pos.symbol and pos.symbol != "?"):
+                # relaunch waves reuse the TICKER with a fresh mint every
+                # time (USOH x8 on 2026-07-12); a loss blocks the symbol
+                self.fresh_symbol_block[pos.symbol.upper()] = time.time()
+                if len(self.fresh_symbol_block) > 50:
+                    oldest = min(self.fresh_symbol_block,
+                                 key=self.fresh_symbol_block.get)
+                    del self.fresh_symbol_block[oldest]
             if pos.leader:
                 hist = self.leader_stats.setdefault(pos.leader, [])
                 hist.append([round(time.time(), 1), round(pos.realized_usd, 2)])
@@ -1169,6 +1211,30 @@ class Trader:
             )
             self.save()
 
+        if getattr(pos, "hold", False):
+            # operator HOLD (h key / run.py hold): every judgment exit
+            # stands down — stop, take-profits, trail, break-even,
+            # conviction, max-hold, momentum-fade. Only the rug reflexes
+            # stay armed here; the dead-token reaper and manual sells keep
+            # working through their own paths.
+            if hard_rug:
+                self.audit.write(
+                    "trade", "rug-risk-exit",
+                    mint=mint,
+                    symbol=pos.symbol,
+                    decision="close",
+                    reason="rug-risk",
+                    evidence={"risk_flags": pos.risk_flags,
+                              "hard": hard_rug, "hold": True,
+                              "token": token_snapshot(tok)},
+                )
+                await self.close(mint, price, "rug-risk", sol_price)
+            elif (v is not None and v.action == "rug-exit") or (
+                    tok is not None and pos.entry_liq and tok.liquidity_usd
+                    and tok.liquidity_usd / pos.entry_liq < LIQ_RUG_RATIO):
+                await self.close(mint, price, "liquidity-rug", sol_price)
+            return
+
         if hard_rug:
             self.audit.write(
                 "trade", "rug-risk-exit",
@@ -1234,6 +1300,10 @@ class Trader:
         elif held_min >= e.max_hold_min:
             await self.close(mint, price, "max-hold", sol_price)
         elif (e.momentum_fade_exit and tok and pnl < 0
+              # entry grace: the sim haircut makes pnl<0 at t=0, so a
+              # sell-heavy tape closed positions ONE SECOND after open —
+              # two haircuts paid for zero information (Cupsey 2026-07-12)
+              and held_min >= float(getattr(e, "momentum_fade_grace_min", 3))
               and tok.sells_m5 > tok.buys_m5 * 1.5
               and tok.buys_m5 + tok.sells_m5 >= 10):
             await self.close(mint, price, "momentum-fade", sol_price)
@@ -1373,14 +1443,12 @@ class Trader:
         token inside the current tape window. The discovery flagship: the
         database's live opinion, traded at full size. Never runs live."""
         c = self.cfg.copy
-        if (self.executor is not None or not c.smart_inflow_paper
-                or tok.mint in self.positions):
+        if self.executor is not None or tok.mint in self.positions:
             self.audit.write(
                 "strategy", "smart-inflow",
                 mint=tok.mint,
                 decision="skip",
                 reason=("live-mode" if self.executor is not None
-                        else "disabled" if not c.smart_inflow_paper
                         else "already-held"),
                 evidence=token_snapshot(tok),
             )
@@ -1398,6 +1466,18 @@ class Trader:
             )
             return
         self.shadow.mark("smart-inflow", tok)   # measure the signal regardless
+        if not c.smart_inflow_paper:
+            # parked (2026-07-12 autopsy: signal arrives 10min-3h after the
+            # proven wallets' buys — median entry -37% on m30). The quorum
+            # keeps shadow-marking above so the rebuild has fresh evidence.
+            self.audit.write(
+                "strategy", "smart-inflow",
+                mint=tok.mint,
+                decision="skip",
+                reason="disabled",
+                evidence=token_snapshot(tok),
+            )
+            return
         if tok.verdict == "🔴" or tok.safety < c.require_safety:
             self.audit.write(
                 "strategy", "smart-inflow",
@@ -1458,27 +1538,28 @@ class Trader:
             )
             return
         who = "+".join(w[:4] for w in list(tok.inflow_proven)[:3])
+        ok = await self.open(tok, sol, f"inflow:{who}", "", sol_price)
+        # audit AFTER the entry gates (BLUXEL printed 12 phantom "enter"
+        # rows against a lineage-blocked mint, 2026-07-12)
         self.audit.write(
             "strategy", "smart-inflow",
             mint=tok.mint,
-            decision="enter",
-            reason="proven-inflow",
+            decision="enter" if ok else "blocked",
+            reason="proven-inflow" if ok else "entry-gate",
             evidence={"size_sol": sol, "token": token_snapshot(tok)},
         )
-        await self.open(tok, sol, f"inflow:{who}", "", sol_price)
 
     async def maybe_fresh_green(self, tok: Token, sol_price: float):
         """Paper-only strategy: take brand-new 🟢 tokens at half size. Runs only
         without an executor — live mode never auto-buys off the radar."""
         c = self.cfg.copy
-        if (self.executor is not None or not c.fresh_green_paper
-                or tok.verdict != "🟢" or tok.mint in self.positions):
+        if (self.executor is not None or tok.verdict != "🟢"
+                or tok.mint in self.positions):
             self.audit.write(
                 "strategy", "fresh-green",
                 mint=tok.mint,
                 decision="skip",
                 reason=("live-mode" if self.executor is not None
-                        else "disabled" if not c.fresh_green_paper
                         else "not-green" if tok.verdict != "🟢"
                         else "already-held"),
                 evidence=token_snapshot(tok),
@@ -1518,12 +1599,49 @@ class Trader:
                 evidence={"token": token_snapshot(tok)},
             )
             return
+        cd_h = float(getattr(c, "fresh_green_symbol_cooldown_h", 4))
+        sym = (tok.symbol or "").upper()
+        blocked_at = self.fresh_symbol_block.get(sym, 0.0)
+        if cd_h > 0 and sym and time.time() - blocked_at < cd_h * 3600:
+            # relaunch wave: same TICKER, fresh mint every time — the
+            # per-mint cooldown is blind to it (USOH x8 cost -$32 in one
+            # night). Keep scoring the signal; refuse the spend.
+            self.shadow.mark("fresh-green", tok)
+            self.audit.write(
+                "strategy", "fresh-green",
+                mint=tok.mint,
+                decision="skip",
+                reason="ticker-cooldown",
+                evidence={"symbol": sym,
+                          "blocked_min_ago": round(
+                              (time.time() - blocked_at) / 60, 1),
+                          "cooldown_h": cd_h,
+                          "token": token_snapshot(tok)},
+            )
+            return
+        if not c.fresh_green_paper:
+            # parked by flag: the signal still shadow-marks, so the regime
+            # scoreboard keeps learning while the lane sits out (the 07-12
+            # park returned before mark() and went evidence-blind)
+            self.shadow.mark("fresh-green", tok)
+            self.audit.write(
+                "strategy", "fresh-green",
+                mint=tok.mint,
+                decision="skip",
+                reason="disabled",
+                evidence=token_snapshot(tok),
+            )
+            return
         # regime gate: the lane's OWN recent hit rate decides whether it may
         # hunt — measured on fresh-green signals only, so a flood of unrelated
         # radar greens can't bench it. Age/shakeout filters run first, so the
         # parked scoreboard only accumulates signals the lane would take.
+        # path_aware: a p60 point-sample read the 07-12 relaunch dumps as
+        # "75% hits" (price sampled on the spike); the hit now needs the 4h
+        # checkpoint above entry too
         rate, n = self.shadow.recent_hit_rate(kinds=("fresh-green",),
-                                              lookback=c.regime_lookback)
+                                              lookback=c.regime_lookback,
+                                              path_aware=True)
         min_samples = int(getattr(c, "min_regime_samples", 6))
         regime_ok = n >= min_samples and rate >= c.regime_min_hit
         if regime_ok != self._regime_ok:
@@ -1557,15 +1675,17 @@ class Trader:
         self.shadow.mark("fresh-green", tok)
         sol = round(self._size_sol(tok, False, sol_price) * 0.5, 4)
         if sol >= 0.01:
+            ok = await self.open(tok, sol, "fresh-green", "", sol_price)
+            # audit AFTER the entry gates: a lineage/price/slot refusal used
+            # to print "enter" every scan tick (BIRKIN x20, 2026-07-12)
             self.audit.write(
                 "strategy", "fresh-green",
                 mint=tok.mint,
-                decision="enter",
-                reason="fresh-green",
+                decision="enter" if ok else "blocked",
+                reason="fresh-green" if ok else "entry-gate",
                 evidence={"size_sol": sol, "hit_rate": round(rate, 3),
                           "samples": n, "token": token_snapshot(tok)},
             )
-            await self.open(tok, sol, "fresh-green", "", sol_price)
         else:
             self.audit.write(
                 "strategy", "fresh-green",
@@ -1583,16 +1703,12 @@ class Trader:
         (which already implies affirmative authorities + a quoted sell
         probe). Half base size. Never runs live."""
         c = self.cfg.copy
-        if (self.executor is not None
-                or not getattr(c, "whale_fomo_paper", False)
-                or tok.mint in self.positions):
+        if self.executor is not None or tok.mint in self.positions:
             self.audit.write(
                 "strategy", "whale-fomo",
                 mint=tok.mint,
                 decision="skip",
                 reason=("live-mode" if self.executor is not None
-                        else "disabled"
-                        if not getattr(c, "whale_fomo_paper", False)
                         else "already-held"),
                 evidence=token_snapshot(tok),
             )
@@ -1616,6 +1732,15 @@ class Trader:
         # mark ALWAYS once the signal fires — blocked entries still accrue
         # hit rate, or the lane's evidence would be survivor-biased
         self.shadow.mark("whale-fomo", tok)
+        if not getattr(c, "whale_fomo_paper", False):
+            self.audit.write(
+                "strategy", "whale-fomo",
+                mint=tok.mint,
+                decision="skip",
+                reason="disabled",
+                evidence=token_snapshot(tok),
+            )
+            return
         if time.time() - self.recently_closed.get(tok.mint, 0) < REENTRY_COOLDOWN_S:
             self.audit.write(
                 "strategy", "whale-fomo",
@@ -1647,14 +1772,14 @@ class Trader:
                 evidence={"size_sol": sol, "token": token_snapshot(tok)},
             )
             return
+        ok = await self.open(tok, sol, "whale-fomo", "", sol_price)
         self.audit.write(
             "strategy", "whale-fomo",
             mint=tok.mint,
-            decision="enter",
-            reason="whale-fomo",
+            decision="enter" if ok else "blocked",
+            reason="whale-fomo" if ok else "entry-gate",
             evidence={"size_sol": sol, "token": token_snapshot(tok)},
         )
-        await self.open(tok, sol, "whale-fomo", "", sol_price)
 
     # ------------------------------------------------------------ reporting
 

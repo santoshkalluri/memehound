@@ -1984,6 +1984,7 @@ def test_report_prints_open_net_unrealized_banked_and_mint(monkeypatch):
         store = Store()
         traderdb = TraderDB()
         prices = {}
+        cfg = config.load("/no/such/config.yaml")
 
     console = Console(record=True, width=120)
     monkeypatch.setattr(app_mod.S, "jup_prices", jup_prices)
@@ -1998,6 +1999,8 @@ def test_report_prints_open_net_unrealized_banked_and_mint(monkeypatch):
     assert "banked $+1.50" in out
     assert "open net $+2.50" in out
     assert "total pnl $+2.50" in out
+    assert "earning lanes" in out
+    assert "experiment lanes" in out
 
 
 def test_positions_panel_marks_open_rug_risk_position():
