@@ -447,6 +447,20 @@ class Trader:
         ]
         return rows[-max(1, int(limit or 1)):]
 
+    async def _journal_trade(self, kind: str, **fields):
+        """Ledger row with best-effort priority fee. The row must reach disk
+        even when a scan-cycle timeout cancels us on the fee await — the
+        position is already booked, and a booked trade with no ledger row
+        permanently undercounts lifetime realized P&L."""
+        import asyncio
+        try:
+            fee = await self._prio_fee()
+        except asyncio.CancelledError:
+            self.journal(kind, prio_fee=None, **fields)
+            self.save()
+            raise
+        self.journal(kind, prio_fee=fee, **fields)
+
     async def _prio_fee(self) -> float | None:
         """Helius recommended priority fee (µ-lamports/CU) for the ledger
         row — calibration data live fills will inherit. 30s-cached upstream;
@@ -1042,10 +1056,9 @@ class Trader:
         mode = "LIVE" if self.executor else "PAPER"
         self.log(f"🟩 {mode} BUY {trade_label(tok.symbol, tok.mint)} "
                  f"{sol:.3f} SOL @ ${entry:.8f} ({reason})")
-        self.journal("open", mint=tok.mint, symbol=tok.symbol, sol=sol,
-                     price=entry, qty=qty, reason=reason, mode=mode,
-                     fill_src=(fill or {}).get("src"),
-                     prio_fee=await self._prio_fee())
+        await self._journal_trade("open", mint=tok.mint, symbol=tok.symbol,
+                                  sol=sol, price=entry, qty=qty, reason=reason,
+                                  mode=mode, fill_src=(fill or {}).get("src"))
         self._spawn_token_intel(tok)
         self.save()
         return True
@@ -1148,10 +1161,10 @@ class Trader:
         self.log(f"🟥 {mode} SELL {trade_label(pos.symbol, mint)} "
                  f"{sell_part} @ ${fill:.8f} "
                  f"({pct:+.0f}%, {why}) pnl ${realized:+.2f}")
-        self.journal("close", mint=mint, symbol=pos.symbol, fraction=fraction,
-                     price=fill, pnl_usd=round(realized, 2), reason=why,
-                     mode=mode, risk_flags=getattr(pos, "risk_flags", []) or [],
-                     prio_fee=await self._prio_fee())
+        await self._journal_trade(
+            "close", mint=mint, symbol=pos.symbol, fraction=fraction,
+            price=fill, pnl_usd=round(realized, 2), reason=why,
+            mode=mode, risk_flags=getattr(pos, "risk_flags", []) or [])
         self.save()
         return True
 

@@ -540,3 +540,29 @@ def test_refresh_survives_concurrent_close_mid_sweep(cfg):
     prices = {"AAA": 1.0, "BBB": 1.0, "CCC": 1.0}
     run(t.refresh(prices, {}, 80.0))
     assert seen == ["AAA", "CCC"]               # BBB skipped, CCC still swept
+
+
+def test_ledger_row_survives_cancellation_on_fee_await(cfg):
+    # scan_loop's wait_for can cancel a close on the priority-fee await —
+    # the position is already booked, so the ledger row must still land
+    class StallFees:
+        async def recommended(self):
+            raise asyncio.CancelledError
+
+    t = Trader(cfg, cfg.data_dir)
+    run(t.open(make_tok(), 0.1, "test", "", 80.0))
+    t.fees = StallFees()                        # cancellation lands on close
+
+    async def cancelled_close():
+        try:
+            await t.close("MINT1", 2.0, "test-exit", 80.0)
+        except asyncio.CancelledError:
+            pass
+
+    run(cancelled_close())
+    rows = [json.loads(l) for l in
+            open(os.path.join(cfg.data_dir, "ledger.jsonl"))]
+    closes = [r for r in rows if r.get("kind") == "close"]
+    assert closes and closes[-1]["mint"] == "MINT1"
+    assert closes[-1]["prio_fee"] is None
+    assert not t.positions                      # booking + journal consistent
