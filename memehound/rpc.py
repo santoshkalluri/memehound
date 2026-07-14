@@ -30,6 +30,13 @@ class Rpc:
         # rungs BETWEEN the named fallback and the public floor (e.g. an
         # idle Alchemy key): a capped fallback advances here before public
         self._ladder = [u for u in (extra_fallbacks or []) if u]
+        # demotion is probation, not exile: providers reset day/month caps,
+        # but a popped rung never came back and days-long daemons ended up
+        # riding the starved public node forever. Restore at UTC day change;
+        # a still-capped rung re-demotes at the cost of one failed call.
+        self._fallback0 = self.fallback_url
+        self._ladder0 = list(self._ladder)
+        self._ladder_day: int | None = None
         self._id = 0
         self._method_down: dict[str, float] = {}  # method -> retry-after ts
         self._primary_down_until = 0.0
@@ -40,6 +47,21 @@ class Rpc:
         self.say = say or (lambda *_: None)
         self._day = None
         self._day_calls = 0
+
+    def _maybe_restore_ladder(self):
+        """New UTC day: put demoted rungs back on probation."""
+        import time
+        d = time.gmtime().tm_yday
+        if self._ladder_day is None:
+            self._ladder_day = d
+            return
+        if d != self._ladder_day:
+            self._ladder_day = d
+            if (self.fallback_url != self._fallback0
+                    or self._ladder != self._ladder0):
+                self.fallback_url = self._fallback0
+                self._ladder = list(self._ladder0)
+                self.say("☀ rpc failover ladder restored for the new UTC day")
 
     def _next_rung(self) -> str:
         """The rung below the current fallback: remaining ladder entries
@@ -110,6 +132,7 @@ class Rpc:
         import time
         if self.unavailable(method):
             return None
+        self._maybe_restore_ladder()
         url = self._budgeted_url()
         if self.fallback_url and time.time() < self._primary_down_until:
             url = self.fallback_url
@@ -158,6 +181,7 @@ class Rpc:
         import time
         if not params_list:
             return []
+        self._maybe_restore_ladder()
         out: list = []
         for i in range(0, len(params_list), chunk_size):
             chunk = params_list[i:i + chunk_size]
@@ -197,7 +221,8 @@ class Rpc:
                         continue
                     if (capped and url == self.fallback_url
                             and self.fallback_url != PUBLIC_RPC):
-                        self.fallback_url = url = PUBLIC_RPC
+                        # same ladder as call(): remaining rungs before public
+                        self.fallback_url = url = self._next_rung()
                         continue
                     if attempt == 0:
                         await asyncio.sleep(0.8 + random.random() * 0.4)

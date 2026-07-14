@@ -156,3 +156,16 @@ def test_ladder_advances_through_extra_rungs_before_public():
     assert rpc._next_rung() == "https://alchemy/v2/k"   # rung below fb
     rpc.fallback_url = "https://alchemy/v2/k"
     assert rpc._next_rung() == PUBLIC_RPC               # then the floor
+
+
+def test_failover_ladder_restores_on_utc_day_change():
+    # demotion is probation, not exile: a rung popped on "max usage" must
+    # come back when the provider's day resets (UTC day change proxy)
+    r = Rpc("https://primary", fallback_url="https://fb",
+            extra_fallbacks=["https://rung2"])
+    r._ladder_day = 1                       # pretend yesterday
+    r.fallback_url = r._next_rung()         # demoted: fb -> rung2
+    assert r.fallback_url == "https://rung2" and r._ladder == []
+    r._maybe_restore_ladder()               # new day: probation
+    assert r.fallback_url == "https://fb"
+    assert r._ladder == ["https://rung2"]
