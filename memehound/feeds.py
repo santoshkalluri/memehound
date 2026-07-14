@@ -135,10 +135,20 @@ class HeliusMintTape:
         utc_s = g.tm_hour * 3600 + g.tm_min * 60 + g.tm_sec
         return self.mb_per_day * min(1.0, (utc_s + 3600) / 86400.0)
 
+    # hysteresis: once shedding, re-arm only when spend falls this far under
+    # the accrued allowance. Without the band, spend rides the hourly pro-rata
+    # line and sync toggles shed/re-arm every pass (243 flips/day measured) —
+    # each re-arm resubscribing up to max_subs mints, burning the ration on
+    # subscribe churn instead of trade data.
+    REARM_FRAC = 0.9
+
     def sync(self, wanted: list[str], critical: set[str] = frozenset()):
         """Reconcile subscriptions to `wanted` (priority order, critical
         first); over budget, only the critical set stays subscribed."""
-        over = self.spent_today_mb() >= self.allowed_mb()
+        allowed = self.allowed_mb()
+        if self.shedding:
+            allowed *= self.REARM_FRAC
+        over = self.spent_today_mb() >= allowed
         self._persist_spend(time.time())
         if over != self.shedding:
             self.shedding = over

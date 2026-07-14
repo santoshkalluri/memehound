@@ -330,3 +330,23 @@ def test_tape_day_spend_survives_restart(tmp_path, monkeypatch):
     assert round(base) == 400                     # yesterday's boots counted
     t2.ws.bytes_in = 200_000_000
     assert round(t2.spent_today_mb()) == 500
+
+
+def test_tape_budget_shed_has_hysteresis():
+    # riding the pro-rata accrual line must not toggle shed/re-arm every
+    # sync pass — once shedding, re-arm only under REARM_FRAC of allowance
+    tape = HeliusMintTape("https://x", lambda *_: None, lambda *_: None,
+                          max_subs=3, mb_per_day=2400, ration="hourly")
+    wanted = ["pos1", "qualA", "qualB"]
+    tape.sync(wanted, critical={"pos1"})                  # baseline the day
+    allowed = tape.allowed_mb()
+    tape.ws.bytes_in += int(allowed * 1e6) + 1_000_000    # just over the line
+    tape.sync(wanted, critical={"pos1"})
+    assert tape.shedding
+    tape.ws.bytes_in -= 2_000_000                         # just under the line
+    tape.sync(wanted, critical={"pos1"})
+    assert tape.shedding                                  # inside the band
+    tape.ws.bytes_in = (tape._day_start_bytes
+                        + int(allowed * tape.REARM_FRAC * 1e6) - 2_000_000)
+    tape.sync(wanted, critical={"pos1"})
+    assert not tape.shedding                              # under the band
