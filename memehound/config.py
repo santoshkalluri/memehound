@@ -172,6 +172,9 @@ DEFAULTS = {
         "slow_max_open": 2,         # concurrent slow positions (they hold days)
         "fresh_green_paper": True,  # paper-only strategy: buy brand-new greens
         "fresh_green_max_age_min": 30,
+        "fresh_green_age_from": "graduation",  # graduation = age from the
+                                 # curve→pool flip when observed (HOPIUM
+                                 # dead-zone fix); "creation" = legacy birth age
         "fresh_green_symbol_cooldown_h": 4,  # a fresh-green loss on ticker X
                                     # blocks new mints with the same ticker:
                                     # relaunch waves (USOH x8 distinct mints,

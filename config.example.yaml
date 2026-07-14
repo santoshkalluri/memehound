@@ -139,6 +139,9 @@ copy:
   slow_max_open: 2         # concurrent slow positions (they hold for days)
   fresh_green_paper: true  # PAPER-ONLY strategy: half-size entries on new greens
   fresh_green_max_age_min: 30
+  fresh_green_age_from: graduation  # "graduation" (default) = the 30min window
+                           # starts when the coin graduates curve→pool (when
+                           # observed); "creation" = legacy age-from-birth
   fresh_green_symbol_cooldown_h: 4  # a fresh-green LOSS on ticker X blocks new
                            # mints with the same ticker (relaunch-wave guard)
   strategy_timeout_s: 20   # cap slow entry checks so radar keeps publishing

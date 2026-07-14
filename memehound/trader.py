@@ -122,6 +122,10 @@ class Shadow:
                  "liq": round(tok.liquidity_usd),
                  "vol5": round(tok.vol_m5),
                  "age": round(tok.age_min or -1, 1),
+                 # graduation-aware age rides along so next week's numbers
+                 # can compare birth-age vs graduation-age cohorts
+                 "trade_age": round(tok.trade_age_min or -1, 1),
+                 "age_src": "grad" if tok.graduated_at else "birth",
                  "br": round(tok.buy_ratio_m5, 3),
                  "trip": tok.roundtrip_pct,
                  "tape": tok.tape_organic,
@@ -1784,7 +1788,16 @@ class Trader:
                 evidence=token_snapshot(tok),
             )
             return                    # no martingale re-buys of a fresh loser
-        age = tok.age_min
+        # "fresh" is measured from when the coin became a real market, not
+        # from token birth: a launchpad coin graduating after minute 30 was
+        # structurally unbuyable (curve life = liq reads 0, post-graduation =
+        # past the age gate; HOPIUM missed it by 2.6min on 2026-07-14).
+        # graduation mode still uses birth age when no graduation was
+        # observed, so it can only loosen the gate for watched migrations.
+        age_mode = str(getattr(c, "fresh_green_age_from", "graduation"))
+        age = tok.trade_age_min if age_mode == "graduation" else tok.age_min
+        age_src = ("grad" if age_mode == "graduation" and tok.graduated_at
+                   else "birth")
         if age is None or age > c.fresh_green_max_age_min:
             self.audit.write(
                 "strategy", "fresh-green",
@@ -1792,7 +1805,23 @@ class Trader:
                 decision="skip",
                 reason="age",
                 evidence={"age_min": age,
+                          "age_src": age_src,
                           "max_age_min": c.fresh_green_max_age_min,
+                          "token": token_snapshot(tok)},
+            )
+            return
+        min_liq = float(getattr(self.cfg.radar, "min_liquidity_usd", 0) or 0)
+        if tok.liquidity_usd < min_liq:
+            # the radar now keeps curve-phase liq-unknown coins as candidates
+            # instead of discarding them on a false zero — but spending still
+            # requires a real liquidity reading. Never buy blind.
+            self.audit.write(
+                "strategy", "fresh-green",
+                mint=tok.mint,
+                decision="skip",
+                reason="liquidity-unknown",
+                evidence={"liquidity_usd": tok.liquidity_usd,
+                          "min_liquidity_usd": min_liq,
                           "token": token_snapshot(tok)},
             )
             return

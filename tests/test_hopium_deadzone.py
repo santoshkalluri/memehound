@@ -111,3 +111,52 @@ def test_coin_first_seen_graduated_keeps_birth_age():
     assert tok.graduated_at == 0.0
     assert abs(tok.trade_age_min - tok.age_min) < 0.01  # can only loosen for
                                                         # migrations we watched
+
+
+# ------------------------------------- fresh-green: the HOPIUM path, end2end
+
+def hopium_graduated(age_min=32.6, grad_s_ago=60):
+    tok = tok_at(age_min=age_min, dex="pumpswap", liq=15_900.0,
+                 pair_address="POOLPAIR")
+    tok.graduated_at = time.time() - grad_s_ago
+    return tok
+
+
+def test_fresh_green_takes_late_graduation_in_graduation_mode(cfg):
+    t = Trader(cfg, cfg.data_dir)
+    seed_regime(t)
+    run(t.maybe_fresh_green(hopium_graduated(), 80.0))
+    assert "HOPIUM1" in t.positions                # 2.6min-late miss closed
+
+
+def test_fresh_green_creation_mode_preserves_legacy_skip(cfg):
+    cfg.copy._d["fresh_green_age_from"] = "creation"
+    a = Audit()
+    t = Trader(cfg, cfg.data_dir, audit=a)
+    seed_regime(t)
+    run(t.maybe_fresh_green(hopium_graduated(), 80.0))
+    assert "HOPIUM1" not in t.positions
+    lane = [r for r in a.rows if r["action"] == "fresh-green"]
+    assert lane[-1]["reason"] == "age"
+    assert lane[-1]["evidence"]["age_src"] == "birth"
+
+
+def test_fresh_green_never_buys_blind_liquidity(cfg):
+    a = Audit()
+    t = Trader(cfg, cfg.data_dir, audit=a)
+    seed_regime(t)
+    curve = tok_at(age_min=13, dex="pumpfun", liq=0.0)   # kept by radar now
+    run(t.maybe_fresh_green(curve, 80.0))
+    assert not t.positions
+    lane = [r for r in a.rows if r["action"] == "fresh-green"]
+    assert lane[-1]["reason"] == "liquidity-unknown"
+
+
+def test_parked_mark_records_age_source(cfg):
+    cfg.copy._d["fresh_green_paper"] = False       # parked lane still marks
+    t = Trader(cfg, cfg.data_dir)
+    seed_regime(t)
+    run(t.maybe_fresh_green(hopium_graduated(), 80.0))
+    ours = [m for m in t.shadow.marks if m["mint"] == "HOPIUM1"]
+    assert ours and ours[-1]["f"]["age_src"] == "grad"
+    assert ours[-1]["f"]["trade_age"] < 2
