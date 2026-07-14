@@ -36,6 +36,8 @@ MIN_WINNER_TAPE = 35         # wash-traded "winners" only yield the operator's w
 MAX_WINNER_CHG_PCT = 2000    # beyond ~20x the "gain" is a launch-tick artifact and the
                              # tape is all snipers (measured: 3/3 tokens >2700% gave zero
                              # profit-takers; 3/3 in 110-470% gave 4-7)
+BAG_KEEP_FRAC = 0.25         # a moonbag = this much of the bought qty still held…
+BAG_MIN_AGE_H = 2.0          # …this long after the first buy (dust filtered by cost)
 _last_birdeye = 0.0          # module-level cadence guard (CU budget is monthly)
 _last_gmgn = 0.0             # GMGN smart/KOL nomination cadence
 BLEED_SOL = -1.0             # re-grade this deep in the red = demoted on the spot
@@ -128,7 +130,10 @@ def grade(events: list[WalletEvent], wallet: str) -> WalletGrade:
     for ev in sorted(events, key=lambda e: e.ts):
         d = per.setdefault(ev.mint, {"bq": 0.0, "bs": 0.0, "sq": 0.0, "ss": 0.0,
                                      "t_buy": 0.0, "t_sell": 0.0})
-        if ev.side == "BUY":
+        # sides normalized: parse_swaps emits "BUY"/"SELL" but cached rows
+        # from other writers have shown up lowercase — a case mismatch here
+        # silently zeroes every metric (2026-07-14 measurement bug)
+        if (ev.side or "").upper() == "BUY":
             d["bq"] += ev.token_amount
             d["bs"] += ev.sol_amount
             d["t_buy"] = d["t_buy"] or ev.ts
@@ -139,9 +144,20 @@ def grade(events: list[WalletEvent], wallet: str) -> WalletGrade:
 
     g = WalletGrade(wallet=wallet, swaps_seen=len(events))
     holds: list[float] = []
+    now = time.time()
     for d in per.values():
         if d["bq"] <= 0 or d["bs"] <= 0:
             continue
+        # moonbag: a meaningful buy where >=25% of the quantity is still kept
+        # 2h+ later. This is the HOLD half of a wallet's behavior — invisible
+        # to closed-trade stats by construction (the "1-minute trader" who
+        # keeps winners for weeks, measured 2026-07-14: 10/40 roster wallets
+        # held live bags their grades never showed).
+        kept = 1.0 - min(d["sq"], d["bq"]) / d["bq"]
+        bag_age_h = (now - d["t_buy"]) / 3600 if d["t_buy"] else 0.0
+        if kept >= BAG_KEEP_FRAC and bag_age_h >= BAG_MIN_AGE_H and d["bs"] >= 0.05:
+            g.bags_held += 1
+            g.oldest_bag_h = round(max(g.oldest_bag_h, bag_age_h), 1)
         # only MATCHED quantity counts: proceeds from tokens the wallet never
         # bought (airdrops, plain transfers) are excluded, or a wallet could
         # manufacture a perfect record by dumping transferred stacks — the

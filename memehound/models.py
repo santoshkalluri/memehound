@@ -158,6 +158,13 @@ class WalletGrade:
     open_positions: int = 0
     swaps_seen: int = 0
     graded_at: float = field(default_factory=time.time)
+    # moonbag evidence: median_hold_min counts only CLOSED round-trips, so a
+    # wallet that scalps ten coins and quietly keeps three for days still
+    # reads "1-minute trader" (measured 2026-07-14: 35% of fast-graded
+    # wallets held >=25% of some coin for days). Bags make the keep side of
+    # their behavior visible to the slow lane.
+    bags_held: int = 0          # mints with >=25% of bought qty kept >=2h
+    oldest_bag_h: float = 0.0   # age of the oldest such kept position
 
     @property
     def win_rate(self) -> float:
