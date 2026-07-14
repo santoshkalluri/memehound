@@ -1076,9 +1076,18 @@ class Trader:
             return False    # operator HOLD: backstop for direct close()
                             # callers (leader-sold etc.), not just the ladder
         self._rollover()
-        # unknown price books at ENTRY — never at peak, which would flatter
-        # every leader-sold exit with its best-case number
-        price = pos.entry_price if price is None else price
+        if price is None:
+            # unknown price books at the LAST MARKET PRINT — never at peak
+            # (flatters leader-sold exits) and never at entry (books a rugged
+            # -80% as breakeven; warden-rug is exactly where paper P&L must
+            # be ugliest). Entry only when no print was ever recorded.
+            last = pos.path[-1][1] if pos.path else 0.0
+            if last > 0:
+                price = last
+            else:
+                self.log(f"⚠ {pos.symbol} close({why}): no market print "
+                         f"recorded — booking at entry")
+                price = pos.entry_price
         fill_info = None
         if self.executor is not None:
             ok, detail, fill_info = await self.executor.sell(pos, fraction)

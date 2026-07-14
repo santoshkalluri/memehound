@@ -96,6 +96,19 @@ def test_close_unknown_price_books_at_entry_not_peak(cfg):
     assert t.closed[-1].exit_price < 1.1        # entry-ish, never 99
 
 
+def test_close_unknown_price_books_last_market_print(cfg):
+    # warden-rug closes with price=None: an actually -80% position must book
+    # -80%, not breakeven at entry (that flatters exactly the worst exits)
+    t = Trader(cfg, cfg.data_dir)
+    run(t.open(make_tok(), 0.1, "test", "", 80.0))
+    pos = t.positions["MINT1"]
+    pos.path.append((time.time(), 0.2))         # last market print: -80%
+    run(t.close("MINT1", None, "warden-rug", 80.0))
+    closed = t.closed[-1]
+    assert abs(closed.exit_price - 0.2 * (1 - t.cfg.copy.sim_haircut_pct / 100)) < 1e-9
+    assert closed.realized_usd < -0.7 * closed.entry_price  # ~ -80% booked
+
+
 def test_breaker_status_is_pure_and_units_are_sol(cfg):
     class Executor:
         pass
