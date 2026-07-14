@@ -28,6 +28,8 @@ BOOK_SNAPSHOT_EVERY_S = 900.0  # the full Token Book (~100s of MB): cursors
                                # persist ONLY alongside it, so a crash replays
                                # the gap instead of losing it
 TICK_EVERY_S = 300.0
+EAR_UNGRADED_FRESH_S = 48 * 3600   # an ear wallet stays a grading candidate…
+EAR_UNGRADED_CAP = 400             # …this long; newest-first, capped
 
 # forensics doctrine (mirrors memehound/forensics.py `blocked`):
 CREATOR_RUGS_BLOCK = 1
@@ -460,6 +462,20 @@ class Bridge:
             with open(tmp, "w", encoding="utf-8") as fh:
                 fh.write("\n".join(assigned.get(tier, [])) + "\n")
             os.replace(tmp, os.path.join(self.state_dir, fname))
+        # ear arrivals the scout has never judged: recently-trading wallets
+        # with no grade mirror. v1's ear-grader loop consumes this — before
+        # it existed, ear wallets reached the book but NEVER the grading
+        # queue, so the convergence quorum couldn't grow from the ears.
+        fresh = [(r["last_trade_at"], r["wallet"])
+                 for r in self.wallets.rows.values()
+                 if r.get("grade") is None and r.get("last_trade_at")
+                 and time.time() - r["last_trade_at"] <= EAR_UNGRADED_FRESH_S]
+        fresh.sort(reverse=True)
+        path = os.path.join(self.state_dir, "ear-ungraded.txt")
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(w for _, w in fresh[:EAR_UNGRADED_CAP]) + "\n")
+        os.replace(tmp, path)
 
     def blocked_map(self) -> dict:
         """Small {mint: reason} export the v1 gate reads (seam #1)."""

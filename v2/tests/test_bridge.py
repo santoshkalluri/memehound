@@ -143,3 +143,22 @@ def test_double_rotation_drains_both_generations(tmp_path):
     assert bridge.drain_once() == 3
     for mint in ("M2", "M3", "M4"):
         assert bridge.book.get(mint) is not None, mint
+
+
+def test_ear_ungraded_export(tmp_path):
+    """Recently-trading, never-graded ear wallets export for the v1 ear
+    grader; graded and stale wallets stay out."""
+    data, bridge = make(tmp_path)
+    now = time.time()
+    bridge.wallets.see("Wfresh", now=now - 60)
+    bridge.wallets.note_trade("Wfresh", now=now - 60)
+    bridge.wallets.see("Wgraded", now=now - 60)
+    bridge.wallets.note_trade("Wgraded", now=now - 60)
+    bridge.wallets.note_grade("Wgraded", passed=False, net_sol=0.0,
+                              win_rate=0.0, closed=0, now=now)
+    bridge.wallets.see("Wstale", now=now - 80 * 3600)
+    bridge.wallets.note_trade("Wstale", now=now - 80 * 3600)
+    bridge.wallets.see("Wnevertraded", now=now)
+    bridge.snapshot_light()
+    out = (tmp_path / "state" / "ear-ungraded.txt").read_text().split()
+    assert out == ["Wfresh"]
