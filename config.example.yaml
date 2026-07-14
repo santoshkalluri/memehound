@@ -91,6 +91,12 @@ scout:                     # smart-wallet auto-discovery
   max_wallets: 40
   max_sensors: 20          # watch-only near-misses; no copy entries
   auto_every_min: 20       # rerun the scout inside `watch` this often (0 = off)
+  slow_min_hold_min: 180   # slow candidate: median closed hold >= 3h...
+  slow_min_bags: 2         # ...OR this many live moonbags (kept >=25%, 2h+)
+  slow_max_wallets: 8      # slow roster cap (data/slow-tracked.json)
+  ear_grade_per_run: 0     # ear-arrival grading batch (0 = off): never-judged
+                           # TG/Cielo wallets from data/v2/ear-ungraded.txt
+  ear_grade_every_min: 60  # ear grading cadence
   regrade_after_h: 24      # never re-grade the same wallet sooner than this
   revalidate_after_h: 6    # tracked wallets must RE-EARN their spot this often
   demote_strikes: 2        # failed revalidations before demotion (bleeding = instant)
@@ -126,6 +132,11 @@ copy:
   smart_inflow_paper: true # PAPER lane: enter when the trader DATABASE piles in
   min_inflow_proven: 2     # …this many chain-proven wallets buying in the tape window
   breakeven_at_pct: 50     # once up 50%, stop-out at entry — winners never go red
+  slow_copy_paper: false   # PAPER lane: copy day-scale wallets (slow roster)
+                           # with day-scale exits - the 2s copy lag costs
+                           # nothing on a 2-day hold
+  slow_size_sol: 0.05      # flat probe size per slow copy
+  slow_max_open: 2         # concurrent slow positions (they hold for days)
   fresh_green_paper: true  # PAPER-ONLY strategy: half-size entries on new greens
   fresh_green_max_age_min: 30
   fresh_green_symbol_cooldown_h: 4  # a fresh-green LOSS on ticker X blocks new
@@ -143,6 +154,8 @@ exits:
   trail_pct: 30            # trailing stop distance from peak
   stop_loss_pct: -35
   max_hold_min: 360
+  slow_max_hold_h: 72      # slow-copy positions ride a day-scale clock...
+  slow_trail_pct: 45       # ...and a wider trail (leader exit is the thesis)
   momentum_fade_exit: true # exit if sells overwhelm buys while underwater
   momentum_fade_grace_min: 3  # no fade before this hold age — the entry
                            # haircut makes pnl<0 at t=0 (1s churn guard)
