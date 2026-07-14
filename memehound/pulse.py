@@ -48,6 +48,47 @@ def _tail_lines(path, n=2048, keep=14, want=None):
     return lines[-keep:]
 
 
+_LIFE_CACHE: dict[str, tuple[float, float]] = {}   # data_dir -> (ts, total)
+
+
+def _lifetime_realized(data_dir: str, ttl: float = 60.0) -> float:
+    """True lifetime realized P&L: every close row across the live ledger
+    and its rotated generations. trader_state.json keeps only the last 200
+    closes, so anything derived from it is a window, not a lifetime — that
+    banner misled the operator once (+77 shown vs +68 true, 2026-07-12).
+    Full-file read, so cached; the pulse renders every second."""
+    now = time.time()
+    ts, total = _LIFE_CACHE.get(data_dir, (0.0, 0.0))
+    if now - ts < ttl:
+        return total
+    total = 0.0
+    base = os.path.join(data_dir, "ledger.jsonl")
+    paths = [base]
+    try:
+        for name in sorted(os.listdir(data_dir)):
+            if (name.startswith("ledger.jsonl.")
+                    and name[len("ledger.jsonl."):].isdigit()):
+                paths.append(os.path.join(data_dir, name))
+    except OSError:
+        pass
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                for line in fh:
+                    if '"close"' not in line:
+                        continue
+                    try:
+                        row = json.loads(line)
+                        if row.get("kind") == "close":
+                            total += float(row.get("pnl_usd") or 0.0)
+                    except (ValueError, TypeError):
+                        continue
+        except OSError:
+            continue
+    _LIFE_CACHE[data_dir] = (now, total)
+    return total
+
+
 def _money(v: float) -> Text:
     s = f"{v:+,.2f}$" if abs(v) < 10_000 else f"{v:+,.0f}$"
     return Text(s, style="green" if v > 0 else "red" if v < 0 else "dim")
@@ -73,6 +114,7 @@ def _header(data_dir: str, cfg) -> Panel:
     t.add_column(justify="center")
     t.add_column(justify="right")
     left = Text.assemble("day ", _money(day), "   recent ", _money(life),
+                         "   lifetime ", _money(_lifetime_realized(data_dir)),
                          f"   equity ${eq:,.0f}")
     mid = Text(f"positions {len(pos)}   spent "
                f"{st.get('day_spent_sol', 0):.2f}/"

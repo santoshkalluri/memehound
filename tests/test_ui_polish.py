@@ -76,3 +76,14 @@ def test_mirror_feed_fans_out_and_reads_from_primary():
     assert "W1" not in a.wanted and "W1" not in b.wanted
     a.bytes_in = 123
     assert m.bytes_in == 123          # budgets meter the primary only
+
+
+def test_pulse_lifetime_reads_full_ledger_not_200_window(tmp_path):
+    import json as _json
+    from memehound.pulse import _lifetime_realized
+    rows = [{"kind": "close", "pnl_usd": 1.0} for _ in range(300)]
+    (tmp_path / "ledger.jsonl.1700000000").write_text(
+        "".join(_json.dumps(r) + "\n" for r in rows[:100]))
+    (tmp_path / "ledger.jsonl").write_text(
+        "".join(_json.dumps(r) + "\n" for r in rows[100:]))
+    assert _lifetime_realized(str(tmp_path), ttl=0.0) == 300.0
