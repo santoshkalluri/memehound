@@ -2070,6 +2070,57 @@ class App:
                 except asyncio.TimeoutError:
                     pass
 
+        async def ear_grader_loop():
+            """Ear arrivals (GMGN TG / Cielo → v2 Wallet Book) flow into the
+            grading queue via the bridge's ear-ungraded export. The ears were
+            the widest wallet intake with ZERO judged output (2026-07-14:
+            238 grades/day, none via ears) — and more graded wallets is the
+            proven lever for the convergence quorum ($1.90/trade vs the
+            8-cent single copy). Grade-only: adopt_import_passers adopts
+            A-tier passers through the same audited path as imports."""
+            scfg = self.cfg.scout
+            per_run = int(getattr(scfg, "ear_grade_per_run", 0))
+            if per_run <= 0:
+                return
+            every = max(5.0, float(getattr(scfg,
+                                           "ear_grade_every_min", 60))) * 60
+            path = os.path.join(self.cfg.data_dir, "v2", "ear-ungraded.txt")
+            grade_url = getattr(getattr(self.cfg, "grade", object()),
+                                "rpc_url", "") or ""
+            alch = getattr(getattr(self.cfg, "alchemy", None),
+                           "grader_url", "") or None
+            grade_rpc = (Rpc(grade_url, fallback_url=alch) if grade_url
+                         else self.rpc)
+            try:                    # let the bridge write its first export
+                await asyncio.wait_for(stop.wait(), timeout=120)
+                return
+            except asyncio.TimeoutError:
+                pass
+            while not stop.is_set():
+                try:
+                    cands = scout_mod.ear_candidates(
+                        path, self.store, scfg.regrade_after_h, per_run)
+                    if cands:
+                        self.log(f"📡 ear grader: {len(cands)} never-judged "
+                                 f"ear wallet(s) — chain grader decides")
+                        for w in cands:
+                            self.audit.write(
+                                "scout", "nomination", wallet=w,
+                                decision="grade", reason="tg-ear",
+                                evidence={"via": "tg-ear"})
+                        stats = await grade_wallets(
+                            self, cands, rpc=grade_rpc, via="tg-ear",
+                            progress=self.log)
+                        self.log(f"📡 ear grader: {stats['graded']} graded, "
+                                 f"{stats['passed']} passed the bar")
+                except Exception as e:
+                    self.log(f"ear grader error: {e!r}")
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=every)
+                    return
+                except asyncio.TimeoutError:
+                    pass
+
         async def scan_loop():
             while not stop.is_set():
                 t0 = time.time()
@@ -2323,6 +2374,7 @@ class App:
                  asyncio.create_task(self.tracker.run(stop)),
                  asyncio.create_task(scout_loop()),
                  asyncio.create_task(solanatracker_loop()),
+                 asyncio.create_task(ear_grader_loop()),
                  asyncio.create_task(tick_loop()),
                  asyncio.create_task(ui_command_loop())]
         # jito tip-floor poller (jito.tip_floor): free landed-tip percentiles

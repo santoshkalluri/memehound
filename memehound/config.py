@@ -120,6 +120,10 @@ DEFAULTS = {
         "slow_min_bags": 2,         # …OR this many live moonbags (kept >=25%, 2h+)
         "slow_max_wallets": 8,      # slow roster cap — separate from the fast 40
         "auto_every_min": 20,       # rerun scout inside `watch` this often (0 = off)
+        "ear_grade_per_run": 0,     # ear-arrival grading batch (0 = off): never-
+                                    # judged TG/Cielo wallets from the bridge's
+                                    # ear-ungraded export, graded on grade.rpc_url
+        "ear_grade_every_min": 60,  # ear grading cadence
         "regrade_after_h": 24,      # don't re-grade a wallet sooner than this
         "revalidate_after_h": 6,    # tracked wallets re-earn their spot this often
         "demote_strikes": 2,        # failed revalidations before demotion

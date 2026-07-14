@@ -567,10 +567,36 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
     return grades
 
 
-IMPORT_VIAS = ("import", "st-leader")   # batch-graded nomination channels:
-                                        # wallet files and the SolanaTracker
-                                        # leaderboard ride the same adoption
-                                        # path (chain grader already judged)
+IMPORT_VIAS = ("import", "st-leader", "tg-ear")
+                                        # batch-graded nomination channels:
+                                        # wallet files, the SolanaTracker
+                                        # leaderboard and the TG/Cielo ears
+                                        # ride the same adoption path (the
+                                        # chain grader already judged)
+
+
+def ear_candidates(path: str, store: Store, regrade_after_h: float,
+                   cap: int) -> list[str]:
+    """Never-judged wallets from the bridge's ear-ungraded export.
+
+    The file is newest-first; junk lines and anything the scout already
+    knows (roster or fresh grade) are dropped, so every slot in `cap` is
+    spent on genuinely new blood."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            rows = [ln.strip() for ln in fh]
+    except OSError:
+        return []
+    out: list[str] = []
+    for w in rows:
+        if not w or len(w) < 30 or w.startswith("#"):
+            continue
+        if w in store.wallets or store.graded_recently(w, regrade_after_h):
+            continue
+        out.append(w)
+        if len(out) >= cap:
+            break
+    return out
 
 
 def slow_candidate(row: dict, scfg) -> bool:

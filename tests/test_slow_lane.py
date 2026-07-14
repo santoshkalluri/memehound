@@ -243,3 +243,34 @@ def test_slow_position_survives_restart(cfg):
     assert pos is not None
     assert pos.reason.startswith("slow-copy:")
     assert pos.leader == "WSLOW"
+
+
+# ------------------------------------------------------------- ear candidates
+
+def test_ear_candidates_filters_known_and_junk(cfg, tmp_path):
+    store = scout.Store(str(tmp_path))
+    w_new = "E" + "1" * 40
+    w_tracked = "E" + "2" * 40
+    w_graded = "E" + "3" * 40
+    store.wallets[w_tracked] = {"net_sol": 5.0}
+    store.graded[w_graded] = {"at": time.time(), "passed": False}
+    path = tmp_path / "ear-ungraded.txt"
+    path.write_text("\n".join(["# comment", "junk", w_new, w_tracked,
+                               w_graded]) + "\n")
+    out = scout.ear_candidates(str(path), store, 24, cap=10)
+    assert out == [w_new]
+    # cap respected
+    many = ["F" + str(i) * 40 for i in range(5)]
+    path.write_text("\n".join(many) + "\n")
+    assert len(scout.ear_candidates(str(path), store, 24, cap=3)) == 3
+    # missing file degrades to empty
+    assert scout.ear_candidates(str(tmp_path / "nope.txt"), store, 24, 5) == []
+
+
+def test_tg_ear_passers_ride_the_import_adoption_path(cfg, tmp_path):
+    store = scout.Store(str(tmp_path))
+    store.graded["E" + "9" * 40] = {"passed": True, "via": "tg-ear",
+                                    "closed_trades": 8, "wins": 6,
+                                    "net_sol": 12.0, "median_hold_min": 3.0}
+    adopted = scout.adopt_import_passers(store, cfg.scout)
+    assert adopted == 1 and ("E" + "9" * 40) in store.wallets
