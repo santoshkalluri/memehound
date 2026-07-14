@@ -298,18 +298,20 @@ class Bridge:
                                  "reason": reason}) + "\n")
 
     # -- seam #4-lite: live mirror of scout grades ------------------------------
-    def _maybe_reload_grades(self) -> None:
+    def _maybe_reload_grades(self) -> bool:
         """graded.json is rewritten by the scout; when its mtime moves,
-        re-mirror so lanes/transports track scout decisions automatically."""
+        re-mirror so lanes/transports track scout decisions automatically.
+        Returns True when a re-mirror actually happened."""
         path = os.path.join(self.data_dir, "graded.json")
         try:
             mtime = os.stat(path).st_mtime
         except FileNotFoundError:
-            return
+            return False
         if mtime == getattr(self, "_graded_mtime", None):
-            return
+            return False
         self._graded_mtime = mtime
         self.seed_wallets()
+        return True
 
     # -- seed the Wallet Book from v1's earned corpus ----------------------------
     def seed_wallets(self) -> dict:
@@ -406,10 +408,16 @@ class Bridge:
         now = time.time()
         self._dirty += n
         if now - self._last_tick > TICK_EVERY_S:
-            self.book.tick(now)
-            self._maybe_reload_grades()
+            # dirty only when the tick actually changed the book: an
+            # unconditional +=1 made the "dirty-gated" full snapshot fire
+            # every 900s regardless (280MB book x 96 rewrites/day = the bulk
+            # of 35GB/day measured writes). Tier demotions are derived from
+            # timestamps, so ones lost to a crash re-derive on the next tick.
+            self._dirty += self.book.tick(now)
+            graded_moved = self._maybe_reload_grades()
+            if graded_moved:
+                self._dirty += 1
             self._last_tick = now
-            self._dirty += 1
         if now - self._last_book_snapshot > BOOK_SNAPSHOT_EVERY_S:
             if self._dirty:
                 self.snapshot()
