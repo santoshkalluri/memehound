@@ -1220,6 +1220,15 @@ class App:
                 self.slow_wallets.add(w)
                 self.tracker.track(w, meta.get("label", "slow"), priority=10)
         self.trader.slow_leaders = self.slow_wallets   # shared set, app syncs
+
+        def _hands(w: str) -> str:
+            # live view over the in-process store: rosters first (freshest
+            # revalidation), then the graded book; unknown stays "" (never
+            # diamond). Consumed by the ghost leader-keep A/B only.
+            row = (self.store.wallets.get(w) or self.store.slow.get(w)
+                   or self.store.graded.get(w))
+            return scout_mod.hands_for(row) if row else ""
+        self.trader.hands_lookup = _hands
         self.tracker.listeners.append(self.on_event)
 
     def log(self, msg: str):

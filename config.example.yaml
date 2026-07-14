@@ -346,6 +346,12 @@ tracked_wallets: []        # optional manual additions; `scout` fills data/track
 #                           # .json) as a diamond bag: no trail, no stop, no
 #                           # max-hold, no conviction. Exits only via the
 #                           # warden rug reflex or the vault floor below.
+#   leader_keep: true       # 2026-07-14: max-hold on a copy of a 💎-hands
+#                           # leader (kept bags / ridden 5x) doesn't mirror-
+#                           # close the ghost while that leader observably
+#                           # still holds — the ghost leaves when THEY sell
+#                           # >=50%, on the ladder trail, or the dead reap.
+#                           # 🧻/mid/unknown leaders ride the plain ladder.
 
 # vault:                    # diamond-bag catastrophic floor (placeholders —
 #   floor_frac: 0.25        # the pending mcap study tunes them): a bag whose

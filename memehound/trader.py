@@ -262,6 +262,12 @@ class Trader:
         # their buys route to on_slow_event, never the fast copy path
         self.slow_leaders: set[str] = set()
         self._slow_regime_ok = True               # log transitions once
+        # leader-keep (ghost A/B): app wires a live hands lookup over the
+        # scout store; default "unknown" never grades diamond. The trigger
+        # buy's token size seeds the ghost's leader-flow bookkeeping —
+        # recorded here because the wallet event is gone by open() time.
+        self.hands_lookup = lambda w: ""
+        self._leader_buy_tokens: dict[tuple, tuple] = {}  # (mint,w) -> (qty,ts)
         self._inflight: set[str] = set()          # mints mid-open/close
         self._opening: set[str] = set()           # entries in flight (slot cap)
         self.fees = None            # PriorityFees (fees.priority_estimate):
@@ -729,6 +735,20 @@ class Trader:
             # not just the leader's
             self.conviction.note_event(ev.mint, ev.wallet, ev.side,
                                        ev.sol_amount, ev.ts)
+        # leader-keep bookkeeping (ghost A/B): the ghost may still ride mints
+        # the real book already closed — its leader-flow view must not stop
+        # at self.positions. Buys are also remembered briefly so open() can
+        # seed the ghost with the trigger buy's size.
+        self.ghost.on_leader_event(ev.mint, ev.wallet, ev.side,
+                                   ev.token_amount, ev.ts)
+        if ev.side == "BUY" and ev.token_amount:
+            self._leader_buy_tokens[(ev.mint, ev.wallet)] = (
+                ev.token_amount, ev.ts or time.time())
+            if len(self._leader_buy_tokens) > 500:
+                cutoff = time.time() - 1800
+                self._leader_buy_tokens = {
+                    k: v for k, v in self._leader_buy_tokens.items()
+                    if v[1] >= cutoff} or {}
         if ev.side == "SELL":
             pos = self.positions.get(ev.mint)
             mode = str(self.cfg.exits.follow_leader_sell).lower()
@@ -960,6 +980,13 @@ class Trader:
         if pos is not None:
             self.conviction.note_event(ev.mint, ev.wallet, ev.side,
                                        ev.sol_amount, ev.ts)
+        # same leader-flow bookkeeping as the fast path: the ghost mirrors
+        # slow copies too, and its leader-keep view must survive our exit
+        self.ghost.on_leader_event(ev.mint, ev.wallet, ev.side,
+                                   ev.token_amount, ev.ts)
+        if ev.side == "BUY" and ev.token_amount:
+            self._leader_buy_tokens[(ev.mint, ev.wallet)] = (
+                ev.token_amount, ev.ts or time.time())
         if ev.side == "SELL":
             if (pos is not None and pos.reason.startswith("slow-copy")
                     and pos.leader == ev.wallet):
@@ -1192,8 +1219,12 @@ class Trader:
                        decimals=tok.decimals, pair_address=tok.pair_address,
                        entry_liq=tok.liquidity_usd, entry_score=tok.score)
         self.positions[tok.mint] = pos
+        seed = self._leader_buy_tokens.pop((tok.mint, leader), (0.0, 0.0))
         self.ghost.on_open(tok.mint, tok.symbol, entry, usd_in,
-                           entry_liq=tok.liquidity_usd)
+                           entry_liq=tok.liquidity_usd,
+                           leader=leader,
+                           hands=(self.hands_lookup(leader) if leader else ""),
+                           leader_tokens=seed[0])
         self.day_spent_sol += sol
         self.overall_spent_sol += sol
         self.overall_spent_usd += usd_in
@@ -1275,7 +1306,7 @@ class Trader:
             pos.exit_price = fill
             pos.exit_reason = why
             self.closed.append(self.positions.pop(mint))
-            self.ghost.on_real_close(mint, pos.exit_price)
+            self.ghost.on_real_close(mint, pos.exit_price, reason=why)
             self.consec_losses = 0 if pos.realized_usd > 0 else self.consec_losses + 1
             self.conviction.forget(mint)
             self.conv_scores.pop(mint, None)

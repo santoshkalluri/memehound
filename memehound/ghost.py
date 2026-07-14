@@ -25,6 +25,20 @@ stop fires the FINAL close on a winner, only 80% sells; the other 20%
 becomes a DIAMOND BAG in the vault (vault.py, data/ghost_vault.json) —
 no trail, no stop, no max-hold, exits only on the warden's rug reflex or
 the catastrophic floor.
+
+`ghost: {leader_keep: true}` (2026-07-14): copy positions whose leader
+grades DIAMOND hands (kept bags / ridden 5x — scout hands grade) borrow the
+leader's patience. When the real bot's CLOCK exit (max-hold) closes such a
+copy while the leader still holds, the ghost does NOT mirror-close — it
+keeps riding until the leader sells >=50% of what we watched them buy
+(then we leave with them), the ladder's own bank/trail takes over past
++50%, or the dead-route reap fires. Paper/mid leaders get the plain ladder:
+their patience is measured absent, so ours stays ours. Never holds blind:
+keeping requires the leader's buy size to have been observed on the feed;
+an unobserved leader falls back to the ladder. Measured motive: 10/40
+roster wallets hold live bags (one 26 bags, one 70% kept 23.6 days) while
+our copies clock out at 6h — the febu complaint, A/B-tested before any
+real behavior changes.
 """
 from __future__ import annotations
 
@@ -82,6 +96,11 @@ FEAT_FRESH_S = 600           # mark-time features stick this long (like cond);
 # "we sold the lot and it went 2M→100M without us". Winners only: a shallow
 # bank plus a deep trail CAN print a small loser, and losers never bag.
 BAG_FRAC = 0.20
+# --- leader-keep (ghost.leader_keep) -----------------------------------------
+# a leader sell of >=50% of the tokens we watched them accumulate since our
+# entry counts as "leader exited" — smaller trims are how diamond hands bank
+CLOCK_EXITS = ("max-hold",)   # real-bot exits that are a CLOCK, not a verdict
+LEADER_EXIT_FRAC = 0.50
 
 
 class Ghost:
@@ -92,6 +111,7 @@ class Ghost:
         # they opened under (recorded per-position as p["policy"])
         self.moonshot = bool(getattr(g, "moonshot_ladder", False)) if g else False
         self.diamond = bool(getattr(g, "diamond_bag", False)) if g else False
+        self.leader_keep = bool(getattr(g, "leader_keep", False)) if g else False
         self.log = log or (lambda *_: None)
         self.state_path = os.path.join(data_dir, "ghost_state.json")
         self.ledger_path = os.path.join(data_dir, "ghost-ledger.jsonl")
@@ -107,7 +127,9 @@ class Ghost:
 
     # ---------------------------------------------------------------- intake
     def on_open(self, mint: str, symbol: str, price: float, usd: float,
-                entry_liq: float = 0.0, now: float | None = None):
+                entry_liq: float = 0.0, now: float | None = None,
+                leader: str = "", hands: str = "",
+                leader_tokens: float = 0.0):
         if not self.enabled or not price or not usd:
             return
         prev = self.pos.get(mint)
@@ -127,9 +149,17 @@ class Ghost:
                 "state": "open", "opened": now, "last_px_t": now,
                 "last_px": price,
                 "policy": "ladder" if self.moonshot else "classic",
+                # leader-keep bookkeeping: who led us in, their measured
+                # temperament, and their observed token flow since our entry
+                # (the trigger buy seeds it — zero seed = unobservable =
+                # never kept)
+                "leader": leader, "hands": hands,
+                "ldr_bought": float(leader_tokens or 0.0), "ldr_sold": 0.0,
             }
             self._ledger({"t": now, "ev": "open", "mint": mint,
-                          "symbol": symbol, "price": price, "usd": usd})
+                          "symbol": symbol, "price": price, "usd": usd,
+                          "policy": self.pos[mint]["policy"],
+                          "hands": hands})
             self._save(now, force=True)   # an open must survive a crash
             self._housekeep(now)
         except Exception:
@@ -191,7 +221,9 @@ class Ghost:
         if p["state"] == "moonbag":
             self._save(now)
             return
-        if p.get("policy") == "ladder":
+        if p.get("policy") in ("ladder", "leader-keep"):
+            # leader-keep is the ladder plus borrowed patience — the bank
+            # and trail keep managing a kept position exactly the same
             self._ladder(p, price, now)
             self._save(now)
             return
@@ -300,6 +332,7 @@ class Ghost:
                     self._ledger({"t": now, "ev": "ladder-trail-close",
                                   "mint": mint, "price": price,
                                   "peak": p["peak"], "keep": keep,
+                                  "policy": p.get("policy"),
                                   "bag_usd": round(bag * price, 2),
                                   "banked": round(p["banked"], 2),
                                   "pnl": round(p["banked"] - p["invested"], 2)})
@@ -344,29 +377,88 @@ class Ghost:
             except Exception:
                 self.errors += 1
 
+    def on_leader_event(self, mint: str, wallet: str, side: str,
+                        tokens: float, now: float | None = None):
+        """Wallet-feed event from OUR leader in a mint the ghost still rides.
+        Tracks their token flow since our entry; a >=50% sell releases a
+        kept position — we borrowed the leader's patience, so we leave when
+        they do (at last seen price: the sell event itself carries none)."""
+        if not self.enabled:
+            return
+        try:
+            p = self.pos.get(mint)
+            if (not p or p["state"] != "open"
+                    or wallet != p.get("leader") or not tokens):
+                return
+            now = now or time.time()
+            if (side or "").upper() == "BUY":
+                p["ldr_bought"] = p.get("ldr_bought", 0.0) + tokens
+            else:
+                p["ldr_sold"] = p.get("ldr_sold", 0.0) + tokens
+                if p.get("kept") and self._leader_exited(p):
+                    px = p.get("last_px") or 0.0
+                    p["banked"] += p["tokens"] * px
+                    p["tokens"] = 0.0
+                    p["state"] = "closed"
+                    self._ledger({"t": now, "ev": "leader-exit-close",
+                                  "mint": mint, "price": px,
+                                  "peak": p["peak"],
+                                  "policy": p.get("policy"),
+                                  "banked": round(p["banked"], 2),
+                                  "pnl": round(p["banked"] - p["invested"],
+                                               2)})
+            self._save(now)
+        except Exception:
+            self.errors += 1
+
+    @staticmethod
+    def _leader_exited(p: dict) -> bool:
+        bought = p.get("ldr_bought", 0.0)
+        return bought > 0 and p.get("ldr_sold", 0.0) >= LEADER_EXIT_FRAC * bought
+
     def on_real_close(self, mint: str, price: float | None,
-                      now: float | None = None):
+                      now: float | None = None, reason: str = ""):
         """Real bot fully exited. Unconfirmed ghost positions mirror the
-        close (isolates the runner variable); confirmed ones keep riding."""
+        close (isolates the runner variable); confirmed ones keep riding.
+
+        leader_keep divergence: a CLOCK exit (max-hold — a timer, not a
+        verdict on the coin) on a diamond-hands leader's copy does NOT
+        mirror while that leader observably still holds. Every judgment
+        exit (stop-loss, rug, dev-sold, leader-sold…) mirrors as before —
+        the policy borrows patience, never overrides safety."""
         if not self.enabled:
             return
         try:
             p = self.pos.get(mint)
             if not p or p["state"] != "open":
                 return
+            now = now or time.time()
+            if (self.leader_keep and p.get("policy") == "ladder"
+                    and reason in CLOCK_EXITS
+                    and p.get("hands") == "diamond"
+                    and p.get("ldr_bought", 0.0) > 0
+                    and not self._leader_exited(p) and not p.get("kept")):
+                p["kept"] = True
+                p["policy"] = "leader-keep"   # A/B scoreboard splits on this
+                self._ledger({"t": now, "ev": "leader-keep", "mint": mint,
+                              "reason": reason, "peak": p["peak"],
+                              "price": p.get("last_px") or 0.0,
+                              "leader": p.get("leader", "")})
+                self._save(now, force=True)
+                return
             # "confirmed" = the policy's first divergence point: the +50%
             # bank for the ladder, add-1 (1.75x) for the classic policy —
             # so each A/B isolates behavior past its own checkpoint
-            bar = (LADDER_BANK_X if p.get("policy") == "ladder"
+            bar = (LADDER_BANK_X if p.get("policy") in ("ladder", "leader-keep")
                    else CONFIRM1_X)
-            if p["peak"] < bar * p["e"]:
-                now = now or time.time()
+            if p["peak"] < bar * p["e"] and not p.get("kept"):
                 px = price or 0.0
                 p["banked"] += p["tokens"] * px
                 p["tokens"] = 0.0
                 p["state"] = "closed"
                 self._ledger({"t": now, "ev": "mirror-close", "mint": mint,
                               "price": px, "peak": p["peak"],
+                              "policy": p.get("policy"),
                               "banked": round(p["banked"], 2),
                               "pnl": round(p["banked"] - p["invested"], 2)})
                 self._save(now, force=True)
@@ -386,6 +478,7 @@ class Ghost:
                     p["state"] = "closed"
                     self._ledger({"t": now, "ev": "dead", "mint": p["mint"],
                                   "peak": p["peak"],
+                                  "policy": p.get("policy"),
                                   "banked": round(p["banked"], 2),
                                   "pnl": round(p["banked"] - p["invested"], 2)})
             self._save(now)

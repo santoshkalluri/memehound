@@ -346,6 +346,11 @@ DEFAULTS = {
                                     # trail 50%-wide until 5x, then 30%
         "diamond_bag": False,       # ladder trail-close on a WINNER sells 80%
                                     # and vaults 20% as a diamond bag
+        "leader_keep": False,       # 2026-07-14: a CLOCK exit (max-hold) on a
+                                    # diamond-hands leader's copy doesn't
+                                    # mirror-close while that leader still
+                                    # holds — ride until THEY sell (>=50%),
+                                    # the ladder trail, or the dead reap
                                     # (vault.py) — the fix for "we sold the
                                     # lot and it ran 2M→100M without us"
     },
