@@ -34,7 +34,7 @@ def test_dead_token_zero_score_is_banked(tmp_path):
     sh = Shadow(str(path))
     sh.mark("copy-taken", tok("DEAD"))
     sh.marks[0]["t0"] = time.time() - 14400 * 1.5 - 1000   # long past +4h
-    sh.fill({})                                      # no route -> scored 0.0
+    sh.fill({"OTHER": 1.0})     # feed alive, no route for DEAD -> scored 0.0
     rows = read(path)
     assert rows[0]["p240"] == 0.0
 
@@ -78,3 +78,24 @@ def test_monster_conditions_strict_and_veto():
     cond, veto = monster_conditions(pos, tok2, None)
     assert (cond, veto) == (0, False)
     assert monster_conditions(pos, tok, "spam")[1] is True
+
+
+def test_feed_outage_defers_dead_scoring(tmp_path):
+    # empty sweep = the price feed is down: pending marks must NOT be
+    # written off as permanent 0.0 misses (that poisons the regime gates)
+    sh = Shadow(str(tmp_path / "shadow-scored.jsonl"))
+    sh.mark("fresh-green", tok())
+    sh.marks[0]["t0"] = time.time() - 14400 * 1.5 - 1000   # past every deadline
+    sh.fill({})                                      # outage sweep
+    assert sh.marks[0]["p60"] is None and sh.marks[0]["p240"] is None
+    sh.fill({"OTHER": 1.0})                          # feed back, M1 unroutable
+    assert sh.marks == [] or sh.marks[0]["p240"] is not None  # scored+banked
+
+
+def test_dead_token_still_scores_zero_when_feed_alive(tmp_path):
+    path = tmp_path / "shadow-scored.jsonl"
+    sh = Shadow(str(path))
+    sh.mark("fresh-green", tok())
+    sh.marks[0]["t0"] = time.time() - 14400 * 1.5 - 1000
+    sh.fill({"OTHER": 1.0})                          # alive feed, no route M1
+    assert read(path)[0]["p240"] == 0.0              # survivor-bias kill kept

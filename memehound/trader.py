@@ -161,6 +161,13 @@ class Shadow:
 
     def fill(self, prices: dict[str, float]):
         now = time.time()
+        # an empty sweep = the price feed itself is down (the sweep prices
+        # the whole radar, not just positions). Scoring "dead" then would
+        # write permanent 0.0 misses across every pending mark and poison
+        # the regime gates — the reaper got outage-awareness (3-way verdict),
+        # the shadow scorer needs the same restraint. Deads score on the
+        # next sweep that prices anything at all.
+        feed_alive = bool(prices)
         for m in self.marks:
             p = prices.get(m["mint"])
             for delay, key in ((900, "p15"), (3600, "p60"), (14400, "p240")):
@@ -168,7 +175,7 @@ class Shadow:
                     continue
                 if p and now >= m["t0"] + delay:
                     m[key] = p
-                elif not p and now >= m["t0"] + delay * 1.5 + 900:
+                elif not p and feed_alive and now >= m["t0"] + delay * 1.5 + 900:
                     # no route this long past the checkpoint = the token is
                     # dead. Scoring it 0 instead of skipping kills the
                     # survivor bias that inflated every hit-rate readout.
