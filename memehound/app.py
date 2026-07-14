@@ -1251,8 +1251,13 @@ class App:
         """CLI one-shot beside a running daemon: read everything, write
         nothing, trade nothing — two engines must never share one book."""
         self.trader.persist = False
-        for k in ("enabled", "fresh_green_paper", "smart_inflow_paper"):
+        for k in ("enabled", "fresh_green_paper", "smart_inflow_paper",
+                  "whale_fomo_paper"):
             self.cfg.copy.as_dict()[k] = False
+        # ghost writes ghost_state.json + ghost-ledger.jsonl on its own —
+        # a passive one-shot racing the daemon's ghost saves violates the
+        # same two-engines-one-book rule the flags above protect
+        self.trader.ghost.enabled = False
         self.log("👓 daemon owns the book — running read-only")
 
     async def _st_token_intel(self, tok: Token):

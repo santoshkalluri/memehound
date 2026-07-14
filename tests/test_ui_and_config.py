@@ -2833,3 +2833,15 @@ def test_trade_watchdog_flags_breaker_skip_reasons(cfg, monkeypatch):
     assert "paper-live-risk-daily-loss" in report["flags"]
     assert "entry-breaker-skips" in report["flags"]
     assert "paper-live-risk-daily-loss" in note
+
+
+def test_make_passive_disables_all_paper_lanes_and_ghost(cfg):
+    from memehound.app import App
+    app = App(cfg)
+    app.trader.ghost.enabled = True            # pretend config armed it
+    app.make_passive()
+    c = app.cfg.copy
+    assert not c.enabled and not c.fresh_green_paper
+    assert not c.smart_inflow_paper and not c.whale_fomo_paper
+    assert app.trader.persist is False
+    assert app.trader.ghost.enabled is False   # no ghost writes either
