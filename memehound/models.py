@@ -146,6 +146,15 @@ class WalletEvent:
         return asdict(self)
 
 
+# hands-grade thresholds (leader-keep policy, 2026-07-14): patience must be
+# PROVEN before any rule borrows it, and impatience must be a real record,
+# not a thin one
+HANDS_DIAMOND_BAGS = 1
+HANDS_DIAMOND_MULT = 5.0
+HANDS_PAPER_MIN_TRADES = 5
+HANDS_PAPER_MAX_MULT = 2.0
+
+
 @dataclass
 class WalletGrade:
     """Scout verdict on a wallet's recent performance."""
@@ -170,9 +179,29 @@ class WalletGrade:
     def win_rate(self) -> float:
         return self.wins / self.closed_trades if self.closed_trades else 0.0
 
+    @property
+    def hands(self) -> str:
+        """diamond / paper / mid — the HOLD temperament of a wallet.
+
+        Diamond = proven patience (keeps a real bag, or has ridden a win
+        past 5x); paper = a real record of never letting a winner run
+        (>=5 closed, best under 2x, zero bags). Everything else — including
+        thin records — is mid, and mid is treated like paper wherever the
+        grade drives behavior: when unsure, we don't borrow patience
+        (roster split measured 2026-07-14: 15 diamond / 2 paper / 23 mid)."""
+        if self.bags_held >= HANDS_DIAMOND_BAGS or \
+                self.best_multiple >= HANDS_DIAMOND_MULT:
+            return "diamond"
+        if (self.closed_trades >= HANDS_PAPER_MIN_TRADES
+                and self.best_multiple < HANDS_PAPER_MAX_MULT
+                and self.bags_held == 0):
+            return "paper"
+        return "mid"
+
     def as_dict(self):
         d = asdict(self)
         d["win_rate"] = round(self.win_rate, 3)
+        d["hands"] = self.hands
         return d
 
 

@@ -222,14 +222,27 @@ def sensor_candidate(g: WalletGrade, scfg) -> bool:
             or (g.closed_trades >= 2 and g.net_sol > 0 and g.win_rate >= 0.5))
 
 
+def hands_for(row: dict) -> str:
+    """Hands grade for a STORED row (fresh rows carry `hands`; rows graded
+    before 2026-07-14 don't — recompute from the same fields)."""
+    h = row.get("hands")
+    if h in ("diamond", "paper", "mid"):
+        return h
+    return WalletGrade(wallet=row.get("wallet", ""),
+                       closed_trades=int(row.get("closed_trades") or 0),
+                       best_multiple=float(row.get("best_multiple") or 0.0),
+                       bags_held=int(row.get("bags_held") or 0)).hands
+
+
 def label_for(g: WalletGrade, via: str = "") -> str:
     tier = ("S" if g.net_sol >= 10 and g.win_rate >= 0.7 else
             "A" if g.net_sol >= 3 and g.win_rate >= 0.6 else "B")
     tag = {"winner": "💰", "birdeye": "🐦", "launchwin": "🎓",
            "position": "🐳", "gmgn-smartmoney": "🧠",
            "gmgn-kol": "📣", "st-leader": "🏆"}.get(via, "")
-    return (f"scout:{tier}{tag} {g.win_rate:.0%} wr, {g.net_sol:+.1f} SOL, "
-            f"{g.closed_trades} trades")
+    hands = {"diamond": "💎", "paper": "🧻"}.get(g.hands, "")
+    return (f"scout:{tier}{tag}{hands} {g.win_rate:.0%} wr, "
+            f"{g.net_sol:+.1f} SOL, {g.closed_trades} trades")
 
 
 def sensor_label_for(g: WalletGrade, via: str = "") -> str:
@@ -649,7 +662,12 @@ def adopt_slow_passers(store: Store, scfg, say=None, audit=None) -> int:
                              WalletGrade(wallet=w,
                                          closed_trades=int(row.get("closed_trades") or 0),
                                          wins=int(row.get("wins") or 0),
-                                         net_sol=net),
+                                         net_sol=net,
+                                         # hands marker in the label must be
+                                         # faithful — a partial reconstruction
+                                         # reads 🧻 for a bag-holder
+                                         best_multiple=float(row.get("best_multiple") or 0.0),
+                                         bags_held=int(row.get("bags_held") or 0)),
                              row.get("via", ""))}
         if len(store.slow) > cap:
             ranked = sorted(store.slow.items(),
@@ -702,6 +720,8 @@ def adopt_import_passers(store: Store, scfg, say=None, audit=None) -> int:
                         best_multiple=float(row.get("best_multiple") or 0.0),
                         median_hold_min=float(row.get("median_hold_min")
                                               or 0.0),
+                        bags_held=int(row.get("bags_held") or 0),
+                        oldest_bag_h=float(row.get("oldest_bag_h") or 0.0),
                         swaps_seen=int(row.get("swaps_seen") or 0))
         store.add(g, scfg.max_wallets, "import")
         adopted += 1
