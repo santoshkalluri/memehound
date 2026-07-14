@@ -337,6 +337,13 @@ class Trader:
         # right after a restart must not write a healthy position off at -100%
         now = time.time()
         self.last_price_at = {m: now for m in self.positions}
+        # re-entry cooldowns rebuilt from the persisted close book — a deploy
+        # restart must not let a leader rebuy walk us straight back into a
+        # mint we stopped out of minutes ago
+        for p in self.closed:
+            ts = float(getattr(p, "closed", 0.0) or 0.0)
+            if now - ts < REENTRY_COOLDOWN_S:
+                self.recently_closed[p.mint] = ts
 
     def save(self):
         """Atomic: write tmp + rename, so a crash mid-write can never leave a

@@ -566,3 +566,14 @@ def test_ledger_row_survives_cancellation_on_fee_await(cfg):
     assert closes and closes[-1]["mint"] == "MINT1"
     assert closes[-1]["prio_fee"] is None
     assert not t.positions                      # booking + journal consistent
+
+
+def test_reentry_cooldown_survives_restart(cfg):
+    t = Trader(cfg, cfg.data_dir)
+    run(t.open(make_tok(), 0.1, "test", "", 80.0))
+    run(t.close("MINT1", 0.5, "stop-loss", 80.0))
+    assert t.recently_closed.get("MINT1")
+    t.save()
+    t2 = Trader(cfg, cfg.data_dir)                # deploy/crash restart
+    assert t2.recently_closed.get("MINT1"), \
+        "restart cleared the 1h re-buy lock"
