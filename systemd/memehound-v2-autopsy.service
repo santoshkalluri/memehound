@@ -5,3 +5,4 @@ Description=memehound v2 mooner autopsy (daily recall/capture reading)
 Type=oneshot
 WorkingDirectory=/home/user/f2/memehound
 ExecStart=/bin/bash -c 'exec /home/user/f2/memehound/.venv/bin/python -m v2.autopsy --data data --fetch --out data/v2/autopsy-$(date +%%F).json'
+ExecStartPost=/home/user/f2/memehound/.venv/bin/python run.py brief
