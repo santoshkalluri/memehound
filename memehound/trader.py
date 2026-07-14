@@ -1382,7 +1382,9 @@ class Trader:
         e = self.cfg.exits
         now = time.time()
         for mint in list(self.positions):
-            pos = self.positions[mint]
+            pos = self.positions.get(mint)
+            if pos is None:     # closed mid-sweep by tick/warden/manual —
+                continue        # a KeyError here would abort the whole sweep
             tok = tokens.get(mint)
             price = prices.get(mint) or 0.0
             if not price:

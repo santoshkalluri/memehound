@@ -519,3 +519,24 @@ def test_graded_prune_keeps_traderdb_reference_alive(cfg, tmp_path):
                     median_hold_min=30.0)
     store.record(g, passed=True)
     assert db.tier("FRESH") == "proven"    # live reference survived the prune
+
+
+def test_refresh_survives_concurrent_close_mid_sweep(cfg):
+    # warden/tick/manual can pop a position while refresh awaits inside an
+    # earlier position's ladder; the sweep must skip it, not KeyError out
+    t = Trader(cfg, cfg.data_dir)
+    for m in ("AAA", "BBB", "CCC"):
+        run(t.open(make_tok(m), 0.1, "test", "", 80.0))
+    seen = []
+    real_ladder = t._exit_ladder
+
+    async def ladder(mint, pos, tok, price, sol_price, now):
+        seen.append(mint)
+        if mint == "AAA":                       # concurrent close of BBB
+            t.positions.pop("BBB")
+        return await real_ladder(mint, pos, tok, price, sol_price, now)
+
+    t._exit_ladder = ladder
+    prices = {"AAA": 1.0, "BBB": 1.0, "CCC": 1.0}
+    run(t.refresh(prices, {}, 80.0))
+    assert seen == ["AAA", "CCC"]               # BBB skipped, CCC still swept
