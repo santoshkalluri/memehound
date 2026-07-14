@@ -116,6 +116,9 @@ DEFAULTS = {
         "min_net_sol": 0.5,
         "max_wallets": 40,
         "max_sensors": 20,        # watch-only near-misses; no copy entries
+        "slow_min_hold_min": 180,   # slow candidate: median closed hold >= 3h…
+        "slow_min_bags": 2,         # …OR this many live moonbags (kept >=25%, 2h+)
+        "slow_max_wallets": 8,      # slow roster cap — separate from the fast 40
         "auto_every_min": 20,       # rerun scout inside `watch` this often (0 = off)
         "regrade_after_h": 24,      # don't re-grade a wallet sooner than this
         "revalidate_after_h": 6,    # tracked wallets re-earn their spot this often

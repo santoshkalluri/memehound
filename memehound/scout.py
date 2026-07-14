@@ -30,6 +30,7 @@ from .marketstructure import wallet_class
 TRACKED_FILE = "tracked.json"
 GRADED_FILE = "graded.json"
 SENSORS_FILE = "sensors.json"
+SLOW_FILE = "slow-tracked.json"
 GRADE_PARALLEL = 4
 MIN_TAKE_SOL = 0.05          # smaller sells are dust/bot noise, not profit-taking
 MIN_WINNER_TAPE = 35         # wash-traded "winners" only yield the operator's wallets
@@ -243,9 +244,11 @@ class Store:
         self.path = os.path.join(data_dir, TRACKED_FILE)
         self.graded_path = os.path.join(data_dir, GRADED_FILE)
         self.sensors_path = os.path.join(data_dir, SENSORS_FILE)
+        self.slow_path = os.path.join(data_dir, SLOW_FILE)
         self.wallets: dict[str, dict] = self._read(self.path)
         self.graded: dict[str, dict] = self._read(self.graded_path)
         self.sensors: dict[str, dict] = self._read(self.sensors_path)
+        self.slow: dict[str, dict] = self._read(self.slow_path)
         self._sensor_cap: int | None = None
 
     @staticmethod
@@ -274,9 +277,18 @@ class Store:
             mine = self.sensors.get(w)
             if mine is None or row.get("at", 0) > mine.get("at", 0):
                 self.sensors[w] = row
+        for w, row in self._read(self.slow_path).items():
+            if w in self.wallets:
+                continue
+            mine = self.slow.get(w)
+            if mine is None or row.get("at", 0) > mine.get("at", 0):
+                self.slow[w] = row
         for w in list(self.sensors):
             if w in self.wallets:
                 del self.sensors[w]
+        for w in list(self.slow):
+            if w in self.wallets:      # fast roster owns it: no double-copy
+                del self.slow[w]
         if self._sensor_cap is not None and len(self.sensors) > self._sensor_cap:
             ranked = sorted(self.sensors.items(),
                             key=lambda kv: (kv[1].get("net_sol", 0),
@@ -292,7 +304,8 @@ class Store:
             self.graded.update(keep)
         for path, payload in ((self.path, self.wallets),
                               (self.graded_path, self.graded),
-                              (self.sensors_path, self.sensors)):
+                              (self.sensors_path, self.sensors),
+                              (self.slow_path, self.slow)):
             tmp = path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(payload, f, indent=1)
@@ -549,6 +562,7 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
 
     grades = list(await asyncio.gather(*(grade_one(w) for w in cands)))
     adopted = adopt_import_passers(store, scfg, say=say, audit=audit)
+    adopt_slow_passers(store, scfg, say=say, audit=audit)
     store.save()
     return grades
 
@@ -557,6 +571,77 @@ IMPORT_VIAS = ("import", "st-leader")   # batch-graded nomination channels:
                                         # wallet files and the SolanaTracker
                                         # leaderboard ride the same adoption
                                         # path (chain grader already judged)
+
+
+def slow_candidate(row: dict, scfg) -> bool:
+    """Day-scale trader worth copying with day-scale exits.
+
+    Slow = patient closed round-trips (median hold) OR meaningful moonbag
+    keeping (bags) — the two ways patience shows up on chain. The normal
+    profit bar still applies, recomputed from the row's own stats because
+    position-channel rows carry passed=False by design (grade-only until a
+    slow lane existed; it exists now)."""
+    closed = int(row.get("closed_trades") or 0)
+    wins = int(row.get("wins") or 0)
+    net = float(row.get("net_sol") or 0.0)
+    wr = wins / closed if closed else 0.0
+    bar = (closed >= scfg.min_closed_trades and wr >= scfg.min_win_rate
+           and net >= scfg.min_net_sol)
+    if not bar:
+        return False
+    patient = (float(row.get("median_hold_min") or 0.0)
+               >= float(getattr(scfg, "slow_min_hold_min", 180)))
+    baggy = (int(row.get("bags_held") or 0)
+             >= int(getattr(scfg, "slow_min_bags", 2)))
+    return patient or baggy
+
+
+def adopt_slow_passers(store: Store, scfg, say=None, audit=None) -> int:
+    """Fill the slow roster (data/slow-tracked.json) from graded evidence.
+
+    Separate small roster: the fast roster keeps its 40 slots, and a wallet
+    the fast lane already copies never joins (its entries would double-fire).
+    Full-roster floor skip mirrors adopt_import_passers — the adopt/evict
+    churn lesson from 2026-07-14."""
+    say = say or (lambda *_: None)
+    audit = audit or NullAudit()
+    cap = int(getattr(scfg, "slow_max_wallets", 8))
+    adopted = 0
+    for w, row in list(getattr(store, "graded", {}).items()):
+        if w in store.wallets or w in store.slow:
+            continue
+        if not slow_candidate(row, scfg):
+            continue
+        net = float(row.get("net_sol") or 0.0)
+        if len(store.slow) >= cap:
+            floor = min((float(v.get("net_sol") or 0.0)
+                         for v in store.slow.values()), default=0.0)
+            if net <= floor:
+                continue
+        store.slow[w] = {**row, "wallet": w, "at": time.time(),
+                         "label": "slow:" + label_for(
+                             WalletGrade(wallet=w,
+                                         closed_trades=int(row.get("closed_trades") or 0),
+                                         wins=int(row.get("wins") or 0),
+                                         net_sol=net),
+                             row.get("via", ""))}
+        if len(store.slow) > cap:
+            ranked = sorted(store.slow.items(),
+                            key=lambda kv: kv[1].get("net_sol", 0),
+                            reverse=True)
+            store.slow = dict(ranked[:cap])
+        if w not in store.slow:
+            continue
+        adopted += 1
+        audit.write("scout", "adopt-slow", wallet=w, decision="track",
+                    reason="slow-candidate",
+                    evidence={"net_sol": net,
+                              "median_hold_min": row.get("median_hold_min"),
+                              "bags_held": row.get("bags_held"),
+                              "via": row.get("via", "")})
+        say(f"🐢 slow trader {w[:6]}… joins the slow roster "
+            f"({store.slow[w]['label']})")
+    return adopted
 
 
 def adopt_import_passers(store: Store, scfg, say=None, audit=None) -> int:
