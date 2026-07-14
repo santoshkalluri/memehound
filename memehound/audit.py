@@ -145,6 +145,8 @@ def token_snapshot(tok) -> dict:
         "rug_score": tok.rug_score,
         "tape_organic": tok.tape_organic,
         "phase": tok.phase,
+        "confluence": tok.confluence,
+        "confl": tok.confl,
         "whale_net_sol": tok.whale_net_sol,
         "dolphin_net_sol": tok.dolphin_net_sol,
         "large_buyers": tok.large_buyers,

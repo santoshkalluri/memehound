@@ -135,6 +135,7 @@ class Shadow:
                  "large_buyers": tok.large_buyers,
                  "meta": tok.meta_heat,
                  "utc_h": time.gmtime(now).tm_hour,
+                 "confl": tok.confluence,   # sure-shot moment reading
                  "trend": tok.trend}
             # the offline model's prediction rides along too (None until a
             # model exists) so every mark pairs prediction with reality —
@@ -1217,7 +1218,8 @@ class Trader:
                        qty=qty, sol_in=sol, usd_in=usd_in, opened=time.time(),
                        reason=reason, leader=leader, peak_price=entry,
                        decimals=tok.decimals, pair_address=tok.pair_address,
-                       entry_liq=tok.liquidity_usd, entry_score=tok.score)
+                       entry_liq=tok.liquidity_usd, entry_score=tok.score,
+                       entry_confluence=tok.confluence, entry_confl=tok.confl)
         self.positions[tok.mint] = pos
         seed = self._leader_buy_tokens.pop((tok.mint, leader), (0.0, 0.0))
         self.ghost.on_open(tok.mint, tok.symbol, entry, usd_in,

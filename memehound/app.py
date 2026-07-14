@@ -16,7 +16,8 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from . import (__version__, brief, config, diagnostics as diag_mod,
+from . import (__version__, brief, config, confluence,
+               diagnostics as diag_mod,
                scout as scout_mod, sources as S, ui, wallet_control,
                walletcache)
 from .audit import AuditTrail, token_snapshot
@@ -1633,6 +1634,17 @@ class App:
                               self.audit)
         except Exception:
             pass                        # the book must never break the scan
+        try:
+            # "sure-shot moment" reading (confluence.py): stamped BEFORE the
+            # phase/entry marks below so every mark this cycle carries it
+            n = confluence.annotate(self.scanner.tokens,
+                                    self.trader.shadow.marks,
+                                    self.scanner.v2hot.mints())
+            if n:
+                self.log(f"🔥 confluence: {n} token(s) with 2+ signal "
+                         f"families active")
+        except Exception:
+            pass                        # recorded feature, never breaks a scan
         for tok in self.ranked:
             # market-structure phase 1: RECORD accumulation/ignition sightings
             # (spec 2026-07-08) — the shadow ledger scores whether entering on

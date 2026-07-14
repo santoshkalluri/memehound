@@ -71,6 +71,10 @@ class Token:
     flow_breadth: int = 0         # distinct buyers, all sizes
     shakeout: str = "unknown" # pre | dipping | reclaiming — first-dip state
     meta_heat: int = 0        # name matches the running winner narrative
+    confluence: int = 0       # distinct signal families active now (whale/
+                              # wave/kol/tghot — confluence.py); recorded
+                              # feature, never a gate until the ledger says so
+    confl: str = ""           # the families themselves, e.g. "whale+kol"
 
     # GMGN enrichment. These are normalized signals only; raw provider payloads
     # stay out of the model and the audit trail.
@@ -224,6 +228,8 @@ class Position:
     pair_address: str = ""       # pool address (tick-level exit subscription)
     entry_liq: float = 0.0       # pool depth at entry (conviction: rug watch)
     entry_score: float = 0.0     # token score at entry (conviction: thesis decay)
+    entry_confluence: int = 0    # sure-shot reading at entry (confluence.py)
+    entry_confl: str = ""        # ...and which families, e.g. "whale+kol"
     conv_trim: bool = False      # conviction ladder stages, each fires once
     conv_half: bool = False
     hold: bool = False           # operator HOLD: judgment exits stand down;
