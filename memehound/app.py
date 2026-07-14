@@ -1117,6 +1117,7 @@ class App:
         self.cfg = cfg
         self.headless = headless
         self.page = page
+        self._tick_errs: dict[str, float] = {}   # exc type -> last logged ts
         S.BIRDEYE_KEY = getattr(cfg, "birdeye_key", "") or ""
         S.JUPITER_KEY = getattr(cfg, "jupiter_key", "") or ""
         S.JUPITER_KEY_2 = getattr(cfg, "jupiter_key_2", "") or ""
@@ -1864,8 +1865,16 @@ class App:
                         await self.trader.tick(mint, px,
                                                self.scanner.tokens.get(mint),
                                                await S.sol_price())
-                except Exception:
-                    pass
+                except Exception as exc:
+                    # the 45s sweep backstops a failed tick, but a silent
+                    # swallow hid persistent breakage with zero telemetry —
+                    # log one line per exception type per hour
+                    key = type(exc).__name__
+                    last = self._tick_errs.get(key, 0.0)
+                    if time.time() - last > 3600:
+                        self._tick_errs[key] = time.time()
+                        self.log(f"⚠ tick_loop {key}: {exc} "
+                                 f"(exits ride the 45s sweep)")
 
         async def ui_command_loop():
             self._prime_ui_command_offset()
