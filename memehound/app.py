@@ -1871,7 +1871,13 @@ class App:
             self._prime_ui_command_offset()
             while not stop.is_set():
                 for command in self.poll_ui_commands():
-                    await self.handle_ui_command(command)
+                    try:
+                        await self.handle_ui_command(command)
+                    except Exception as exc:
+                        # one bad command (or a save() hiccup) must not kill
+                        # the operator's manual sell/hold channel forever
+                        self.log(f"⚠ ui command failed "
+                                 f"({command!r}): {exc}")
                 try:
                     await asyncio.wait_for(stop.wait(), timeout=0.5)
                 except asyncio.TimeoutError:
