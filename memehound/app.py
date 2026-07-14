@@ -1212,6 +1212,14 @@ class App:
             if w not in self.store.wallets:
                 self.sensor_wallets.add(w)
                 self.tracker.track(w, grade_line(meta), priority=50)
+        # slow roster: copy-triggering (own lane), so it outranks sensors on
+        # the feed (priority 10 streams through the byte governor's >=50 shed)
+        self.slow_wallets: set[str] = set()
+        for w, meta in self.store.slow.items():
+            if w not in self.store.wallets:
+                self.slow_wallets.add(w)
+                self.tracker.track(w, meta.get("label", "slow"), priority=10)
+        self.trader.slow_leaders = self.slow_wallets   # shared set, app syncs
         self.tracker.listeners.append(self.on_event)
 
     def log(self, msg: str):
@@ -1252,7 +1260,7 @@ class App:
         nothing, trade nothing — two engines must never share one book."""
         self.trader.persist = False
         for k in ("enabled", "fresh_green_paper", "smart_inflow_paper",
-                  "whale_fomo_paper"):
+                  "whale_fomo_paper", "slow_copy_paper"):
             self.cfg.copy.as_dict()[k] = False
         # ghost writes ghost_state.json + ghost-ledger.jsonl on its own —
         # a passive one-shot racing the daemon's ghost saves violates the
@@ -1591,9 +1599,13 @@ class App:
         label_part = f" {label}" if label else ""
         self.log(f"👁{label_part} {ev.wallet} {ev.side} {sym} "
                  f"{ev.sol_amount:.2f} SOL")
-        await self.trader.on_wallet_event(
-            ev, await S.sol_price(),
-            copy_allowed=ev.wallet not in self.sensor_wallets)
+        if ev.wallet in self.slow_wallets:
+            # slow roster routes to its own lane — never the fast copy path
+            await self.trader.on_slow_event(ev, await S.sol_price())
+        else:
+            await self.trader.on_wallet_event(
+                ev, await S.sol_price(),
+                copy_allowed=ev.wallet not in self.sensor_wallets)
         self._sync_pool_subs()
 
     async def scan_cycle(self):
@@ -1963,6 +1975,20 @@ class App:
                     for w in removed_sensors:
                         if w in self.sensor_wallets:
                             self.sensor_wallets.discard(w)
+                            self.tracker.untrack(w)
+                    # slow roster sync: adopt_slow_passers ran inside
+                    # run_scout; mirror its file truth into the feed + router
+                    slow_now = set(self.store.slow) - set(self.store.wallets)
+                    for w in slow_now - self.slow_wallets:
+                        self.slow_wallets.add(w)
+                        self.tracker.track(
+                            w, self.store.slow[w].get("label", "slow"),
+                            priority=10)
+                        self.alert(f"🐢 slow trader joins the slow roster: {w}  "
+                                   f"{self.store.slow[w].get('label', '')}")
+                    for w in self.slow_wallets - slow_now:
+                        self.slow_wallets.discard(w)
+                        if w not in self.store.wallets and w not in self.store.sensors:
                             self.tracker.untrack(w)
                     if not new:
                         self.log(f"🔭 auto-scout: none passed the bar "

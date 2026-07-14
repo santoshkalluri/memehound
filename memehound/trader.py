@@ -258,6 +258,10 @@ class Trader:
         # not just the mint — relaunch waves mint a fresh address every time
         self.fresh_symbol_block: dict[str, float] = {}
         self.leader_stats: dict[str, list] = {}   # leader -> [[ts, pnl_usd] x8]
+        # slow lane: wallets from data/slow-tracked.json (app syncs the set);
+        # their buys route to on_slow_event, never the fast copy path
+        self.slow_leaders: set[str] = set()
+        self._slow_regime_ok = True               # log transitions once
         self._inflight: set[str] = set()          # mints mid-open/close
         self._opening: set[str] = set()           # entries in flight (slot cap)
         self.fees = None            # PriorityFees (fees.priority_estimate):
@@ -932,6 +936,132 @@ class Trader:
         reason = "convergence" if convergence else f"copy:{ev.wallet[:6]}"
         await self.open(tok, sol, reason, ev.wallet, sol_price)
 
+    def _slow_open_count(self) -> int:
+        return sum(1 for p in self.positions.values()
+                   if p.reason.startswith("slow-copy"))
+
+    async def on_slow_event(self, ev: WalletEvent, sol_price: float):
+        """Slow-copy lane: follow a day-scale wallet with day-scale exits.
+
+        The copy lag that eats the fast lane (their fill -> our fill, 1-2s,
+        ~8 cents/trade over 749 closes) rounds to zero on a hold measured in
+        days. The leader IS the thesis, so their sell closes our position;
+        between their buy and their sell only the rug reflexes, the stop and
+        a wide trail interfere (exit overrides in _exit_ladder). PAPER only.
+        """
+        c = self.cfg.copy
+        self.audit.write(
+            "wallet", "event",
+            wallet=ev.wallet, mint=ev.mint, side=ev.side,
+            decision="evaluate", reason="slow-leader",
+            evidence={"sol_amount": ev.sol_amount, "sig": ev.sig},
+        )
+        pos = self.positions.get(ev.mint)
+        if pos is not None:
+            self.conviction.note_event(ev.mint, ev.wallet, ev.side,
+                                       ev.sol_amount, ev.ts)
+        if ev.side == "SELL":
+            if (pos is not None and pos.reason.startswith("slow-copy")
+                    and pos.leader == ev.wallet):
+                price = None
+                if self.resolve_token:
+                    t = await self.resolve_token(ev.mint)
+                    if t is not None and t.price_usd:
+                        price = t.price_usd
+                self.log(f"🐢 slow leader {ev.wallet[:6]}… sold "
+                         f"{pos.symbol} — following out")
+                await self.close(ev.mint, price, "slow-leader-sold", sol_price)
+            return
+        if self.executor is not None or ev.mint in self.positions:
+            return
+        if time.time() - self.recently_closed.get(ev.mint, 0) < REENTRY_COOLDOWN_S:
+            self.audit.write("strategy", "slow-copy", mint=ev.mint,
+                             decision="skip", reason="reentry-cooldown",
+                             evidence={"wallet": ev.wallet})
+            return
+        tok = None
+        if self.resolve_token:
+            tok = await self.resolve_token(ev.mint)
+        if tok is None:
+            self.audit.write("strategy", "slow-copy", mint=ev.mint,
+                             decision="skip", reason="no-token-data",
+                             evidence={"wallet": ev.wallet})
+            return
+        # same vetting bar as the fast copy lane — patience is not a waiver
+        trip_min = self.cfg.honeypot.min_roundtrip_pct
+        if (tok.verdict == "🔴" or tok.safety < c.require_safety
+                or tok.mint_renounced is not True
+                or tok.freeze_renounced is not True
+                or (tok.roundtrip_pct is not None
+                    and tok.roundtrip_pct < trip_min)):
+            self.audit.write(
+                "strategy", "slow-copy",
+                mint=ev.mint, decision="reject", reason="safety",
+                evidence={"wallet": ev.wallet, "token": token_snapshot(tok)},
+            )
+            return
+        # signal is buyable from here: the mark rides every outcome below, so
+        # a parked lane keeps building the evidence that re-arms it
+        self.shadow.mark("slow-copy", tok)
+        if not getattr(c, "slow_copy_paper", False):
+            self.audit.write("strategy", "slow-copy", mint=ev.mint,
+                             decision="skip", reason="disabled",
+                             evidence={"wallet": ev.wallet,
+                                       "token": token_snapshot(tok)})
+            return
+        rate, n = self.shadow.recent_hit_rate(kinds=("slow-copy",),
+                                              lookback=c.regime_lookback,
+                                              path_aware=True)
+        min_samples = int(getattr(c, "min_regime_samples", 6))
+        regime_ok = n >= min_samples and rate >= c.regime_min_hit
+        # same doctrine as fresh-green: no entries before min evidence. The
+        # lane starts parked and self-arms once its own marks (which accrue
+        # while parked) clear the bar.
+        if regime_ok != self._slow_regime_ok:
+            self._slow_regime_ok = regime_ok
+            self.log(f"{'☀️ regime clear' if regime_ok else '🌧 regime gate'}: "
+                     f"{rate:.0%} hit over last {n} signals — slow-copy "
+                     f"{'hunting' if regime_ok else 'parked'}")
+        if not regime_ok:
+            self.audit.write("strategy", "slow-copy", mint=ev.mint,
+                             decision="shadow-only", reason="regime-parked",
+                             evidence={"hit_rate": round(rate, 3),
+                                       "samples": n,
+                                       "token": token_snapshot(tok)})
+            return
+        if (self._slow_open_count() >= int(getattr(c, "slow_max_open", 2))
+                or len(self.positions) >= c.max_open_positions
+                or self.breaker(sol_price)):
+            self.audit.write(
+                "strategy", "slow-copy",
+                mint=ev.mint, decision="skip",
+                reason=("slow-max-open"
+                        if self._slow_open_count()
+                        >= int(getattr(c, "slow_max_open", 2))
+                        else "max-open-positions"
+                        if len(self.positions) >= c.max_open_positions
+                        else "breaker"),
+                evidence={"slow_open": self._slow_open_count(),
+                          "token": token_snapshot(tok)},
+            )
+            return
+        sol = round(float(getattr(c, "slow_size_sol", 0.05)), 4)
+        if sol < 0.01:
+            return
+        ok = await self.open(tok, sol, f"slow-copy:{ev.wallet[:6]}",
+                             ev.wallet, sol_price)
+        self.audit.write(
+            "strategy", "slow-copy",
+            mint=ev.mint,
+            decision="enter" if ok else "blocked",
+            reason="slow-leader-buy" if ok else "entry-gate",
+            evidence={"wallet": ev.wallet, "size_sol": sol,
+                      "token": token_snapshot(tok)},
+        )
+        if ok:
+            self.log(f"🐢 slow copy {tok.symbol}: following "
+                     f"{ev.wallet[:6]}… (day-scale exits)")
+
     async def open(self, tok: Token, sol: float, reason: str,
                    leader: str, sol_price: float) -> bool:
         """Returns True when a position was actually booked (or a live race
@@ -1220,6 +1350,15 @@ class Trader:
         pos.peak_price = max(pos.peak_price, price)
         pnl = pos.pnl_pct(price)
         held_min = (now - pos.opened) / 60
+        # slow-copy positions live on a day-scale clock: wide trail, long
+        # max-hold, and no momentum-fade (a red 5-minute tape is noise on a
+        # 2-day thesis, distribution on a scalp). Stops, rug reflexes and
+        # the conviction ladder keep full authority.
+        is_slow = pos.reason.startswith("slow-copy")
+        trail_pct = (float(getattr(e, "slow_trail_pct", 45)) if is_slow
+                     else e.trail_pct)
+        max_hold_min = (float(getattr(e, "slow_max_hold_h", 72)) * 60
+                        if is_slow else e.max_hold_min)
         if not pos.be_armed and pnl >= self.cfg.copy.breakeven_at_pct:
             pos.be_armed = True
             self.log(f"🛡 {pos.symbol} +{pnl:.0f}% — stop moved to break-even")
@@ -1310,7 +1449,7 @@ class Trader:
                     self.positions[mint].took_early = True
                     self.save()
         elif (pos.took_profit
-              and price <= pos.peak_price * (1 - e.trail_pct / 100)):
+              and price <= pos.peak_price * (1 - trail_pct / 100)):
             await self.close(mint, price, "trailing-stop", sol_price)
         elif pos.be_armed and not pos.took_profit and pnl <= 2:
             await self.close(mint, price, "break-even-stop", sol_price)
@@ -1333,9 +1472,9 @@ class Trader:
                 if mint in self.positions:
                     self.positions[mint].conv_trim = True
                     self.save()
-        elif held_min >= e.max_hold_min:
+        elif held_min >= max_hold_min:
             await self.close(mint, price, "max-hold", sol_price)
-        elif (e.momentum_fade_exit and tok and pnl < 0
+        elif (e.momentum_fade_exit and not is_slow and tok and pnl < 0
               # entry grace: the sim haircut makes pnl<0 at t=0, so a
               # sell-heavy tape closed positions ONE SECOND after open —
               # two haircuts paid for zero information (Cupsey 2026-07-12)

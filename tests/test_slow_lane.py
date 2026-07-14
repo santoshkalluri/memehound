@@ -104,3 +104,142 @@ def test_promotion_to_fast_roster_leaves_slow(cfg, tmp_path):
     store.wallets["W1"] = {"net_sol": 5.0}
     store.save()
     assert "W1" not in store.slow
+
+
+# ------------------------------------------------------------ slow-copy lane
+
+import asyncio
+
+from memehound.models import Token, WalletEvent
+from memehound.trader import Trader
+
+
+def run(coro):
+    return asyncio.get_event_loop_policy().new_event_loop().run_until_complete(coro)
+
+
+def slow_tok(mint="SMINT", symbol="SLOW", **over):
+    fields = dict(mint=mint, symbol=symbol, price_usd=1.0,
+                  liquidity_usd=60_000, vol_m5=10_000, score=80.0,
+                  safety=80, momentum=70, verdict="🟢", roundtrip_pct=98.0,
+                  decimals=6, mint_renounced=True, freeze_renounced=True,
+                  pair_created_ms=int((time.time() - 3600) * 1000))
+    fields.update(over)
+    return Token(**fields)
+
+
+def buy_ev(wallet="WSLOW", mint="SMINT", sol=2.0):
+    return WalletEvent(wallet=wallet, side="BUY", mint=mint,
+                       token_amount=1000.0, sol_amount=sol, sig="s",
+                       ts=time.time())
+
+
+def seed_slow_regime(t, n=8, good=True):
+    now = time.time()
+    for i in range(n):
+        p = 2.0 if good else 0.5
+        t.shadow.marks.append({"mint": f"SEED{i}", "symbol": "S",
+                               "kind": "slow-copy", "t0": now - 20000 - i,
+                               "p0": 1.0, "p15": 1.0, "p60": p,
+                               "p240": p, "f": {}})
+
+
+def make_trader(cfg, enabled=True):
+    async def rt(mint):
+        return slow_tok(mint=mint)
+    cfg.copy.as_dict()["slow_copy_paper"] = enabled
+    t = Trader(cfg, cfg.data_dir, resolve_token=rt)
+    t.slow_leaders = {"WSLOW"}
+    return t
+
+
+def test_slow_copy_disabled_still_marks(cfg):
+    t = make_trader(cfg, enabled=False)
+    run(t.on_slow_event(buy_ev(), 80.0))
+    assert "SMINT" not in t.positions
+    assert any(m["kind"] == "slow-copy" and m["mint"] == "SMINT"
+               for m in t.shadow.marks)
+
+
+def test_slow_copy_parked_without_evidence_marks(cfg):
+    t = make_trader(cfg)
+    run(t.on_slow_event(buy_ev(), 80.0))
+    assert "SMINT" not in t.positions                # no regime evidence yet
+    assert any(m["kind"] == "slow-copy" for m in t.shadow.marks)
+
+
+def test_slow_copy_enters_with_regime_evidence(cfg):
+    t = make_trader(cfg)
+    seed_slow_regime(t)
+    run(t.on_slow_event(buy_ev(), 80.0))
+    pos = t.positions.get("SMINT")
+    assert pos is not None
+    assert pos.reason.startswith("slow-copy:")
+    assert pos.leader == "WSLOW"
+    assert abs(pos.sol_in - cfg.copy.slow_size_sol) < 1e-9
+
+
+def test_slow_max_open_caps_the_lane(cfg):
+    t = make_trader(cfg)
+    seed_slow_regime(t)
+    for i in range(int(cfg.copy.slow_max_open) + 1):
+        run(t.on_slow_event(buy_ev(mint=f"M{i}"), 80.0))
+    slow_open = [p for p in t.positions.values()
+                 if p.reason.startswith("slow-copy")]
+    assert len(slow_open) == int(cfg.copy.slow_max_open)
+
+
+def test_slow_leader_sell_closes_the_copy(cfg):
+    t = make_trader(cfg)
+    seed_slow_regime(t)
+    run(t.on_slow_event(buy_ev(), 80.0))
+    assert "SMINT" in t.positions
+    sell = WalletEvent(wallet="WSLOW", side="SELL", mint="SMINT",
+                       token_amount=1000.0, sol_amount=2.0, sig="s2",
+                       ts=time.time())
+    run(t.on_slow_event(sell, 80.0))
+    assert "SMINT" not in t.positions
+    assert t.closed and t.closed[-1].exit_reason == "slow-leader-sold"
+
+
+def test_slow_exits_ride_the_day_clock(cfg):
+    """7h old: the fast 6h max-hold must NOT fire; 73h old: it must."""
+    t = make_trader(cfg)
+    seed_slow_regime(t)
+    run(t.on_slow_event(buy_ev(), 80.0))
+    pos = t.positions["SMINT"]
+    pos.opened = time.time() - 7 * 3600
+    run(t._exit_ladder("SMINT", pos, None, 1.0, 80.0, time.time()))
+    assert "SMINT" in t.positions                     # still riding at 7h
+    pos.opened = time.time() - 73 * 3600
+    run(t._exit_ladder("SMINT", pos, None, 1.0, 80.0, time.time()))
+    assert "SMINT" not in t.positions
+    assert t.closed[-1].exit_reason == "max-hold"
+
+
+def test_slow_trail_is_wider(cfg):
+    t = make_trader(cfg)
+    seed_slow_regime(t)
+    run(t.on_slow_event(buy_ev(), 80.0))
+    pos = t.positions["SMINT"]
+    pos.took_profit = True
+    pos.peak_price = 2.0
+    # -35% off peak: fast trail (30%) closes, slow trail (45%) must hold
+    run(t._exit_ladder("SMINT", pos, None, 1.30, 80.0, time.time()))
+    assert "SMINT" in t.positions
+    # -50% off peak: even the slow trail lets go
+    run(t._exit_ladder("SMINT", pos, None, 1.0, 80.0, time.time()))
+    assert "SMINT" not in t.positions
+    assert t.closed[-1].exit_reason == "trailing-stop"
+
+
+def test_slow_position_survives_restart(cfg):
+    t = make_trader(cfg)
+    seed_slow_regime(t)
+    run(t.on_slow_event(buy_ev(), 80.0))
+    t.save()
+    t2 = Trader(cfg, cfg.data_dir)
+    pos = t2.positions.get("SMINT")
+    assert pos is not None
+    assert pos.reason.startswith("slow-copy:")
+    assert pos.leader == "WSLOW"

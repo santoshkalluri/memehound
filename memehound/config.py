@@ -159,6 +159,13 @@ DEFAULTS = {
         "smart_inflow_paper": True, # PAPER lane: buy when the trader DB piles in
         "min_inflow_proven": 2,     # …requiring this many proven DB wallets
         "breakeven_at_pct": 50,     # once up this much, stop-out at entry, not -35%
+        "slow_copy_paper": False,   # PAPER lane: copy day-scale wallets from the
+                                    # slow roster with day-scale exits — the 2s
+                                    # copy lag costs nothing on a 2-day hold
+                                    # (slow cohort 76% profitable vs 53% fast,
+                                    # measured 2026-07-14)
+        "slow_size_sol": 0.05,      # flat probe size per slow copy
+        "slow_max_open": 2,         # concurrent slow positions (they hold days)
         "fresh_green_paper": True,  # paper-only strategy: buy brand-new greens
         "fresh_green_max_age_min": 30,
         "fresh_green_symbol_cooldown_h": 4,  # a fresh-green loss on ticker X
@@ -182,6 +189,10 @@ DEFAULTS = {
         "trail_pct": 30,
         "stop_loss_pct": -35,
         "max_hold_min": 360,
+        # slow-copy overrides: a day-scale thesis dies by leader exit, rug
+        # reflex, stop or wide trail — never by the 6h scalper clock
+        "slow_max_hold_h": 72,
+        "slow_trail_pct": 45,
         "momentum_fade_exit": True,
         "momentum_fade_grace_min": 3,  # no momentum-fade before this hold age:
                                        # the entry haircut makes pnl<0 at t=0,
