@@ -21,40 +21,63 @@ def _lane_key(reason: str) -> str:
     return (reason or "unknown").split(":")[0]
 
 
+def _ledger_paths(ledger_path: str) -> list[str]:
+    """The live ledger plus its rotated generations (ledger.jsonl.<ts>),
+    oldest first so open->close joins stay chronological. Mirrors
+    Trader._ledger_paths; 'lifetime' must not silently start at the last
+    20MB rotation."""
+    d = os.path.dirname(ledger_path) or "."
+    base = os.path.basename(ledger_path)
+    prefix = base + "."
+    rotated = []
+    try:
+        for name in sorted(os.listdir(d)):
+            if name.startswith(prefix) and name[len(prefix):].isdigit():
+                rotated.append(os.path.join(d, name))
+    except OSError:
+        pass
+    return rotated + [ledger_path]
+
+
 def lane_split(ledger_path: str) -> dict[str, dict]:
-    """Per-lane lifetime P&L from the ledger, joining closes to the open
-    that created the position (close rows don't carry the entry lane)."""
+    """Per-lane lifetime P&L from the ledger (all generations), joining
+    closes to the open that created the position (close rows don't carry
+    the entry lane)."""
     lanes: dict[str, dict] = {}
     live: dict[str, dict] = {}          # mint -> open row
     day_start = time.mktime(date.today().timetuple())
-    try:
-        fh = open(ledger_path, encoding="utf-8")
-    except OSError:
-        return lanes
-    with fh:
-        for line in fh:
-            try:
-                row = json.loads(line)
-            except ValueError:
-                continue
-            kind = row.get("kind")
-            if kind == "open":
-                live[row.get("mint")] = row
-            elif kind == "close":
-                o = live.get(row.get("mint"))
-                lane = _lane_key(o.get("reason") if o else "unknown")
-                s = lanes.setdefault(lane, {"closes": 0, "pnl_usd": 0.0,
-                                            "day_pnl_usd": 0.0})
+    for path in _ledger_paths(ledger_path):
+        try:
+            fh = open(path, encoding="utf-8")
+        except OSError:
+            continue
+        with fh:
+            for line in fh:
                 try:
-                    pnl = float(row.get("pnl_usd"))
-                except (TypeError, ValueError):
+                    row = json.loads(line)
+                except ValueError:
                     continue
-                s["closes"] += 1
-                s["pnl_usd"] += pnl
-                if float(row.get("t") or 0.0) >= day_start:
-                    s["day_pnl_usd"] += pnl
-                if float(row.get("fraction") or 1.0) >= 1.0:
-                    live.pop(row.get("mint"), None)
+                kind = row.get("kind")
+                if kind == "open":
+                    live[row.get("mint")] = row
+                elif kind == "close":
+                    o = live.get(row.get("mint"))
+                    lane = _lane_key(o.get("reason") if o else "unknown")
+                    s = lanes.setdefault(lane, {"closes": 0, "pnl_usd": 0.0,
+                                                "day_pnl_usd": 0.0})
+                    # pop-before-parse: a close with junk pnl must still
+                    # retire its open, or every later close of that mint
+                    # mis-joins to the stale lane
+                    if float(row.get("fraction") or 1.0) >= 1.0:
+                        live.pop(row.get("mint"), None)
+                    try:
+                        pnl = float(row.get("pnl_usd"))
+                    except (TypeError, ValueError):
+                        continue
+                    s["closes"] += 1
+                    s["pnl_usd"] += pnl
+                    if float(row.get("t") or 0.0) >= day_start:
+                        s["day_pnl_usd"] += pnl
     for s in lanes.values():
         s["pnl_usd"] = round(s["pnl_usd"], 2)
         s["day_pnl_usd"] = round(s["day_pnl_usd"], 2)

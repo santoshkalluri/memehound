@@ -89,3 +89,36 @@ def test_write_brief_creates_file(tmp_path):
     path = brief.write_brief(_cfg(tmp_path))
     assert os.path.exists(path)
     assert path.endswith(".md")
+
+
+def test_lane_split_reads_rotated_ledgers(tmp_path):
+    # 'lifetime' must span rotated generations, and closes whose open row
+    # rotated away must still find their lane
+    old = tmp_path / "ledger.jsonl.1700000000"
+    old.write_text(json.dumps({"kind": "open", "mint": "M1",
+                               "reason": "copy:LEAD", "t": 1.0}) + "\n"
+                   + json.dumps({"kind": "close", "mint": "M1",
+                                 "pnl_usd": 5.0, "fraction": 0.5,
+                                 "t": 2.0}) + "\n")
+    (tmp_path / "ledger.jsonl").write_text(
+        json.dumps({"kind": "close", "mint": "M1", "pnl_usd": 3.0,
+                    "fraction": 1.0, "t": 3.0}) + "\n")
+    lanes = brief.lane_split(str(tmp_path / "ledger.jsonl"))
+    assert lanes["copy"]["closes"] == 2
+    assert lanes["copy"]["pnl_usd"] == 8.0
+
+
+def test_lane_split_junk_pnl_still_retires_the_open(tmp_path):
+    rows = [
+        {"kind": "open", "mint": "M1", "reason": "copy:LEAD", "t": 1.0},
+        {"kind": "close", "mint": "M1", "pnl_usd": None,       # junk row
+         "fraction": 1.0, "t": 2.0},
+        {"kind": "open", "mint": "M1", "reason": "launch", "t": 3.0},
+        {"kind": "close", "mint": "M1", "pnl_usd": 4.0,
+         "fraction": 1.0, "t": 4.0},
+    ]
+    (tmp_path / "ledger.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in rows))
+    lanes = brief.lane_split(str(tmp_path / "ledger.jsonl"))
+    assert lanes["launch"]["pnl_usd"] == 4.0        # joined to the NEW open
+    assert "copy" in lanes and lanes["copy"]["closes"] == 0
