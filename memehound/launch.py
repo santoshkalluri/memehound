@@ -778,18 +778,22 @@ class LaunchLane:
                                   "open_launch": open_launch},
                     )
                 else:
+                    # audit AFTER open(): its gates (lineage/budget/slots)
+                    # can refuse, and a pre-booked "enter" row is a phantom
+                    # trade in every readout (same fix the copy lanes got)
+                    ok = await self.trader.open(stok, lcfg.base_sol,
+                                                "launch-smart", "", solp)
                     self.audit.write(
                         "launch", "smart-probe",
                         mint=launch.mint,
                         creator=launch.creator,
-                        decision="enter",
-                        reason="proven-smart-buyer",
+                        decision="enter" if ok else "blocked",
+                        reason="proven-smart-buyer" if ok
+                               else "open-gates-refused",
                         evidence={"hit_rate": round(srate, 3),
                                   "samples": sn,
                                   "smart_sol": round(launch.smart_sol, 2)},
                     )
-                    await self.trader.open(stok, lcfg.base_sol,
-                                           "launch-smart", "", solp)
 
             if launch.marked or not qualifies(launch, lcfg):
                 continue
@@ -920,16 +924,18 @@ class LaunchLane:
                               "price_usd": price_usd},
                 )
             else:
+                # audit AFTER open(): see smart-probe above
+                ok = await self.trader.open(tok, lcfg.base_sol, "launch",
+                                            "", solp)
                 self.audit.write(
                     "launch", "probe",
                     mint=launch.mint,
                     creator=launch.creator,
-                    decision="enter",
-                    reason="launch-probe",
+                    decision="enter" if ok else "blocked",
+                    reason="launch-probe" if ok else "open-gates-refused",
                     evidence={"hit_rate": round(rate, 3), "samples": n,
                               "price_usd": price_usd},
                 )
-                await self.trader.open(tok, lcfg.base_sol, "launch", "", solp)
         try:
             await self.freshminer.tick(self.launches, solp)
         except Exception:
