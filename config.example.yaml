@@ -18,6 +18,8 @@ audit:
   # db_retention_radar_max_rows: 1500000  # firehose stages get their own caps
   # db_retention_api_max_rows: 1500000
   # db_retention_gmgn_max_rows: 1500000
+  # db_retention_gmgn_x_max_rows: 500000  # x-firehose stage cap
+  # db_retention_launch_max_rows: 500000
   # db_retention_archive_keep_days: 90    # prune gzip archives after N days
   db_enabled: true         # mirror structured events into SQLite for indexed review
   db_file: memehound.db

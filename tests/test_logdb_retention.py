@@ -7,7 +7,7 @@ import glob
 import os
 import time
 
-from memehound.logdb import LogDB
+from memehound.logdb import LogDB, retention_config
 
 
 def rows(stage, n, t0=None):
@@ -82,3 +82,14 @@ def test_archive_prune_deletes_expired_files(tmp_path):
     db.write_events(rows("copy", 1))
     assert not old.exists()
     assert fresh.exists()
+
+
+def test_gmgn_x_and_launch_stages_are_cappable(tmp_path):
+    class A:  # config stand-in
+        db_retention_enabled = True
+        db_retention_gmgn_x_max_rows = 7
+        db_retention_launch_max_rows = 9
+
+    rc = retention_config(A(), str(tmp_path))
+    assert rc["stage_max_rows"]["gmgn_x"] == 7
+    assert rc["stage_max_rows"]["launch"] == 9

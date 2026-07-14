@@ -314,7 +314,9 @@ def retention_config(acfg, data_dir: str) -> dict:
     # and the stage-blind global purge evicts the sparse decision-trail rows
     # (copy/scout/trade/wallet) all over again
     stage_caps = {}
-    for stage in ("radar", "api", "gmgn"):
+    # gmgn_x/launch joined the cappable set 2026-07-14 (gmgn_x at 258k rows
+    # and ~150k/day uncapped) — coordinate with codex before restructuring
+    for stage in ("radar", "api", "gmgn", "gmgn_x", "launch"):
         cap = (int(_cfg_get(acfg, f"db_retention_{stage}_max_rows", 0) or 0)
                if acfg else 0)
         if cap > 0:
