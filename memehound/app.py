@@ -1607,9 +1607,12 @@ class App:
             if not mint or mc <= 0:
                 continue
             chg24 = getattr(t, "chg_h24", None)
+            liq = float(getattr(t, "liquidity_usd", 0) or 0)
+            # REAL coin age (graduation-aware) from the token, not session time
             age_min = None
             try:
-                age_min = t.age_min
+                age_min = t.trade_age_min if t.trade_age_min is not None \
+                    else t.age_min
             except Exception:
                 age_min = None
             e = self._growth.get(mint)
@@ -1619,7 +1622,10 @@ class App:
                     "birth_mcap": mc, "birth_t": now,
                     "peak_mcap": mc, "last_mcap": mc, "last_t": now,
                     "day_base_mcap": mc, "day_base_t": now,
-                    "chg24": chg24, "age_min": age_min,
+                    "chg24": chg24, "age_min": age_min, "liq": liq,
+                    # age_real True = age_min is the coin's real age (from the
+                    # token); False = fell back to session first-seen (mark ~)
+                    "age_real": age_min is not None,
                     # approx birth unless we caught it on the launchpad now
                     "approx": mint not in launches}
             else:
@@ -1627,8 +1633,10 @@ class App:
                 e["last_t"] = now
                 e["peak_mcap"] = max(e.get("peak_mcap", mc), mc)
                 e["chg24"] = chg24
+                e["liq"] = liq
                 if age_min is not None:
                     e["age_min"] = age_min
+                    e["age_real"] = True
                 if getattr(t, "symbol", ""):
                     e["symbol"] = t.symbol
                 # roll the day baseline forward when it ages past 24h

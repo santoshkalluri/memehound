@@ -1643,34 +1643,55 @@ def growth_mult_cell(mult: float, dim: bool = False) -> Text:
 
 
 def _growth_stage_cell(r: dict, dim: bool) -> Text:
-    if dim:
-        return Text("last-known", style="bright_black")
+    # staleness lives in row dimming + the ° mcap marker, NOT here — this column
+    # always shows the coin's real pipeline stage.
+    base = "bright_black" if dim else ""
     if r.get("dev_sold"):
-        return Text("dev-sold", style="bold red")
+        return Text("dev-sold", style=base or "bold red")
     if r.get("veto"):
-        return Text(str(r["veto"])[:14], style="yellow")
+        return Text(str(r["veto"])[:10], style=base or "yellow")
     if r.get("qualified"):
-        return Text("qualified", style="green")
+        return Text("qualified", style=base or "green")
     stage = r.get("stage")
     if stage:
-        return Text(str(stage)[:14],
-                    style=_STAGE_STYLE.get(stage, "white"))
+        return Text(str(stage)[:10],
+                    style=base or _STAGE_STYLE.get(stage, "white"))
     return Text("", style="bright_black")
+
+
+def _shorten_action(action: str) -> str:
+    """Compact our-action labels so the money in them never truncates:
+    'blow-off-bank $+8.30' -> 'blowoff +$8.30', 'take-profit-half $+1.96' ->
+    'tp-half +$1.96'."""
+    reps = (("blow-off-bank", "blowoff"), ("take-profit-quarter", "tp-qtr"),
+            ("take-profit-half", "tp-half"), ("take-profit", "tp"),
+            ("trailing-stop", "trail"), ("stop-loss", "stop"),
+            ("conviction-fade", "conv-fade"), ("conviction-trim", "conv-trim"),
+            ("momentum-fade", "mom-fade"), ("break-even-stop", "be-stop"),
+            ("leader-exit", "ldr-exit"), ("re-look", "relook"))
+    a = action
+    for long, short in reps:
+        a = a.replace(long, short)
+    # money as '$+8.30' → '+$8.30' reads tighter and never splits
+    import re
+    a = re.sub(r"\$([+-])([\d.]+)", r"\1$\2", a)
+    return a
 
 
 def _growth_action_cell(action: str | None, dim: bool) -> Text:
     if not action:
         return Text("", style="bright_black")
+    a = _shorten_action(action)
     if dim:
-        return Text(action[:18], style="bright_black")
-    low = action.lower()
-    if any(w in low for w in ("bought", "holding")) or "+" in action:
+        return Text(a, style="bright_black")
+    low = a.lower()
+    if any(w in low for w in ("bought", "holding")) or "+$" in a:
         style = "bold green"
-    elif any(w in low for w in ("stopped", "rug")) or "-$" in action:
+    elif any(w in low for w in ("stopped", "rug")) or "-$" in a:
         style = "bold red"
     else:
         style = "bold white"
-    return Text(action[:18], style=style)
+    return Text(a, style=style)
 
 
 def day_pct_cell(pct: float, dim: bool = False) -> Text:
@@ -1694,28 +1715,35 @@ def launch_pipeline_panel(rows, max_rows: int = 40, width: int = 100,
     # a filled radar row) instead of stretching 8 columns across 150+ cols.
     t = Table(box=box.SIMPLE_HEAD, expand=False, pad_edge=False,
               padding=(0, 1), header_style="bold bright_black")
-    cols = [("token", "left", 12), ("age", "right", 6),
-            ("mcap", "right", 8), ("today", "right", 9),
-            ("×birth", "right", 7), ("stage", "left", 11),
-            ("🟢", "center", 2), ("ours", "left", 18)]
+    cols = [("token", "left", 12), ("age", "right", 7),
+            ("mcap", "right", 9), ("today", "right", 9),
+            ("×birth", "right", 7), ("stage", "left", 10),
+            ("🟢", "center", 2), ("ours", "left", 16)]
     if not wide:                      # narrow: money survives, detail yields
         cols = [c for c in cols if c[0] not in ("×birth", "🟢")]
     for name, j, w in cols:
-        t.add_column(name, justify=j, no_wrap=True, width=w, overflow="crop")
+        # 'ours' never crops (it can carry money); the rest crop cleanly
+        t.add_column(name, justify=j, no_wrap=True,
+                     width=None if name == "ours" else w,
+                     min_width=w if name == "ours" else None,
+                     overflow="fold" if name == "ours" else "crop")
     for r in (rows or [])[:max(1, max_rows)]:
-        dim = bool(r.get("last_known"))
+        dim = bool(r.get("stale") or r.get("last_known"))
         base = "bright_black" if dim else ""
         age_min = float(r.get("age_s") or 0) / 60
+        age_mark = "~" if r.get("age_approx") else ""
         day_mark = "~" if r.get("day_approx") else ""
         mult = r.get("mult")
         birth_txt = f"{mult:.1f}x" if mult else "—"
+        # ° next to mcap flags a stale (last-known) reading; row is also dimmed
+        mcap_txt = _fmt_mcap(r.get("cur_mcap")) + ("°" if dim else "")
         sym = Text((r.get("symbol") or "?")[:12], style=base or "bold")
         day = day_pct_cell(float(r.get("day_pct") or 0), dim)
         if day_mark:
             day = Text(day_mark, style="bright_black") + day
         cells = [sym,
-                 Text(fmt_age(age_min), style=base or "cyan"),
-                 Text(_fmt_mcap(r.get("cur_mcap")), style=base or "white"),
+                 Text(age_mark + fmt_age(age_min), style=base or "cyan"),
+                 Text(mcap_txt, style=base or "white"),
                  day]
         if wide:
             cells.append(Text(birth_txt,
@@ -2048,16 +2076,26 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
             title=radar_title,
             title_align="left", box=box.ROUNDED, border_style="bright_black"))
     if page == "intel":
-        # page 2 is the GROWTH BOARD, full height — nothing else competes.
+        # page 2 is the GROWTH BOARD, full height — nothing else competes. The
+        # table is left-anchored and capped ~140 so an ultrawide terminal
+        # doesn't leave a cavernous blank right side inside a full-width panel.
         grows = max(8, feed_rows)
         shown = min(len(launch_pipeline or []), grows)
-        body["pipeline"].update(Panel(
-            launch_pipeline_panel(launch_pipeline, grows,
-                                  console.width - 6, wide=wide),
+        live_n = sum(1 for r in (launch_pipeline or [])[:grows]
+                     if not (r.get("stale") or r.get("last_known")))
+        ultra = console.width > 150
+        gb = launch_pipeline_panel(launch_pipeline, grows,
+                                   min(console.width - 6, 140), wide=wide)
+        gb_panel = Panel(
+            gb,
             title=f"[bold]GROWTH BOARD[/] [bright_black]"
-                  f"today's gainers · any age · showing {shown} · "
-                  f"ranked by today's move[/]",
-            title_align="left", box=box.ROUNDED, border_style="bright_black"))
+                  f"today's gainers · any age · showing {shown} "
+                  f"({live_n} live) · by today's move[/]",
+            title_align="left", box=box.ROUNDED, border_style="bright_black",
+            width=146 if ultra else None)
+        # cap the panel ~146 and left-anchor at ultrawide so it doesn't stretch
+        # into a cavernous blank; full width otherwise.
+        body["pipeline"].update(Align.left(gb_panel) if ultra else gb_panel)
     if page == "ledger":
         # page 6 (key 's'): every buy & sell we made, full height, newest first
         summ = trade_ledger_summary(trade_rows)

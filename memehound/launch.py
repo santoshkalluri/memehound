@@ -275,18 +275,24 @@ def pipeline_rows(launches: dict, lcfg, radar_by_mint: dict | None = None,
     return rows[:max(1, int(limit or 1))]
 
 
+CORRUPT_MC_LIQ = 2000.0     # mc/liq above this = corrupt-scale (mcap study
+                            # 2026-07-11: 11.4% of sightings, fantasy prints)
+DAY_PCT_SANE_CAP = 50000.0  # a +413209% "today" is a scale artifact, not a move
+STALE_H = 2.0               # unseen this long → a dead spike, not today's mover
+
+
 def growth_rows(tracked: dict, now: float, stage_by_mint: dict | None = None,
                 involved: dict | None = None, window_h: float = 24.0,
-                limit: int = 12) -> list[dict]:
-    """TODAY'S GAINERS, any age — every coin the registries currently know,
-    ranked by today's move. A 6-month-old and a newborn compete on the same
-    board. day_pct prefers the source's chg_h24; when absent it derives from
-    our own day-window baseline (day_base_mcap, earliest reading in the
-    trailing 24h) and is flagged day_approx (~). From-birth multiple renders
-    only when we actually caught the birth (approx=False), else None ('—').
-    Tracked entry: {symbol, birth_mcap, birth_t, peak_mcap, last_mcap, last_t,
-    approx, day_base_mcap, day_base_t, chg24, age_min}. Whether we traded is a
-    column, never a filter."""
+                limit: int = 50) -> list[dict]:
+    """TODAY'S GAINERS, any age — coins the registries know, ranked by today's
+    move, LIVE first. A 6-month-old and a newborn compete on one board.
+    Corrupt-scale rows (mc/liq>2000, or day_pct>50000%) are dropped — better a
+    short honest board than a fantasy #1. Rows unseen >2h are stale (dimmed,
+    sink below every live row) so the board isn't a wall of corpses. day_pct
+    prefers the source chg_h24, else derives from our day-baseline (flagged
+    day_approx '~'). age uses the coin's REAL age (age_real from the token);
+    session first-seen is a marked fallback (age_approx). From-birth multiple
+    renders only when we caught the birth."""
     stage_by_mint = stage_by_mint or {}
     involved = involved or {}
     rows = []
@@ -295,7 +301,10 @@ def growth_rows(tracked: dict, now: float, stage_by_mint: dict | None = None,
         if last <= 0:
             continue
         if (now - float(e.get("last_t") or 0)) > window_h * 3600:
-            continue                     # not seen today → not on today's board
+            continue                     # not seen today → off the board
+        liq = float(e.get("liq") or 0)
+        if liq > 0 and last / liq > CORRUPT_MC_LIQ:
+            continue                     # corrupt-scale: fantasy mcap vs pool
         chg24 = e.get("chg24")
         day_approx = chg24 is None
         if day_approx:
@@ -305,16 +314,21 @@ def growth_rows(tracked: dict, now: float, stage_by_mint: dict | None = None,
             day_pct = float(chg24)
         if day_pct is None:
             continue                     # nothing to rank this coin by
+        if abs(day_pct) > DAY_PCT_SANE_CAP:
+            continue                     # scale artifact, not a real move
         birth = float(e.get("birth_mcap") or 0)
         birth_known = birth > 0 and not e.get("approx")
+        age_real = bool(e.get("age_real"))
         age_min = e.get("age_min")
-        age_s = (float(age_min) * 60 if age_min
+        age_s = (float(age_min) * 60 if age_min is not None
                  else now - float(e.get("birth_t") or now))
+        stale = (now - float(e.get("last_t") or now)) > STALE_H * 3600
         st = stage_by_mint.get(mint) or {}
         rows.append({
             "mint": mint,
             "symbol": e.get("symbol") or mint[:4],
             "age_s": age_s,
+            "age_approx": not age_real,   # '~' — session first-seen, not real
             "birth_mcap": birth if birth_known else None,
             "cur_mcap": last,
             "peak_mcap": float(e.get("peak_mcap") or last),
@@ -322,7 +336,8 @@ def growth_rows(tracked: dict, now: float, stage_by_mint: dict | None = None,
             "day_approx": day_approx,
             "mult": (last / birth) if birth_known else None,
             "approx": bool(e.get("approx")),
-            "last_known": (now - float(e.get("last_t") or now)) > 180,
+            "stale": stale,
+            "last_known": stale,          # back-compat alias for the renderer
             "stage": st.get("stage"),
             "veto": st.get("veto"),
             "qualified": st.get("qualified"),
@@ -331,7 +346,8 @@ def growth_rows(tracked: dict, now: float, stage_by_mint: dict | None = None,
             "dev_sold": st.get("dev_sold"),
             "action": involved.get(mint),
         })
-    rows.sort(key=lambda r: r["day_pct"], reverse=True)
+    # LIVE rows first (ranked by today's move), stale rows only fill the tail
+    rows.sort(key=lambda r: (r["stale"], -r["day_pct"]))
     return rows[:max(1, int(limit or 1))]
 
 

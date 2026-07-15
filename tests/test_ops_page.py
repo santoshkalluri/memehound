@@ -86,6 +86,73 @@ def _render(page="intel", width=150, trades=_TRADES, growth=_GROWTH,
 
 # ---- panels
 
+def test_growth_rows_drops_corrupt_scale():
+    now = 1_000_000.0
+    tracked = {
+        # mc/liq = 20,800 → corrupt-scale, dropped
+        "TST": {"symbol": "TST", "last_mcap": 10_400_000, "liq": 500,
+                "last_t": now - 60, "chg24": 413209.0, "age_min": 9,
+                "age_real": True},
+        # day_pct over the sane cap → dropped
+        "FAN": {"symbol": "FANTASY", "last_mcap": 100000, "liq": 50000,
+                "last_t": now - 60, "chg24": 99999.0, "age_min": 100,
+                "age_real": True},
+        # clean live coin → kept
+        "OK": {"symbol": "OK", "last_mcap": 400000, "liq": 30000,
+               "last_t": now - 60, "chg24": 120.0, "age_min": 300,
+               "age_real": True},
+    }
+    syms = [r["symbol"] for r in growth_rows(tracked, now)]
+    assert syms == ["OK"]                       # both fantasy rows dropped
+
+
+def test_growth_rows_live_ranks_above_stale():
+    now = 1_000_000.0
+    tracked = {
+        "LIVE": {"symbol": "LIVE", "last_mcap": 400000, "liq": 30000,
+                 "last_t": now - 60, "chg24": 120.0, "age_min": 300,
+                 "age_real": True},
+        # stale (seen 3h ago) with a much bigger frozen day move
+        "DEAD": {"symbol": "DEAD", "last_mcap": 90000, "liq": 20000,
+                 "last_t": now - 3 * 3600, "chg24": 1565.0, "age_min": 600,
+                 "age_real": True},
+    }
+    rows = growth_rows(tracked, now)
+    assert [r["symbol"] for r in rows] == ["LIVE", "DEAD"]  # live first
+    assert rows[0]["stale"] is False
+    assert rows[1]["stale"] is True             # despite +1565%, sinks below
+
+
+def test_growth_rows_real_age_vs_session_fallback():
+    now = 1_000_000.0
+    tracked = {
+        "R": {"symbol": "R", "last_mcap": 5000, "liq": 2000, "last_t": now - 60,
+              "chg24": 50.0, "age_min": 300, "age_real": True},     # real age
+        "S": {"symbol": "S", "last_mcap": 5000, "liq": 2000, "last_t": now - 60,
+              "chg24": 50.0, "age_min": 1, "age_real": False},      # session
+    }
+    by = {r["symbol"]: r for r in growth_rows(tracked, now)}
+    assert by["R"]["age_approx"] is False       # real coin age, no ~
+    assert by["S"]["age_approx"] is True        # session first-seen → ~
+
+
+def test_growth_board_money_never_truncates():
+    from memehound import ui
+    from rich.console import Console
+    row = {"mint": "x", "symbol": "WIN", "age_s": 3600, "age_approx": False,
+           "cur_mcap": 400000, "peak_mcap": 500000, "day_pct": 120.0,
+           "day_approx": False, "mult": None, "approx": True, "stale": False,
+           "last_known": False, "stage": "qualified", "veto": None,
+           "qualified": True, "verdict": "🟢", "score": 88, "dev_sold": False,
+           "action": "blow-off-bank $+8.30"}
+    for w in (120, 150, 210):
+        con = Console(record=True, width=w)
+        con.print(ui.launch_pipeline_panel([row], 5, min(w - 6, 140),
+                                           wide=True))
+        out = con.export_text()
+        assert "+$8.30" in out, f"money truncated at width {w}"
+
+
 def test_growth_board_fills_height_no_empty_band():
     # a tall terminal with a big dump must show many rows, not just 12
     big = [{"mint": "m%d" % i, "symbol": "COIN%d" % i, "age_s": i * 3600,
@@ -186,18 +253,20 @@ def test_growth_board_ranks_any_age_by_today_move():
     assert "120%" in out and "200%" in out     # today's moves
 
 
-def test_growth_board_marks_derived_and_last_known():
+def test_growth_board_marks_derived_and_stale():
     out = _render()
     assert "~" in out                          # DERIV today% derived (day_approx)
     assert "15.8x" in out                      # RUNE birth known → ×birth column
-    assert "last-known" in out                 # ZOMBIE no longer scanned
+    assert "°" in out                          # ZOMBIE stale → ° mcap marker
+    assert "last-known" not in out             # staleness is NOT in stage column
 
 
 def test_growth_board_carries_stage_and_our_action():
     out = _render()
-    assert "qualified" in out                  # RUNE stage
+    assert "qualified" in out                  # RUNE stage shows real stage
     assert "bundle-sha" in out                 # DERIV veto (stage col, cropped)
-    assert "BOUGHT re-look" in out             # our action column
+    assert "graduated" in out                  # ZOMBIE stage shows even when stale
+    assert "relook" in out                     # our action, shortened
     assert "holding +5%" in out
 
 
