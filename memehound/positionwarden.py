@@ -172,6 +172,16 @@ class PositionWarden:
             return                       # RPC miss: no evidence, no action
         top10 = await self.rpc.top10_pct(mint, info.get("supply") or 0.0)
         self._calls += 1
+        # tee the holder table into the insider-flow tracker (one extra
+        # getTokenLargestAccounts read on the warden key; held-coin alert
+        # edges are written for the discord pusher)
+        try:
+            table = await self.rpc.holder_table(mint)
+            self._calls += 1
+            if table:
+                self.trader.record_flow(mint, table, pos.symbol, held=True)
+        except Exception:
+            pass                     # flow read never breaks the safety pass
         first_pass = mint not in self.baselines
         if first_pass:
             self.baselines[mint] = top10

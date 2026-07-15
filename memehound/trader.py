@@ -276,6 +276,13 @@ class Trader:
         self.positions: dict[str, Position] = {}
         self.closed: list[Position] = []
         self.shadow = Shadow(os.path.join(data_dir, "shadow-scored.jsonl"))
+        from .insiderflow import InsiderFlow     # holder-table flow tracker
+        self.insiderflow = InsiderFlow(
+            os.path.join(data_dir, "insider-flow.json"))
+        # daemon appends 1 JSON line per held-coin flow-alert edge; the
+        # discord pusher tails it alongside the ledger
+        self._alerts_path = os.path.join(data_dir, "discord-alerts.jsonl")
+        self._flow_alert_at: dict[str, float] = {}   # mint -> last alert ts
         from .ghost import Ghost                 # paper-on-paper A/B sidecar
         self.ghost = Ghost(cfg, data_dir, self.log)
         from .waves import WaveBook              # narrative verdicts (LLM-fed)
@@ -468,6 +475,8 @@ class Trader:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(st, f, indent=1)
         os.replace(tmp, path)
+        self.insiderflow.save()         # holder-flow state, own file
+
 
     def _retained_spent_totals(self) -> tuple[float, float]:
         positions = list(self.positions.values()) + list(self.closed)
@@ -552,6 +561,15 @@ class Trader:
             if row.get("kind") == "close"
         ]
         return rows[-max(1, int(limit or 1)):]
+
+    def recent_trade_rows(self, limit: int = 40) -> list[dict]:
+        """Last N buy+sell ledger rows, newest first — the page-2 trade
+        ledger. Both opens and closes so the panel shows the full tape."""
+        rows = [
+            row for row in self._iter_ledger_rows()
+            if row.get("kind") in ("open", "close")
+        ]
+        return rows[-max(1, int(limit or 1)):][::-1]
 
     async def _journal_trade(self, kind: str, **fields):
         """Ledger row with best-effort priority fee. The row must reach disk
@@ -1552,6 +1570,7 @@ class Trader:
             "fb_total": tok.st_first_buyers,
             "fb_holding": tok.st_first_buyers_holding,
             "fb_sold_pct": tok.st_first_buyers_sold_pct,
+            "insider_flow": self.insiderflow.state(tok.mint),
         }
         pos = Position(mint=tok.mint, symbol=tok.symbol, entry_price=entry,
                        qty=qty, sol_in=sol, usd_in=usd_in, opened=time.time(),
@@ -2359,6 +2378,41 @@ class Trader:
                 evidence={"size_sol": sol, "token": token_snapshot(tok)},
             )
 
+    # ------------------------------------------------------- insider flow
+
+    def record_flow(self, mint: str, snapshot: dict, symbol: str = "",
+                    held: bool = False) -> str:
+        """Feed a top-holder snapshot to the flow tracker. On a fresh edge
+        INTO an alert state for a HELD coin, append one rate-limited alert
+        line the discord pusher tails. Returns the new state."""
+        prev = self.insiderflow.state(mint)
+        state, detail = self.insiderflow.update(mint, snapshot, symbol)
+        pos = self.positions.get(mint)      # reflect live flow on the card
+        if pos is not None and isinstance(getattr(pos, "evidence", None), dict):
+            pos.evidence["insider_flow"] = state
+        if (held and state != prev
+                and self.insiderflow.transitioned_to_alert(mint, prev, state)):
+            self._flow_alert(mint, symbol or mint, state, detail)
+        return state
+
+    def _flow_alert(self, mint: str, symbol: str, state: str, detail: dict):
+        now = time.time()
+        if now - self._flow_alert_at.get(mint, 0) < 3600:   # 1/mint/hour
+            return
+        self._flow_alert_at[mint] = now
+        row = {"t": now, "kind": "insider-flow", "mint": mint,
+               "symbol": symbol, "state": state, "detail": detail}
+        try:
+            os.makedirs(self.data_dir, exist_ok=True)
+            with open(self._alerts_path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(row) + "\n")
+        except OSError:
+            pass                    # alert write never blocks the daemon
+        frm = str(detail.get("from", ""))[:4]
+        to = str(detail.get("to", ""))[:4]
+        via = f" · {frm}…→ fresh {to}…" if frm and to else ""
+        self.log(f"🚨 insider flow {symbol}: {state}{via}")
+
     # ------------------------------------------------------- re-look lane
 
     def _note_authority_reject(self, mint: str) -> None:
@@ -2418,9 +2472,19 @@ class Trader:
         branch = self._re_look_branch(tok)
         if not branch:
             return
+        # insiders leaving = the weather is wrong; the memory book knowing a
+        # coin means nothing if its holders are distributing or shelling out
+        flow = self.insiderflow.state(tok.mint)
         # shadow-mark every eligible signal (even when we can't spend) so a
         # regime gate can be armed from this lane's own evidence later
-        self.shadow.mark("re-look", tok, extra={"branch": branch})
+        from .insiderflow import VETO_STATES
+        self.shadow.mark("re-look", tok,
+                         extra={"branch": branch, "flow": flow})
+        if flow in VETO_STATES:
+            self.audit.write("strategy", "re-look", mint=tok.mint,
+                             decision="reject", reason=f"insider-flow:{flow}",
+                             evidence={"branch": branch})
+            return
         if not getattr(c, "re_look_paper", False):
             self.audit.write("strategy", "re-look", mint=tok.mint,
                              decision="shadow-only", reason="disabled",

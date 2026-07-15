@@ -331,6 +331,9 @@ def evidence_flags(p) -> list[str]:
     org = ev.get("organic")
     if org is not None and float(org) < EVID_ORGANIC_BAR:
         flags.append(f"organic {float(org):.0f}<{EVID_ORGANIC_BAR:.0f}")
+    flow = ev.get("insider_flow")
+    if flow in ("distributing", "shell-exit", "shell-exit-selling"):
+        flags.append(f"insiders {flow}")
     return flags
 
 

@@ -190,6 +190,30 @@ def embed_trade(row: dict, entry_price: float | None = None,
     return None
 
 
+COLOR_ALERT = 0xE67E22          # orange: insider-flow warning on a held coin
+
+
+def embed_alert(row: dict) -> dict | None:
+    """A held-coin insider-flow alert (from data/discord-alerts.jsonl)."""
+    if row.get("kind") != "insider-flow":
+        return None
+    sym = row.get("symbol") or (row.get("mint") or "?")[:8]
+    state = row.get("state") or "?"
+    mint = row.get("mint") or ""
+    detail = row.get("detail") or {}
+    desc = [f"insiders now **{state}**"]
+    frm, to = str(detail.get("from") or ""), str(detail.get("to") or "")
+    if frm and to:
+        desc.append(f"`{frm[:6]}…` → fresh wallet `{to[:6]}…` now selling")
+    links = _chart_links(mint)
+    if links:
+        desc.append(links)
+    return {"title": _clip(f"🚨 INSIDER FLOW — {sym}", EMBED_TITLE),
+            "color": COLOR_ALERT,
+            "description": _clip("\n".join(desc), EMBED_DESC),
+            "fields": []}
+
+
 def load_rosters(data_dir: str) -> dict:
     """Fast + slow rosters merged for leader lookups (fast wins on overlap)."""
     slow = _json(os.path.join(data_dir, "slow-tracked.json"), {})
@@ -411,6 +435,55 @@ class LedgerTail:
         return rows
 
 
+class AlertTail:
+    """Follow data/discord-alerts.jsonl (insider-flow edges the daemon
+    appends). Same EOF-start / offset-persist / rotation-safe shape as
+    LedgerTail, its own cursor key so the two never clash."""
+
+    def __init__(self, data_dir: str):
+        self.path = os.path.join(data_dir, "discord-alerts.jsonl")
+        self.state_path = os.path.join(data_dir, "discord-alert-state.json")
+        st = _json(self.state_path, {})
+        self.offset = st.get("offset", -1)
+        if self.offset < 0:              # first run: start at EOF, no replay
+            try:
+                self.offset = os.stat(self.path).st_size
+            except OSError:
+                self.offset = 0
+
+    def save(self):
+        tmp = self.state_path + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"offset": self.offset}, fh)
+            os.replace(tmp, self.state_path)
+        except OSError:
+            pass
+
+    def poll(self) -> list[dict]:
+        try:
+            size = os.stat(self.path).st_size
+        except OSError:
+            return []
+        if size < self.offset:           # truncated/rotated in place
+            self.offset = 0
+        rows = []
+        try:
+            with open(self.path, encoding="utf-8") as fh:
+                fh.seek(self.offset)
+                for line in fh:
+                    if not line.endswith("\n"):
+                        break            # torn tail — reread next poll
+                    self.offset += len(line.encode("utf-8"))
+                    try:
+                        rows.append(json.loads(line))
+                    except ValueError:
+                        continue
+        except OSError:
+            pass
+        return rows
+
+
 def format_batch(rows: list[dict], data_dir: str,
                  entries: dict[str, float]) -> list[dict]:
     """Ledger rows -> embeds; the last embed carries the holdings footer so
@@ -443,9 +516,16 @@ def run_pusher(cfg, once: bool = False) -> int:
         return 0
     hb_h = float(getattr(dcfg, "heartbeat_h", 6) or 0)
     tail = LedgerTail(data_dir)
+    alerts = AlertTail(data_dir)
     print(f"discordbot: pushing trades to webhook (heartbeat every {hb_h}h)")
     while True:
         try:
+            arows = alerts.poll()            # insider-flow alerts first
+            if arows:
+                aembeds = [e for e in (embed_alert(r) for r in arows) if e]
+                for group in pack_embeds(aembeds):
+                    post_webhook(url, {"embeds": group})
+                alerts.save()
             rows = tail.poll()
             if rows:
                 embeds = format_batch(rows, data_dir, tail.entries)

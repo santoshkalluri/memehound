@@ -1,0 +1,186 @@
+"""insiderflow — read which way the insiders on a coin are moving.
+
+The dev-sell alarm (launch.py) catches an insider selling from their OWN
+wallet. It is blind to the shell game: insider TRANSFERS the bag to a fresh
+wallet, and the fresh wallet sells — the insider's wallet never shows a sell,
+so the alarm stays quiet while the exit happens next door. The user named
+this exactly (2026-07-15).
+
+We don't chase transfers (a transfer-parse per coin is dear and noisy). We
+watch the TOP-20 HOLDER TABLE over time — because tokens moved by a transfer
+still have to SIT somewhere, they can't leave the table, only change seats:
+
+  accumulating  — aggregate top-holder balance rising over the window
+  holding       — flat within epsilon
+  distributing  — aggregate falling (the ordinary exit; we can't always see
+                  the matching swap-sell, so a fall alone is enough)
+  shell-exit    — one holder's balance drops ≥DROP in a single diff AND a
+                  previously-unseen address appears holding ≈ the missing
+                  amount (±MATCH). If that fresh wallet then starts falling in
+                  a later diff, it is confirmed 'shell-exit-selling'.
+
+Snapshots are HOLDER TABLES the system already reads: the position warden
+re-reads top holders for every open coin every ~2min (positionwarden.py) — we
+tee those in for free. Re-look candidates and insider-survivor mints get a
+slower dedicated read on the spare holder key.
+
+State per mint lives in a small history ring, persisted lightly to
+data/insider-flow.json (atomic, 48h prune). Pure functions here; the daemon
+owns cadence and the alert/veto wiring.
+"""
+from __future__ import annotations
+
+import json
+import os
+import time
+
+# --- classifier thresholds (share, per-diff, of the tracked top-N float) ---
+ACCUM_RISE = 0.05          # top-holder aggregate up >5% of supply-share -> accumulating
+DISTRIB_FALL = 0.05        # aggregate down >5% -> distributing
+EPSILON = 0.02             # within ±2% -> holding
+SHELL_DROP = 0.40          # a single holder shedding ≥40% of their balance...
+SHELL_MATCH = 0.15         # ...and a fresh wallet appears with ≈ that (±15%)
+HISTORY = 8                # snapshots kept per mint
+PRUNE_S = 48 * 3600        # forget a mint not refreshed in 48h
+
+STATES = ("accumulating", "holding", "distributing",
+          "shell-exit", "shell-exit-selling")
+ALERT_STATES = ("distributing", "shell-exit", "shell-exit-selling")
+VETO_STATES = ("distributing", "shell-exit", "shell-exit-selling")
+
+
+def _agg(snap: dict) -> float:
+    """Aggregate balance across a holder snapshot (address -> balance)."""
+    return sum(float(v or 0) for v in snap.values())
+
+
+def classify(prev: dict | None, cur: dict,
+             prev_state: str = "holding") -> tuple[str, dict]:
+    """One diff -> (state, detail). prev/cur are {address: balance} for the
+    top-N holders (the caller decides N and excludes the pool vault). detail
+    carries the shell-exit actors when found. Unknown/empty -> 'holding'
+    (never invent a signal from missing data)."""
+    if not cur or prev is None or not prev:
+        return "holding", {}
+
+    # --- shell-exit: a holder sheds a chunk, a newcomer holds ≈ that chunk ---
+    prev_total = _agg(prev)
+    if prev_total > 0:
+        for addr, pbal in prev.items():
+            pbal = float(pbal or 0)
+            if pbal <= 0:
+                continue
+            cbal = float(cur.get(addr, 0) or 0)
+            dropped = pbal - cbal
+            if dropped <= 0 or dropped < SHELL_DROP * pbal:
+                continue
+            # a previously-unseen address now holding ≈ the dropped amount
+            for naddr, nbal in cur.items():
+                if naddr in prev:
+                    continue
+                nbal = float(nbal or 0)
+                if nbal <= 0:
+                    continue
+                if abs(nbal - dropped) <= SHELL_MATCH * dropped:
+                    return "shell-exit", {"from": addr, "to": naddr,
+                                          "amount": round(dropped, 4)}
+
+    # --- shell-exit-selling: last diff flagged a shell move; the fresh
+    # wallet is now bleeding -> the exit is executing ---
+    if prev_state in ("shell-exit", "shell-exit-selling"):
+        # aggregate still falling confirms the sell-through
+        if _agg(cur) < prev_total * (1 - EPSILON):
+            return "shell-exit-selling", {}
+
+    # --- ordinary accumulate / hold / distribute on the aggregate ---
+    if prev_total <= 0:
+        return "holding", {}
+    delta = (_agg(cur) - prev_total) / prev_total
+    if delta > ACCUM_RISE:
+        return "accumulating", {}
+    if delta < -DISTRIB_FALL:
+        return "distributing", {}
+    return "holding", {}
+
+
+class InsiderFlow:
+    """Per-mint holder-flow state machine with light persistence."""
+
+    def __init__(self, path: str | None = None):
+        self.path = path
+        # mint -> {"snaps": [ {addr:bal}, ... ], "state": str,
+        #          "detail": dict, "t": last_update_epoch, "symbol": str}
+        self.mints: dict[str, dict] = {}
+        self._load()
+
+    # -- persistence -------------------------------------------------------
+    def _load(self):
+        if not self.path or not os.path.exists(self.path):
+            return
+        try:
+            with open(self.path, encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                self.mints = data.get("mints", {}) or {}
+        except (OSError, ValueError):
+            self.mints = {}
+        self._prune()
+
+    def save(self):
+        if not self.path:
+            return
+        self._prune()
+        tmp = self.path + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"mints": self.mints}, fh)
+            os.replace(tmp, self.path)
+        except OSError:
+            pass                    # persistence never blocks the daemon
+
+    def _prune(self, now: float | None = None):
+        now = now if now is not None else time.time()
+        for m in [m for m, r in self.mints.items()
+                  if now - float(r.get("t", 0)) > PRUNE_S]:
+            del self.mints[m]
+
+    # -- ingestion ---------------------------------------------------------
+    def update(self, mint: str, snapshot: dict, symbol: str = "",
+               now: float | None = None) -> tuple[str, dict]:
+        """Feed a fresh top-N holder snapshot ({address: balance}). Returns
+        (new_state, detail). A None/empty snapshot is ignored (keeps prior
+        state) — a failed read is no evidence, never a state change."""
+        now = now if now is not None else time.time()
+        if not snapshot:
+            rec = self.mints.get(mint)
+            return (rec.get("state", "holding") if rec else "holding",
+                    rec.get("detail", {}) if rec else {})
+        rec = self.mints.get(mint)
+        if rec is None:
+            rec = {"snaps": [], "state": "holding", "detail": {},
+                   "t": now, "symbol": symbol}
+            self.mints[mint] = rec
+        prev = rec["snaps"][-1] if rec["snaps"] else None
+        state, detail = classify(prev, snapshot, rec.get("state", "holding"))
+        rec["snaps"].append(snapshot)
+        if len(rec["snaps"]) > HISTORY:
+            rec["snaps"] = rec["snaps"][-HISTORY:]
+        rec["state"], rec["detail"] = state, detail
+        rec["t"] = now
+        if symbol:
+            rec["symbol"] = symbol
+        return state, detail
+
+    def transitioned_to_alert(self, mint: str, prev_state: str,
+                              new_state: str) -> bool:
+        """True when a mint just crossed INTO an alert-worthy state from a
+        benign one — so the daemon alerts on the edge, not every pass."""
+        return (new_state in ALERT_STATES and prev_state not in ALERT_STATES)
+
+    def state(self, mint: str) -> str:
+        rec = self.mints.get(mint)
+        return rec.get("state", "holding") if rec else "holding"
+
+    def detail(self, mint: str) -> dict:
+        rec = self.mints.get(mint)
+        return rec.get("detail", {}) if rec else {}

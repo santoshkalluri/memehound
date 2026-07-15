@@ -316,6 +316,34 @@ class Rpc:
             return None
         return 100.0 * sum(vals[1:11]) / supply
 
+    async def holder_table(self, mint: str, top_n: int = 20) -> dict | None:
+        """{address: uiAmount} for the top holders EXCLUDING the largest (the
+        AMM pool vault), for insiderflow's holder-table diffing. Reuses the
+        same getTokenLargestAccounts read as top10_pct — a warden pass that
+        already called top10_pct pays nothing extra to also read the table
+        (the RPC layer is not cached, so callers that need both should read
+        once via this and derive the pct; here we keep it a plain second
+        method to avoid disturbing top10_pct's callers)."""
+        import time
+        method = "getTokenLargestAccounts"
+        res = await self.call(method, [mint, {"commitment": "confirmed"}])
+        if res is None:
+            self._t10_fails = getattr(self, "_t10_fails", 0) + 1
+            if self._t10_fails >= 2:
+                self._method_down[method] = time.time() + 600
+            return None
+        self._t10_fails = 0
+        try:
+            rows = [(str(v["address"]), float(v["uiAmount"] or 0))
+                    for v in res["value"]]
+        except (TypeError, KeyError, ValueError):
+            return None
+        if not rows:
+            return None
+        # drop the single biggest account (pool vault), keep the next top_n
+        rows.sort(key=lambda r: r[1], reverse=True)
+        return {a: b for a, b in rows[1:top_n + 1] if b > 0}
+
     async def get_accounts_b64(self, pubkeys: list[str]) -> list:
         """getMultipleAccounts, base64 — few round-trips for many accounts.
         Chunked at 100: the protocol maximum, which the public node enforces."""
