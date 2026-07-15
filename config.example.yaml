@@ -119,6 +119,12 @@ copy:
                                # 1.0 = off. Clipped by max_sol_per_trade+budget.
   stier_diamond_size_mult: 1.0 # bigger stake on copies led by an S-tier,
                                # diamond-handed wallet only (raise to ~1.5)
+  max_sol_per_trade_convergence: 0.0  # lane-aware per-trade ceiling for
+                               # convergence (0 = global max_sol_per_trade;
+                               # deploy ~0.75 so the 3x boost isn't clipped
+                               # back to ~1.5x by the 0.25 global cap)
+  max_sol_per_trade_stier: 0.0 # per-trade ceiling for S-diamond copy (0 =
+                               # global; deploy ~0.40)
   sensor_quorum: false     # let a sensor (watch-only) wallet COMPLETE a
                            # convergence pair with a roster leader; never a
                            # solo copy. Entry flagged sensor_assisted.

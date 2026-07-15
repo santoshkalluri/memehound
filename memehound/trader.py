@@ -662,7 +662,19 @@ class Trader:
         if sol_price and tok.vol_m5:
             vol_cap = (tok.vol_m5 * c.max_pct_of_m5_vol / 100.0) / sol_price
             sol = min(sol, vol_cap)
-        sol = min(sol, c.max_sol_per_trade,
+        # lane-aware per-trade ceiling: the global cap was clipping the
+        # concentration boost back down (convergence 3x -> effective ~1.5x).
+        # Convergence and S-diamond copies get a higher ceiling; every other
+        # lane keeps the global cap. 0 = fall back to global. The daily-budget
+        # reservation below is unchanged — a bigger stake reserves like any.
+        cap = float(c.max_sol_per_trade)
+        if convergence:
+            cap = float(getattr(c, "max_sol_per_trade_convergence", 0.0)
+                        or 0.0) or cap
+        elif leader and self.lane_size_mult(False, leader) > 1.0:
+            cap = float(getattr(c, "max_sol_per_trade_stier", 0.0)
+                        or 0.0) or cap
+        sol = min(sol, cap,
                   max(0.0, budget - self.day_spent_sol
                       - self.day_reserved_sol))
         return round(sol, 4)

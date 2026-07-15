@@ -143,6 +143,9 @@ DEFAULTS = {
         "sensor_quorum": False,           # let a sensor (watch-only) wallet
                                           # COMPLETE a convergence pair with a
                                           # roster leader; never a solo copy
+        "max_sol_per_trade_convergence": 0.0,  # lane-aware per-trade cap for
+                                          # convergence; 0 = global cap
+        "max_sol_per_trade_stier": 0.0,   # ...and S-diamond copy; 0 = global
         "require_safety": 45,
         "slippage_bps": 250,
         "sim_haircut_pct": 1.5,
