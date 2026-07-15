@@ -812,11 +812,13 @@ class LaunchLane:
                               "hit_rate": round(srate, 3),
                               "samples": sn},
                 )
+                # separate the REAL blocks from the regime park: a coin blocked
+                # only by regime is an exploration-probe candidate (the parked
+                # lane still needs real outcomes to re-arm its gate), but every
+                # other block must still veto.
                 smart_block = None
                 if not lcfg.enabled:
                     smart_block = "disabled"
-                elif not regime_allows(srate, sn, lcfg, was_ok=True):
-                    smart_block = "launch-smart-regime-parked"
                 elif "proven" not in launch.smart_buyers.values():
                     smart_block = "no-proven-smart-buyer"
                 elif open_launch >= lcfg.max_positions:
@@ -825,6 +827,9 @@ class LaunchLane:
                     breaker = self.trader.breaker(solp)
                     blocked = self.book.blocked(launch.creator, launch.funder)
                     smart_block = breaker or blocked
+                regime_parked = (not smart_block
+                                 and not regime_allows(srate, sn, lcfg,
+                                                       was_ok=True))
                 if smart_block:
                     self.audit.write(
                         "launch", "smart-probe",
@@ -836,6 +841,22 @@ class LaunchLane:
                                   "samples": sn,
                                   "open_launch": open_launch},
                     )
+                elif regime_parked:
+                    # only regime stands between us and this entry: spend one
+                    # of the day's exploration probes on it, else record parked
+                    took = await self.trader._maybe_explore_probe(
+                        "launch-smart", stok, solp)
+                    if not took:
+                        self.audit.write(
+                            "launch", "smart-probe",
+                            mint=launch.mint,
+                            creator=launch.creator,
+                            decision="skip",
+                            reason="launch-smart-regime-parked",
+                            evidence={"hit_rate": round(srate, 3),
+                                      "samples": sn,
+                                      "open_launch": open_launch},
+                        )
                 else:
                     # audit AFTER open(): its gates (lineage/budget/slots)
                     # can refuse, and a pre-booked "enter" row is a phantom

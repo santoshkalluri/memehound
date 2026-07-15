@@ -1688,6 +1688,13 @@ class App:
                 await self._strategy_call(
                     "fresh-green", tok,
                     self.trader.maybe_fresh_green(tok, solp))
+                # 4th trigger: re-enter a green coin the memory book already
+                # knows (refused-then-cleaned / insider-survivor / confluence
+                # stack) — the brain/HBULL/TrumpCoin "saw it early, never
+                # re-looked" gap. NO regime gate; safety gates all apply.
+                await self._strategy_call(
+                    "re-look", tok,
+                    self.trader.maybe_re_look(tok, solp))
         for tok in self.ranked:
             if len(tok.inflow_proven) >= self.cfg.copy.min_inflow_proven:
                 if tok.mint not in self._inflow_alerted:

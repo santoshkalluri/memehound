@@ -332,6 +332,16 @@ class Trader:
         self.conv_scores: dict[str, float] = {}              # mint -> live conviction
         self.equity: list = []                                # [(ts, total pnl usd)]
         self._last_eq = 0.0
+        # re-look lane (4th trigger) + exploration probes: per-day counters,
+        # reset with the trading day; relook_last enforces one entry per mint
+        # per 24h. Persisted (a restart must not refill the daily budget).
+        self.relook_count = 0
+        self.relook_last: dict[str, float] = {}   # mint -> last re-look entry ts
+        self.explore_counts: dict[str, int] = {}  # lane -> probes taken today
+        # mints a copy/strategy path refused for safety/authorities — the
+        # re-look "cleaned" branch re-enters them if they later green with
+        # authorities burned (RAM: a re-look missed on restart is not money)
+        self.authority_rejects: dict[str, float] = {}
         self.day = str(date.today())
         self.day_spent_sol = 0.0
         self.day_realized_usd = 0.0
@@ -391,6 +401,15 @@ class Trader:
         if st.get("day") == str(date.today()):
             self.day_spent_sol = st.get("day_spent_sol", 0.0)
             self.day_realized_usd = st.get("day_realized_usd", 0.0)
+            # daily probe budgets only carry over WITHIN the same day — a
+            # fresh day resets them (handled in _rollover for a live roll)
+            self.relook_count = int(st.get("relook_count", 0) or 0)
+            self.explore_counts = dict(st.get("explore_counts", {}) or {})
+        # per-mint 24h re-look guard survives restarts regardless of day
+        cut24 = time.time() - 86400
+        self.relook_last = {m: ts for m, ts in
+                            (st.get("relook_last") or {}).items()
+                            if ts > cut24}
         try:
             self.overall_spent_sol = float(st["overall_spent_sol"])
             self.overall_spent_usd = float(st["overall_spent_usd"])
@@ -439,7 +458,11 @@ class Trader:
               "cooldown_until": self.cooldown_until,
               "leader_stats": self.leader_stats,
               "fresh_symbol_block": self.fresh_symbol_block,
-              "fade_losses": self.fade_losses}
+              "fade_losses": self.fade_losses,
+              "relook_count": self.relook_count,
+              "explore_counts": self.explore_counts,
+              "relook_last": {m: ts for m, ts in self.relook_last.items()
+                              if ts > time.time() - 86400}}
         path = os.path.join(self.data_dir, STATE)
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -590,6 +613,8 @@ class Trader:
             self.day = today
             self.day_spent_sol = 0.0
             self.day_realized_usd = 0.0
+            self.relook_count = 0          # daily probe budgets reset with
+            self.explore_counts = {}       # the trading day
 
     def live_breaker_status(self, sol_price: float) -> str | None:
         """Pure read: why live trading would be halted, or None.
@@ -1013,6 +1038,7 @@ class Trader:
                      f"verdict {tok.verdict}")
             self.journal("copy_rejected", mint=ev.mint, symbol=tok.symbol,
                          safety=tok.safety, wallet=ev.wallet)
+            self._note_authority_reject(ev.mint)   # re-look 'cleaned' watch
             self.audit.write(
                 "copy", "skip",
                 wallet=ev.wallet,
@@ -1222,6 +1248,8 @@ class Trader:
                      f"{rate:.0%} hit over last {n} signals — slow-copy "
                      f"{'hunting' if regime_ok else 'parked'}")
         if not regime_ok:
+            if await self._maybe_explore_probe("slow-copy", tok, sol_price):
+                return
             self.audit.write("strategy", "slow-copy", mint=ev.mint,
                              decision="shadow-only", reason="regime-parked",
                              evidence={"hit_rate": round(rate, 3),
@@ -2283,6 +2311,10 @@ class Trader:
                      f"{'hunting' if regime_ok else 'parked'}")
         if not regime_ok:
             self.shadow.mark("fresh-green", tok)   # keep measuring while parked
+            # exploration probe: a parked lane may still take a couple of real
+            # samples a day so its gate re-arms from outcomes, not just marks
+            if await self._maybe_explore_probe("fresh-green", tok, sol_price):
+                return
             self.audit.write(
                 "strategy", "fresh-green",
                 mint=tok.mint,
@@ -2326,6 +2358,150 @@ class Trader:
                 reason="size-too-small",
                 evidence={"size_sol": sol, "token": token_snapshot(tok)},
             )
+
+    # ------------------------------------------------------- re-look lane
+
+    def _note_authority_reject(self, mint: str) -> None:
+        """A copy/strategy path refused this mint for safety/authorities.
+        The re-look 'cleaned' branch watches these: TrumpCoin was refused at
+        minute 5 (dev un-renounced, serial-rugger creator) then greened at
+        $268k with authorities burned, and no lane re-looked."""
+        self.authority_rejects[mint] = time.time()
+        if len(self.authority_rejects) > 200:
+            oldest = min(self.authority_rejects,
+                         key=self.authority_rejects.get)
+            del self.authority_rejects[oldest]
+
+    def _re_look_branch(self, tok: Token) -> str:
+        """Which re-look branch (if any) a green token qualifies for. Order:
+        cleaned > survivor > stack — a coin we actively refused then cleaned
+        up is the strongest re-look, a plain confluence stack the weakest."""
+        c = self.cfg.copy
+        if tok.verdict != "🟢":
+            return ""
+        # cleaned: we refused it for safety/authorities, now green + burned
+        cut = time.time() - 6 * 3600
+        if (self.authority_rejects.get(tok.mint, 0) > cut
+                and tok.mint_renounced is True
+                and tok.freeze_renounced is True):
+            return "cleaned"
+        # survivor: a big-dev-buy launch we binned that outlived the rug
+        # window (insider-survivor recorder) and is green now
+        if any(m["mint"] == tok.mint and m["kind"] == "insider-survivor"
+               for m in self.shadow.marks):
+            return "survivor"
+        # stack: several sure-shot families lit, still young, not distributing
+        max_age_h = float(getattr(c, "re_look_stack_max_age_h", 6))
+        age = tok.trade_age_min
+        organic_ok = (tok.tape_organic is not None
+                      and tok.tape_organic >= float(
+                          getattr(c, "re_look_min_organic", 40)))
+        if (tok.confluence >= 2 and age is not None and age <= max_age_h * 60
+                and tok.phase not in ("distribution", "decline")
+                and organic_ok):
+            return "stack"
+        return ""
+
+    def _re_look_open_count(self) -> int:
+        return sum(1 for p in self.positions.values()
+                   if p.reason.startswith("re-look"))
+
+    async def maybe_re_look(self, tok: Token, sol_price: float):
+        """The 4th trigger: re-enter a coin the memory book already knows —
+        one we saw early and passed on (or refused), that has since proved
+        itself green. NO regime gate (deliberate FAFO on paper); every safety
+        gate still applies. Guess thresholds — the lane's own ledger tunes
+        them. Paper only."""
+        c = self.cfg.copy
+        if self.executor is not None or tok.mint in self.positions:
+            return
+        branch = self._re_look_branch(tok)
+        if not branch:
+            return
+        # shadow-mark every eligible signal (even when we can't spend) so a
+        # regime gate can be armed from this lane's own evidence later
+        self.shadow.mark("re-look", tok, extra={"branch": branch})
+        if not getattr(c, "re_look_paper", False):
+            self.audit.write("strategy", "re-look", mint=tok.mint,
+                             decision="shadow-only", reason="disabled",
+                             evidence={"branch": branch,
+                                       "token": token_snapshot(tok)})
+            return
+        now = time.time()
+        if now - self.relook_last.get(tok.mint, 0) < 86400:
+            return                              # one re-look per mint per 24h
+        if now - self.recently_closed.get(tok.mint, 0) < REENTRY_COOLDOWN_S:
+            return
+        self._rollover()
+        if self.relook_count >= int(getattr(c, "re_look_per_day", 8)):
+            self.audit.write("strategy", "re-look", mint=tok.mint,
+                             decision="skip", reason="daily-cap",
+                             evidence={"branch": branch, "count":
+                                       self.relook_count})
+            return
+        if (self._re_look_open_count() >= int(getattr(c, "re_look_max_open", 2))
+                or len(self.positions) >= c.max_open_positions
+                or self.breaker(sol_price)):
+            self.audit.write("strategy", "re-look", mint=tok.mint,
+                             decision="skip", reason="capacity",
+                             evidence={"branch": branch})
+            return
+        # same safety bar as every other lane — a re-look is not a lower
+        # standard (open() adds v2 lineage + the jupiter price-sanity check)
+        trip_min = self.cfg.honeypot.min_roundtrip_pct
+        if (tok.safety < c.require_safety
+                or tok.mint_renounced is not True
+                or tok.freeze_renounced is not True
+                or (tok.roundtrip_pct is not None
+                    and tok.roundtrip_pct < trip_min)):
+            self.audit.write("strategy", "re-look", mint=tok.mint,
+                             decision="reject", reason="safety",
+                             evidence={"branch": branch,
+                                       "token": token_snapshot(tok)})
+            return
+        sol = round(float(getattr(c, "re_look_size_sol", 0.06)), 4)
+        if sol < 0.01:
+            return
+        ok = await self.open(tok, sol, f"re-look:{branch}", "", sol_price)
+        if ok:
+            self.relook_count += 1
+            self.relook_last[tok.mint] = now
+            self.log(f"🔎 re-look ({branch}) {tok.symbol}: memory-book "
+                     f"re-entry at ${tok.market_cap_usd:,.0f} mcap")
+        self.audit.write(
+            "strategy", "re-look", mint=tok.mint,
+            decision="enter" if ok else "blocked",
+            reason=branch if ok else "entry-gate",
+            evidence={"branch": branch, "size_sol": sol,
+                      "token": token_snapshot(tok)})
+
+    async def _maybe_explore_probe(self, lane: str, tok: Token,
+                                   sol_price: float) -> bool:
+        """A regime-parked lane's one-off real probe: opens a min-size paper
+        position tagged ':explore' so the lane's gate re-arms from a real
+        outcome, not just passive marks. Respects every gate but the park.
+        Returns True when a probe was actually booked."""
+        c = self.cfg.copy
+        self._rollover()
+        cap = int(getattr(c, "explore_probes_per_day", 2))
+        if cap <= 0 or self.explore_counts.get(lane, 0) >= cap:
+            return False
+        if len(self.positions) >= c.max_open_positions or self.breaker(sol_price):
+            return False
+        sol = round(float(getattr(c, "explore_size_sol", 0.05)), 4)
+        if sol < 0.01:
+            return False
+        ok = await self.open(tok, sol, f"{lane}:explore", "", sol_price)
+        if ok:
+            self.explore_counts[lane] = self.explore_counts.get(lane, 0) + 1
+            self.log(f"🧪 explore probe ({lane}) {tok.symbol}: parked lane "
+                     f"taking a real sample ({self.explore_counts[lane]}/"
+                     f"{cap} today)")
+            self.audit.write("strategy", lane, mint=tok.mint,
+                             decision="enter", reason="explore-probe",
+                             evidence={"size_sol": sol,
+                                       "token": token_snapshot(tok)})
+        return ok
 
     async def maybe_whale_fomo(self, tok: Token, sol_price: float):
         """Paper-only lane: NO smart wallets needed — big INDEPENDENT money

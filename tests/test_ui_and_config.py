@@ -2676,6 +2676,9 @@ def test_scan_cycle_times_out_slow_strategy_and_publishes_radar(cfg, monkeypatch
         async def maybe_fresh_green(self, *_):
             await asyncio.sleep(60)
 
+        async def maybe_re_look(self, *_):
+            pass
+
         async def maybe_smart_inflow(self, *_):
             raise AssertionError("not expected")
 

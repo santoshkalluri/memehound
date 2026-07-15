@@ -159,6 +159,30 @@ DEFAULTS = {
         "max_sol_per_trade_convergence": 0.0,  # lane-aware per-trade cap for
                                           # convergence; 0 = global cap
         "max_sol_per_trade_stier": 0.0,   # ...and S-diamond copy; 0 = global
+        # RE-LOOK lane (2026-07-15, the 4th trigger — "FAFO on paper"): the
+        # bot sees a runner early and refuses it for good reasons, then never
+        # re-looks after it proves itself (febu/HOPIUM/HBULL/csdncijsnd/
+        # TrumpCoin — brain green at $117k, we entered at $414k). This lane
+        # re-enters a green coin from the memory book via 3 branches:
+        #   stack    — confluence >=2 families + age <=Nh + phase ok + organic
+        #   cleaned  — refused earlier for safety/authorities, now clean+green
+        #   survivor — an insider-survivor mark exists + now green
+        # Guess thresholds now; the lane's own ledger tunes them later. Every
+        # safety gate still applies; NO regime gate yet (shadow-marks so a
+        # gate can be armed from evidence).
+        "re_look_paper": True,
+        "re_look_size_sol": 0.06,       # flat probe size
+        "re_look_max_open": 2,          # concurrent re-look positions
+        "re_look_per_day": 8,           # daily entry cap (persisted counter)
+        "re_look_stack_max_age_h": 6,   # "stack" branch: graduation-aware age
+        "re_look_min_organic": 40,      # "stack" branch: tape floor (unknown fails)
+        # EXPLORATION budget: a regime-parked lane may still take this many
+        # real paper probes/day at min size, tagged ":explore", so its gate
+        # re-arms from real outcomes instead of only passive marks. Worst
+        # case 3 lanes x 2 x 0.05 = 0.3 SOL/day. Code default 0 (parked means
+        # parked) — deploy sets 2 in config.yaml.
+        "explore_probes_per_day": 0,
+        "explore_size_sol": 0.05,
         "require_safety": 45,
         "slippage_bps": 250,
         "sim_haircut_pct": 1.5,
