@@ -179,3 +179,48 @@ def test_once_cycle_posts_batch_and_heartbeat(tmp_path, cfg, monkeypatch):
     run_pusher(cfg, once=True)
     assert len(sent) == 1 and sent[0].startswith("📊 holding")
     assert "heartbeat" in sent[0]
+
+
+# ------------------------------------------------------- leader tier+hands badge
+
+def test_trade_line_appends_leader_badge():
+    roster = {"FLiYfD2zAAAA": {"net_sol": 200.0, "win_rate": 0.75,
+                               "hands": "diamond"}}
+    buy = fmt_trade_line({"kind": "open", "symbol": "febu", "sol": 0.071,
+                          "price": 0.0002, "reason": "copy:FLiYfD"},
+                         None, roster)
+    assert "(copy:FLiYfD S💎)" in buy
+    sell = fmt_trade_line({"kind": "close", "symbol": "febu", "price": 0.0004,
+                           "pnl_usd": 1.45, "fraction": 0.5,
+                           "reason": "copy:FLiYfD"}, 0.0002, roster)
+    assert "(+100%, copy:FLiYfD S💎)" in sell
+
+
+def test_trade_line_no_badge_for_non_leader_or_unknown():
+    roster = {"FLiYfD2zAAAA": {"net_sol": 200.0, "win_rate": 0.75,
+                               "hands": "diamond"}}
+    # a lane with no leader is untouched
+    fresh = fmt_trade_line({"kind": "open", "symbol": "X", "sol": 0.05,
+                            "price": 0.001, "reason": "whale-fomo"}, None,
+                           roster)
+    assert fresh.endswith("(whale-fomo)")
+    # an unknown/rotated-off leader adds no "?" noise on the wire
+    unk = fmt_trade_line({"kind": "open", "symbol": "Y", "sol": 0.05,
+                          "price": 0.001, "reason": "copy:ZZZZ"}, None, roster)
+    assert unk.endswith("(copy:ZZZZ)")
+
+
+def test_positions_footer_carries_leader_badge(tmp_path):
+    d = _data(tmp_path)
+    roster = {"WAAAA": {"net_sol": 5.0, "win_rate": 0.65, "hands": "paper"}}
+    st = {"positions": {
+        "M0": {"symbol": "febu", "entry_price": 0.001,
+               "path": [[1, 0.0012]], "reason": "copy:WAAAA",
+               "leader": "WAAAA", "leader_hands": "paper"},
+        "M1": {"symbol": "solo", "entry_price": 0.002,
+               "path": [[1, 0.0018]], "reason": "whale-fomo"},
+    }}
+    json.dump(st, open(os.path.join(d, "trader_state.json"), "w"))
+    out = discordbot.positions_footer(d, roster)
+    assert "febu +20% (A🧻)" in out    # net 5/wr .65 = A tier, paper hands
+    assert "solo -10%" in out and "solo -10% (" not in out   # no badge on solo

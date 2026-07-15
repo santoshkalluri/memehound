@@ -1747,6 +1747,7 @@ class App:
             n_wallets=len(self.tracker.wallets),
             db=self.traderdb.counts(),
             roster=self.store.wallets,
+            slow_roster=self.store.slow,
             breaker=self.trader.breaker_status(self.sol),
             attach_mode=False,
             charts={"token": (
@@ -2680,6 +2681,7 @@ async def cmd_top(app: App):
         diagnostics = diag_mod.passive_snapshot(
             app.cfg, app, meta, active_rows=diag_cache.rows,
             active_at=diag_cache.at)
+        _attach_store = scout_mod.Store(app.cfg.data_dir)  # fast + slow rosters
         return ui.build(
             console,
             mode=None,
@@ -2696,7 +2698,8 @@ async def cmd_top(app: App):
             feed=tail,
             n_wallets=len(app.tracker.wallets),
             db=app.traderdb.counts(),
-            roster=scout_mod.Store(app.cfg.data_dir).wallets,
+            roster=_attach_store.wallets,
+            slow_roster=_attach_store.slow,
             diagnostics=diagnostics,
             breaker=t.breaker_status(solp),
             attach_mode=True,

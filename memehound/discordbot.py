@@ -31,6 +31,8 @@ import time
 import urllib.error
 import urllib.request
 
+from .models import leader_badge
+
 DISCORD_LIMIT = 1990            # official cap 2000; keep headroom
 POLL_S = 2.0                    # batch window: rows landing together push together
 RETRIES = (2, 4, 8)             # seconds between webhook retry attempts
@@ -71,15 +73,39 @@ def _px(p) -> str:
     return f"${p:,.6f}".rstrip("0").rstrip(".") if p < 1 else f"${p:,.4f}"
 
 
-def fmt_trade_line(row: dict, entry_price: float | None = None) -> str | None:
+def _via_with_badge(reason: str, roster: dict | None) -> str:
+    """'copy:FLiYfD S💎' — append the leader's tier+hands when the reason
+    names a roster wallet. Unknown/rotated leaders read '?'; non-leader
+    reasons pass through unchanged."""
+    reason = str(reason or "")
+    for pre, n in (("copy:", 5), ("slow-copy:", 10), ("inflow:", 7)):
+        if reason.startswith(pre):
+            row = _roster_match(reason[n:].split("+", 1)[0], roster)
+            return f"{reason} {leader_badge(row)}" if row else reason
+    return reason
+
+
+def _roster_match(code: str, roster: dict | None) -> dict | None:
+    if not code or not roster:
+        return None
+    if code in roster:
+        return roster[code]
+    hits = [a for a in roster if str(a).startswith(code)]
+    return roster[hits[0]] if len(hits) == 1 else None
+
+
+def fmt_trade_line(row: dict, entry_price: float | None = None,
+                   roster: dict | None = None) -> str | None:
     """One push line per ledger row. entry_price (from the matching open,
-    when known) turns the sell into '(+104%, reason)'."""
+    when known) turns the sell into '(+104%, reason)'; roster adds the
+    leader's tier+hands badge to a copy/inflow via."""
     kind = row.get("kind")
     sym = row.get("symbol") or (row.get("mint") or "?")[:8]
     price = row.get("price")
+    via = _via_with_badge(row.get("reason", "?"), roster)
     if kind == "open":
         return (f"🟩 BUY {sym} {row.get('sol', 0):.3f} SOL"
-                f" @ {_px(price)} ({row.get('reason', '?')})")
+                f" @ {_px(price)} ({via})")
     if kind == "close":
         pnl = row.get("pnl_usd")
         if pnl is None:
@@ -91,18 +117,47 @@ def fmt_trade_line(row: dict, entry_price: float | None = None) -> str | None:
         move = (f"{(price / entry_price - 1) * 100:+.0f}%, "
                 if price and entry_price else "")
         return (f"{dot} SELL {sym}{part} @ {_px(price)}"
-                f" ({move}{row.get('reason', '?')}) pnl {money(pnl)}")
+                f" ({move}{via}) pnl {money(pnl)}")
     return None
 
 
-def positions_footer(data_dir: str) -> str:
-    """'📊 holding 3: HBULL +42% · febu −8%' — unrealized % from the
+def load_rosters(data_dir: str) -> dict:
+    """Fast + slow rosters merged for leader lookups (fast wins on overlap)."""
+    slow = _json(os.path.join(data_dir, "slow-tracked.json"), {})
+    fast = _json(os.path.join(data_dir, "tracked.json"), {})
+    return {**(slow if isinstance(slow, dict) else {}),
+            **(fast if isinstance(fast, dict) else {})}
+
+
+def _position_badge(p: dict, roster: dict) -> str:
+    """Leader tier+hands for a held position, '' for non-leader lanes."""
+    reason = str(p.get("reason") or "")
+    lane = reason.split(":", 1)[0]
+    if lane not in ("copy", "slow-copy", "inflow") and reason != "convergence":
+        return ""
+    leader = str(p.get("leader") or "")
+    row = roster.get(leader) if leader else None
+    if row is None:
+        for pre, n in (("copy:", 5), ("slow-copy:", 10), ("inflow:", 7)):
+            if reason.startswith(pre):
+                row = _roster_match(reason[n:].split("+", 1)[0], roster)
+                break
+    if row is None:              # leader not on any roster — no badge noise
+        return ""
+    return leader_badge(row, hands=str(p.get("leader_hands") or ""))
+
+
+def positions_footer(data_dir: str, roster: dict | None = None) -> str:
+    """'📊 holding 3: HBULL +42% (S💎) · febu −8%' — unrealized % from the
     position's persisted price path (entry vs last recorded print); falls
-    back to entry price + age when no path point exists yet."""
+    back to entry price + age when no path point exists yet. The badge is
+    the leader's tier+hands where the via names one."""
     st = _json(os.path.join(data_dir, "trader_state.json"), {})
     ps = st.get("positions") or {}
     if not ps:
         return "📊 holding nothing"
+    if roster is None:
+        roster = load_rosters(data_dir)
     bits = []
     for p in ps.values():
         sym = (p.get("symbol") or "?")[:10]
@@ -110,10 +165,12 @@ def positions_footer(data_dir: str) -> str:
         path = p.get("path") or []
         last = path[-1][1] if path and len(path[-1]) >= 2 else None
         if entry and last:
-            bits.append(f"{sym} {(last / entry - 1) * 100:+.0f}%")
+            core = f"{sym} {(last / entry - 1) * 100:+.0f}%"
         else:
             age_h = (time.time() - (p.get("opened") or time.time())) / 3600
-            bits.append(f"{sym} @{_px(entry)} {age_h:.1f}h")
+            core = f"{sym} @{_px(entry)} {age_h:.1f}h"
+        badge = _position_badge(p, roster)
+        bits.append(f"{core} ({badge})" if badge and badge != "?" else core)
     return f"📊 holding {len(ps)}: " + " · ".join(bits)
 
 
@@ -252,14 +309,15 @@ class LedgerTail:
 
 def format_batch(rows: list[dict], data_dir: str,
                  entries: dict[str, float]) -> str:
+    roster = load_rosters(data_dir)      # one read per batch, shared below
     lines = []
     for r in rows:
-        ln = fmt_trade_line(r, entries.get(r.get("mint") or ""))
+        ln = fmt_trade_line(r, entries.get(r.get("mint") or ""), roster)
         if ln:
             lines.append(ln)
     if not lines:
         return ""
-    lines.append(positions_footer(data_dir))
+    lines.append(positions_footer(data_dir, roster))
     return "\n".join(lines)
 
 

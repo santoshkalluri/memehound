@@ -21,7 +21,8 @@ import time
 
 from . import sources as S
 from .audit import NullAudit, wallet_grade_snapshot
-from .models import Token, WalletEvent, WalletGrade
+from .models import (Token, WalletEvent, WalletGrade, hands_for_row,
+                     wallet_tier)
 from .rpc import Rpc, parse_swaps
 from .tracker import transactions_for_signatures, wallet_history
 from . import walletcache
@@ -223,20 +224,12 @@ def sensor_candidate(g: WalletGrade, scfg) -> bool:
 
 
 def hands_for(row: dict) -> str:
-    """Hands grade for a STORED row (fresh rows carry `hands`; rows graded
-    before 2026-07-14 don't — recompute from the same fields)."""
-    h = row.get("hands")
-    if h in ("diamond", "paper", "mid"):
-        return h
-    return WalletGrade(wallet=row.get("wallet", ""),
-                       closed_trades=int(row.get("closed_trades") or 0),
-                       best_multiple=float(row.get("best_multiple") or 0.0),
-                       bags_held=int(row.get("bags_held") or 0)).hands
+    """Hands grade for a STORED row — shared logic lives in models."""
+    return hands_for_row(row)
 
 
 def label_for(g: WalletGrade, via: str = "") -> str:
-    tier = ("S" if g.net_sol >= 10 and g.win_rate >= 0.7 else
-            "A" if g.net_sol >= 3 and g.win_rate >= 0.6 else "B")
+    tier = wallet_tier(g.net_sol, g.win_rate)
     tag = {"winner": "💰", "birdeye": "🐦", "launchwin": "🎓",
            "position": "🐳", "gmgn-smartmoney": "🧠",
            "gmgn-kol": "📣", "st-leader": "🏆"}.get(via, "")

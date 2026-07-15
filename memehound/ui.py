@@ -23,6 +23,7 @@ from rich.table import Table
 from rich.text import Text
 
 from .diagnostics import STATUS_ORDER
+from .models import leader_badge
 
 SUB = "₀₁₂₃₄₅₆₇₈₉"
 WIDE_AT = 118          # columns needed for the two-pane layout + full table
@@ -585,6 +586,8 @@ def position_source_wallet(reason: str) -> str:
     reason = str(reason or "")
     if reason.startswith("copy:"):
         return reason[5:].split("+", 1)[0]
+    if reason.startswith("slow-copy:"):
+        return reason[10:].split("+", 1)[0]
     if reason.startswith("inflow:"):
         return reason[7:].split("+", 1)[0]
     return ""
@@ -618,6 +621,31 @@ def position_via_text(reason: str, roster: dict | None = None) -> Text:
         return Text(label, style=Style(color="cyan",
                                        link=f"https://gmgn.ai/sol/address/{wallet}"))
     return Text(label, style="cyan")
+
+
+def position_badge(pos, roster: dict | None = None,
+                   slow_roster: dict | None = None) -> str:
+    """Leader tier+hands ('S💎') for positions whose via names a leader.
+
+    The position's own `leader` (full address) wins; inflow's short codes
+    fall back to the roster prefix match. Hands frozen at entry beat the
+    live row (that's the grade the entry actually trusted). Non-leader
+    lanes return '' — no badge noise on fresh-green/launch rows."""
+    reason = str(getattr(pos, "reason", "") or "")
+    lane = reason.split(":", 1)[0]
+    if lane not in ("copy", "slow-copy", "inflow") and reason != "convergence":
+        return ""
+    leader = str(getattr(pos, "leader", "") or "")
+    if not leader:
+        leader = roster_wallet_for_source(
+            position_source_wallet(reason), roster)
+        if not leader:
+            leader = roster_wallet_for_source(
+                position_source_wallet(reason), slow_roster)
+    row = (roster or {}).get(leader) or (slow_roster or {}).get(leader)
+    if row is None:                # leader not on any roster we were handed
+        return ""                  # (rotated off, or no roster context)
+    return leader_badge(row, hands=str(getattr(pos, "leader_hands", "") or ""))
 
 
 def position_meter(score) -> Text:
@@ -752,7 +780,7 @@ def position_window(rows: list, selected_mint: str | None,
 
 def selected_position_summary(selected_pos, prices: dict,
                               scroll: int = 0, visible: int = 0,
-                              total: int = 0) -> Text:
+                              total: int = 0, badge: str = "") -> Text:
     # ✋HOLD replaces (not extends) the prefix: this cell ellipsizes at
     # narrow widths and the buttons cell is hitbox-mapped — no growth here
     held = selected_pos is not None and getattr(selected_pos, "hold", False)
@@ -766,6 +794,8 @@ def selected_position_summary(selected_pos, prices: dict,
     upnl = selected_pos.unrealized_usd(current)
     row_pnl = float(getattr(selected_pos, "realized_usd", 0.0) or 0.0) + upnl
     out.append(str(selected_pos.symbol)[:18], style="bold")
+    if badge:
+        out.append(f" {badge}", style="bold bright_black")
     out.append("  profit ", style="bright_black")
     out.append_text(pnl_cell(pct))
     out.append(" net ", style="bright_black")
@@ -781,14 +811,15 @@ def selected_position_summary(selected_pos, prices: dict,
 
 
 def position_trade_controls(selected_pos, prices: dict, *, scroll: int = 0,
-                            visible: int = 0, total: int = 0) -> Table:
+                            visible: int = 0, total: int = 0,
+                            badge: str = "") -> Table:
     t = Table.grid(expand=True, padding=(0, 1))
     # no_wrap: a wrapped control row would shift every position row down one
     # line and break the mouse row-mapping (LANES panel narrows this panel)
     t.add_column(ratio=1, overflow="ellipsis", no_wrap=True)
     t.add_column(justify="right", no_wrap=True)
     t.add_row(selected_position_summary(selected_pos, prices, scroll,
-                                        visible, total),
+                                        visible, total, badge),
               position_action_buttons())
     return t
 
@@ -1021,10 +1052,13 @@ def positions_panel(trader, prices: dict, now: float | None = None,
                     selected_mint: str | None = None,
                     max_rows: int | None = None,
                     scroll: int = 0,
-                    token_registry: dict | None = None) -> Group:
+                    token_registry: dict | None = None,
+                    slow_roster: dict | None = None) -> Group:
     t = Table(box=box.SIMPLE_HEAD, expand=True, pad_edge=False,
               padding=(0, 0), header_style="bold bright_black")
-    via_width = 14 if roster else 6
+    # +4 cells over the old 14: room for the leader badge (' S💎' = 4 cells)
+    # without the money columns giving anything up — via crops, they don't
+    via_width = 18 if roster else 6
     cols = (("token", "left", 10), ("via", "left", via_width),
             ("conv", "left", 8), ("mcap", "right", 7),
             ("SOL", "right", 5),
@@ -1057,10 +1091,14 @@ def positions_panel(trader, prices: dict, now: float | None = None,
             symbol = f"✋{symbol}"        # operator HOLD: bot exits stand down
         remaining = position_remaining_fraction(pos)
         left_label = f"{remaining:.0%}" if remaining < 0.999 else ""
+        via = position_via_text(pos.reason, roster)
+        badge = position_badge(pos, roster, slow_roster)
+        if badge:
+            via.append(f" {badge}", style="bold bright_black")
         t.add_row(Text(symbol[:10],
                        style="bold yellow" if getattr(pos, "hold", False)
                        else "bold"),
-                  position_via_text(pos.reason, roster),
+                  via,
                   position_risk_cell(pos, c),
                   position_mcap_cell(pos, token_registry),
                   f"{position_remaining_sol(pos):.2f}",
@@ -1074,9 +1112,11 @@ def positions_panel(trader, prices: dict, now: float | None = None,
                   Text("positions", style="dim"),
                   Text("hunting", style="dim"),
                   "", "", "", "", "", "", "", "")
+    sel_badge = (position_badge(selected_pos, roster, slow_roster)
+                 if selected_pos is not None else "")
     return Group(position_trade_controls(
         selected_pos, prices, scroll=scroll, visible=len(visible_positions),
-        total=total_positions), t)
+        total=total_positions, badge=sel_badge), t)
 
 
 def wallets_panel(wallets: dict, max_rows: int = 8) -> Table:
@@ -1650,7 +1690,8 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
           selected_position_mint: str | None = None,
           position_scroll: int = 0,
           lanes: dict | None = None,
-          token_registry: dict | None = None) -> Layout:
+          token_registry: dict | None = None,
+          slow_roster: dict | None = None) -> Layout:
     page = page_key(page)
     # mcap for open bags is read from the in-memory token board only; when the
     # caller has no dedicated registry, index the ranked tokens we already hold.
@@ -1803,7 +1844,8 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
                             max_rows=trade_position_max_rows(
                                 console.width, console.height),
                             scroll=position_scroll,
-                            token_registry=token_registry),
+                            token_registry=token_registry,
+                            slow_roster=slow_roster or {}),
             title=f"[bold]POSITIONS[/] [bright_black]open {s['open']} · "
                   f"closed {s['closed']} · unrl pnl ${unrealized_pnl:+.2f} · "
                   f"banked ${open_banked:+.2f}[/]",

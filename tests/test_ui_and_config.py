@@ -2845,3 +2845,43 @@ def test_make_passive_disables_all_paper_lanes_and_ghost(cfg):
     assert not c.smart_inflow_paper and not c.whale_fomo_paper
     assert app.trader.persist is False
     assert app.trader.ghost.enabled is False   # no ghost writes either
+
+
+def test_position_via_shows_leader_tier_and_hands():
+    # a diamond S-tier leader named in the via renders "copy:XXXX S💎"
+    from memehound.models import leader_badge
+    assert leader_badge({"net_sol": 200.0, "win_rate": 0.75,
+                         "hands": "diamond"}) == "S💎"
+    assert leader_badge({"net_sol": 5.0, "win_rate": 0.65,
+                         "closed_trades": 6, "best_multiple": 1.4,
+                         "bags_held": 0}) == "A🧻"
+    assert leader_badge(None) == "?"
+    assert leader_badge({"net_sol": 1.0, "win_rate": 0.4}) == "B"
+
+
+def test_positions_panel_renders_leader_badge_in_via():
+    leader = "FLiYfD2zAbCdEf"
+    pos = Position(mint="M0", symbol="febu", entry_price=0.001, qty=1000.0,
+                   sol_in=0.07, usd_in=10.0, opened=0.0,
+                   reason="copy:FLiYfD", leader=leader,
+                   leader_hands="diamond")
+    trader = _McapTrader({"M0": pos})
+    roster = {leader: {"net_sol": 200.0, "win_rate": 0.75,
+                       "hands": "diamond"}}
+    console = Console(record=True, width=140, height=25)
+    console.print(ui.positions_panel(trader, {"M0": 0.0014}, now=0.0,
+                                     roster=roster))
+    out = console.export_text()
+    assert "S💎" in out                       # tier+hands next to the via
+    assert "▲ 40%" in out                      # money column still intact
+
+
+def test_positions_panel_no_badge_without_roster():
+    # roster=None (a bare unit render) shows no badge and no "?" noise
+    pos = Position(mint="M0", symbol="febu", entry_price=0.001, qty=1000.0,
+                   sol_in=0.07, usd_in=10.0, opened=0.0, reason="copy:FLiYfD")
+    trader = _McapTrader({"M0": pos})
+    console = Console(record=True, width=140, height=25)
+    console.print(ui.positions_panel(trader, {"M0": 0.0011}, now=0.0))
+    out = console.export_text()
+    assert "?" not in out

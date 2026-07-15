@@ -236,6 +236,39 @@ class WalletGrade:
         return d
 
 
+def wallet_tier(net_sol: float, win_rate: float) -> str:
+    """S/A/B roster tier — the one formula, shared by labels and badges."""
+    return ("S" if net_sol >= 10 and win_rate >= 0.7 else
+            "A" if net_sol >= 3 and win_rate >= 0.6 else "B")
+
+
+def hands_for_row(row: dict) -> str:
+    """Hands grade for a STORED roster row (fresh rows carry `hands`; rows
+    graded before 2026-07-14 don't — recompute from the same fields)."""
+    h = row.get("hands")
+    if h in ("diamond", "paper", "mid"):
+        return h
+    return WalletGrade(wallet=row.get("wallet", ""),
+                       closed_trades=int(row.get("closed_trades") or 0),
+                       best_multiple=float(row.get("best_multiple") or 0.0),
+                       bags_held=int(row.get("bags_held") or 0)).hands
+
+
+HANDS_EMOJI = {"diamond": "💎", "paper": "🧻"}
+
+
+def leader_badge(row: dict | None, hands: str = "") -> str:
+    """'S💎' / 'A🧻' / 'B' — tier + hands for a leader named in a position's
+    via. `hands` (e.g. the grade frozen on the position at entry) beats the
+    row's; unknown/rotated-off leaders read '?' so the via stays honest."""
+    if not row:
+        return "?"
+    h = hands if hands in ("diamond", "paper", "mid") else hands_for_row(row)
+    tier = wallet_tier(float(row.get("net_sol") or 0.0),
+                       float(row.get("win_rate") or 0.0))
+    return tier + HANDS_EMOJI.get(h, "")
+
+
 @dataclass
 class Position:
     mint: str
