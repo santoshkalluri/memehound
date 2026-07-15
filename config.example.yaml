@@ -119,6 +119,9 @@ copy:
                                # 1.0 = off. Clipped by max_sol_per_trade+budget.
   stier_diamond_size_mult: 1.0 # bigger stake on copies led by an S-tier,
                                # diamond-handed wallet only (raise to ~1.5)
+  sensor_quorum: false     # let a sensor (watch-only) wallet COMPLETE a
+                           # convergence pair with a roster leader; never a
+                           # solo copy. Entry flagged sensor_assisted.
   require_safety: 45       # don't copy into tokens below this safety score
   slippage_bps: 250
   sim_haircut_pct: 1.5     # paper mode: simulated slippage+fees per side

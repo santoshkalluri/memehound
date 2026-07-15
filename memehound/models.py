@@ -302,6 +302,11 @@ class Position:
     ldr_sold: float = 0.0        # ...and sold; >=50% of bought = leader exited
     leader_kept: bool = False    # max-hold suppressed once already (log/audit
                                  # fire once, suppression continues silently)
+    sensor_assisted: bool = False  # convergence quorum completed with a sensor
+                                   # (watch-only) wallet, not two roster leaders
+    extra_buyers: list = field(default_factory=list)  # proven wallets that
+                                 # bought the mint AFTER our entry, inside the
+                                 # window (third-buyer diary — record only)
     hold: bool = False           # operator HOLD: judgment exits stand down;
                                  # only rug reflexes / reaper / manual sells
                                  # may close (h key, run.py hold <mint>)

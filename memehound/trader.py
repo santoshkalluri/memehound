@@ -284,6 +284,12 @@ class Trader:
         self.conviction = ConvictionEngine(cfg)
         self.v2gate = BlockedGate(cfg)      # seam #1, off unless v2.blocked_gate
         self.recent_buys: dict[str, dict[str, float]] = {}   # mint -> wallet -> ts
+        # sensor (watch-only) buys in the same quorum window — they can
+        # COMPLETE a convergence pair alongside a roster leader, but never
+        # trigger a solo copy (copy.sensor_quorum). mint -> wallet -> ts
+        self.sensor_buys: dict[str, dict[str, float]] = {}
+        # throttle the sensor-only-quorum shadow mark to once per mint/window
+        self._sensor_only_marked: dict[str, float] = {}
         # wide-window convergence bookkeeping (measurement only, feature-flag
         # copy.convergence_window_wide_min) — same shape as recent_buys
         self.recent_buys_wide: dict[str, dict[str, float]] = {}
@@ -851,44 +857,94 @@ class Trader:
             # soft mode: the flow note above is enough — the conviction ladder
             # reacts on the next refresh with full context, not a knee jerk
             return
-        if not copy_allowed:
+        # third-buyer diary (record only): another proven wallet — roster or
+        # sensor — buying a mint we ALREADY hold. Not a trade signal yet; we
+        # record it to learn whether a 3rd independent buyer marks the runners
+        # (a future add / hold-longer trigger).
+        if ev.side == "BUY":
+            self._note_extra_buyer(ev)
+
+        sensor_quorum = bool(getattr(c, "sensor_quorum", False))
+        if not copy_allowed and not sensor_quorum:
             self.audit.write("copy", "skip", wallet=ev.wallet, mint=ev.mint,
                              decision="skip", reason="sensor-watch-only")
             return
 
         # BUY: convergence bookkeeping (cluster-aware — N wallets run by one
-        # entity are one opinion, not N confirmations)
+        # entity are one opinion, not N confirmations). Sensor (watch-only)
+        # buys register in a PARALLEL window: they can COMPLETE a pair with a
+        # roster leader, but never trigger a solo copy.
         window = c.convergence_window_min * 60
-        buys = self.recent_buys.setdefault(ev.mint, {})
-        buys[ev.wallet] = ev.ts or time.time()
-        cutoff = time.time() - window
-        for w in [w for w, t in buys.items() if t < cutoff]:
-            del buys[w]
+        now = time.time()
+        cutoff = now - window
+        dest = (self.recent_buys if copy_allowed
+                else self.sensor_buys).setdefault(ev.mint, {})
+        dest[ev.wallet] = ev.ts or now
+        roster = {w: t for w, t in self.recent_buys.get(ev.mint, {}).items()
+                  if t >= cutoff}
+        if roster:
+            self.recent_buys[ev.mint] = roster
+        elif ev.mint in self.recent_buys:
+            del self.recent_buys[ev.mint]
+        sensors = {w: t for w, t in self.sensor_buys.get(ev.mint, {}).items()
+                   if t >= cutoff}
+        if sensors:
+            self.sensor_buys[ev.mint] = sensors
+        elif ev.mint in self.sensor_buys:
+            del self.sensor_buys[ev.mint]
         if self.clusters is not None:
             linked = self.clusters.add_buy(ev.wallet, ev.mint, ev.ts)
             if linked:
                 self.log(f"🕸 cluster detected: {ev.wallet[:6]}… ↔ {linked[:6]}… "
                          f"(co-buying across mints — treating as one entity)")
                 self.journal("cluster_link", a=ev.wallet, b=linked, mint=ev.mint)
-            independent = self.clusters.independent_count(buys)
+        # combined quorum: roster leaders + sensors, deduped by funding
+        # cluster. A valid pair still needs >=1 roster leader — a sensor is a
+        # second opinion, never the whole thesis.
+        combined = {**sensors, **roster}     # roster wins on key collision
+        if self.clusters is not None:
+            independent = self.clusters.independent_count(combined)
         else:
-            independent = len(buys)
-        convergence = independent >= 2
-        if len(buys) >= 2 and not convergence:
-            self.log(f"🕸 {len(buys)} wallets on {ev.mint[:6]}… but same cluster "
-                     f"— convergence discounted")
+            independent = len(combined)
+        roster_present = bool(roster)
+        convergence = independent >= 2 and roster_present
+        sensor_assisted = convergence and bool(sensors)
+        if len(combined) >= 2 and not convergence and roster_present:
+            self.log(f"🕸 {len(combined)} wallets on {ev.mint[:6]}… but same "
+                     f"cluster — convergence discounted")
 
+        # sensor-triggered events never copy solo. They ride a pair only when
+        # it already contains a roster leader; otherwise they are recorded.
+        leader_wallet = ev.wallet
+        if not copy_allowed:
+            if convergence:
+                # copy under the roster leader's name so leader-keep and the
+                # follow-out track a real proven wallet, not the sensor.
+                leader_wallet = max(roster, key=roster.get)
+            else:
+                if independent >= 2 and not roster_present:
+                    await self._mark_sensor_only(ev)
+                self.audit.write("copy", "skip", wallet=ev.wallet,
+                                 mint=ev.mint, decision="skip",
+                                 reason="sensor-watch-only")
+                return
+
+        buys = combined
         # wide-window convergence (measurement only): convergence is the only
         # above-coinflip signal on the book (0.67 hit, n=6). This scores
         # whether a wider window keeps that edge BEFORE any sizing trusts it.
-        wide_window = float(getattr(c, "convergence_window_wide_min", 45)) * 60
-        wide = self.recent_buys_wide.setdefault(ev.mint, {})
-        wide[ev.wallet] = ev.ts or time.time()
-        wide_cutoff = time.time() - wide_window
-        for w in [w for w, t in wide.items() if t < wide_cutoff]:
-            del wide[w]
-        independent_wide = (self.clusters.independent_count(wide)
-                            if self.clusters is not None else len(wide))
+        # Roster-triggered only, to keep the measurement comparable.
+        independent_wide = 0
+        if copy_allowed:
+            wide_window = float(getattr(c, "convergence_window_wide_min",
+                                        45)) * 60
+            wide = self.recent_buys_wide.setdefault(ev.mint, {})
+            wide[ev.wallet] = ev.ts or now
+            wide_cutoff = now - wide_window
+            for w in [w for w, t in wide.items() if t < wide_cutoff]:
+                del wide[w]
+            independent_wide = (self.clusters.independent_count(wide)
+                                if self.clusters is not None else len(wide))
 
         if not c.enabled:
             self.audit.write("copy", "skip", wallet=ev.wallet, mint=ev.mint,
@@ -1036,15 +1092,28 @@ class Trader:
         self.shadow.mark("copy-taken", tok)   # same phantom basis as skips
 
         sol = round(self._size_sol(tok, convergence, sol_price,
-                                   leader=ev.wallet) * size_mult, 4)
+                                   leader=leader_wallet) * size_mult, 4)
         if sol < 0.01:
             self.audit.write("copy", "skip", wallet=ev.wallet, mint=ev.mint,
                              decision="skip", reason="size-too-small",
                              evidence={"size_sol": sol,
                                        "token": token_snapshot(tok)})
             return
-        reason = "convergence" if convergence else f"copy:{ev.wallet[:6]}"
-        await self.open(tok, sol, reason, ev.wallet, sol_price)
+        reason = ("convergence" if convergence
+                  else f"copy:{leader_wallet[:6]}")
+        ok = await self.open(tok, sol, reason, leader_wallet, sol_price)
+        if ok and sensor_assisted:
+            # a sensor completed this pair — flag the position + audit so the
+            # brief can grade sensor-assisted entries against pure-roster ones
+            pos = self.positions.get(ev.mint)
+            if pos is not None:
+                pos.sensor_assisted = True
+            self.audit.write("copy", "enter", wallet=leader_wallet,
+                             mint=ev.mint, decision="enter",
+                             reason="convergence",
+                             evidence={"sensor_assisted": True,
+                                       "sensors": list(sensors),
+                                       "leader": leader_wallet})
 
     def _slow_open_count(self) -> int:
         return sum(1 for p in self.positions.values()
@@ -1221,6 +1290,45 @@ class Trader:
         print on a churning mint is noise."""
         return (reason == "convergence"
                 or reason.split(":", 1)[0] in ("copy", "inflow", "slow-copy"))
+
+    def _note_extra_buyer(self, ev) -> None:
+        """Third-buyer diary (record only): a proven wallet — roster or
+        sensor — buying a mint we ALREADY hold. Stamped once per wallet on the
+        position (survives restart) so the brief can later test whether a 3rd
+        independent buyer marks the runners. Changes no trading behaviour."""
+        pos = self.positions.get(ev.mint)
+        if pos is None or ev.wallet == pos.leader:
+            return
+        if ev.wallet in pos.extra_buyers:
+            return
+        pos.extra_buyers.append(ev.wallet)
+        self.audit.write("strategy", "third-buyer", wallet=ev.wallet,
+                         mint=ev.mint, decision="record",
+                         reason="proven-wallet-added-to-held",
+                         evidence={"n_extra": len(pos.extra_buyers),
+                                   "leader": pos.leader})
+        self.log(f"➕ third buyer on {pos.symbol or ev.mint[:6]}: "
+                 f"{ev.wallet[:6]}… ({len(pos.extra_buyers)} extra)")
+
+    async def _mark_sensor_only(self, ev) -> None:
+        """Two independent sensors converged with NO roster leader — we
+        decline (a sensor is never the whole thesis) but shadow-mark what we
+        passed on, throttled to once per mint per window, so we learn whether
+        sensor-only quorums would have paid."""
+        now = time.time()
+        window = self.cfg.copy.convergence_window_min * 60
+        if now - self._sensor_only_marked.get(ev.mint, 0.0) < window:
+            return
+        self._sensor_only_marked[ev.mint] = now
+        if self.resolve_token is None:
+            return
+        tok = await self.resolve_token(ev.mint)
+        if tok is None:
+            return
+        self.shadow.mark("convergence-sensor-only", tok)
+        self.audit.write("strategy", "convergence-sensor-only", mint=ev.mint,
+                         decision="record", reason="two-sensors-no-leader",
+                         evidence={"token": token_snapshot(tok)})
 
     def _note_leader_flow(self, mint: str, wallet: str, side: str,
                           tokens: float) -> None:
@@ -1871,6 +1979,15 @@ class Trader:
                 self.recent_buys[m] = live
             else:
                 del self.recent_buys[m]
+        for m in list(self.sensor_buys):
+            live = {w: t for w, t in self.sensor_buys[m].items() if t >= cutoff}
+            if live:
+                self.sensor_buys[m] = live
+            else:
+                del self.sensor_buys[m]
+        self._sensor_only_marked = {m: t for m, t
+                                    in self._sensor_only_marked.items()
+                                    if t >= cutoff}
         wide_cutoff = now - float(getattr(self.cfg.copy,
                                           "convergence_window_wide_min",
                                           45)) * 60

@@ -140,6 +140,9 @@ DEFAULTS = {
         "convergence_boost": 1.5,
         "convergence_size_mult": 1.0,     # concentration sizing (deploy 3.0)
         "stier_diamond_size_mult": 1.0,   # S-tier diamond-led copy (deploy 1.5)
+        "sensor_quorum": False,           # let a sensor (watch-only) wallet
+                                          # COMPLETE a convergence pair with a
+                                          # roster leader; never a solo copy
         "require_safety": 45,
         "slippage_bps": 250,
         "sim_haircut_pct": 1.5,
