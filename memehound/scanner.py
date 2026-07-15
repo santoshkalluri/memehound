@@ -15,6 +15,11 @@ from .v2gate import HotFeed
 
 PRUNE_AFTER_S = 24 * 3600
 FIRST_SEEN_FILE = "first_seen.json"
+GRAD_FILE = "graduations.json"
+GRAD_KEEP_S = 48 * 3600   # a 30-min fresh gate never needs week-old stamps
+GRAD_FIRST_SIGHT_MAX_S = 2 * 3600  # young pool first-seen = graduation; an
+                                   # OLD coin's fresh parasite pool must not
+                                   # re-arm the fresh window
 BARS = "▁▂▃▄▅▆▇█"
 META_STOP = {"the", "coin", "token", "official", "solana", "sol", "pump",
              "fun", "and", "for", "with", "inu", "meme"}
@@ -254,6 +259,24 @@ class Scanner:
                                      if p and float(p) > 0}
         except (OSError, ValueError, TypeError, AttributeError):
             pass                # missing/corrupt anchor file: start fresh
+        # graduation stamps, persisted across restarts: graduated_at lived
+        # only in this registry, so every deploy restart forgot which coins
+        # had just left the curve — the fresh gate then re-read BIRTH age and
+        # skipped them "age" (csdncijsnd, 96-score, skipped 12min after the
+        # 2026-07-14 19:59 restart — the exact HOPIUM dead-zone again)
+        self.graduations: dict[str, float] = {}
+        self._grad_path = os.path.join(
+            getattr(cfg, "data_dir", "data"), GRAD_FILE)
+        self._grad_dirty = False
+        try:
+            with open(self._grad_path, encoding="utf-8") as f:
+                raw = json.load(f)
+            now = time.time()
+            self.graduations = {
+                m: float(t) for m, t in raw.items()
+                if t and 0 < now - float(t) < GRAD_KEEP_S}
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass                # missing/corrupt stamp file: start fresh
         self.scans = 0
         self.last_scan_s = 0.0
 
@@ -326,6 +349,53 @@ class Scanner:
             self._first_seen_dirty = True
         tok.first_seen_price = self.first_seen_price.get(tok.mint)
 
+    def note_graduation(self, tok: Token):
+        """Reconcile the token's graduation stamp with the persisted store.
+
+        Three directions, first match wins:
+        - token carries a live-observed flip -> bank it (restart insurance);
+        - store knows a stamp the fresh token object lost -> restore it
+          (the flip is unobservable after a restart: prev_dex starts empty);
+        - first sight is already a YOUNG graduated pool -> the pool's own
+          created stamp IS the graduation (covers coins that graduated while
+          the daemon was down). Old pools keep birth-age semantics — a fresh
+          parasite pool on a month-old coin must never re-arm the gate.
+        """
+        stamp = self.graduations.get(tok.mint, 0.0)
+        if tok.graduated_at:
+            if not stamp:
+                self.graduations[tok.mint] = tok.graduated_at
+                self._grad_dirty = True
+            return
+        if stamp:
+            tok.graduated_at = stamp
+            return
+        if tok.dex and not is_curve_dex(tok.dex) and tok.pair_created_ms:
+            now = time.time()
+            created = tok.pair_created_ms / 1000
+            if 0 < now - created < GRAD_FIRST_SIGHT_MAX_S:
+                tok.graduated_at = created
+                self.graduations[tok.mint] = created
+                self._grad_dirty = True
+
+    def _save_graduations(self):
+        """Atomic tmp+rename; prunes >48h stamps so the file stays tiny."""
+        if not self._grad_dirty:
+            return
+        self._grad_dirty = False
+        cutoff = time.time() - GRAD_KEEP_S
+        self.graduations = {m: t for m, t in self.graduations.items()
+                            if t > cutoff}
+        try:
+            os.makedirs(os.path.dirname(self._grad_path) or ".",
+                        exist_ok=True)
+            tmp = self._grad_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.graduations, f)
+            os.replace(tmp, self._grad_path)
+        except OSError:
+            pass                # stamp persistence never blocks a scan
+
     def _save_first_seen(self):
         """Atomic tmp+rename, same rule as trader state: a crash mid-write
         must never leave a half-JSON anchor file behind."""
@@ -360,6 +430,7 @@ class Scanner:
             tok.seen_at = now       # market fields are fresh as of this scan
             note_price_sample(self.price_hist, tok, now)
             self.note_first_seen(tok)
+            self.note_graduation(tok)
             self.tokens[mint] = tok
 
         # rank on what we have, then deep-check the most interesting
@@ -504,6 +575,10 @@ class Scanner:
             del self.first_seen_price[mint]    # anchors prune WITH the registry
             self._first_seen_dirty = True
         self._save_first_seen()
+        # graduation stamps deliberately do NOT prune with the registry: a
+        # coin idle-pruned at 24h then rediscovered must keep its stamp.
+        # They age out on their own 48h clock at save time.
+        self._save_graduations()
         self.enricher.prune(alive)
 
         self.scans += 1
