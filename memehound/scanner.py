@@ -17,6 +17,8 @@ PRUNE_AFTER_S = 24 * 3600
 FIRST_SEEN_FILE = "first_seen.json"
 GRAD_FILE = "graduations.json"
 GRAD_KEEP_S = 48 * 3600   # a 30-min fresh gate never needs week-old stamps
+REEXAMINE_FILE = "reexamine.json"
+REEXAMINE_KEEP_S = 48 * 3600   # TTL bookkeeping ages out with the coins
 GRAD_FIRST_SIGHT_MAX_S = 2 * 3600  # young pool first-seen = graduation; an
                                    # OLD coin's fresh parasite pool must not
                                    # re-arm the fresh window
@@ -277,6 +279,25 @@ class Scanner:
                 if t and 0 < now - float(t) < GRAD_KEEP_S}
         except (OSError, ValueError, TypeError, AttributeError):
             pass                # missing/corrupt stamp file: start fresh
+        # re-examine state (2026-07-15): a mint drive-by-rejected pre-
+        # enrichment (low-m5-volume/safety on a stale snapshot) never got a
+        # second look after it MOVED — MEMEDb rejected at 07:22, then
+        # +31,582% while we sat on the 3-second-old rejection. A big day-move
+        # earns one forced full enrichment per TTL so the stale reject can't
+        # be inherited forever.
+        self._reexamined: dict[str, float] = {}
+        self._reex_path = os.path.join(
+            getattr(cfg, "data_dir", "data"), REEXAMINE_FILE)
+        self._reex_dirty = False
+        try:
+            with open(self._reex_path, encoding="utf-8") as f:
+                raw = json.load(f)
+            now = time.time()
+            self._reexamined = {
+                m: float(t) for m, t in raw.items()
+                if t and 0 < now - float(t) < REEXAMINE_KEEP_S}
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass                # missing/corrupt file: start fresh
         self.scans = 0
         self.last_scan_s = 0.0
 
@@ -340,6 +361,50 @@ class Scanner:
     def _radar_ok(self, tok: Token, now: float | None = None) -> bool:
         passed, _reasons = radar_gate(tok, self.cfg, now)
         return passed
+
+    def _reexamine_candidates(self, now: float) -> list:
+        """Rejected mints that now show a big day-move earn one forced full
+        enrichment (per TTL) — the pre-enrichment reject was made on a stale
+        snapshot; a +500% coin's real fields likely pass the gate honestly
+        once refreshed. Small movers stay rejected."""
+        pct = float(getattr(self.cfg.radar, "re_examine_day_pct", 0) or 0)
+        if pct <= 0:
+            return []
+        ttl = float(getattr(self.cfg.radar, "re_examine_ttl_h", 6)) * 3600
+        out = []
+        for tok in self.tokens.values():
+            if self._radar_ok(tok, now):
+                continue                       # already a candidate
+            if (tok.chg_h24 or 0) < pct:
+                continue                       # not a big enough day-move
+            if now - self._reexamined.get(tok.mint, 0.0) < ttl:
+                continue                       # re-looked recently — no thrash
+            self._reexamined[tok.mint] = now
+            self._reex_dirty = True
+            self.audit.write("radar", "re-examine", mint=tok.mint,
+                             decision="re-examine", reason="big-day-move",
+                             evidence={"chg_h24": tok.chg_h24,
+                                       "token": token_snapshot(tok)})
+            out.append(tok)
+        return out
+
+    def _save_reexamine(self):
+        """Atomic tmp+rename; prunes >48h so the file stays tiny."""
+        if not self._reex_dirty:
+            return
+        self._reex_dirty = False
+        cutoff = time.time() - REEXAMINE_KEEP_S
+        self._reexamined = {m: t for m, t in self._reexamined.items()
+                            if t > cutoff}
+        try:
+            os.makedirs(os.path.dirname(self._reex_path) or ".",
+                        exist_ok=True)
+            tmp = self._reex_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self._reexamined, f)
+            os.replace(tmp, self._reex_path)
+        except OSError:
+            pass                # never blocks a scan
 
     def note_first_seen(self, tok: Token):
         """Anchor the first price ever seen for a mint and stamp it on the
@@ -440,6 +505,15 @@ class Scanner:
             safety.score(tok, self.cfg)
         candidates.sort(key=lambda t: t.score, reverse=True)
         top = candidates[: self.cfg.enrich_top_n]
+        # a drive-by-rejected mint that has since MOVED gets force-enriched so
+        # its verdict is recomputed on fresh data, not the stale reject
+        reexamine = self._reexamine_candidates(now)
+        if reexamine:
+            seen = {t.mint for t in top}
+            for tok in reexamine:
+                if tok.mint not in seen:
+                    top.append(tok)
+                    safety.score(tok, self.cfg)   # score before enrich select
         # streamed-tape wants: the launch lane's tape sync subscribes these
         # (radar leaders are the near-entry tier, spec §8); gecko pulls are
         # capped to the first few so the 0.45rps pacer can't serialize the
@@ -579,6 +653,7 @@ class Scanner:
         # coin idle-pruned at 24h then rediscovered must keep its stamp.
         # They age out on their own 48h clock at save time.
         self._save_graduations()
+        self._save_reexamine()
         self.enricher.prune(alive)
 
         self.scans += 1

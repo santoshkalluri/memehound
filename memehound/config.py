@@ -68,6 +68,11 @@ DEFAULTS = {
         "max_age_min": 720,
         "min_vol_m5_usd": 500,
         "max_stale_s": 180,
+        # re-examine (2026-07-15): a mint rejected pre-enrichment on a stale
+        # snapshot gets one forced full look when its day-move crosses this,
+        # once per TTL — MEMEDb was drive-by-rejected then did +31,582% unseen.
+        "re_examine_day_pct": 500,   # chg_h24 that earns a fresh look (0 = off)
+        "re_examine_ttl_h": 6,       # don't re-examine one mint sooner than this
     },
     "score": {
         "green_safety": 60,
