@@ -1642,7 +1642,7 @@ class App:
             self._growth.pop(mint, None)
         self._save_growth()
 
-    def growth_board(self, limit: int = 12) -> list:
+    def growth_board(self, limit: int = 50) -> list:
         from .launch import growth_rows
         stage = _stage_by_mint(getattr(self, "launchlane", None),
                                self.cfg.launch, self.ranked)

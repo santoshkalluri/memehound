@@ -73,8 +73,8 @@ _FEED = ["01:35:00 🔥 confluence: 6 tokens", "01:35:10 🛰 heartbeat noise",
 
 
 def _render(page="intel", width=150, trades=_TRADES, growth=_GROWTH,
-            feed=_FEED):
-    console = Console(record=True, width=width, height=42)
+            feed=_FEED, height=42):
+    console = Console(record=True, width=width, height=height)
     console.print(ui.build(
         console, mode="PAPER", daemon=None, ws_live=True, pushes=0, sol=150,
         scan_n=5, scan_s=9.0, scan_age=None, tokens=[], trader=_Trader(),
@@ -85,6 +85,38 @@ def _render(page="intel", width=150, trades=_TRADES, growth=_GROWTH,
 
 
 # ---- panels
+
+def test_growth_board_fills_height_no_empty_band():
+    # a tall terminal with a big dump must show many rows, not just 12
+    big = [{"mint": "m%d" % i, "symbol": "COIN%d" % i, "age_s": i * 3600,
+            "cur_mcap": 50000 + i * 1000, "peak_mcap": 90000,
+            "day_pct": 900.0 - i, "day_approx": False, "mult": None,
+            "approx": True, "last_known": (i % 6 == 0), "stage": None,
+            "veto": None, "qualified": False, "verdict": "🟢", "score": 80,
+            "dev_sold": False, "action": None} for i in range(40)]
+    tall = _render(growth=big, width=150, height=42)
+    short = _render(growth=big, width=150, height=20)
+    tall_rows = sum(1 for ln in tall.splitlines() if "COIN" in ln)
+    short_rows = sum(1 for ln in short.splitlines() if "COIN" in ln)
+    assert tall_rows > 20, f"tall terminal only rendered {tall_rows} rows"
+    assert tall_rows > short_rows           # more height → more rows shown
+    assert "showing" in tall                # title reflects what's shown
+
+
+def test_growth_board_last_known_keeps_arrow():
+    # dim (stale) rows must keep the ▲/▼ glyph so the column stays aligned
+    from memehound import ui
+    row = {"mint": "x", "symbol": "STALE", "age_s": 3600, "cur_mcap": 9000,
+           "peak_mcap": 9000, "day_pct": 1565.0, "day_approx": False,
+           "mult": None, "approx": True, "last_known": True, "stage": None,
+           "veto": None, "qualified": False, "verdict": None, "score": 0,
+           "dev_sold": False, "action": None}
+    from rich.console import Console
+    con = Console(record=True, width=120)
+    con.print(ui.launch_pipeline_panel([row], 5, 110, wide=True))
+    out = con.export_text()
+    assert "▲ 1565%" in out                 # arrow present even when dim
+
 
 def test_page2_is_growth_board_only():
     out = _render()
@@ -164,7 +196,7 @@ def test_growth_board_marks_derived_and_last_known():
 def test_growth_board_carries_stage_and_our_action():
     out = _render()
     assert "qualified" in out                  # RUNE stage
-    assert "bundle-shaped-" in out             # DERIV veto (stage col)
+    assert "bundle-sha" in out                 # DERIV veto (stage col, cropped)
     assert "BOUGHT re-look" in out             # our action column
     assert "holding +5%" in out
 

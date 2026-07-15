@@ -1674,26 +1674,30 @@ def _growth_action_cell(action: str | None, dim: bool) -> Text:
 
 
 def day_pct_cell(pct: float, dim: bool = False) -> Text:
-    """Today's move — the growth board's ranking key. ▲/▼ + bold green/red."""
+    """Today's move — the growth board's ranking key. ▲/▼ + green/red; dim
+    (stale) rows keep the arrow glyph, just greyed, so the column stays aligned."""
+    arrow = "▲" if pct >= 0 else "▼"
     if dim:
-        return Text(f"{pct:+.0f}%", style="bright_black")
-    return Text(f"{'▲' if pct >= 0 else '▼'} {abs(pct):.0f}%",
+        return Text(f"{arrow} {abs(pct):.0f}%", style="bright_black")
+    return Text(f"{arrow} {abs(pct):.0f}%",
                 style="bold green" if pct >= 0 else "bold red")
 
 
-def launch_pipeline_panel(rows, max_rows: int = 12, width: int = 100,
+def launch_pipeline_panel(rows, max_rows: int = 40, width: int = 100,
                           wide: bool = True) -> Table:
     """Page-2 growth board: TODAY'S GAINERS, any age — ranked by today's move
-    (chg_h24), so a 6-month-old and a newborn compete on one board. Page-1
-    table language (SIMPLE_HEAD, right-justified money, ▲/▼ colored). '~' on
-    today% = derived from our own day-window, not the source; from-birth
-    multiple shows '—' unless we caught the birth; coins not seen in 3min dim."""
-    t = Table(box=box.SIMPLE_HEAD, expand=True, pad_edge=False,
-              padding=(0, 0), header_style="bold bright_black")
-    cols = [("token", "left", 11), ("age", "right", 5),
-            ("mcap", "right", 9), ("today", "right", 9),
-            ("×birth", "right", 8), ("stage", "left", 15),
-            ("🟢", "left", 3), ("ours", "left", 19)]
+    (chg_h24), so a 6-month-old and a newborn compete on one board. Dense,
+    left-packed page-1 table language (fixed widths, no expand → no cavernous
+    gaps). '~' on today% = derived from our day-window; from-birth multiple is
+    '—' unless we caught the birth; coins not seen in 3min render dim."""
+    # expand=False packs columns to the left at their real widths (dense like
+    # a filled radar row) instead of stretching 8 columns across 150+ cols.
+    t = Table(box=box.SIMPLE_HEAD, expand=False, pad_edge=False,
+              padding=(0, 1), header_style="bold bright_black")
+    cols = [("token", "left", 12), ("age", "right", 6),
+            ("mcap", "right", 8), ("today", "right", 9),
+            ("×birth", "right", 7), ("stage", "left", 11),
+            ("🟢", "center", 2), ("ours", "left", 18)]
     if not wide:                      # narrow: money survives, detail yields
         cols = [c for c in cols if c[0] not in ("×birth", "🟢")]
     for name, j, w in cols:
@@ -1705,7 +1709,7 @@ def launch_pipeline_panel(rows, max_rows: int = 12, width: int = 100,
         day_mark = "~" if r.get("day_approx") else ""
         mult = r.get("mult")
         birth_txt = f"{mult:.1f}x" if mult else "—"
-        sym = Text((r.get("symbol") or "?")[:11], style=base or "bold")
+        sym = Text((r.get("symbol") or "?")[:12], style=base or "bold")
         day = day_pct_cell(float(r.get("day_pct") or 0), dim)
         if day_mark:
             day = Text(day_mark, style="bright_black") + day
@@ -2045,11 +2049,13 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
             title_align="left", box=box.ROUNDED, border_style="bright_black"))
     if page == "intel":
         # page 2 is the GROWTH BOARD, full height — nothing else competes.
+        grows = max(8, feed_rows)
+        shown = min(len(launch_pipeline or []), grows)
         body["pipeline"].update(Panel(
-            launch_pipeline_panel(launch_pipeline, max(8, feed_rows),
+            launch_pipeline_panel(launch_pipeline, grows,
                                   console.width - 6, wide=wide),
             title=f"[bold]GROWTH BOARD[/] [bright_black]"
-                  f"today's gainers · any age · {len(launch_pipeline or [])} · "
+                  f"today's gainers · any age · showing {shown} · "
                   f"ranked by today's move[/]",
             title_align="left", box=box.ROUNDED, border_style="bright_black"))
     if page == "ledger":
