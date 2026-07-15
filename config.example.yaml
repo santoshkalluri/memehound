@@ -46,6 +46,10 @@ radar:
   max_age_min: 720         # only tokens younger than 12h
   min_vol_m5_usd: 500      # must actually be trading
   max_stale_s: 180         # retained tokens need a fresh market print
+  re_examine_day_pct: 500  # a mint rejected pre-enrichment gets one forced
+                           # fresh look when its day-move crosses this (0=off);
+                           # MEMEDb was drive-by-rejected then did +31,582%
+  re_examine_ttl_h: 6      # don't re-examine one mint sooner than this
 
 score:
   green_safety: 60         # 🟢 needs safety ≥ this ...
@@ -117,6 +121,11 @@ copy:
   base_sol: 0.1            # base position size (scaled 0.5-1.5x by token score)
   max_sol_per_trade: 0.25  # hard cap, never exceeded
   max_open_positions: 6
+  reserved_convergence_slots: 2  # seats the golden signal never waits for;
+                           # convergence evicts the weakest drifting experiment
+                           # on arrival (SOLdiers: entry came 24min late, all
+                           # seats squatted). Experiments cap at max-reserved.
+  max_positions_per_leader: 2  # one wallet can't squat 3+ chairs (0 = off)
   daily_sol_budget: 1.5    # live-trading daily cap
   paper_daily_sol_budget: 25.0  # simulator cap; keep paper hunting for evidence
   max_pct_of_m5_vol: 2.0   # position ≤2% of 5-min volume so the exit is real
@@ -209,6 +218,9 @@ exits:
   slow_max_hold_h: 72      # slow-copy positions ride a day-scale clock...
   slow_trail_pct: 45       # ...and a wider trail (leader exit is the thesis)
   momentum_fade_exit: true # exit if sells overwhelm buys while underwater
+  fade_exempt_convergence: true  # golden entries never fade: a correct
+                           # convergence entry on SOLdiers faded at -2% then
+                           # tripled (brain the day before, same shape)
   momentum_fade_max_age_h: 24  # fade only coins younger than this — it is a
                            # launch-coin tool, not for established coins
   fade_churn_max_losses: 3 # N losing fades on one mint in 24h -> experiment
