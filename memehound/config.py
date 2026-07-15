@@ -127,6 +127,19 @@ DEFAULTS = {
         "regrade_after_h": 24,      # don't re-grade a wallet sooner than this
         "revalidate_after_h": 6,    # tracked wallets re-earn their spot this often
         "demote_strikes": 2,        # failed revalidations before demotion
+        # insider screen (2026-07-15): a graded winner earns a roster/leader
+        # spot only if its record isn't a manufactured insider book. Screens
+        # at RECRUITING (not every grade) from cached data. Unknown abstains.
+        "insider_screen_enabled": True,
+        "insider_ring_frac": 0.5,      # >this share of profit from one creator
+                                       # family = a captive book, not a trader
+        "insider_min_mints_resolved": 3,   # need this many profit mints with a
+                                           # known creator before judging rings
+        "sniper_max_latency_s": 10.0,  # median buy <this many s after mint
+        "sniper_min_coins": 5,         # …across this many coins = sniper (eyes
+                                       # only: keep as sensor, never roster)
+        # early-entry profile (2026-07-15): recruit for EARLINESS, not headcount
+        "early_profile_bonus": True,   # rank candidates by net_sol × earliness
     },
     "copy": {
         "enabled": True,

@@ -205,6 +205,10 @@ class WalletGrade:
     # their behavior visible to the slow lane.
     bags_held: int = 0          # mints with >=25% of bought qty kept >=2h
     oldest_bag_h: float = 0.0   # age of the oldest such kept position
+    # early-entry profile (2026-07-15): the wallet's typical entry mcap. The
+    # cheapest buyers (the ones who catch $8k→$380k moves) are what recruiting
+    # should prefer. None = fewer than 3 resolvable mints (unknown, not zero).
+    entry_mcap_med: float | None = None
 
     @property
     def win_rate(self) -> float:

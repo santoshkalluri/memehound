@@ -101,6 +101,16 @@ scout:                     # smart-wallet auto-discovery
   regrade_after_h: 24      # never re-grade the same wallet sooner than this
   revalidate_after_h: 6    # tracked wallets must RE-EARN their spot this often
   demote_strikes: 2        # failed revalidations before demotion (bleeding = instant)
+  # insider screen: a graded winner earns a LEADER spot only if its record
+  # isn't a manufactured insider book. Three tells from cached data (funder
+  # lineage, one-family concentration, sniper speed); unknown abstains.
+  insider_screen_enabled: true
+  insider_ring_frac: 0.5     # >this share of profit from one creator family
+  insider_min_mints_resolved: 3
+  sniper_max_latency_s: 10.0 # median buy <this after mint across >=5 coins →
+  sniper_min_coins: 5        #   sensor only (an eye we can't fill behind)
+  early_profile_bonus: true  # rank recruits by net_sol × earliness (cheaper
+                             #   typical entry = more copyable upside)
 
 copy:
   enabled: true

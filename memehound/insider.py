@@ -1,0 +1,242 @@
+"""Insider screen for wallet recruiting.
+
+The scout grades a wallet's realized PnL from chain truth — but a *manufactured*
+record passes that bar cleanly. The dev's own cluster buys their own launches
+in the first block, sells into the retail that follows, and books a spotless
+win rate. Copy such a wallet and you're buying exactly when the insider sells.
+
+So before a graded winner is trusted as a LEADER (roster / slow roster), screen
+its record for the three insider tells, all from data we already hold:
+
+  1. lineage   — the wallet's own funder IS the creator/funder of the coins it
+                 "won" on: it profited on its own team's launches.
+  2. ring      — >half its profit comes from ONE creator family (funded from
+                 one treasury): a captive book, not a trader.
+  3. sniper    — it buys within seconds of mint creation across many coins:
+                 an informative EYE (keep as a sensor) but a terrible leader —
+                 we can never fill where it filled.
+
+Verdicts: "clean" (roster-eligible), "sniper-profile" (sensor only, never
+roster), "insider-ring" / "insider-lineage" (rejected). Unknown is never
+guilty — a check that can't resolve enough creators simply abstains.
+"""
+from __future__ import annotations
+
+import json
+import os
+import statistics
+import time
+
+from .models import WalletEvent
+
+SCREEN_TTL_S = 7 * 86400          # a stored verdict is trusted this long
+_LOOKBACK_S = 30 * 86400          # same 30-day ruler grading uses
+_READ_CAP = 600
+
+# ---- verdict ranking: worse verdicts win when a wallet trips several tells
+_RANK = {"clean": 0, "sniper-profile": 1, "insider-ring": 2,
+         "insider-lineage": 2}
+
+
+def is_reject(verdict: str) -> bool:
+    return verdict in ("insider-ring", "insider-lineage")
+
+
+def is_sensor_only(verdict: str) -> bool:
+    return verdict == "sniper-profile"
+
+
+# ---------------------------------------------------------------- launch index
+
+_index_cache: dict = {"key": None, "map": {}}
+
+
+def load_launch_index(data_dir: str) -> dict:
+    """mint -> (creator, funder, created_ts), memoized by file identity.
+
+    launches.jsonl is append-only and large; the map is rebuilt only when the
+    file's (size, mtime) changes, so repeated screens in a scout run are free.
+    """
+    path = os.path.join(data_dir, "launches.jsonl")
+    try:
+        st = os.stat(path)
+    except OSError:
+        return {}
+    key = (st.st_size, int(st.st_mtime))
+    if _index_cache["key"] == key:
+        return _index_cache["map"]
+    out: dict[str, tuple] = {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                mint = r.get("mint")
+                if mint:
+                    out[mint] = (r.get("creator"), r.get("funder"),
+                                 float(r.get("t") or 0.0))
+    except OSError:
+        return _index_cache["map"]
+    _index_cache["key"] = key
+    _index_cache["map"] = out
+    return out
+
+
+# ---------------------------------------------------------------- screen core
+
+def _family(creator, funder, creator_book) -> str | None:
+    """The treasury a launch traces to: its funder if known (from the launch
+    row or the creator book), else the creator address itself."""
+    if funder:
+        return funder
+    if creator_book is not None and creator:
+        row = creator_book.creators.get(creator) or {}
+        if row.get("funder"):
+            return row["funder"]
+    return creator
+
+
+def screen_events(events: list[WalletEvent], index: dict, creator_book,
+                  *, ring_frac: float = 0.5, min_resolved: int = 3,
+                  sniper_max_latency_s: float = 10.0, sniper_min_coins: int = 5,
+                  wallet_funder: str | None = None) -> tuple[str, dict]:
+    """Return (verdict, detail) for a wallet's cached swap events."""
+    per: dict[str, dict] = {}
+    for e in events:
+        d = per.setdefault(e.mint, {"buy": 0.0, "sell": 0.0, "first_buy": None})
+        if (e.side or "").upper() == "BUY":
+            d["buy"] += e.sol_amount
+            if d["first_buy"] is None:
+                d["first_buy"] = e.ts
+        else:
+            d["sell"] += e.sol_amount
+
+    # ---- profitable mints, folded to creator families
+    family_net: dict[str, float] = {}
+    win_creators: set = set()
+    win_funders: set = set()
+    profitable = resolved = 0
+    for mint, d in per.items():
+        net = d["sell"] - d["buy"]
+        if net <= 0 or d["buy"] <= 0:
+            continue
+        profitable += 1
+        info = index.get(mint)
+        if not info:
+            continue
+        creator, funder, _ = info
+        if creator:
+            win_creators.add(creator)
+        if funder:
+            win_funders.add(funder)
+        fam = _family(creator, funder, creator_book)
+        if fam:
+            family_net[fam] = family_net.get(fam, 0.0) + net
+            resolved += 1
+
+    detail = {"profitable_mints": profitable, "resolved": resolved}
+
+    # ---- check 1: the wallet's OWN funder is one of its winners' teams
+    if wallet_funder and (wallet_funder in win_creators
+                          or wallet_funder in win_funders):
+        detail["funder"] = wallet_funder
+        return "insider-lineage", detail
+
+    # ---- check 2: concentration in one family (needs enough resolved coins)
+    if resolved >= min_resolved and family_net:
+        total = sum(family_net.values())
+        top_fam, top = max(family_net.items(), key=lambda kv: kv[1])
+        if total > 0 and top / total > ring_frac:
+            detail.update(family=top_fam, top_frac=round(top / total, 3))
+            return "insider-ring", detail
+
+    # ---- check 3: sniper speed profile (informative, not copyable)
+    lat: list[float] = []
+    for mint, d in per.items():
+        info = index.get(mint)
+        if not info or d["first_buy"] is None:
+            continue
+        created = info[2]
+        if not created:
+            continue
+        gap = d["first_buy"] - created
+        if gap >= 0:
+            lat.append(gap)
+    if len(lat) >= sniper_min_coins:
+        med = statistics.median(lat)
+        if med < sniper_max_latency_s:
+            detail.update(median_latency_s=round(med, 1), coins=len(lat))
+            return "sniper-profile", detail
+
+    return "clean", detail
+
+
+class Screener:
+    """Bundles the launch index, creator book and wallet-event cache so the
+    scout can screen a candidate with one call. Cheap: index + book are
+    memoized by file identity, events come from the local sqlite cache.
+
+    Constructed None-safe: if screening is disabled or its data is missing,
+    every wallet reads "clean" and recruiting behaves exactly as before.
+    """
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        scfg = getattr(cfg, "scout", None)
+        self.enabled = bool(getattr(scfg, "insider_screen_enabled", True))
+        self.ring_frac = float(getattr(scfg, "insider_ring_frac", 0.5))
+        self.min_resolved = int(getattr(scfg, "insider_min_mints_resolved", 3))
+        self.sniper_max_latency_s = float(
+            getattr(scfg, "sniper_max_latency_s", 10.0))
+        self.sniper_min_coins = int(getattr(scfg, "sniper_min_coins", 5))
+        self.data_dir = getattr(cfg, "data_dir", "data")
+        self._book = None
+
+    @property
+    def creator_book(self):
+        if self._book is None:
+            from .forensics import CreatorBook
+            self._book = CreatorBook(self.data_dir)
+        return self._book
+
+    def _events(self, wallet: str) -> list[WalletEvent]:
+        from . import walletcache
+        cache = walletcache.for_cfg(self.cfg)
+        if cache is None:
+            return []
+        return cache.read_events(wallet, time.time() - _LOOKBACK_S, _READ_CAP,
+                                 min_sol=0.0)
+
+    def verdict(self, wallet: str, events: list[WalletEvent] | None = None,
+                wallet_funder: str | None = None) -> tuple[str, dict]:
+        if not self.enabled:
+            return "clean", {}
+        if events is None:
+            events = self._events(wallet)
+        if not events:
+            return "clean", {"reason": "no-cached-events"}
+        index = load_launch_index(self.data_dir)
+        return screen_events(
+            events, index, self.creator_book,
+            ring_frac=self.ring_frac, min_resolved=self.min_resolved,
+            sniper_max_latency_s=self.sniper_max_latency_s,
+            sniper_min_coins=self.sniper_min_coins,
+            wallet_funder=wallet_funder)
+
+
+def fresh_verdict(row: dict) -> str | None:
+    """A stored, still-valid insider verdict on a graded row, or None."""
+    ins = (row or {}).get("insider")
+    if not isinstance(ins, dict):
+        return None
+    if time.time() - float(ins.get("at", 0)) > SCREEN_TTL_S:
+        return None
+    return ins.get("verdict")
+
+
+def stamp(row: dict, verdict: str, detail: dict) -> None:
+    row["insider"] = {"verdict": verdict, "at": time.time(), **detail}

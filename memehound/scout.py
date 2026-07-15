@@ -20,7 +20,9 @@ import statistics
 import time
 
 from . import sources as S
+from . import insider
 from .audit import NullAudit, wallet_grade_snapshot
+from .forensics import funding_source
 from .models import (Token, WalletEvent, WalletGrade, hands_for_row,
                      wallet_tier)
 from .rpc import Rpc, parse_swaps
@@ -192,6 +194,41 @@ def grade(events: list[WalletEvent], wallet: str) -> WalletGrade:
     return g
 
 
+PUMP_SUPPLY = 1_000_000_000    # pump.fun family fixed supply → price × supply
+
+def early_entry_mcap(events: list[WalletEvent], screener) -> float | None:
+    """The wallet's typical entry market cap, from cached history only.
+
+    For each mint the wallet bought, estimate the mcap at its FIRST buy
+    (price there × the pump-family fixed supply) and take the median. None
+    when fewer than 3 mints are resolvable — unknown, never zero, so an
+    unmeasurable wallet is ranked neutrally rather than penalized."""
+    first: dict[str, tuple] = {}
+    for e in sorted(events, key=lambda e: e.ts):
+        if (e.side or "").upper() != "BUY" or e.mint in first:
+            continue
+        if e.token_amount > 0 and e.sol_amount > 0:
+            first[e.mint] = (e.sol_amount / e.token_amount, e.ts)
+    solp = 160.0        # a rough SOL→USD; the RANKING only needs relative size
+    mcaps = [px * PUMP_SUPPLY * solp for px, _ in first.values() if px > 0]
+    if len(mcaps) < 3:
+        return None
+    return round(statistics.median(mcaps), 0)
+
+
+def earliness_mult(entry_mcap_med: float | None) -> float:
+    """Mild rank preference for wallets that habitually buy CHEAP.
+
+    Unknown profile (None) is neutral (1.0) — never penalized."""
+    if not entry_mcap_med:
+        return 1.0
+    if entry_mcap_med <= 50_000:
+        return 1.5
+    if entry_mcap_med <= 150_000:
+        return 1.25
+    return 1.0
+
+
 def looks_farmed(g: WalletGrade) -> bool:
     """Cielo/GMGN doctrine: >90% win rate on sub-2-minute holds is bait —
     wash-farmed records built to attract copiers as exit liquidity."""
@@ -228,6 +265,13 @@ def hands_for(row: dict) -> str:
     return hands_for_row(row)
 
 
+def _mcap_short(mc: float | None) -> str:
+    if not mc:
+        return ""
+    return (f", med-entry ${mc / 1e6:.1f}M" if mc >= 1e6
+            else f", med-entry ${mc / 1e3:.0f}k")
+
+
 def label_for(g: WalletGrade, via: str = "") -> str:
     tier = wallet_tier(g.net_sol, g.win_rate)
     tag = {"winner": "💰", "birdeye": "🐦", "launchwin": "🎓",
@@ -235,7 +279,8 @@ def label_for(g: WalletGrade, via: str = "") -> str:
            "gmgn-kol": "📣", "st-leader": "🏆"}.get(via, "")
     hands = {"diamond": "💎", "paper": "🧻"}.get(g.hands, "")
     return (f"scout:{tier}{tag}{hands} {g.win_rate:.0%} wr, "
-            f"{g.net_sol:+.1f} SOL, {g.closed_trades} trades")
+            f"{g.net_sol:+.1f} SOL, {g.closed_trades} trades"
+            f"{_mcap_short(g.entry_mcap_med)}")
 
 
 def sensor_label_for(g: WalletGrade, via: str = "") -> str:
@@ -256,6 +301,15 @@ class Store:
         self.sensors: dict[str, dict] = self._read(self.sensors_path)
         self.slow: dict[str, dict] = self._read(self.slow_path)
         self._sensor_cap: int | None = None
+        self._early_bonus: bool = True     # roster ranking prefers earlier entries
+
+    def _rank(self, row: dict) -> float:
+        """Roster keep-priority: proven profit, tilted toward wallets that
+        habitually enter cheap (earlier = more copyable upside)."""
+        net = float(row.get("net_sol") or 0.0)
+        if not self._early_bonus:
+            return net
+        return net * earliness_mult(row.get("entry_mcap_med"))
 
     @staticmethod
     def _read(path) -> dict:
@@ -336,7 +390,7 @@ class Store:
                                   "label": label_for(g, via)}
         if len(self.wallets) > max_wallets:      # keep the best, drop the rest
             ranked = sorted(self.wallets.items(),
-                            key=lambda kv: kv[1].get("net_sol", 0), reverse=True)
+                            key=lambda kv: self._rank(kv[1]), reverse=True)
             self.wallets = dict(ranked[:max_wallets])
         self.save()
 
@@ -430,6 +484,8 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
     scfg = cfg.scout
     say = progress or (lambda *_: None)
     audit = audit or NullAudit()
+    screener = insider.Screener(cfg)
+    store._early_bonus = bool(getattr(scfg, "early_profile_bonus", True))
     via: dict[str, str] = {}
     cands: list[str] = []
     # wide grader (alchemy key 4, approved 2026-07-11): overflow candidates
@@ -531,23 +587,49 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
                 max_age_s=30 * 86400,
                 cache=walletcache.for_cfg(cfg))
         g = grade(events, w)
+        # early-entry profile: how cheap does this wallet typically get in?
+        g.entry_mcap_med = early_entry_mcap(events, screener)
         # position wallets are grade-only: their tiers feed the smart-money
         # signals, but the copy lane's 6h exits would scratch a day-scale
         # thesis every time — no roster spot until a position lane exists
         ok = passes(g, scfg) and not slow
-        store.record(g, ok, via.get(w, ""), near=near_miss(g, scfg))
+        # insider screen: a passing record earns a LEADER spot only if it
+        # isn't a manufactured insider book. Walk the wallet's own funder
+        # (best-effort, one hop) so the lineage check can fire; run only for
+        # bar-passers (cheap gate ordering).
+        verdict = "clean"
+        if ok and screener.enabled:
+            funder = None
+            try:
+                funder = await funding_source(grpc, w)
+            except Exception:
+                funder = None
+            verdict, vdetail = screener.verdict(w, events=events,
+                                                wallet_funder=funder)
+        store.record(g, ok and not insider.is_reject(verdict),
+                     via.get(w, ""), near=near_miss(g, scfg))
         # market-structure spec §1: size identity rides every grade record
         row_g = getattr(store, "graded", {}).get(g.wallet)
         if row_g is not None:
             row_g["size_class"] = wallet_class(events)
-        if ok:
+            if verdict != "clean":
+                insider.stamp(row_g, verdict, vdetail)
+        rostered = ok and verdict == "clean"
+        if rostered:
             store.add(g, scfg.max_wallets, via.get(w, ""))
-        elif sensor_candidate(g, scfg) or (slow and passes(g, scfg)):
+        elif ok and insider.is_sensor_only(verdict):
+            # sniper: an informative eye we can never fill behind — sensor,
+            # never a leader
             store.add_sensor(g, scfg.max_sensors, via.get(w, ""))
-        decision = ("track" if ok else
+        elif not ok and (sensor_candidate(g, scfg)
+                         or (slow and passes(g, scfg))):
+            store.add_sensor(g, scfg.max_sensors, via.get(w, ""))
+        decision = ("track" if rostered else
+                    "reject" if ok and insider.is_reject(verdict) else
                     "sensor" if g.wallet in store.sensors else
                     "reject")
-        reason = ("passed" if ok else
+        reason = ("passed" if rostered else
+                  verdict if ok and verdict != "clean" else
                   "position-grade-only" if slow and passes(g, scfg) else
                   "near-miss" if g.wallet in store.sensors else
                   "below-bar")
@@ -567,8 +649,10 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
         return g
 
     grades = list(await asyncio.gather(*(grade_one(w) for w in cands)))
-    adopted = adopt_import_passers(store, scfg, say=say, audit=audit)
-    adopt_slow_passers(store, scfg, say=say, audit=audit)
+    adopted = adopt_import_passers(store, scfg, say=say, audit=audit,
+                                   screen=screener)
+    adopt_slow_passers(store, scfg, say=say, audit=audit, screen=screener)
+    sweep_roster_insiders(store, scfg, say=say, audit=audit, screen=screener)
     store.save()
     return grades
 
@@ -628,7 +712,8 @@ def slow_candidate(row: dict, scfg) -> bool:
     return patient or baggy
 
 
-def adopt_slow_passers(store: Store, scfg, say=None, audit=None) -> int:
+def adopt_slow_passers(store: Store, scfg, say=None, audit=None,
+                       screen=None) -> int:
     """Fill the slow roster (data/slow-tracked.json) from graded evidence.
 
     Separate small roster: the fast roster keeps its 40 slots, and a wallet
@@ -643,6 +728,12 @@ def adopt_slow_passers(store: Store, scfg, say=None, audit=None) -> int:
         if w in store.wallets or w in store.slow:
             continue
         if not slow_candidate(row, scfg):
+            continue
+        # a slow leader is still a leader — insider records don't ride the
+        # slow roster either (snipers can't be slow-copied: they scalp)
+        if insider.is_reject(_screen_for_adopt(store, w, row, screen, audit,
+                                               say, "slow")) or \
+                insider.is_sensor_only(insider.fresh_verdict(row) or "clean"):
             continue
         net = float(row.get("net_sol") or 0.0)
         if len(store.slow) >= cap:
@@ -681,7 +772,31 @@ def adopt_slow_passers(store: Store, scfg, say=None, audit=None) -> int:
     return adopted
 
 
-def adopt_import_passers(store: Store, scfg, say=None, audit=None) -> int:
+def _screen_for_adopt(store: Store, w: str, row: dict, screen, audit,
+                      say, lane: str) -> str:
+    """Insider verdict for a wallet about to be adopted as a LEADER.
+
+    Cache-only (no RPC) — the lineage check needs a funder walk we don't do
+    in the sync adopt path, so this catches rings and snipers. A stored fresh
+    verdict is reused; a new one is stamped so the wallet isn't re-screened
+    every scout cycle. Returns the verdict string."""
+    if screen is None or not getattr(screen, "enabled", False):
+        return "clean"
+    cached = insider.fresh_verdict(row)
+    if cached is not None:
+        return cached
+    verdict, detail = screen.verdict(w)
+    insider.stamp(row, verdict, detail)
+    if verdict != "clean":
+        audit.write("scout", "insider-screen", wallet=w, decision="reject",
+                    reason=verdict,
+                    evidence={"lane": lane, "via": row.get("via", ""), **detail})
+        say(f"⛔ {lane} candidate {w[:6]}… screened out: {verdict}")
+    return verdict
+
+
+def adopt_import_passers(store: Store, scfg, say=None, audit=None,
+                         screen=None) -> int:
     """Import-channel passers with an A-tier-or-better record earn roster
     spots through the SAME Store.add path as discovery passers - same cap,
     same 6h revalidation, same demotion (approved 2026-07-11). Runs inside
@@ -704,10 +819,19 @@ def adopt_import_passers(store: Store, scfg, say=None, audit=None) -> int:
             # adopted and instantly cap-evicted by Store.add — every scout
             # run, forever (measured: 53 such passers x ~46 runs/day of
             # save+audit churn). Skip until it actually outranks someone.
-            floor = min((float(v.get("net_sol") or 0.0)
+            floor = min((store._rank(v)
                          for v in store.wallets.values()), default=0.0)
-            if net <= floor:
+            if store._rank(row) <= floor:
                 continue
+        # insider screen: a manufactured import record must not become a leader
+        verdict = _screen_for_adopt(store, w, row, screen, audit, say, "import")
+        if insider.is_reject(verdict):
+            continue
+        if insider.is_sensor_only(verdict):
+            g_s = WalletGrade(wallet=w, closed_trades=closed, wins=wins,
+                              net_sol=net)
+            store.add_sensor(g_s, scfg.max_sensors, row.get("via", "import"))
+            continue
         g = WalletGrade(wallet=w, closed_trades=closed, wins=wins,
                         net_sol=net,
                         best_multiple=float(row.get("best_multiple") or 0.0),
@@ -715,6 +839,7 @@ def adopt_import_passers(store: Store, scfg, say=None, audit=None) -> int:
                                               or 0.0),
                         bags_held=int(row.get("bags_held") or 0),
                         oldest_bag_h=float(row.get("oldest_bag_h") or 0.0),
+                        entry_mcap_med=row.get("entry_mcap_med"),
                         swaps_seen=int(row.get("swaps_seen") or 0))
         store.add(g, scfg.max_wallets, "import")
         adopted += 1
@@ -724,3 +849,31 @@ def adopt_import_passers(store: Store, scfg, say=None, audit=None) -> int:
         say(f"import passer {w[:6]} joins the roster "
             f"({label_for(g, 'import')})")
     return adopted
+
+
+def sweep_roster_insiders(store: Store, scfg, say=None, audit=None,
+                          screen=None) -> int:
+    """One-time-per-wallet insider label sweep over the CURRENT roster.
+
+    Screens (cache-only) any roster wallet lacking a fresh insider verdict,
+    stamps the label + audits findings — but never evicts. Eviction of an
+    already-earned leader is a human decision; this just surfaces who trips
+    the tells so the user can act."""
+    say = say or (lambda *_: None)
+    audit = audit or NullAudit()
+    if screen is None or not getattr(screen, "enabled", False):
+        return 0
+    flagged = 0
+    for w, row in list(store.wallets.items()):
+        if insider.fresh_verdict(row) is not None:
+            continue
+        verdict, detail = screen.verdict(w)
+        insider.stamp(row, verdict, detail)
+        if verdict != "clean":
+            flagged += 1
+            audit.write("scout", "insider-sweep", wallet=w, decision="flag",
+                        reason=verdict, evidence={"via": row.get("via", ""),
+                                                  **detail})
+            say(f"⚠ roster wallet {w[:6]}… flagged {verdict} "
+                f"(kept — eviction is your call)")
+    return flagged
