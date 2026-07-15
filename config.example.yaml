@@ -176,6 +176,13 @@ exits:
                            # haircut makes pnl<0 at t=0 (1s churn guard)
   conviction: true         # graduated exits from smart flow/tape/liquidity/thesis
   follow_leader_sell: soft # soft: leader sell feeds conviction; hard: instant exit; off: ignore
+  leader_keep: false       # 2026-07-14: suppress the max-hold CLOCK on a copy
+                           # of a 💎-hands leader while they observably still
+                           # hold; leave when THEY sell >=50% (reason
+                           # "leader-exit"). Judgment exits stay armed; an
+                           # unobservable/non-diamond/non-copy leader keeps the
+                           # clock (never hold blind). Real-book twin of the
+                           # ghost's leader_keep A/B rung.
   dead_after_min: 10       # no price/route this long -> write the loss off for real
 
 alerts:

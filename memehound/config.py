@@ -225,6 +225,13 @@ DEFAULTS = {
         "conviction": True,            # graduated conviction-engine exits
         "follow_leader_sell": "soft",  # soft: feeds conviction · hard: instant
                                        # full exit · off: ignore the leader
+        # leader-keep (promoted from the ghost 2026-07-14, user approved): the
+        # max-hold CLOCK on a copy of a 💎-hands leader is suppressed while the
+        # leader observably still holds (feed-tracked). We leave when THEY sell
+        # >=50% (reason "leader-exit"); every JUDGMENT exit stays armed. Never
+        # holds blind: an unobservable / non-diamond / non-copy leader keeps
+        # the clock.
+        "leader_keep": False,
         "dead_after_min": 10,       # no price/route this long -> write it off as a loss
     },
     "alerts": {

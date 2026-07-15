@@ -29,6 +29,9 @@ REENTRY_COOLDOWN_S = 3600      # never rebuy a mint within an hour of closing it
 # rolls off (TripleT 2026-07-14: 17 whale-print entries, 15 fade losses,
 # -$1.50 by paper cuts on a coin that never ran)
 FADE_CHURN_WINDOW_S = 24 * 3600
+LEADER_EXIT_FRAC = 0.50         # leader-keep: a >=50% sell of what the leader
+                               # bought since our entry = "leader exited"
+                               # (mirrors ghost.LEADER_EXIT_FRAC)
 MAX_UNVALIDATED_EXIT_PRICE_RATIO = 20.0
 GMGN_RUG_RATIO_SOFT = 0.3
 RUGCHECK_SOFT_SCORE = 60.0
@@ -786,6 +789,9 @@ class Trader:
         # seed the ghost with the trigger buy's size.
         self.ghost.on_leader_event(ev.mint, ev.wallet, ev.side,
                                    ev.token_amount, ev.ts)
+        # leader-keep bookkeeping (real book): track OUR leader's flow on the
+        # held position so a >=50% sell releases a kept clock (_exit_ladder).
+        self._note_leader_flow(ev.mint, ev.wallet, ev.side, ev.token_amount)
         if ev.side == "BUY" and ev.token_amount:
             self._leader_buy_tokens[(ev.mint, ev.wallet)] = (
                 ev.token_amount, ev.ts or time.time())
@@ -804,6 +810,20 @@ class Trader:
                     if t is not None and t.price_usd:
                         price = t.price_usd
                 await self.close(ev.mint, price, "leader-sold", sol_price)
+                return
+            # leader-keep: we borrowed a 💎 leader's patience (the clock was
+            # suppressed), so we leave when THEY do — a cumulative >=50% sell
+            # of what they bought since our entry. Judgment exits already ran.
+            if (pos and getattr(self.cfg.exits, "leader_keep", False)
+                    and pos.leader == ev.wallet
+                    and self._leader_exited(pos)):
+                price = None                     # book at market, never at peak
+                if self.resolve_token:
+                    t = await self.resolve_token(ev.mint)
+                    if t is not None and t.price_usd:
+                        price = t.price_usd
+                await self.close(ev.mint, price, "leader-exit", sol_price)
+                return
             # soft mode: the flow note above is enough — the conviction ladder
             # reacts on the next refresh with full context, not a knee jerk
             return
@@ -1029,6 +1049,7 @@ class Trader:
         # slow copies too, and its leader-keep view must survive our exit
         self.ghost.on_leader_event(ev.mint, ev.wallet, ev.side,
                                    ev.token_amount, ev.ts)
+        self._note_leader_flow(ev.mint, ev.wallet, ev.side, ev.token_amount)
         if ev.side == "BUY" and ev.token_amount:
             self._leader_buy_tokens[(ev.mint, ev.wallet)] = (
                 ev.token_amount, ev.ts or time.time())
@@ -1176,6 +1197,39 @@ class Trader:
         return (reason == "convergence"
                 or reason.split(":", 1)[0] in ("copy", "inflow", "slow-copy"))
 
+    def _note_leader_flow(self, mint: str, wallet: str, side: str,
+                          tokens: float) -> None:
+        """Track OUR leader's observed token flow on a held position, for
+        leader-keep. The trigger buy seeds ldr_bought at open(); adds and
+        sells after that update the live position here."""
+        pos = self.positions.get(mint)
+        if not pos or not tokens or wallet != pos.leader:
+            return
+        if (side or "").upper() == "BUY":
+            pos.ldr_bought += float(tokens)
+        else:
+            pos.ldr_sold += float(tokens)
+
+    @staticmethod
+    def _leader_exited(pos: Position) -> bool:
+        return (pos.ldr_bought > 0
+                and pos.ldr_sold >= LEADER_EXIT_FRAC * pos.ldr_bought)
+
+    def _leader_keep_active(self, pos: Position) -> bool:
+        """The max-hold CLOCK is suppressed on a copy of a 💎-hands leader
+        while that leader observably still holds. Never blind: needs the
+        flag, a copy/convergence lane, a diamond grade, a seeded (observed)
+        leader buy, and the leader not yet >=50% out."""
+        if not getattr(self.cfg.exits, "leader_keep", False):
+            return False
+        if not (pos.reason.startswith("copy:") or pos.reason == "convergence"):
+            return False
+        if pos.leader_hands != "diamond":
+            return False
+        if pos.ldr_bought <= 0:
+            return False
+        return not self._leader_exited(pos)
+
     async def open(self, tok: Token, sol: float, reason: str,
                    leader: str, sol_price: float) -> bool:
         """Returns True when a position was actually booked (or a live race
@@ -1317,10 +1371,16 @@ class Trader:
                        entry_confluence=tok.confluence, entry_confl=tok.confl)
         self.positions[tok.mint] = pos
         seed = self._leader_buy_tokens.pop((tok.mint, leader), (0.0, 0.0))
+        leader_hands = self.hands_lookup(leader) if leader else ""
+        # leader-keep bookkeeping (real book): the trigger buy seeds the
+        # leader's observed token flow; zero seed = unobservable = the clock
+        # is never suppressed (never hold blind).
+        pos.leader_hands = leader_hands
+        pos.ldr_bought = float(seed[0] or 0.0)
         self.ghost.on_open(tok.mint, tok.symbol, entry, usd_in,
                            entry_liq=tok.liquidity_usd,
                            leader=leader,
-                           hands=(self.hands_lookup(leader) if leader else ""),
+                           hands=leader_hands,
                            leader_tokens=seed[0])
         self.day_spent_sol += sol
         self.overall_spent_sol += sol
@@ -1641,7 +1701,30 @@ class Trader:
                     self.positions[mint].conv_trim = True
                     self.save()
         elif held_min >= max_hold_min:
-            await self.close(mint, price, "max-hold", sol_price)
+            if self._leader_keep_active(pos):
+                # borrowed patience: a 💎 leader still holds, so the CLOCK
+                # stands down (every judgment exit above already ran). Log +
+                # audit the suppressed exit once; then keep silently.
+                if not pos.leader_kept:
+                    pos.leader_kept = True
+                    self.log(f"⏳ {pos.symbol} max-hold suppressed — "
+                             f"diamond leader still in")
+                    self.audit.write(
+                        "strategy", "leader-keep",
+                        mint=mint,
+                        symbol=pos.symbol,
+                        decision="hold",
+                        reason="diamond-leader-holds",
+                        evidence={"would_exit_price": price,
+                                  "held_min": round(held_min),
+                                  "pnl_pct": round(pnl, 1),
+                                  "leader": pos.leader,
+                                  "ldr_bought": pos.ldr_bought,
+                                  "ldr_sold": pos.ldr_sold},
+                    )
+                    self.save()
+            else:
+                await self.close(mint, price, "max-hold", sol_price)
         elif (e.momentum_fade_exit and not is_slow and tok and pnl < 0
               # entry grace: the sim haircut makes pnl<0 at t=0, so a
               # sell-heavy tape closed positions ONE SECOND after open —

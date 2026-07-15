@@ -261,6 +261,11 @@ class Position:
     conv_half: bool = False
     blowoff_fired: bool = False  # banked half INTO a frenzy once (winner-study
                                  # blow-off tell); trail runs tight from there
+    leader_hands: str = ""       # leader's hands grade at entry (leader-keep)
+    ldr_bought: float = 0.0      # leader tokens observed bought since our entry
+    ldr_sold: float = 0.0        # ...and sold; >=50% of bought = leader exited
+    leader_kept: bool = False    # max-hold suppressed once already (log/audit
+                                 # fire once, suppression continues silently)
     hold: bool = False           # operator HOLD: judgment exits stand down;
                                  # only rug reflexes / reaper / manual sells
                                  # may close (h key, run.py hold <mint>)
