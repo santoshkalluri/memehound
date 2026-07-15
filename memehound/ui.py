@@ -1608,58 +1608,89 @@ def _fmt_mcap(v: float) -> str:
     return f"${v:.0f}"
 
 
-def launch_pipeline_panel(rows, max_rows: int = 12, width: int = 100) -> Text:
-    """Page-2 growth board: today's coins ranked by how much they grew from
-    birth. SYM mint age | born $x → now $y (Nx · peak Mx) | stage verdict |
-    our action. ' ~' marks coins whose on-launchpad birth we didn't catch;
+def growth_mult_cell(mult: float, dim: bool = False) -> Text:
+    """Same visual language as pnl_cell: ▲/▼ + bold green/red."""
+    if dim:
+        return Text(f"{mult:.1f}x", style="bright_black")
+    return Text(f"{'▲' if mult >= 1 else '▼'} {mult:.1f}x",
+                style="bold green" if mult >= 1 else "bold red")
+
+
+def _growth_stage_cell(r: dict, dim: bool) -> Text:
+    if dim:
+        return Text("last-known", style="bright_black")
+    if r.get("dev_sold"):
+        return Text("dev-sold", style="bold red")
+    if r.get("veto"):
+        return Text(str(r["veto"])[:14], style="yellow")
+    if r.get("qualified"):
+        return Text("qualified", style="green")
+    stage = r.get("stage")
+    if stage:
+        return Text(str(stage)[:14],
+                    style=_STAGE_STYLE.get(stage, "white"))
+    return Text("", style="bright_black")
+
+
+def _growth_action_cell(action: str | None, dim: bool) -> Text:
+    if not action:
+        return Text("", style="bright_black")
+    if dim:
+        return Text(action[:18], style="bright_black")
+    low = action.lower()
+    if any(w in low for w in ("bought", "holding")) or "+" in action:
+        style = "bold green"
+    elif any(w in low for w in ("stopped", "rug")) or "-$" in action:
+        style = "bold red"
+    else:
+        style = "bold white"
+    return Text(action[:18], style=style)
+
+
+def launch_pipeline_panel(rows, max_rows: int = 12, width: int = 100,
+                          wide: bool = True) -> Table:
+    """Page-2 growth board: today's coins ranked by growth from birth —
+    page-1 table language (SIMPLE_HEAD, right-justified money, ▲/▼ colored
+    multiples). '~' marks coins whose on-launchpad birth we didn't catch;
     coins no longer scanned render dim (last-known)."""
-    txt = Text(no_wrap=True, overflow="crop")
-    rows = rows or []
-    if not rows:
-        txt.append("… no launches in flight …", style="bright_black italic")
-        return txt
-    for r in rows[:max(1, max_rows)]:
+    t = Table(box=box.SIMPLE_HEAD, expand=True, pad_edge=False,
+              padding=(0, 0), header_style="bold bright_black")
+    cols = [("token", "left", 11), ("age", "right", 5),
+            ("born", "right", 8), ("now", "right", 9),
+            ("growth", "right", 9), ("peak", "right", 7),
+            ("stage", "left", 15), ("🟢", "left", 3),
+            ("ours", "left", 19)]
+    if not wide:                      # narrow: money survives, detail yields
+        cols = [c for c in cols if c[0] not in ("peak", "🟢")]
+    for name, j, w in cols:
+        t.add_column(name, justify=j, no_wrap=True, width=w, overflow="crop")
+    for r in (rows or [])[:max(1, max_rows)]:
         dim = bool(r.get("last_known"))
         base = "bright_black" if dim else ""
-        age_s = float(r.get("age_s") or 0)
-        age = f"{age_s/3600:.0f}h" if age_s >= 3600 else f"{age_s/60:.0f}m"
+        age_min = float(r.get("age_s") or 0) / 60
         approx = "~" if r.get("approx") else ""
-        txt.append(f"{(r.get('symbol') or '?')[:9]:<9} ",
-                   style=(base or "bold"))
-        txt.append(f"{(r.get('mint') or '')[:4]}… ", style="bright_black")
-        txt.append(f"{age:>3} ", style=(base or "cyan"))
-        mult = float(r.get("mult") or 0)
-        pk = float(r.get("peak_mult") or 0)
-        mstyle = base or ("green" if mult >= 1 else "red")
-        txt.append(f"│ {approx}{_fmt_mcap(r.get('birth_mcap'))}→"
-                   f"{_fmt_mcap(r.get('cur_mcap'))} ", style=base or "white")
-        txt.append(f"({mult:.1f}x·pk {pk:.0f}x) ", style=mstyle)
-        if dim:
-            txt.append("│ last-known ", style="bright_black")
-        elif r.get("dev_sold"):
-            txt.append("│ dev-sold ", style="bold red")
-        elif r.get("veto"):
-            txt.append(f"│ veto:{r['veto']} ", style="yellow")
-        elif r.get("qualified"):
-            txt.append("│ qualified ", style="green")
-        elif r.get("stage"):
-            txt.append(f"│ {r['stage']} ",
-                       style=_STAGE_STYLE.get(r["stage"], "white"))
-        v = r.get("verdict")
-        if v and not dim:
-            txt.append(f"{v} ")
-        action = r.get("action")
-        if action:
-            low = action.lower()
-            if any(w in low for w in ("bought", "holding")) or "+" in action:
-                style = "bold green"
-            elif any(w in low for w in ("stopped", "rug")) or "-$" in action:
-                style = "bold red"
-            else:
-                style = "bold white"
-            txt.append(f"│ {action}", style=base or style)
-        txt.append("\n")
-    return txt
+        sym = Text((r.get("symbol") or "?")[:11], style=base or "bold")
+        cells = [sym,
+                 Text(fmt_age(age_min), style=base or "cyan"),
+                 Text(approx + _fmt_mcap(r.get("birth_mcap")),
+                      style=base or "white"),
+                 Text(_fmt_mcap(r.get("cur_mcap")), style=base or "white"),
+                 growth_mult_cell(float(r.get("mult") or 0), dim)]
+        if wide:
+            cells.append(Text(f"{float(r.get('peak_mult') or 0):.0f}x",
+                              style="bright_black"))
+        cells.append(_growth_stage_cell(r, dim))
+        if wide:
+            cells.append(Text(r.get("verdict") or "",
+                              style=base or "white"))
+        cells.append(_growth_action_cell(r.get("action"), dim))
+        t.add_row(*cells)
+    if not rows:
+        empty = [Text("no launches", style="dim"),
+                 Text("", style="dim"), Text("in flight", style="dim")]
+        empty += [""] * (len(cols) - len(empty))
+        t.add_row(*empty)
+    return t
 
 
 def feed_panel(lines: list[str], max_rows: int, width: int = 100,
@@ -1906,9 +1937,9 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
             feed_rows = max(5, (height - 7) * 3 // 5)
             lower_rows = max(4, height - feed_rows - 8)
         elif page == "intel":
-            body.split_column(Layout(name="ledger", ratio=3),
+            body.split_column(Layout(name="pipeline", ratio=3),
                               Layout(name="ops_lower", ratio=2))
-            body["ops_lower"].split_row(Layout(name="pipeline", ratio=3),
+            body["ops_lower"].split_row(Layout(name="ledger", ratio=3),
                                         Layout(name="happenings", ratio=2))
             feed_rows = max(5, height - 7)
             lower_rows = max(4, (height - 9) * 2 // 5)
@@ -1935,8 +1966,8 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
             feed_rows = max(3, height // 2)
             lower_rows = max(3, height // 6)
         elif page == "intel":
-            body.split_column(Layout(name="ledger", ratio=3),
-                              Layout(name="pipeline", ratio=2),
+            body.split_column(Layout(name="pipeline", ratio=3),
+                              Layout(name="ledger", ratio=2),
                               Layout(name="happenings", ratio=2))
             feed_rows = max(3, height // 4)
             lower_rows = max(3, height // 6)
@@ -1972,20 +2003,24 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
             title=radar_title,
             title_align="left", box=box.ROUNDED, border_style="bright_black"))
     if page == "intel":
-        led_rows = max(6, feed_rows - lower_rows - 2) if wide else max(6, height // 3)
+        # GROWTH BOARD on top (the star — most room); TRADE LEDGER bottom-left;
+        # HAPPENINGS a narrow right strip. Page-1 panel language throughout.
+        pipe_rows = max(8, feed_rows - lower_rows - 2) if wide \
+            else max(8, height // 3)
+        body["pipeline"].update(Panel(
+            launch_pipeline_panel(launch_pipeline, pipe_rows,
+                                  console.width - 6, wide=wide),
+            title=f"[bold]GROWTH BOARD[/] [bright_black]"
+                  f"today's coins by growth · {len(launch_pipeline or [])} · "
+                  f"born→now[/]",
+            title_align="left", box=box.ROUNDED, border_style="bright_black"))
+        led_w = (console.width * 3 // 5 - 6) if wide else (console.width - 6)
         body["ledger"].update(Panel(
             trade_ledger_panel(trade_rows, roster=roster or {},
                                slow_roster=slow_roster or {},
-                               max_rows=led_rows, width=console.width - 6),
+                               max_rows=lower_rows, width=led_w),
             title=f"[bold]TRADE LEDGER[/] [bright_black]buys & sells · "
-                  f"newest first · day ${day_pnl:+.2f}[/]",
-            title_align="left", box=box.ROUNDED, border_style="bright_black"))
-        pipe_w = (console.width * 3 // 5 - 6) if wide else (console.width - 6)
-        body["pipeline"].update(Panel(
-            launch_pipeline_panel(launch_pipeline, lower_rows, pipe_w),
-            title=f"[bold]GROWTH BOARD[/] [bright_black]"
-                  f"today's coins by growth · {len(launch_pipeline or [])} · "
-                  f"born→now (x)[/]",
+                  f"day ${day_pnl:+.2f}[/]",
             title_align="left", box=box.ROUNDED, border_style="bright_black"))
         hap_w = (console.width * 2 // 5 - 6) if wide else (console.width - 6)
         happenings = happenings_lines(feed)

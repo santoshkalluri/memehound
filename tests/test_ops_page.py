@@ -86,13 +86,32 @@ def _render(page="intel", width=150, trades=_TRADES, growth=_GROWTH,
 
 # ---- panels
 
-def test_ops_page_has_ledger_growth_and_happenings():
+def test_ops_page_growth_on_top_ledger_below():
     out = _render()
-    assert "TRADE LEDGER" in out
     assert "GROWTH BOARD" in out
+    assert "TRADE LEDGER" in out
     assert "HAPPENINGS" in out
+    # growth board is the star — it sits ABOVE the trade ledger
+    assert out.index("GROWTH BOARD") < out.index("TRADE LEDGER")
     assert "INTELLIGENCE" not in out          # old duplicate panel gone
     assert "POSITIONS" not in out             # positions live on page 1 now
+
+
+def test_ops_panels_match_page1_box_and_columns():
+    out = _render()
+    page1 = _render(page="trade")
+    # page 1 uses rounded-box panels — page 2 must use the same corners
+    assert "╭" in page1 and "╭" in out
+    # growth board reads as aligned columns (page-1 SIMPLE_HEAD table), not
+    # pipe-separated text — its header row carries the column names
+    for col in ("token", "born", "now", "growth", "stage", "ours"):
+        assert col in out
+    # trade ledger is columnar too
+    for col in ("side", "price", "pnl"):
+        assert col in out
+    # rows render inside a SIMPLE_HEAD table (header underline rule present),
+    # not the old pipe-separated inline text
+    assert "────" in out
 
 
 def test_trade_ledger_shows_buys_sells_and_colored_pnl():
@@ -111,7 +130,7 @@ def test_growth_board_ranks_by_multiple_and_shows_birth_to_now():
     assert out.index("brain") < out.index("HOPIUM")
     assert "$8k" in out and "$348k" in out     # born → now
     assert "43.5x" in out
-    assert "pk 200x" in out                    # peak multiple
+    assert "200x" in out                       # peak multiple column
 
 
 def test_growth_board_marks_approx_and_last_known():
@@ -123,7 +142,7 @@ def test_growth_board_marks_approx_and_last_known():
 def test_growth_board_carries_stage_and_our_action():
     out = _render()
     assert "qualified" in out                  # RUNE stage
-    assert "veto:bundle-shaped-sizes" in out   # HOPIUM veto
+    assert "bundle-shaped-" in out             # HOPIUM veto (stage col)
     assert "BOUGHT re-look" in out             # our action column
     assert "copy +$2.58" in out
 
@@ -144,7 +163,7 @@ def test_ops_page_narrow_renders():
 def test_ops_page_empty_states():
     out = _render(trades=[], growth=[], feed=[])
     assert "TRADE LEDGER" in out
-    assert "no launches in flight" in out
+    assert "no launches" in out
 
 
 def test_page1_trade_untouched():
