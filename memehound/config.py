@@ -146,6 +146,16 @@ DEFAULTS = {
         "base_sol": 0.1,
         "max_sol_per_trade": 0.25,
         "max_open_positions": 6,
+        # VIP slots (2026-07-15): the golden signal (convergence) must never
+        # wait behind stale drifting positions. A roster leader bought
+        # SOLdiers 15min after birth; all 8 seats were squatted (3 by ONE
+        # leader) — 15+ "max-open" refusals across 5h, the eventual entry
+        # came 24min late at ~$900k and stopped out -$23. So: reserve seats
+        # for convergence (experiments cap at max-reserved), let convergence
+        # evict the weakest drifting experiment on arrival, and cap any one
+        # leader to N concurrent copies.
+        "reserved_convergence_slots": 0,   # deploy 2
+        "max_positions_per_leader": 0,     # deploy 2 (0 = off)
         "daily_sol_budget": 1.5,       # live-trading daily cap
         "paper_daily_sol_budget": 25.0, # simulator cap; keep paper hunting
         "max_pct_of_m5_vol": 2.0,

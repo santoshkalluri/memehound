@@ -1011,17 +1011,44 @@ class Trader:
             self.audit.write("copy", "skip", wallet=ev.wallet, mint=ev.mint,
                              decision="skip", reason=why)
             return
-        if ev.mint in self.positions or len(self.positions) >= c.max_open_positions:
+        entry_reason = "convergence" if convergence else f"copy:{leader_wallet}"
+        # per-leader concurrency cap: one wallet can't squat 3+ chairs (three
+        # overnight copies from a single leader blocked the SOLdiers golden
+        # entry). Convergence overrides — a multi-wallet signal is not "one
+        # leader again".
+        leader_cap = int(getattr(c, "max_positions_per_leader", 0))
+        if (not convergence and leader_cap
+                and ev.mint not in self.positions
+                and self._leader_position_count(leader_wallet) >= leader_cap):
             self.audit.write(
-                "copy", "skip",
-                wallet=ev.wallet,
-                mint=ev.mint,
-                decision="skip",
-                reason=("already-held" if ev.mint in self.positions
-                        else "max-open-positions"),
-                evidence={"open_positions": len(self.positions)},
+                "copy", "skip", wallet=ev.wallet, mint=ev.mint,
+                decision="skip", reason="leader-slot-cap",
+                evidence={"leader": leader_wallet,
+                          "held": self._leader_position_count(leader_wallet),
+                          "cap": leader_cap},
             )
             return
+        if ev.mint in self.positions or self._slot_full(entry_reason):
+            # convergence never trips this: open() evicts a weak experiment
+            # to seat it, so let it through to open() to do that.
+            if not convergence:
+                self.audit.write(
+                    "copy", "skip",
+                    wallet=ev.wallet,
+                    mint=ev.mint,
+                    decision="skip",
+                    reason=("already-held" if ev.mint in self.positions
+                            else "max-open-positions"),
+                    evidence={"open_positions": len(self.positions)},
+                )
+                return
+            if ev.mint in self.positions:
+                self.audit.write("copy", "skip", wallet=ev.wallet,
+                                 mint=ev.mint, decision="skip",
+                                 reason="already-held",
+                                 evidence={"open_positions":
+                                           len(self.positions)})
+                return
         if time.time() - self.recently_closed.get(ev.mint, 0) < REENTRY_COOLDOWN_S:
             # the leader re-buying a mint we just stopped out of is how a
             # copy-bot martingales into a loser — same rule as every other lane
@@ -1421,6 +1448,71 @@ class Trader:
             return False
         return not self._leader_exited(pos)
 
+    @staticmethod
+    def _is_golden(reason: str) -> bool:
+        """Convergence (incl. sensor-assisted, which still books reason
+        'convergence') is the golden signal that gets reserved seats."""
+        return reason == "convergence"
+
+    def _effective_max(self, reason: str) -> int:
+        """Non-golden lanes cap at max-reserved so seats stay free for
+        convergence; convergence itself may use every slot."""
+        c = self.cfg.copy
+        mx = int(c.max_open_positions)
+        if self._is_golden(reason):
+            return mx
+        reserved = int(getattr(c, "reserved_convergence_slots", 0))
+        return max(1, mx - reserved)
+
+    def _slot_full(self, reason: str) -> bool:
+        return (len(self.positions) + len(self._opening)
+                >= self._effective_max(reason))
+
+    def _leader_position_count(self, leader: str) -> int:
+        if not leader:
+            return 0
+        return sum(1 for p in self.positions.values()
+                   if p.reason.startswith("copy:") and p.leader == leader)
+
+    def _evictable(self, pos: Position) -> bool:
+        """Only stale, non-locked EXPERIMENT positions may be bumped for a
+        golden entry — never a copy/convergence/slow-copy, a HOLD, or a
+        profit-locked winner."""
+        lane = pos.reason.split(":", 1)[0]
+        if lane in ("copy", "convergence", "slow-copy"):
+            return False
+        if getattr(pos, "hold", False):
+            return False
+        last = pos.path[-1][1] if pos.path else pos.entry_price
+        if pos.be_armed and pos.pnl_pct(last) > 0:
+            return False   # past the breakeven lock and green — leave it
+        return True
+
+    async def _evict_for_convergence(self, sol_price: float) -> bool:
+        """Free one seat for an arriving convergence entry by closing the
+        weakest evictable experiment position (lowest unrealized pnl, then
+        oldest). Books at last market print via close(price=None)."""
+        cands = [p for p in self.positions.values() if self._evictable(p)]
+        if not cands:
+            self.audit.write("trade", "golden-full", decision="skip",
+                             reason="no-evictable-slot",
+                             evidence={"open": len(self.positions)})
+            return False
+
+        def _key(p: Position):
+            last = p.path[-1][1] if p.path else p.entry_price
+            return (p.pnl_pct(last), p.opened)
+
+        victim = min(cands, key=_key)
+        self.log(f"♻ evicting {victim.symbol} ({victim.reason}) — "
+                 f"seat needed for convergence")
+        self.audit.write("trade", "evicted-for-convergence",
+                         mint=victim.mint, symbol=victim.symbol,
+                         decision="close", reason=victim.reason,
+                         evidence={"open": len(self.positions)})
+        return await self.close(victim.mint, None, "evicted-for-convergence",
+                                sol_price)
+
     async def open(self, tok: Token, sol: float, reason: str,
                    leader: str, sol_price: float) -> bool:
         """Returns True when a position was actually booked (or a live race
@@ -1428,6 +1520,13 @@ class Trader:
         refusal in here can no longer print phantom enter rows."""
         self._rollover()
         c = self.cfg.copy
+        # golden signals get a reserved seat: if convergence arrives and the
+        # lot is full, bump the weakest drifting experiment before the cap
+        # check below (SOLdiers: leader bought the bottom, all 8 seats
+        # squatted, entry came 24min late at 6x the price).
+        if (self._is_golden(reason) and tok.mint not in self.positions
+                and tok.mint not in self._opening and self._slot_full(reason)):
+            await self._evict_for_convergence(sol_price)
         if self.fade_churn_blocked(tok.mint) \
                 and not self._proven_wallet_reason(reason):
             self.audit.write("trade", "entry_blocked_fade_churn",
@@ -1442,8 +1541,7 @@ class Trader:
         # concurrent opens on DIFFERENT mints must not both pass caps that
         # were read before a multi-second buy completed.
         if (tok.mint in self.positions or tok.mint in self._inflight
-                or len(self.positions) + len(self._opening)
-                >= c.max_open_positions):
+                or self._slot_full(reason)):
             return False
         budget = (float(getattr(c, "paper_daily_sol_budget",
                                 c.daily_sol_budget))
