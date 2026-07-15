@@ -88,7 +88,8 @@ scout:                     # smart-wallet auto-discovery
   min_closed_trades: 4     # grading thresholds to earn "smart" status:
   min_win_rate: 0.55       #   ≥55% winning round-trips
   min_net_sol: 0.5         #   ≥0.5 SOL realized profit in sampled window
-  max_wallets: 40
+  max_wallets: 80          # roster cap (net_sol-ranked); bigger roster = more
+                           # convergence pairs (quorum math ~quadratic)
   max_sensors: 20          # watch-only near-misses; no copy entries
   auto_every_min: 20       # rerun the scout inside `watch` this often (0 = off)
   slow_min_hold_min: 180   # slow candidate: median closed hold >= 3h...
