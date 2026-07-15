@@ -263,7 +263,7 @@ def page_label(page: str | int | None) -> str:
         return "page 4/5 diag"
     if page == "flow":
         return "page 3/5 flow"
-    return "page 2/5 intel" if page == "intel" else "page 1/5 trade"
+    return "page 2/5 ops" if page == "intel" else "page 1/5 trade"
 
 
 def gmgn_cell(tok, compact: bool = False) -> Text:
@@ -1513,6 +1513,39 @@ def smart_wallet_trade_lines(lines: list[str]) -> list[str]:
     return [ln for ln in lines if SMART_WALLET_TRADE_RE.search(ln)]
 
 
+# page-2 (ops) event split: launch births go to their own panel; the rest of
+# the interesting tape — our trades, exits, regime/lane events, insider flags,
+# probes — becomes HAPPENINGS. The wallet-feed heartbeat (🛰), scan noise
+# (📡/🐢) and raw launch spam (🚀, its own panel) are dropped from HAPPENINGS.
+_LAUNCH_MARK = "🚀"
+_HAPPENING_MARKS = ("🟩", "🟥", "🟢", "👁", "⛔", "🕸", "💀", "🧠", "🛡",
+                    "🔭", "🔥", "🧪", "🕵", "🌧", "☀", "⏳", "🎯", "🧾",
+                    "🐋", "🧲", "🌱", "🩹")
+_HAPPENING_KEYWORDS = ("re-look", "leader-keep", "blow-off", "convergence",
+                       "sensor", "regime", "explore probe", "insider",
+                       "park", "unpark")
+
+
+def launch_feed_lines(lines) -> list[str]:
+    """The 🚀 launch births from the log ring buffer, newest last."""
+    return [ln for ln in (lines or []) if _LAUNCH_MARK in ln[:14]]
+
+
+def happenings_lines(lines) -> list[str]:
+    """The interesting tape for page 2: trades, exits, lane/regime events,
+    insider flags, probes — minus launch spam and the wallet/scan heartbeat."""
+    out = []
+    for ln in (lines or []):
+        head = ln[:14]
+        if _LAUNCH_MARK in head:
+            continue
+        low = ln.lower()
+        if (any(m in head for m in _HAPPENING_MARKS)
+                or any(k in low for k in _HAPPENING_KEYWORDS)):
+            out.append(ln)
+    return out
+
+
 def feed_panel(lines: list[str], max_rows: int, width: int = 100,
                scroll: int = 0) -> Text:
     # collapse runs of the same message: bot storms read as one line ×N
@@ -1724,9 +1757,6 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
     )
     wallets_scroll = max(0, int(wallets_scroll or 0))
     wide = console.width >= WIDE_AT
-    intel_verbose = wide and console.width >= INTEL_VERBOSE_AT
-    intel_context = (wide and not intel_verbose and
-                     console.width >= INTEL_CONTEXT_AT)
     height = console.height
     s = trader.pnl_summary(prices)
     realized_pnl = s["realized_usd"]
@@ -1758,9 +1788,12 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
             feed_rows = max(5, (height - 7) * 3 // 5)
             lower_rows = max(4, height - feed_rows - 8)
         elif page == "intel":
-            body.split_column(Layout(name="radar"))
+            body.split_column(Layout(name="pos", ratio=3),
+                              Layout(name="ops_lower", ratio=2))
+            body["ops_lower"].split_row(Layout(name="launches", ratio=1),
+                                        Layout(name="happenings", ratio=1))
             feed_rows = max(5, height - 7)
-            lower_rows = feed_rows
+            lower_rows = max(4, (height - 9) * 2 // 5)
         else:
             rows = [Layout(name="radar", size=radar_rows + 4),
                     Layout(name="lower")]
@@ -1784,10 +1817,11 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
             feed_rows = max(3, height // 2)
             lower_rows = max(3, height // 6)
         elif page == "intel":
-            body.split_column(Layout(name="radar"))
-            radar_rows = max(4, height - 7)
+            body.split_column(Layout(name="pos", ratio=3),
+                              Layout(name="launches", ratio=1),
+                              Layout(name="happenings", ratio=2))
             feed_rows = max(3, height // 4)
-            lower_rows = feed_rows
+            lower_rows = max(3, height // 6)
         else:
             rows = [Layout(name="radar", ratio=3)]
             if page == "diag":
@@ -1808,22 +1842,41 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
         overall_spent_sol=overall_spent_sol,
         regime=regime, db=db, page=page, compact=not wide,
         width=console.width))
-    if page != "flow":
+    if page not in ("flow", "intel"):
         radar_title = (f"[bold]DIAGNOSTICS[/] [bright_black]"
                        f"{getattr(diagnostics, 'worst_status', 'UNKNOWN')}[/]"
                        if page == "diag"
-                       else f"[bold]INTELLIGENCE[/] [bright_black]{scan_s:.0f}s scan · "
-                       f"{'GMGN flow + source context' if intel_context or intel_verbose else 'GMGN flow'}[/]"
-                       if page == "intel"
                        else f"[bold]RADAR[/] [bright_black]{scan_s:.0f}s scan · "
                        "5m / 30m / 1h[/]")
         body["radar"].update(Panel(
             diagnostics_summary_panel(diagnostics, wide) if page == "diag"
-            else intel_table(tokens, intel_verbose, radar_rows,
-                             source_context=intel_context)
-            if page == "intel"
             else radar_table(tokens, wide, radar_rows),
             title=radar_title,
+            title_align="left", box=box.ROUNDED, border_style="bright_black"))
+    if page == "intel":
+        pos_rows = max(6, feed_rows - lower_rows - 2) if wide else max(4, height // 3)
+        body["pos"].update(Panel(
+            positions_panel(trader, prices, roster=roster or {},
+                            selected_mint=selected_position_mint,
+                            max_rows=pos_rows, scroll=position_scroll,
+                            token_registry=token_registry,
+                            slow_roster=slow_roster or {}),
+            title=f"[bold]POSITIONS[/] [bright_black]open {s['open']} · "
+                  f"closed {s['closed']} · unrl ${unrealized_pnl:+.2f} · "
+                  f"banked ${open_banked:+.2f}[/]",
+            title_align="left", box=box.ROUNDED, border_style="bright_black"))
+        ops_w = (console.width // 2 - 6) if wide else (console.width - 6)
+        launches = launch_feed_lines(feed)
+        body["launches"].update(Panel(
+            feed_panel(launches, lower_rows, ops_w),
+            title=f"[bold]LAUNCHES[/] [bright_black]new mints · "
+                  f"{len(launches)} recent[/]",
+            title_align="left", box=box.ROUNDED, border_style="bright_black"))
+        happenings = happenings_lines(feed)
+        body["happenings"].update(Panel(
+            feed_panel(happenings, lower_rows, ops_w),
+            title="[bold]HAPPENINGS[/] [bright_black]trades · exits · "
+                  "lanes · flags[/]",
             title_align="left", box=box.ROUNDED, border_style="bright_black"))
     feed_w = ((console.width * 3 // 5 if page == "flow" and wide
                else console.width // 2 if page == "intel" and wide

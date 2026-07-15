@@ -947,7 +947,7 @@ def test_intel_table_keeps_compact_values_readable_at_dashboard_width():
     assert "rug61" in out
 
 
-def test_build_keeps_intel_compact_until_source_context_fits():
+def test_ops_page_replaces_intel_table_at_wide_width():
     class Shadow:
         def recent_hit_rate(self):
             return (0.33, 12)
@@ -988,17 +988,13 @@ def test_build_keeps_intel_compact_until_source_context_fits():
         trader=Trader(), prices={}, feed=[], n_wallets=0, breaker="",
         attach_mode=True, roster={}, page="2"))
     out = console.export_text()
-    start = out.find("INTELLIGENCE")
-    end = out.find("TRADES")
-    intel = out[start:end]
-
-    assert "5m" in intel and "30m" in intel and "1h" in intel
-    assert "SM3 $230 K1 $1.2k" in intel
-    assert "SM12/K2 H521" in intel
-    assert "V103 ATH/CTO" in intel
-    assert "ok" in intel
-    assert "hot, KOL buy, signal, SM buy" in intel
-    assert "…" not in intel
+    # page 2 is now the ops view (positions + launches + happenings), not the
+    # old intelligence table which merely duplicated page 1's radar signals.
+    assert "page 2/5 ops" in out
+    assert "POSITIONS" in out
+    assert "LAUNCHES" in out
+    assert "HAPPENINGS" in out
+    assert "INTELLIGENCE" not in out
 
 
 def test_mcap_column_does_not_fallback_to_fdv():
@@ -1104,10 +1100,10 @@ def test_build_renders_trade_and_intel_pages():
     assert "signals:" not in trade
     assert "5m" in trade and "30m" in trade and "1h" in trade
     assert "gmgn flow" not in trade
-    assert "page 2/5 intel" in intel
-    assert "5m" in intel and "30m" in intel and "1h" in intel
-    assert "SM2 $3.5k" in intel
-    assert "SM buy" in intel
+    assert "page 2/5 ops" in intel
+    assert "POSITIONS" in intel
+    assert "LAUNCHES" in intel
+    assert "HAPPENINGS" in intel
     assert "SMART WALLETS" not in intel
     assert "page 4/5 diag" in diag
     assert "DIAGNOSTICS" in diag
@@ -1229,7 +1225,7 @@ def test_flow_page_trade_panel_shows_trade_events_only():
     assert "veto DOG" not in feed_text
 
 
-def test_intel_page_keeps_trade_tapes_on_flow_page():
+def test_ops_page_shows_happenings_not_flow_panels():
     class Shadow:
         marks = []
 
@@ -1280,19 +1276,18 @@ def test_intel_page_keeps_trade_tapes_on_flow_page():
         attach_mode=True, roster=roster, page="2"))
     out = console.export_text()
 
-    assert "INTELLIGENCE" in out
+    # page 2 is the ops view now: POSITIONS + LAUNCHES + HAPPENINGS. The
+    # happenings panel DOES surface our own trades (that's the point), but the
+    # flow-page-only panels (TRADES/MEMEHOUND/SMART WALLETS) stay off page 2.
+    assert "HAPPENINGS" in out
+    assert "POSITIONS" in out
+    assert "LAUNCHES" in out
+    assert "INTELLIGENCE" not in out
     assert "TRADES" not in out
     assert "MEMEHOUND" not in out
     assert "SMART WALLETS" not in out
-    assert "PAPER BUY DOG" not in out
-    assert "PAPER SELL DOG" not in out
-    assert "🟩 DOG buy 0.100" not in out
-    assert "🟥 DOG sell100" not in out
-    assert "WALLET… BUY DOG" not in out
-    assert "WALLET… SELL DOG" not in out
-    assert "+8.9" not in out and "+0.9" not in out
-    assert "6rgF" not in out
-    assert "BhZ8" not in out
+    assert "PAPER BUY DOG" in out          # our trade shows in HAPPENINGS
+    assert "PAPER SELL DOG" in out
 
 
 def test_flow_page_shows_independent_scroll_offsets():
@@ -1408,7 +1403,7 @@ def test_flow_page_shows_feed_and_smart_wallets_with_room():
     assert "tx" in out and "!" in out
 
 
-def test_intel_page_uses_source_context_at_live_terminal_width():
+def test_ops_page_renders_at_live_terminal_width():
     class Shadow:
         marks = []
 
@@ -1448,12 +1443,11 @@ def test_intel_page_uses_source_context_at_live_terminal_width():
         attach_mode=True, roster={}, page="2"))
     out = console.export_text()
 
-    assert "page 2/5 intel" in out
-    assert "gmgn flow" in out
-    assert "holders" in out
-    assert "why" in out
-    assert "SM buy" in out
-    assert "5/30/1h flow" not in out
+    assert "page 2/5 ops" in out
+    assert "POSITIONS" in out
+    assert "LAUNCHES" in out
+    assert "HAPPENINGS" in out
+    assert "INTELLIGENCE" not in out
 
 
 def test_trade_page_does_not_render_unrequested_chart_row():
