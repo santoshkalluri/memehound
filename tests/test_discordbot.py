@@ -224,3 +224,57 @@ def test_positions_footer_carries_leader_badge(tmp_path):
     out = discordbot.positions_footer(d, roster)
     assert "febu +20% (A🧻)" in out    # net 5/wr .65 = A tier, paper hands
     assert "solo -10%" in out and "solo -10% (" not in out   # no badge on solo
+
+
+# ------------------------------------------------ evidence card on BUY
+def test_buy_line_appends_evidence_flags():
+    pos = {"M": {"reason": "whale-fomo", "entry_price": 1.0,
+                 "evidence": {"phase": "distribution", "quorum": 1,
+                              "fb_total": 100, "fb_holding": 0}}}
+    buy = fmt_trade_line({"kind": "open", "symbol": "csdn", "sol": 0.07,
+                          "price": 1.0, "reason": "whale-fomo", "mint": "M"},
+                         None, None, pos)
+    assert buy.startswith("🟩 BUY csdn")
+    assert "⚠" in buy and "quorum 1/2" in buy and "buyers-in 0/100" in buy
+
+
+def test_buy_line_no_flags_when_clean():
+    pos = {"M": {"reason": "convergence", "entry_price": 1.0,
+                 "evidence": {"phase": "markup", "quorum": 2, "organic": 80.0,
+                              "fb_total": 100, "fb_holding": 80}}}
+    buy = fmt_trade_line({"kind": "open", "symbol": "X", "sol": 0.2,
+                          "price": 1.0, "reason": "convergence", "mint": "M"},
+                         None, None, pos)
+    assert "✓ no flags at entry" in buy
+
+
+def test_buy_line_without_positions_is_unchanged():
+    # no positions blob (or a mint we don't hold) -> plain BUY, no card
+    buy = fmt_trade_line({"kind": "open", "symbol": "X", "sol": 0.05,
+                          "price": 0.001, "reason": "whale-fomo", "mint": "M"})
+    assert buy == "🟩 BUY X 0.050 SOL @ $0.001 (whale-fomo)"
+    empty = fmt_trade_line({"kind": "open", "symbol": "X", "sol": 0.05,
+                            "price": 0.001, "reason": "whale-fomo",
+                            "mint": "M"}, None, None, {"M": {"evidence": {}}})
+    assert "\n" not in empty
+
+
+def test_close_line_never_carries_card():
+    pos = {"M": {"reason": "whale-fomo", "entry_price": 1.0,
+                 "evidence": {"phase": "distribution", "quorum": 1}}}
+    sell = fmt_trade_line({"kind": "close", "symbol": "X", "fraction": 1.0,
+                           "price": 0.9, "pnl_usd": -0.1, "reason": "stop-loss",
+                           "mint": "M"}, 1.0, None, pos)
+    assert "⚠" not in sell and "\n" not in sell
+
+
+def test_format_batch_reads_positions_from_state(tmp_path):
+    d = _data(tmp_path)
+    st = {"positions": {"M": {"reason": "whale-fomo", "entry_price": 1.0,
+                              "evidence": {"phase": "distribution",
+                                           "quorum": 1}}}}
+    json.dump(st, open(os.path.join(d, "trader_state.json"), "w"))
+    out = format_batch([{"kind": "open", "symbol": "csdn", "sol": 0.07,
+                         "price": 1.0, "reason": "whale-fomo", "mint": "M"}],
+                       d, {})
+    assert "🟩 BUY csdn" in out and "⚠" in out and "quorum 1/2" in out

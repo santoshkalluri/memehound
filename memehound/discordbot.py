@@ -31,7 +31,7 @@ import time
 import urllib.error
 import urllib.request
 
-from .models import leader_badge
+from .models import evidence_compact, leader_badge
 
 DISCORD_LIMIT = 1990            # official cap 2000; keep headroom
 POLL_S = 2.0                    # batch window: rows landing together push together
@@ -95,17 +95,25 @@ def _roster_match(code: str, roster: dict | None) -> dict | None:
 
 
 def fmt_trade_line(row: dict, entry_price: float | None = None,
-                   roster: dict | None = None) -> str | None:
+                   roster: dict | None = None,
+                   positions: dict | None = None) -> str | None:
     """One push line per ledger row. entry_price (from the matching open,
     when known) turns the sell into '(+104%, reason)'; roster adds the
-    leader's tier+hands badge to a copy/inflow via."""
+    leader's tier+hands badge to a copy/inflow via; positions (mint ->
+    state dict from trader_state.json) adds the compact evidence card to a
+    BUY so red flags reach the phone the moment the bot enters."""
     kind = row.get("kind")
     sym = row.get("symbol") or (row.get("mint") or "?")[:8]
     price = row.get("price")
     via = _via_with_badge(row.get("reason", "?"), roster)
     if kind == "open":
-        return (f"🟩 BUY {sym} {row.get('sol', 0):.3f} SOL"
+        line = (f"🟩 BUY {sym} {row.get('sol', 0):.3f} SOL"
                 f" @ {_px(price)} ({via})")
+        pos = (positions or {}).get(row.get("mint") or "")
+        if isinstance(pos, dict) and isinstance(pos.get("evidence"), dict) \
+                and any(v is not None for v in pos["evidence"].values()):
+            line += "\n   " + evidence_compact(pos)
+        return line
     if kind == "close":
         pnl = row.get("pnl_usd")
         if pnl is None:
@@ -310,9 +318,15 @@ class LedgerTail:
 def format_batch(rows: list[dict], data_dir: str,
                  entries: dict[str, float]) -> str:
     roster = load_rosters(data_dir)      # one read per batch, shared below
+    # positions carry the evidence blob a BUY's ledger row doesn't; one read
+    # per batch — a BUY racing the trader's save just misses the card, never
+    # crashes (the card is a bonus, the trade line is the contract)
+    st = _json(os.path.join(data_dir, "trader_state.json"), {})
+    positions = st.get("positions") or {}
     lines = []
     for r in rows:
-        ln = fmt_trade_line(r, entries.get(r.get("mint") or ""), roster)
+        ln = fmt_trade_line(r, entries.get(r.get("mint") or ""), roster,
+                            positions)
         if ln:
             lines.append(ln)
     if not lines:
