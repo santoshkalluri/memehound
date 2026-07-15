@@ -1508,6 +1508,23 @@ class Trader:
             qty = usd_in / entry if entry else 0.0
         if not qty or not entry:
             return False
+        # evidence-card blob: what was KNOWN at this moment, persisted so the
+        # card never has to reconstruct history. st-first-buyers lands ~1s
+        # later (fire-and-forget below) — the app backfills those fields.
+        proven = (set(tok.smart_buyers or ())
+                  | set((tok.inflow_proven or {}).keys()))
+        age_at = tok.trade_age_min
+        evidence = {
+            "phase": (tok.phase if tok.phase and tok.phase != "unknown"
+                      else None),
+            "organic": tok.tape_organic,
+            "quorum": len(proven),
+            "first_seen_px": tok.first_seen_price,
+            "age_min": round(age_at, 1) if age_at is not None else None,
+            "fb_total": tok.st_first_buyers,
+            "fb_holding": tok.st_first_buyers_holding,
+            "fb_sold_pct": tok.st_first_buyers_sold_pct,
+        }
         pos = Position(mint=tok.mint, symbol=tok.symbol, entry_price=entry,
                        qty=qty, sol_in=sol, usd_in=usd_in, opened=time.time(),
                        reason=reason, leader=leader, peak_price=entry,
@@ -1515,7 +1532,8 @@ class Trader:
                        entry_liq=tok.liquidity_usd, entry_score=tok.score,
                        entry_confluence=tok.confluence, entry_confl=tok.confl,
                        size_mult=self.lane_size_mult(
-                           reason == "convergence", leader))
+                           reason == "convergence", leader),
+                       evidence=evidence)
         self.positions[tok.mint] = pos
         seed = self._leader_buy_tokens.pop((tok.mint, leader), (0.0, 0.0))
         leader_hands = self.hands_lookup(leader) if leader else ""

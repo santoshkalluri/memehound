@@ -269,6 +269,108 @@ def leader_badge(row: dict | None, hands: str = "") -> str:
     return tier + HANDS_EMOJI.get(h, "")
 
 
+# ---- evidence card (2026-07-14): everything the bot knew at entry, in one
+# blob (Position.evidence), rendered red-flags-FIRST by two renderers (top
+# viewer + Discord). Born from the csdncijsnd post-mortem: the kill list
+# existed in our own records at entry time, unread (phase=distribution,
+# first buyers 100% out, quorum 1/2, entry 3.6x off the dip).
+
+EVID_ORGANIC_BAR = 40.0   # tape below this at entry = manufactured-pump risk
+EVID_FB_HOLD_BAR = 0.25   # first buyers holding under 25% = insiders gone
+EVID_ANCHOR_X = 3.0       # entry >3x above first sight = chasing the move
+
+
+def _eget(p, key, default=None):
+    """Duck-typed read: a live Position or its persisted state dict."""
+    if isinstance(p, dict):
+        return p.get(key, default)
+    return getattr(p, key, default)
+
+
+def _evd(p) -> dict:
+    ev = _eget(p, "evidence") or {}
+    return ev if isinstance(ev, dict) else {}
+
+
+def _fmt_px(v) -> str:
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return "·unknown"
+    if not v:
+        return "·unknown"
+    return f"${v:,.8f}".rstrip("0").rstrip(".") if v < 1 else f"${v:,.4f}"
+
+
+def _unk(v) -> str:
+    return "·unknown" if v is None else str(v)
+
+
+def evidence_flags(p) -> list[str]:
+    """Red flags the entry evidence supports — [] means none FIRED, not that
+    nothing is wrong: unknown fields never flag and never clear."""
+    ev = _evd(p)
+    flags = []
+    phase = ev.get("phase")
+    if phase in ("distribution", "decline"):
+        flags.append(f"phase: {phase}")
+    fb_t, fb_h = ev.get("fb_total"), ev.get("fb_holding")
+    if fb_t and fb_h is not None and fb_h / fb_t < EVID_FB_HOLD_BAR:
+        flags.append(f"buyers-in {fb_h}/{fb_t}")
+    q = ev.get("quorum")
+    if q is not None and q < 2:
+        flags.append(f"quorum {q}/2")
+    fs = ev.get("first_seen_px")
+    entry = float(_eget(p, "entry_price", 0.0) or 0.0)
+    if fs and entry and entry / fs > EVID_ANCHOR_X:
+        flags.append(f"entry {entry / fs:.1f}x above first sight")
+    org = ev.get("organic")
+    if org is not None and float(org) < EVID_ORGANIC_BAR:
+        flags.append(f"organic {float(org):.0f}<{EVID_ORGANIC_BAR:.0f}")
+    return flags
+
+
+def evidence_compact(p) -> str:
+    """One Discord-sized line: the flags, or an honest 'nothing known'."""
+    flags = evidence_flags(p)
+    if flags:
+        return "⚠ " + " · ".join(flags)
+    known = any(v is not None for v in _evd(p).values())
+    return "✓ no flags at entry" if known else "evidence ·unknown"
+
+
+def evidence_card(p, price: float | None = None) -> list[str]:
+    """Plain-text card lines, red flags first. Styling belongs to the
+    renderer; missing data reads ·unknown and never implies 'fine'."""
+    ev = _evd(p)
+    lines = [evidence_compact(p)]
+    mult = float(_eget(p, "size_mult", 1.0) or 1.0)
+    sensor = " +sensor" if _eget(p, "sensor_assisted") else ""
+    ldr = str(_eget(p, "leader", "") or "")
+    confl = str(_eget(p, "entry_confl", "") or "") or "—"
+    lines.append(f"lane {_eget(p, 'reason', '?') or '?'} ×{mult:g}{sensor}"
+                 f" · leader {ldr[:6] + '…' if ldr else '—'} · confl {confl}")
+    entry = float(_eget(p, "entry_price", 0.0) or 0.0)
+    bits = [f"entry {_fmt_px(entry)}"]
+    if price and entry:
+        bits.append(f"now {(float(price) / entry - 1) * 100:+.0f}%")
+    age = ev.get("age_min")
+    bits.append("age@entry " + (f"{age:.0f}m" if age is not None
+                                else "·unknown"))
+    fs = ev.get("first_seen_px")
+    bits.append(f"seen@ {_fmt_px(fs)} ({entry / fs:.1f}x)" if fs and entry
+                else "seen@ ·unknown")
+    org = ev.get("organic")
+    bits.append("organic " + (f"{float(org):.0f}" if org is not None
+                              else "·unknown"))
+    fb_t, fb_h = ev.get("fb_total"), ev.get("fb_holding")
+    bits.append("in " + (f"{fb_h}/{fb_t}" if fb_t and fb_h is not None
+                         else "·unknown"))
+    bits.append("quorum " + _unk(ev.get("quorum")))
+    lines.append(" · ".join(bits))
+    return lines
+
+
 @dataclass
 class Position:
     mint: str
@@ -307,6 +409,10 @@ class Position:
     extra_buyers: list = field(default_factory=list)  # proven wallets that
                                  # bought the mint AFTER our entry, inside the
                                  # window (third-buyer diary — record only)
+    evidence: dict = field(default_factory=dict)  # what the bot knew at entry
+                                 # (phase/organic/quorum/first-seen/first-
+                                 # buyers/age) — the evidence-card blob; old
+                                 # positions load with {} and render ·unknown
     hold: bool = False           # operator HOLD: judgment exits stand down;
                                  # only rug reflexes / reaper / manual sells
                                  # may close (h key, run.py hold <mint>)

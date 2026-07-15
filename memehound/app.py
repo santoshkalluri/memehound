@@ -1309,6 +1309,15 @@ class App:
         tok.st_first_buyers = int(summary["first_buyers"])
         tok.st_first_buyers_holding = int(summary["holding"])
         tok.st_first_buyers_sold_pct = float(summary["sold_pct"])
+        # the check completes AFTER the position was stamped — backfill the
+        # evidence card so "buyers-in" is knowledge, not ·unknown (persisted
+        # by the trader's next save; no extra API call, this one already ran)
+        pos = self.trader.positions.get(tok.mint)
+        if pos is not None and isinstance(getattr(pos, "evidence", None),
+                                          dict):
+            pos.evidence.update(fb_total=tok.st_first_buyers,
+                                fb_holding=tok.st_first_buyers_holding,
+                                fb_sold_pct=tok.st_first_buyers_sold_pct)
         self.audit.write("token", "st-first-buyers", mint=tok.mint,
                          decision="evidence", reason="copy-path-open",
                          evidence=summary)
