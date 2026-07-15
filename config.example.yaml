@@ -160,6 +160,11 @@ exits:
   slow_max_hold_h: 72      # slow-copy positions ride a day-scale clock...
   slow_trail_pct: 45       # ...and a wider trail (leader exit is the thesis)
   momentum_fade_exit: true # exit if sells overwhelm buys while underwater
+  momentum_fade_max_age_h: 24  # fade only coins younger than this — it is a
+                           # launch-coin tool, not for established coins
+  fade_churn_max_losses: 3 # N losing fades on one mint in 24h -> experiment
+                           # lanes stop entering it for 24h (proven-wallet
+                           # lanes exempt)
   momentum_fade_grace_min: 3  # no fade before this hold age — the entry
                            # haircut makes pnl<0 at t=0 (1s churn guard)
   conviction: true         # graduated exits from smart flow/tape/liquidity/thesis

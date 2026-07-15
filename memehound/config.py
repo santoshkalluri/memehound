@@ -201,6 +201,13 @@ DEFAULTS = {
         "slow_max_hold_h": 72,
         "slow_trail_pct": 45,
         "momentum_fade_exit": True,
+        "momentum_fade_max_age_h": 24,  # fade only coins younger than this:
+                                        # it is a launch-coin distribution
+                                        # cutter; an $18M 140-day coin's chop
+                                        # is not "momentum died" (TripleT x17)
+        "fade_churn_max_losses": 3,     # N losing fades on one mint in 24h ->
+                                        # experiment lanes stop entering it
+                                        # for 24h (proven-wallet lanes exempt)
         "momentum_fade_grace_min": 3,  # no momentum-fade before this hold age:
                                        # the entry haircut makes pnl<0 at t=0,
                                        # so a sell-heavy tape closed positions

@@ -23,6 +23,11 @@ LEDGER = "ledger.jsonl"
 STATE = "trader_state.json"
 SHADOW_MAX = 1000
 REENTRY_COOLDOWN_S = 3600      # never rebuy a mint within an hour of closing it
+# fade-churn breaker: N losing momentum-fade closes on ONE mint inside this
+# window = the experiment lanes stop entering that mint until the window
+# rolls off (TripleT 2026-07-14: 17 whale-print entries, 15 fade losses,
+# -$1.50 by paper cuts on a coin that never ran)
+FADE_CHURN_WINDOW_S = 24 * 3600
 MAX_UNVALIDATED_EXIT_PRICE_RATIO = 20.0
 GMGN_RUG_RATIO_SOFT = 0.3
 RUGCHECK_SOFT_SCORE = 60.0
@@ -262,6 +267,10 @@ class Trader:
         # ticker-level relaunch guard: fresh-green LOSSES block the SYMBOL,
         # not just the mint — relaunch waves mint a fresh address every time
         self.fresh_symbol_block: dict[str, float] = {}
+        # mint -> [loss timestamps]: losing momentum-fade closes inside
+        # FADE_CHURN_WINDOW_S; at fade_churn_max_losses the mint is blocked
+        # for the experiment lanes (proven-wallet lanes are exempt)
+        self.fade_losses: dict[str, list[float]] = {}
         self.leader_stats: dict[str, list] = {}   # leader -> [[ts, pnl_usd] x8]
         # slow lane: wallets from data/slow-tracked.json (app syncs the set);
         # their buys route to on_slow_event, never the fast copy path
@@ -355,6 +364,12 @@ class Trader:
         self.cooldown_until = st.get("cooldown_until", 0.0)
         self.leader_stats = st.get("leader_stats", {}) or {}
         self.fresh_symbol_block = st.get("fresh_symbol_block", {}) or {}
+        # fade-churn history survives restarts (a deploy must not unblock a
+        # churning mint); stale entries prune on load
+        cut = time.time() - FADE_CHURN_WINDOW_S
+        self.fade_losses = {m: keep for m, ts in
+                            (st.get("fade_losses") or {}).items()
+                            if (keep := [x for x in ts if x > cut])}
         # restored positions get fresh reaper grace: one transient price miss
         # right after a restart must not write a healthy position off at -100%
         now = time.time()
@@ -385,7 +400,8 @@ class Trader:
               "consec_losses": self.consec_losses,
               "cooldown_until": self.cooldown_until,
               "leader_stats": self.leader_stats,
-              "fresh_symbol_block": self.fresh_symbol_block}
+              "fresh_symbol_block": self.fresh_symbol_block,
+              "fade_losses": self.fade_losses}
         path = os.path.join(self.data_dir, STATE)
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -1094,6 +1110,33 @@ class Trader:
             self.log(f"🐢 slow copy {tok.symbol}: following "
                      f"{ev.wallet[:6]}… (day-scale exits)")
 
+    def fade_churn_blocked(self, mint: str) -> bool:
+        """True when this mint has eaten fade_churn_max_losses losing
+        momentum-fade closes inside FADE_CHURN_WINDOW_S. Expires by itself
+        as the losses age out of the window."""
+        cut = time.time() - FADE_CHURN_WINDOW_S
+        recent = [x for x in self.fade_losses.get(mint, []) if x > cut]
+        return len(recent) >= int(getattr(self.cfg.exits,
+                                          "fade_churn_max_losses", 3))
+
+    def _fade_age_ok(self, tok: Token) -> bool:
+        """Momentum-fade applies only to young coins (graduation-aware age
+        when observed). Unknown age keeps the fade armed — the launch coins
+        it protects are exactly the ones that can lack a birth stamp."""
+        age = tok.trade_age_min
+        if age is None or age < 0:
+            return True
+        max_h = float(getattr(self.cfg.exits, "momentum_fade_max_age_h", 24))
+        return age <= max_h * 60
+
+    @staticmethod
+    def _proven_wallet_reason(reason: str) -> bool:
+        """Entry reasons backed by proven-wallet evidence override the
+        fade-churn breaker: a graded leader buying is information, a whale
+        print on a churning mint is noise."""
+        return (reason == "convergence"
+                or reason.split(":", 1)[0] in ("copy", "inflow", "slow-copy"))
+
     async def open(self, tok: Token, sol: float, reason: str,
                    leader: str, sol_price: float) -> bool:
         """Returns True when a position was actually booked (or a live race
@@ -1101,6 +1144,15 @@ class Trader:
         refusal in here can no longer print phantom enter rows."""
         self._rollover()
         c = self.cfg.copy
+        if self.fade_churn_blocked(tok.mint) \
+                and not self._proven_wallet_reason(reason):
+            self.audit.write("trade", "entry_blocked_fade_churn",
+                             mint=tok.mint, decision="skip",
+                             reason="fade-churn-24h",
+                             evidence={"entry_reason": reason,
+                                       "losses": len(self.fade_losses
+                                                     .get(tok.mint, []))})
+            return False
         # re-check the gate here: an await ran between the caller's check and
         # now. Entries still in flight occupy slots and budget too — two
         # concurrent opens on DIFFERENT mints must not both pass caps that
@@ -1327,6 +1379,19 @@ class Trader:
                     oldest = min(self.fresh_symbol_block,
                                  key=self.fresh_symbol_block.get)
                     del self.fresh_symbol_block[oldest]
+            if why == "momentum-fade" and pos.realized_usd < 0:
+                cut = time.time() - FADE_CHURN_WINDOW_S
+                hits = [x for x in self.fade_losses.get(mint, []) if x > cut]
+                hits.append(time.time())
+                self.fade_losses[mint] = hits
+                if len(self.fade_losses) > 50:
+                    stalest = min(self.fade_losses,
+                                  key=lambda k: max(self.fade_losses[k]))
+                    del self.fade_losses[stalest]
+                if hits and len(hits) == int(getattr(
+                        self.cfg.exits, "fade_churn_max_losses", 3)):
+                    self.log(f"⛔ {pos.symbol}: {len(hits)} losing fades in "
+                             f"24h — experiment lanes off this mint for 24h")
             if pos.leader:
                 hist = self.leader_stats.setdefault(pos.leader, [])
                 hist.append([round(time.time(), 1), round(pos.realized_usd, 2)])
@@ -1516,6 +1581,11 @@ class Trader:
               # sell-heavy tape closed positions ONE SECOND after open —
               # two haircuts paid for zero information (Cupsey 2026-07-12)
               and held_min >= float(getattr(e, "momentum_fade_grace_min", 3))
+              # the fade is a LAUNCH-coin distribution cutter: on a
+              # months-old coin, normal chop reads as "momentum died"
+              # (TripleT, $18M mcap, faded out 17x on 2026-07-14). Old
+              # coins keep the trail/stops/TP/safety exits untouched.
+              and self._fade_age_ok(tok)
               and tok.sells_m5 > tok.buys_m5 * 1.5
               and tok.buys_m5 + tok.sells_m5 >= 10):
             await self.close(mint, price, "momentum-fade", sol_price)
