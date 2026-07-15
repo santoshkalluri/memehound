@@ -237,6 +237,12 @@ DEFAULTS = {
     "alerts": {
         "webhook_url": "",          # optional: Discord webhook or any JSON endpoint
     },
+    "discord": {                    # live trade pushes (memehound-discord.service):
+                                    # every ledger open/close -> one webhook line,
+                                    # plus an active-positions footer + heartbeat
+        "webhook_url": "",          # channel -> Integrations -> Webhooks -> copy URL
+        "heartbeat_h": 6,           # standalone positions summary cadence (0 = off)
+    },
     "launch": {                     # pump.fun second-zero lane (PAPER ONLY)
         "enabled": True,
         "base_sol": 0.03,           # tiny probes; this lane earns trust first

@@ -189,6 +189,14 @@ alerts:
   webhook_url: ""          # optional: Discord webhook / any JSON endpoint
                            # (or export MEMEHOUND_WEBHOOK=...)
 
+discord:                     # live trade pushes -> a channel webhook
+                             # (memehound-discord.service; read-only, no bot
+                             # account needed). Channel Settings -> Integrations
+                             # -> Webhooks -> New Webhook -> Copy URL:
+  webhook_url: ""            # paste it here, then:
+                             #   systemctl --user enable --now memehound-discord
+  heartbeat_h: 6             # quiet-hours positions summary cadence (0 = off)
+
 launch:                    # pump.fun second-zero lane (PAPER ONLY)
   enabled: true
   base_sol: 0.03           # tiny probes; this lane earns trust first

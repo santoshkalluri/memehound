@@ -1,0 +1,16 @@
+[Unit]
+Description=memehound Discord trade notifications (webhook pusher, read-only)
+After=default.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/user/f2/memehound
+ExecStart=/home/user/f2/memehound/.venv/bin/python -m memehound.discordbot
+# with no discord.webhook_url configured the pusher logs one line and exits 0;
+# Restart=on-failure means an unconfigured install never flaps
+Restart=on-failure
+RestartSec=10
+Nice=10
+
+[Install]
+WantedBy=default.target
