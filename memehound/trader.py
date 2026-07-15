@@ -156,16 +156,37 @@ class Shadow:
                                "kind": kind, "t0": now, "p0": tok.price_usd,
                                "p15": None, "p60": None, "p240": None,
                                "f": f})
-            if len(self.marks) > SHADOW_MAX:
-                # evict fully-scored oldest first — an unscored mark is the
-                # ledger's future evidence and must reach +4h before dropping
-                done = [i for i, m in enumerate(self.marks)
-                        if m["p240"] is not None]
-                if done:
-                    del self.marks[done[0]]
-                else:
-                    self._persist(self.marks[0], evicted_unscored=1)
-                    del self.marks[0]
+            self._evict_if_full()
+
+    def mark_price(self, kind: str, mint: str, symbol: str, price: float,
+                   extra: dict | None = None):
+        """Bare mark for post-exit paths (no Token in hand): p0 is the given
+        price, so p15/p60/p240 vs p0 read directly as 'what happened after
+        we sold'. Same dedupe and eviction as mark()."""
+        if not price:
+            return
+        now = time.time()
+        for m in self.marks:
+            if (m["mint"] == mint and m["kind"] == kind
+                    and now - m["t0"] < 6 * 3600):
+                return
+        self.marks.append({"mint": mint, "symbol": symbol, "kind": kind,
+                           "t0": now, "p0": price,
+                           "p15": None, "p60": None, "p240": None,
+                           "f": dict(extra or {})})
+        self._evict_if_full()
+
+    def _evict_if_full(self):
+        if len(self.marks) > SHADOW_MAX:
+            # evict fully-scored oldest first — an unscored mark is the
+            # ledger's future evidence and must reach +4h before dropping
+            done = [i for i, m in enumerate(self.marks)
+                    if m["p240"] is not None]
+            if done:
+                del self.marks[done[0]]
+            else:
+                self._persist(self.marks[0], evicted_unscored=1)
+                del self.marks[0]
 
     def pending_mints(self) -> set[str]:
         return {m["mint"] for m in self.marks
@@ -1381,6 +1402,13 @@ class Trader:
                     oldest = min(self.fresh_symbol_block,
                                  key=self.fresh_symbol_block.get)
                     del self.fresh_symbol_block[oldest]
+            if why == "dev-sold":
+                # the bounce question, answered with paths not endpoints:
+                # p0 = our booked exit, so p60/p240 vs p0 read directly as
+                # "did it recover after the dev dumped and we left"
+                self.shadow.mark_price(
+                    "post-dev-sold", mint, pos.symbol, fill,
+                    extra={"exit_pnl_usd": round(pos.realized_usd, 2)})
             if why == "momentum-fade" and pos.realized_usd < 0:
                 cut = time.time() - FADE_CHURN_WINDOW_S
                 hits = [x for x in self.fade_losses.get(mint, []) if x > cut]
