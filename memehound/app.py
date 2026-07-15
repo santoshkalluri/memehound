@@ -1188,6 +1188,7 @@ class App:
         if st_mod.enabled(cfg) and bool(getattr(stcfg, "first_buyers", True)):
             self.trader.token_intel = self._st_token_intel
         self.loglines: deque[str] = deque(maxlen=30)
+        self.launchlane = None          # set in watch() when the lane runs
         self._lane_reasons = _LaneReasonCache()
         self.ranked: list[Token] = []
         self.prices: dict[str, float] = {}
@@ -1661,6 +1662,10 @@ class App:
         for tok in self.ranked:
             if tok.verdict == "🟢":
                 self.trader.shadow.mark("green", tok)
+                lane = getattr(self, "launchlane", None)
+                if lane is not None:
+                    # record-only: big-dev-buy launch still standing at 2h+
+                    lane.insider_survivor_check(tok)
                 if tok.score >= 70 and tok.mint not in self._alerted:
                     self._alerted.add(tok.mint)
                     self.alert(f"🟢 {tok.symbol} score {tok.score:.0f} "
@@ -1799,6 +1804,7 @@ class App:
             launchlane = LaunchLane(self.cfg, self.rpc, self.trader, self.log,
                                     tiers=self.traderdb.tier,
                                     audit=self.audit)
+            self.launchlane = launchlane    # scan loop: insider-survivor hook
             # v2 seam #3 (shadow): ears tee into a spine journal when
             # v2.spine_shadow is on; tee() is the plain callback when off
             self.spineshadow = SpineShadow(self.cfg, self.log)

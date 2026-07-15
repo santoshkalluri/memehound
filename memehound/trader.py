@@ -114,7 +114,7 @@ class Shadow:
         except OSError:
             pass                    # evidence write never blocks trading
 
-    def mark(self, kind: str, tok: Token):
+    def mark(self, kind: str, tok: Token, extra: dict | None = None):
         now = time.time()
         for m in self.marks:
             if m["mint"] == tok.mint and m["kind"] == kind and now - m["t0"] < 6 * 3600:
@@ -146,6 +146,8 @@ class Shadow:
                  "utc_h": time.gmtime(now).tm_hour,
                  "confl": tok.confluence,   # sure-shot moment reading
                  "trend": tok.trend}
+            if extra:
+                f.update(extra)     # caller-specific evidence rides along
             # the offline model's prediction rides along too (None until a
             # model exists) so every mark pairs prediction with reality —
             # the model-vs-scorer comparison reads straight off the ledger

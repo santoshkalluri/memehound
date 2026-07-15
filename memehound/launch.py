@@ -33,6 +33,8 @@ from .rpc import Rpc, parse_swaps
 PUMP_PROGRAM = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
 CURVE_LAYOUT = "<QQQQQ?"          # after the 8-byte discriminator
 SETTLE_S = 90                     # velocity means nothing in the first moments
+INSIDER_SURVIVOR_MIN_AGE_H = 2.0  # a big-dev-buy launch still green past this
+                                  # age has outlived the rug window — record it
 CREATE_FETCH_MIN_GAP = 1.2        # pacing for create-tx fetches (mania bursts)
 # anchor event discriminators pump.fun emits as "Program data:" log lines —
 # the create notification carries everything we used to fetch the tx for
@@ -307,6 +309,62 @@ class LaunchLane:
                                              # data — deployers chase memes
                                              # in minutes; sign unknown, so
                                              # recorded into marks, not gated
+        # insider-survivor watch (record-only): launches binned SOLELY for
+        # dev-buy-too-high are the 9x-graduation cohort in our own corpus
+        # (25+ SOL dev buys graduate 0.55% vs 0.06% base) — HBULL (dev 26.2
+        # SOL, green at 2.2h, then 2.45x) fell in this exact crack. Survivors
+        # get a shadow mark when they turn green at 2h+; nothing trades.
+        self.insider_watch: dict[str, dict] = {}   # mint -> {t0, dev_buy, ...}
+
+    def _insider_watch_note(self, launch: Launch, lcfg) -> None:
+        """Record-only: a launch whose ONLY disqualification is a huge dev
+        buy joins the survivor watch; a dev sell drops it (the thesis is
+        'insiders still in'). Capped, RAM-only — losing the watch on restart
+        forfeits recordings, never money."""
+        if launch.dev_sold:
+            self.insider_watch.pop(launch.mint, None)
+            return
+        if (launch.marked or launch.mint in self.insider_watch
+                or launch.dev_buy_sol <= lcfg.max_dev_buy_sol):
+            return
+        if qualification_blocks(launch, lcfg) != ["dev-buy-too-high"]:
+            return
+        self.insider_watch[launch.mint] = {
+            "t0": launch.t0,
+            "dev_buy": round(launch.dev_buy_sol, 3),
+            "raised": round(launch.sol_raised, 2),
+            "sym": launch.symbol,
+        }
+        if len(self.insider_watch) > 50:
+            oldest = min(self.insider_watch,
+                         key=lambda m: self.insider_watch[m]["t0"])
+            del self.insider_watch[oldest]
+
+    def insider_survivor_check(self, tok) -> None:
+        """Radar-side hook: a watched insider launch that turns 🟢 at 2h+
+        is a survivor — mark it (evidence for a future entry lane; the
+        thresholds get picked from these recordings, not anecdotes)."""
+        info = self.insider_watch.get(tok.mint)
+        if info is None:
+            return
+        age_h = (time.time() - info["t0"]) / 3600
+        if age_h < INSIDER_SURVIVOR_MIN_AGE_H:
+            return
+        self.insider_watch.pop(tok.mint, None)      # one mark per launch
+        self.trader.shadow.mark("insider-survivor", tok, extra={
+            "dev_buy": info["dev_buy"],
+            "raised": info["raised"],
+            "age_at_mark_h": round(age_h, 2)})
+        self.log(f"🏛 insider-survivor: {tok.symbol} dev "
+                 f"{info['dev_buy']:.1f} SOL still standing at "
+                 f"{age_h:.1f}h — recorded")
+        self.audit.write("launch", "insider-survivor", mint=tok.mint,
+                         decision="record", reason="green-after-2h",
+                         evidence={"dev_buy_sol": info["dev_buy"],
+                                   "raised": info["raised"],
+                                   "age_h": round(age_h, 2),
+                                   "confluence": tok.confluence,
+                                   "liq": round(tok.liquidity_usd or 0)})
 
     def _tape_worthy(self, launch: Launch) -> bool:
         """Does this launch deserve a (metered) tape subscription?
@@ -693,6 +751,7 @@ class LaunchLane:
                 await self._finalize(launch)      # graduation books instantly
             launch.history.append((round(launch.age_s), launch.sol_raised))
             self.freshminer.consider(launch)     # watch-only, budget-gated
+            self._insider_watch_note(launch, lcfg)
             price_usd = launch.price_sol * solp if solp else 0.0
 
             # feed held launch positions through the normal exit ladder
