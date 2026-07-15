@@ -86,41 +86,62 @@ def _render(page="intel", width=150, trades=_TRADES, growth=_GROWTH,
 
 # ---- panels
 
-def test_ops_page_growth_on_top_ledger_below():
+def test_page2_is_growth_board_only():
     out = _render()
     assert "GROWTH BOARD" in out
-    assert "TRADE LEDGER" in out
-    assert "HAPPENINGS" in out
-    # growth board is the star — it sits ABOVE the trade ledger
-    assert out.index("GROWTH BOARD") < out.index("TRADE LEDGER")
-    assert "INTELLIGENCE" not in out          # old duplicate panel gone
-    assert "POSITIONS" not in out             # positions live on page 1 now
+    # page 2 is the growth board ALONE now — ledger + happenings are gone
+    assert "TRADE LEDGER" not in out
+    assert "HAPPENINGS" not in out
+    assert "TRADES" not in out                 # trades live on their own page
+    assert "INTELLIGENCE" not in out
+    assert "POSITIONS" not in out             # positions live on page 1
+
+
+def test_trades_page_shows_all_buys_sells():
+    out = _render(page="ledger")
+    assert "TRADES" in out
+    assert "GROWTH BOARD" not in out           # growth board is page 2, not here
+    assert "BUY" in out and "SELL" in out
+    assert "RUNE" in out
+    assert "$+0.61" in out                     # a bank (colored pnl)
+    assert "$-1.20" in out                     # a loss
+    assert "re-look:stack" in out              # lane+leader on the buy row
+    # summary header: today's realized / count / win rate
+    assert "closed" in out and "wr" in out
+
+
+def test_trades_page_summary_counts_today_only():
+    from memehound import ui
+    import time
+    now = time.time()
+    rows = [
+        {"kind": "close", "t": now - 60, "symbol": "A", "pnl_usd": 2.0,
+         "fraction": 1.0, "price": 1e-4, "reason": "tp"},
+        {"kind": "close", "t": now - 120, "symbol": "B", "pnl_usd": -1.0,
+         "fraction": 1.0, "price": 1e-4, "reason": "sl"},
+        {"kind": "close", "t": now - 40 * 3600, "symbol": "OLD",
+         "pnl_usd": 99.0, "fraction": 1.0, "price": 1e-4, "reason": "tp"},
+    ]
+    s = ui.trade_ledger_summary(rows)
+    assert "$+1.00" in s                        # 2.0 - 1.0, OLD excluded
+    assert "2 closed" in s
+    assert "50% wr" in s
 
 
 def test_ops_panels_match_page1_box_and_columns():
     out = _render()
     page1 = _render(page="trade")
-    # page 1 uses rounded-box panels — page 2 must use the same corners
-    assert "╭" in page1 and "╭" in out
-    # growth board reads as aligned columns (page-1 SIMPLE_HEAD table), not
-    # pipe-separated text — its header row carries the column names
+    ledger = _render(page="ledger")
+    # page 1 uses rounded-box panels — pages 2 and 6 use the same corners
+    assert "╭" in page1 and "╭" in out and "╭" in ledger
+    # growth board reads as aligned columns (page-1 SIMPLE_HEAD table)
     for col in ("token", "age", "mcap", "today", "stage", "ours"):
         assert col in out
-    # trade ledger is columnar too
-    for col in ("side", "price", "pnl"):
-        assert col in out
-    # rows render inside a SIMPLE_HEAD table (header underline rule present),
-    # not the old pipe-separated inline text
-    assert "────" in out
-
-
-def test_trade_ledger_shows_buys_sells_and_colored_pnl():
-    out = _render()
-    assert "BUY" in out and "SELL" in out
-    assert "RUNE" in out
-    assert "$+0.61" in out                     # a bank
-    assert "$-1.20" in out                     # a loss
-    assert "re-look:stack" in out              # lane on the buy row
+    # trades page is columnar too
+    for col in ("side", "price", "pnl", "why"):
+        assert col in ledger
+    # rows render inside a SIMPLE_HEAD table (header underline rule present)
+    assert "────" in out and "────" in ledger
 
 
 def test_growth_board_ranks_any_age_by_today_move():
@@ -148,23 +169,34 @@ def test_growth_board_carries_stage_and_our_action():
     assert "holding +5%" in out
 
 
-def test_happenings_excludes_heartbeat_keeps_events():
-    out = _render()
-    assert "heartbeat" not in out              # 🛰 noise dropped
-    assert "confluence" in out or "🔥" in out
-    assert "regime" in out or "🌧" in out
+def test_s_key_opens_trades_page_off_page1():
+    from memehound import app as A
+    from memehound import ui
+    # page 2+: 's' is not a trade action, so it falls through to the page
+    # switch → the TRADES page. On page 1 it's consumed by sell-arm upstream.
+    assert A._watch_trade_action_after_key("intel", False, "s") == (
+        None, False, False)
+    assert A._top_page_after_key("intel", "s") == ("ledger", False)
+    assert A._top_page_after_key("flow", "s") == ("ledger", False)
+    # page 1 'ss' still arms the manual sell (collision preserved, not stolen)
+    assert A._watch_trade_action_after_key("trade", False, "s") == (
+        None, True, True)
+    assert ui.page_key("s") == "ledger"
+    assert ui.page_label("ledger") == "page 6/6 trades"
 
 
 def test_ops_page_narrow_renders():
     out = _render(width=100)
-    assert "TRADE LEDGER" in out
     assert "GROWTH BOARD" in out
+    assert _render(page="ledger", width=100).count("TRADES") >= 1
 
 
 def test_ops_page_empty_states():
-    out = _render(trades=[], growth=[], feed=[])
-    assert "TRADE LEDGER" in out
+    out = _render(growth=[])
+    assert "GROWTH BOARD" in out
     assert "no gainers" in out
+    led = _render(page="ledger", trades=[])
+    assert "TRADES" in out or "TRADES" in led
 
 
 def test_page1_trade_untouched():
@@ -174,7 +206,8 @@ def test_page1_trade_untouched():
 
 
 def test_page_label_reads_ops():
-    assert ui.page_label("intel") == "page 2/5 ops"
+    assert ui.page_label("intel") == "page 2/6 ops"
+    assert ui.page_label("ledger") == "page 6/6 trades"
 
 
 # ---- pure growth_rows builder

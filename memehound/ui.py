@@ -244,6 +244,8 @@ def move_cell(value) -> Text:
 
 def page_key(page: str | int | None) -> str:
     p = str(page or "trade").lower()
+    if p in {"6", "ledger", "trades", "book", "s"}:
+        return "ledger"
     if p in {"5", "pulse", "brain", "mission"}:
         return "pulse"
     if p in {"4", "diag", "diagnostics", "doctor", "health"}:
@@ -257,13 +259,15 @@ def page_key(page: str | int | None) -> str:
 
 def page_label(page: str | int | None) -> str:
     page = page_key(page)
+    if page == "ledger":
+        return "page 6/6 trades"
     if page == "pulse":
-        return "page 5/5 pulse"
+        return "page 5/6 pulse"
     if page == "diag":
-        return "page 4/5 diag"
+        return "page 4/6 diag"
     if page == "flow":
-        return "page 3/5 flow"
-    return "page 2/5 ops" if page == "intel" else "page 1/5 trade"
+        return "page 3/6 flow"
+    return "page 2/6 ops" if page == "intel" else "page 1/6 trade"
 
 
 def gmgn_cell(tok, compact: bool = False) -> Text:
@@ -1554,6 +1558,28 @@ def _lane_badge(reason: str, roster: dict, slow: dict) -> str:
     return (" " + leader_badge(row)) if row else ""
 
 
+def trade_ledger_summary(rows) -> str:
+    """One-line today's realized $ / closed-trade count / win rate for the
+    TRADES page title. 'Today' = ledger rows dated to the local calendar day."""
+    import datetime
+    today = datetime.date.today()
+    pnl = 0.0
+    wins = 0
+    closes = 0
+    for r in (rows or []):
+        if r.get("kind") != "close" or r.get("pnl_usd") is None:
+            continue
+        t = r.get("t")
+        if t and datetime.date.fromtimestamp(t) != today:
+            continue
+        p = float(r["pnl_usd"])
+        pnl += p
+        closes += 1
+        wins += 1 if p > 0 else 0
+    wr = (wins / closes * 100) if closes else 0.0
+    return f"${pnl:+.2f} · {closes} closed · {wr:.0f}% wr"
+
+
 def trade_ledger_panel(rows, roster: dict | None = None,
                        slow_roster: dict | None = None,
                        max_rows: int = 20, width: int = 100) -> Table:
@@ -1949,12 +1975,13 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
             feed_rows = max(5, (height - 7) * 3 // 5)
             lower_rows = max(4, height - feed_rows - 8)
         elif page == "intel":
-            body.split_column(Layout(name="pipeline", ratio=3),
-                              Layout(name="ops_lower", ratio=2))
-            body["ops_lower"].split_row(Layout(name="ledger", ratio=3),
-                                        Layout(name="happenings", ratio=2))
+            body.split_column(Layout(name="pipeline"))
             feed_rows = max(5, height - 7)
-            lower_rows = max(4, (height - 9) * 2 // 5)
+            lower_rows = feed_rows
+        elif page == "ledger":
+            body.split_column(Layout(name="ledger"))
+            feed_rows = max(5, height - 7)
+            lower_rows = feed_rows
         else:
             rows = [Layout(name="radar", size=radar_rows + 4),
                     Layout(name="lower")]
@@ -1978,11 +2005,13 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
             feed_rows = max(3, height // 2)
             lower_rows = max(3, height // 6)
         elif page == "intel":
-            body.split_column(Layout(name="pipeline", ratio=3),
-                              Layout(name="ledger", ratio=2),
-                              Layout(name="happenings", ratio=2))
-            feed_rows = max(3, height // 4)
-            lower_rows = max(3, height // 6)
+            body.split_column(Layout(name="pipeline"))
+            feed_rows = max(3, height - 7)
+            lower_rows = feed_rows
+        elif page == "ledger":
+            body.split_column(Layout(name="ledger"))
+            feed_rows = max(3, height - 7)
+            lower_rows = feed_rows
         else:
             rows = [Layout(name="radar", ratio=3)]
             if page == "diag":
@@ -2003,7 +2032,7 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
         overall_spent_sol=overall_spent_sol,
         regime=regime, db=db, page=page, compact=not wide,
         width=console.width))
-    if page not in ("flow", "intel"):
+    if page not in ("flow", "intel", "ledger"):
         radar_title = (f"[bold]DIAGNOSTICS[/] [bright_black]"
                        f"{getattr(diagnostics, 'worst_status', 'UNKNOWN')}[/]"
                        if page == "diag"
@@ -2015,30 +2044,24 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
             title=radar_title,
             title_align="left", box=box.ROUNDED, border_style="bright_black"))
     if page == "intel":
-        # GROWTH BOARD on top (the star — most room); TRADE LEDGER bottom-left;
-        # HAPPENINGS a narrow right strip. Page-1 panel language throughout.
-        pipe_rows = max(8, feed_rows - lower_rows - 2) if wide \
-            else max(8, height // 3)
+        # page 2 is the GROWTH BOARD, full height — nothing else competes.
         body["pipeline"].update(Panel(
-            launch_pipeline_panel(launch_pipeline, pipe_rows,
+            launch_pipeline_panel(launch_pipeline, max(8, feed_rows),
                                   console.width - 6, wide=wide),
             title=f"[bold]GROWTH BOARD[/] [bright_black]"
                   f"today's gainers · any age · {len(launch_pipeline or [])} · "
                   f"ranked by today's move[/]",
             title_align="left", box=box.ROUNDED, border_style="bright_black"))
-        led_w = (console.width * 3 // 5 - 6) if wide else (console.width - 6)
+    if page == "ledger":
+        # page 6 (key 's'): every buy & sell we made, full height, newest first
+        summ = trade_ledger_summary(trade_rows)
         body["ledger"].update(Panel(
             trade_ledger_panel(trade_rows, roster=roster or {},
                                slow_roster=slow_roster or {},
-                               max_rows=lower_rows, width=led_w),
-            title=f"[bold]TRADE LEDGER[/] [bright_black]buys & sells · "
-                  f"day ${day_pnl:+.2f}[/]",
-            title_align="left", box=box.ROUNDED, border_style="bright_black"))
-        hap_w = (console.width * 2 // 5 - 6) if wide else (console.width - 6)
-        happenings = happenings_lines(feed)
-        body["happenings"].update(Panel(
-            feed_panel(happenings, lower_rows, hap_w),
-            title="[bold]HAPPENINGS[/] [bright_black]events · flags[/]",
+                               max_rows=max(8, feed_rows),
+                               width=console.width - 6),
+            title=f"[bold]TRADES[/] [bright_black]my buys & sells · newest "
+                  f"first · today {summ}[/]",
             title_align="left", box=box.ROUNDED, border_style="bright_black"))
     feed_w = ((console.width * 3 // 5 if page == "flow" and wide
                else console.width // 2 if page == "intel" and wide

@@ -110,11 +110,14 @@ def test_top_keyboard_page_actions():
     assert _top_page_after_key("intel", "\x1b[C") == ("flow", False)
     assert _top_page_after_key("flow", "\x1b[C") == ("diag", False)
     assert _top_page_after_key("diag", "\x1b[C") == ("pulse", False)
-    assert _top_page_after_key("pulse", "\x1b[C") == ("trade", False)
+    assert _top_page_after_key("pulse", "\x1b[C") == ("ledger", False)
+    assert _top_page_after_key("ledger", "\x1b[C") == ("trade", False)
     assert _top_page_after_key("trade", "5") == ("pulse", False)
+    assert _top_page_after_key("intel", "s") == ("ledger", False)
+    assert _top_page_after_key("trade", "6") == ("ledger", False)
     assert _top_page_after_key("intel", "\x1b[D") == ("trade", False)
-    assert _top_page_after_key("trade", "\x1b[D") == ("pulse", False)
-    assert _top_page_after_key("trade", "\x1b[A") == ("pulse", False)
+    assert _top_page_after_key("trade", "\x1b[D") == ("ledger", False)
+    assert _top_page_after_key("trade", "\x1b[A") == ("ledger", False)
     assert _top_page_after_key("trade", "\x1b[B") == ("flow", False)
     assert _top_page_after_key("flow", "\x1b[A") == ("trade", False)
     assert _top_page_after_key("trade", "x") == ("trade", False)
@@ -564,11 +567,11 @@ def test_diag_page_key_and_label():
     assert ui.page_key("3") == "flow"
     assert ui.page_key("flow") == "flow"
     assert ui.page_key("feed") == "flow"
-    assert ui.page_label("flow") == "page 3/5 flow"
+    assert ui.page_label("flow") == "page 3/6 flow"
     assert ui.page_key("4") == "diag"
     assert ui.page_key("diag") == "diag"
     assert ui.page_key("diagnostics") == "diag"
-    assert ui.page_label("diag") == "page 4/5 diag"
+    assert ui.page_label("diag") == "page 4/6 diag"
 
 
 def test_gmgn_cell_summarizes_relevant_signals():
@@ -990,10 +993,10 @@ def test_ops_page_replaces_intel_table_at_wide_width():
     out = console.export_text()
     # page 2 is now the ops view (positions + launches + happenings), not the
     # old intelligence table which merely duplicated page 1's radar signals.
-    assert "page 2/5 ops" in out
-    assert "TRADE LEDGER" in out
+    assert "page 2/6 ops" in out
     assert "GROWTH BOARD" in out
-    assert "HAPPENINGS" in out
+    assert "TRADE LEDGER" not in out
+    assert "HAPPENINGS" not in out
     assert "INTELLIGENCE" not in out
 
 
@@ -1089,7 +1092,7 @@ def test_build_renders_trade_and_intel_pages():
         )))
     diag = diag_console.export_text()
 
-    assert "page 1/5 trade" in trade
+    assert "page 1/6 trade" in trade
     assert "day pnl $-3.25" in trade
     assert "total pnl $-65.00" in trade
     assert "unrl pnl $-15.00" in trade
@@ -1100,12 +1103,12 @@ def test_build_renders_trade_and_intel_pages():
     assert "signals:" not in trade
     assert "5m" in trade and "30m" in trade and "1h" in trade
     assert "gmgn flow" not in trade
-    assert "page 2/5 ops" in intel
-    assert "TRADE LEDGER" in intel
+    assert "page 2/6 ops" in intel
     assert "GROWTH BOARD" in intel
-    assert "HAPPENINGS" in intel
+    assert "TRADE LEDGER" not in intel
+    assert "HAPPENINGS" not in intel
     assert "SMART WALLETS" not in intel
-    assert "page 4/5 diag" in diag
+    assert "page 4/6 diag" in diag
     assert "DIAGNOSTICS" in diag
     assert "main rpc" in diag
 
@@ -1156,7 +1159,7 @@ def test_diag_page_replaces_positions_with_api_diagnostic_sections():
         diagnostics=diagnostics))
     out = console.export_text()
 
-    assert "page 4/5 diag" in out
+    assert "page 4/6 diag" in out
     assert "API" in out
     assert "main rpc" in out
     assert "jupiter sol" in out
@@ -1276,11 +1279,10 @@ def test_ops_page_shows_happenings_not_flow_panels():
         attach_mode=True, roster=roster, page="2"))
     out = console.export_text()
 
-    # page 2 is the ops view: TRADE LEDGER + LAUNCH PIPELINE + HAPPENINGS.
-    # The flow-page-only panels (TRADES/MEMEHOUND/SMART WALLETS) stay off it.
-    assert "HAPPENINGS" in out
-    assert "TRADE LEDGER" in out
+    # page 2 is the GROWTH BOARD alone now
     assert "GROWTH BOARD" in out
+    assert "HAPPENINGS" not in out
+    assert "TRADE LEDGER" not in out
     assert "INTELLIGENCE" not in out
     assert "MEMEHOUND" not in out
     assert "SMART WALLETS" not in out
@@ -1384,7 +1386,7 @@ def test_flow_page_shows_feed_and_smart_wallets_with_room():
         page="3"))
     out = console.export_text()
 
-    assert "page 3/5 flow" in out
+    assert "page 3/6 flow" in out
     assert "FEED" in out
     assert "scan #1" in out
     assert "TRADES" in out
@@ -1439,10 +1441,10 @@ def test_ops_page_renders_at_live_terminal_width():
         attach_mode=True, roster={}, page="2"))
     out = console.export_text()
 
-    assert "page 2/5 ops" in out
-    assert "TRADE LEDGER" in out
+    assert "page 2/6 ops" in out
     assert "GROWTH BOARD" in out
-    assert "HAPPENINGS" in out
+    assert "TRADE LEDGER" not in out
+    assert "HAPPENINGS" not in out
     assert "INTELLIGENCE" not in out
 
 

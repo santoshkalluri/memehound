@@ -355,7 +355,7 @@ def _top_page_after_key(page: str | int | None,
                         key: str) -> tuple[str, bool]:
     """Return (page, quit_viewer) after one top-viewer keypress."""
     current = ui.page_key(page)
-    pages = ("trade", "intel", "flow", "diag", "pulse")
+    pages = ("trade", "intel", "flow", "diag", "pulse", "ledger")
     idx = pages.index(current)
     if key in ("q", "Q"):
         return current, True
@@ -369,6 +369,11 @@ def _top_page_after_key(page: str | int | None,
         return "diag", False
     if key == "5":
         return "pulse", False
+    # 's' opens the TRADES page (all my buys & sells). On page 1, 's' arms the
+    # manual-sell two-key action and is consumed before this handler runs, so
+    # here it only fires on pages 2-6 — the user's "press s to see my trades".
+    if key in ("6", "s", "S"):
+        return "ledger", False
     if key == "\x1b[C":
         return pages[(idx + 1) % len(pages)], False
     if key == "\x1b[D":
@@ -3527,12 +3532,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--headless", action="store_true",
                    help="log lines instead of the dashboard")
     p.add_argument("--page", default="trade",
-                   choices=("1", "2", "3", "4", "5", "trade", "intel",
+                   choices=("1", "2", "3", "4", "5", "6", "trade", "intel",
                             "intelligence", "signals", "gmgn", "flow",
                             "feed", "wallets", "overview", "diag",
-                            "diagnostics", "doctor", "health", "pulse"),
+                            "diagnostics", "doctor", "health", "pulse",
+                            "ledger", "trades", "book"),
                    help="dashboard page: 1/trade, 2/intel, 3/flow, "
-                        "4/diag, 5/pulse")
+                        "4/diag, 5/pulse, 6/trades")
     sub.add_parser("report", help="PnL + shadow-ledger signal quality")
     sub.add_parser("brief", help="write data/briefs/<date>.md morning brief")
     p = sub.add_parser("hold", help="toggle operator-HOLD on an open position"
@@ -3559,12 +3565,13 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("top", help="live dashboard attached to the watch daemon "
                                    "(read-only, Ctrl-C to detach)")
     p.add_argument("--page", default="trade",
-                   choices=("1", "2", "3", "4", "5", "trade", "intel",
+                   choices=("1", "2", "3", "4", "5", "6", "trade", "intel",
                             "intelligence", "signals", "gmgn", "flow",
                             "feed", "wallets", "overview", "diag",
-                            "diagnostics", "doctor", "health", "pulse"),
+                            "diagnostics", "doctor", "health", "pulse",
+                            "ledger", "trades", "book"),
                    help="dashboard page: 1/trade, 2/intel, 3/flow, "
-                        "4/diag, 5/pulse")
+                        "4/diag, 5/pulse, 6/trades")
     _add_wallet_control_parser(sub)
     return ap
 
