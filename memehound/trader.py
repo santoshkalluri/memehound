@@ -17,7 +17,8 @@ from . import learnscore
 from . import sources as S
 from .conviction import LIQ_RUG_RATIO, ConvictionEngine
 from .ghost import BLOWOFF_BR, BLOWOFF_TREND, BLOWOFF_VOL5, FEAT_FRESH_S
-from .models import Position, SOL_MINT, Token, USDC_MINT, WalletEvent
+from .models import (Position, SOL_MINT, Token, USDC_MINT, WalletEvent,
+                     hands_for_row, wallet_tier)
 from .v2gate import BlockedGate
 
 LEDGER = "ledger.jsonl"
@@ -308,6 +309,10 @@ class Trader:
         # buy's token size seeds the ghost's leader-flow bookkeeping —
         # recorded here because the wallet event is gone by open() time.
         self.hands_lookup = lambda w: ""
+        # concentration sizing: app wires a live roster-row lookup (same store
+        # as hands_lookup) so lane_size_mult can read tier + hands; default
+        # None -> every leader sizes 1x (no behavior change unwired).
+        self._leader_row = None
         self._leader_buy_tokens: dict[tuple, tuple] = {}  # (mint,w) -> (qty,ts)
         self._inflight: set[str] = set()          # mints mid-open/close
         self._opening: set[str] = set()           # entries in flight (slot cap)
@@ -622,13 +627,32 @@ class Trader:
 
     # ------------------------------------------------------------ sizing
 
-    def _size_sol(self, tok: Token, convergence: bool, sol_price: float) -> float:
+    def lane_size_mult(self, convergence: bool, leader: str = "") -> float:
+        """Concentration sizing: bet bigger on the lanes that earn.
+        Convergence (36 pos, 50% wr, +$12.89 win vs -$3.55 loss, 3.6:1) and
+        S-tier diamond-led copies get a stake multiplier; every experiment
+        lane stays 1x. Multiplier rides ON TOP of the score/vol scaling and is
+        clipped by max_sol_per_trade + the daily budget like any other size."""
+        c = self.cfg.copy
+        if convergence:
+            return float(getattr(c, "convergence_size_mult", 1.0) or 1.0)
+        if leader:
+            row = self._leader_row(leader) if self._leader_row else None
+            if row and wallet_tier(float(row.get("net_sol") or 0.0),
+                                   float(row.get("win_rate") or 0.0)) == "S" \
+                    and hands_for_row(row) == "diamond":
+                return float(getattr(c, "stier_diamond_size_mult", 1.0) or 1.0)
+        return 1.0
+
+    def _size_sol(self, tok: Token, convergence: bool, sol_price: float,
+                  leader: str = "") -> float:
         c = self.cfg.copy
         budget = (float(getattr(c, "paper_daily_sol_budget", c.daily_sol_budget))
                   if self.executor is None else float(c.daily_sol_budget))
         sol = c.base_sol * (0.5 + tok.score / 100.0)
         if convergence:
             sol *= c.convergence_boost
+        sol *= self.lane_size_mult(convergence, leader)
         if sol_price and tok.vol_m5:
             vol_cap = (tok.vol_m5 * c.max_pct_of_m5_vol / 100.0) / sol_price
             sol = min(sol, vol_cap)
@@ -1011,7 +1035,8 @@ class Trader:
                                            "token": token_snapshot(tok)})
         self.shadow.mark("copy-taken", tok)   # same phantom basis as skips
 
-        sol = round(self._size_sol(tok, convergence, sol_price) * size_mult, 4)
+        sol = round(self._size_sol(tok, convergence, sol_price,
+                                   leader=ev.wallet) * size_mult, 4)
         if sol < 0.01:
             self.audit.write("copy", "skip", wallet=ev.wallet, mint=ev.mint,
                              decision="skip", reason="size-too-small",
@@ -1368,7 +1393,9 @@ class Trader:
                        reason=reason, leader=leader, peak_price=entry,
                        decimals=tok.decimals, pair_address=tok.pair_address,
                        entry_liq=tok.liquidity_usd, entry_score=tok.score,
-                       entry_confluence=tok.confluence, entry_confl=tok.confl)
+                       entry_confluence=tok.confluence, entry_confl=tok.confl,
+                       size_mult=self.lane_size_mult(
+                           reason == "convergence", leader))
         self.positions[tok.mint] = pos
         seed = self._leader_buy_tokens.pop((tok.mint, leader), (0.0, 0.0))
         leader_hands = self.hands_lookup(leader) if leader else ""

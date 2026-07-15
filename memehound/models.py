@@ -294,6 +294,9 @@ class Position:
     conv_half: bool = False
     blowoff_fired: bool = False  # banked half INTO a frenzy once (winner-study
                                  # blow-off tell); trail runs tight from there
+    size_mult: float = 1.0       # concentration multiplier applied at entry
+                                 # (convergence 3x / S-diamond copy 1.5x / 1x)
+                                 # so the brief can compare sized-up cohorts
     leader_hands: str = ""       # leader's hands grade at entry (leader-keep)
     ldr_bought: float = 0.0      # leader tokens observed bought since our entry
     ldr_sold: float = 0.0        # ...and sold; >=50% of bought = leader exited
