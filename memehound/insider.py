@@ -33,9 +33,24 @@ SCREEN_TTL_S = 7 * 86400          # a stored verdict is trusted this long
 _LOOKBACK_S = 30 * 86400          # same 30-day ruler grading uses
 _READ_CAP = 600
 
-# ---- verdict ranking: worse verdicts win when a wallet trips several tells
-_RANK = {"clean": 0, "sniper-profile": 1, "insider-ring": 2,
-         "insider-lineage": 2}
+# Bump when the verdict logic changes: a stored verdict from an older
+# version is treated as stale and re-screened, so a rule fix (e.g. the
+# thin-coverage guard) re-evaluates the roster instead of trusting a
+# verdict computed under the old rule.
+SCREEN_VERSION = 2
+
+# A ring verdict needs the creators of enough of the wallet's WINS to be
+# resolvable — else we're judging concentration on a thin slice. FLiYfD2z
+# booked +124 SOL over 9 mints we can't resolve (creators pre-date our
+# registry); convicting it "ring" on the small resolvable remainder was
+# wrong. Below this coverage the concentration check abstains.
+_RING_MIN_COVERAGE = 0.5
+
+# ---- verdict ranking: worse verdicts win when a wallet trips several tells.
+# "inconclusive" ranks with clean — roster-eligible, not a reject — it just
+# records that we couldn't judge concentration (thin creator coverage).
+_RANK = {"clean": 0, "inconclusive": 0, "sniper-profile": 1,
+         "insider-ring": 2, "insider-lineage": 2}
 
 
 def is_reject(verdict: str) -> bool:
@@ -146,8 +161,19 @@ def screen_events(events: list[WalletEvent], index: dict, creator_book,
         detail["funder"] = wallet_funder
         return "insider-lineage", detail
 
-    # ---- check 2: concentration in one family (needs enough resolved coins)
+    # ---- check 2: concentration in one family. Needs enough resolved coins
+    # AND enough COVERAGE of the wallet's wins — a wallet whose profit lives
+    # on unresolvable (pre-registry) coins is inconclusive, not a ring.
+    coverage = resolved / profitable if profitable else 0.0
+    detail["coverage"] = round(coverage, 3)
     if resolved >= min_resolved and family_net:
+        if coverage < _RING_MIN_COVERAGE:
+            # too much of the record is invisible to judge concentration
+            top_fam, top = max(family_net.items(), key=lambda kv: kv[1])
+            total = sum(family_net.values())
+            detail.update(family=top_fam,
+                          top_frac=round(top / total, 3) if total > 0 else 0.0)
+            return "inconclusive", detail
         total = sum(family_net.values())
         top_fam, top = max(family_net.items(), key=lambda kv: kv[1])
         if total > 0 and top / total > ring_frac:
@@ -229,9 +255,15 @@ class Screener:
 
 
 def fresh_verdict(row: dict) -> str | None:
-    """A stored, still-valid insider verdict on a graded row, or None."""
+    """A stored, still-valid insider verdict on a graded row, or None.
+
+    A verdict stamped by an older SCREEN_VERSION is treated as stale, so a
+    rule change (e.g. the thin-coverage guard) forces a re-screen instead of
+    trusting a verdict the old logic produced."""
     ins = (row or {}).get("insider")
     if not isinstance(ins, dict):
+        return None
+    if int(ins.get("ver", 1)) != SCREEN_VERSION:
         return None
     if time.time() - float(ins.get("at", 0)) > SCREEN_TTL_S:
         return None
@@ -239,4 +271,5 @@ def fresh_verdict(row: dict) -> str | None:
 
 
 def stamp(row: dict, verdict: str, detail: dict) -> None:
-    row["insider"] = {"verdict": verdict, "at": time.time(), **detail}
+    row["insider"] = {"verdict": verdict, "at": time.time(),
+                      "ver": SCREEN_VERSION, **detail}

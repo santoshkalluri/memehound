@@ -93,6 +93,57 @@ def test_slow_organic_bagholder_stays_clean():
     assert verdict == "clean"
 
 
+def test_thin_coverage_is_inconclusive_not_ring():
+    # the FLiYfD2z shape: 3 resolvable wins on one family (enough to trip
+    # min_resolved) but 5 more wins on coins we can't resolve (creators
+    # pre-date our registry). Coverage 3/8 < 0.5 → abstain, don't convict.
+    now = time.time()
+    events, idx = [], {}
+    for i in range(3):
+        m = f"fam{i}"
+        events += roundtrip(m, 1.0, 3.0, now - 86400 + i)
+        idx[m] = ("SAMEDEV", None, now - 90000)
+    for i in range(5):
+        m = f"unk{i}"
+        events += roundtrip(m, 1.0, 5.0, now - 86400 + i)   # no index entry
+    verdict, d = screen_events(events, idx, FakeBook())
+    assert verdict == "inconclusive"
+    assert d["profitable_mints"] == 8 and d["resolved"] == 3
+    assert d["coverage"] == 0.375
+
+
+def test_good_coverage_ring_still_convicts():
+    # 5 wins all on one family, all resolvable → coverage 1.0, still a ring
+    now = time.time()
+    events, idx = [], {}
+    for i in range(5):
+        m = f"ring{i}"
+        events += roundtrip(m, 1.0, 3.0, now - 86400 + i)
+        idx[m] = ("ONEDEV", None, now - 90000)
+    verdict, d = screen_events(events, idx, FakeBook())
+    assert verdict == "insider-ring"
+    assert d["coverage"] == 1.0
+
+
+def test_inconclusive_is_roster_eligible():
+    # inconclusive ranks with clean — not a reject, not sensor-only
+    assert not insider.is_reject("inconclusive")
+    assert not insider.is_sensor_only("inconclusive")
+    assert insider._RANK["inconclusive"] == insider._RANK["clean"]
+
+
+def test_version_bump_forces_rescreen():
+    now = time.time()
+    row = {}
+    insider.stamp(row, "clean", {})
+    assert insider.fresh_verdict(row) == "clean"           # fresh, current ver
+    row["insider"]["ver"] = insider.SCREEN_VERSION - 1      # simulate old stamp
+    assert insider.fresh_verdict(row) is None              # stale → re-screen
+    # a verdict with no version at all is treated as v1 = stale now
+    row2 = {"insider": {"verdict": "clean", "at": now}}
+    assert insider.fresh_verdict(row2) is None
+
+
 def _seed_cache(cfg, wallet, events):
     cache = walletcache.for_cfg(cfg)
     for e in events:
