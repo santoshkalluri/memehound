@@ -48,6 +48,7 @@ COLOR_BUY = 0x2ECC71            # green strip: money going in
 COLOR_WIN = 0x2ECC71            # sell that banked
 COLOR_LOSS = 0xE74C3C           # sell that paid tuition
 COLOR_INFO = 0x3498DB           # holdings / heartbeat
+COLOR_GOLDEN = 0xF1C40F         # gold strip: convergence — the golden signal
 
 
 # ------------------------------------------------------------------ readers
@@ -164,9 +165,17 @@ def embed_trade(row: dict, entry_price: float | None = None,
                            "value": _clip(evidence_card(pos)[-1], EMBED_FIELD)})
         if links:
             desc.append(links)
-        return {"title": _clip(f"🟩 BUY {sym} — {row.get('sol', 0):.3f} SOL"
-                               f" @ {_px(price)}", EMBED_TITLE),
-                "color": COLOR_BUY,
+        # convergence is the golden signal (several proven wallets agreeing) —
+        # make it unmistakable in a feed full of ordinary copy buys.
+        reason = str(row.get("reason", ""))
+        golden = reason == "convergence" or reason.startswith("convergence")
+        if golden:
+            title = (f"💎🔶 CONVERGENCE BUY {sym} — {row.get('sol', 0):.3f} SOL"
+                     f" @ {_px(price)}")
+        else:
+            title = f"🟩 BUY {sym} — {row.get('sol', 0):.3f} SOL @ {_px(price)}"
+        return {"title": _clip(title, EMBED_TITLE),
+                "color": COLOR_GOLDEN if golden else COLOR_BUY,
                 "description": _clip("\n".join(desc), EMBED_DESC),
                 "fields": fields}
 
