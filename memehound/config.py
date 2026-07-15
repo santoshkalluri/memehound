@@ -266,6 +266,12 @@ DEFAULTS = {
         "slow_max_hold_h": 72,
         "slow_trail_pct": 45,
         "momentum_fade_exit": True,
+        # golden entries (convergence) are exempt from the twitchy fade: a
+        # correct convergence entry on SOLdiers faded out at -2% eight min in,
+        # then the coin tripled (brain the day before, same shape). Proven
+        # multi-wallet evidence overrides the launch-coin distribution cutter;
+        # they still exit via banking/breakeven/trail/blow-off/stop/safety.
+        "fade_exempt_convergence": False,   # deploy true
         "momentum_fade_max_age_h": 24,  # fade only coins younger than this:
                                         # it is a launch-coin distribution
                                         # cutter; an $18M 140-day coin's chop

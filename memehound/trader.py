@@ -1358,6 +1358,14 @@ class Trader:
                 or tok.buy_ratio_m5 >= BLOWOFF_BR
                 or (tok.trend or 0) >= BLOWOFF_TREND)
 
+    def _fade_exempt(self, pos: Position) -> bool:
+        """Golden entries (convergence, incl. sensor-assisted which books
+        reason 'convergence') never fade — proven multi-wallet evidence
+        overrides the twitchy launch-coin distribution cutter that cut a
+        correct SOLdiers/brain entry at -2% before a 3x."""
+        return (getattr(self.cfg.exits, "fade_exempt_convergence", False)
+                and pos.reason == "convergence")
+
     def _fade_age_ok(self, tok: Token) -> bool:
         """Momentum-fade applies only to young coins (graduation-aware age
         when observed). Unknown age keeps the fade armed — the launch coins
@@ -2036,6 +2044,7 @@ class Trader:
             else:
                 await self.close(mint, price, "max-hold", sol_price)
         elif (e.momentum_fade_exit and not is_slow and tok and pnl < 0
+              and not self._fade_exempt(pos)
               # entry grace: the sim haircut makes pnl<0 at t=0, so a
               # sell-heavy tape closed positions ONE SECOND after open —
               # two haircuts paid for zero information (Cupsey 2026-07-12)
