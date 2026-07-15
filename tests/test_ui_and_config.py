@@ -991,8 +991,8 @@ def test_ops_page_replaces_intel_table_at_wide_width():
     # page 2 is now the ops view (positions + launches + happenings), not the
     # old intelligence table which merely duplicated page 1's radar signals.
     assert "page 2/5 ops" in out
-    assert "POSITIONS" in out
-    assert "LAUNCHES" in out
+    assert "TRADE LEDGER" in out
+    assert "GROWTH BOARD" in out
     assert "HAPPENINGS" in out
     assert "INTELLIGENCE" not in out
 
@@ -1101,8 +1101,8 @@ def test_build_renders_trade_and_intel_pages():
     assert "5m" in trade and "30m" in trade and "1h" in trade
     assert "gmgn flow" not in trade
     assert "page 2/5 ops" in intel
-    assert "POSITIONS" in intel
-    assert "LAUNCHES" in intel
+    assert "TRADE LEDGER" in intel
+    assert "GROWTH BOARD" in intel
     assert "HAPPENINGS" in intel
     assert "SMART WALLETS" not in intel
     assert "page 4/5 diag" in diag
@@ -1276,18 +1276,14 @@ def test_ops_page_shows_happenings_not_flow_panels():
         attach_mode=True, roster=roster, page="2"))
     out = console.export_text()
 
-    # page 2 is the ops view now: POSITIONS + LAUNCHES + HAPPENINGS. The
-    # happenings panel DOES surface our own trades (that's the point), but the
-    # flow-page-only panels (TRADES/MEMEHOUND/SMART WALLETS) stay off page 2.
+    # page 2 is the ops view: TRADE LEDGER + LAUNCH PIPELINE + HAPPENINGS.
+    # The flow-page-only panels (TRADES/MEMEHOUND/SMART WALLETS) stay off it.
     assert "HAPPENINGS" in out
-    assert "POSITIONS" in out
-    assert "LAUNCHES" in out
+    assert "TRADE LEDGER" in out
+    assert "GROWTH BOARD" in out
     assert "INTELLIGENCE" not in out
-    assert "TRADES" not in out
     assert "MEMEHOUND" not in out
     assert "SMART WALLETS" not in out
-    assert "PAPER BUY DOG" in out          # our trade shows in HAPPENINGS
-    assert "PAPER SELL DOG" in out
 
 
 def test_flow_page_shows_independent_scroll_offsets():
@@ -1444,8 +1440,8 @@ def test_ops_page_renders_at_live_terminal_width():
     out = console.export_text()
 
     assert "page 2/5 ops" in out
-    assert "POSITIONS" in out
-    assert "LAUNCHES" in out
+    assert "TRADE LEDGER" in out
+    assert "GROWTH BOARD" in out
     assert "HAPPENINGS" in out
     assert "INTELLIGENCE" not in out
 

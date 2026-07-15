@@ -228,6 +228,96 @@ def qualification_blocks(launch: Launch, lcfg) -> list[str]:
     return reasons
 
 
+def pipeline_rows(launches: dict, lcfg, radar_by_mint: dict | None = None,
+                  involved: dict | None = None, limit: int = 12) -> list[dict]:
+    """One row per live launch describing its journey — birth → curve →
+    qualify/veto → radar verdict → our action. Pure over the registry so the
+    daemon can dump it and the passive viewer can render it. radar_by_mint maps
+    mint -> {'verdict','score'}; involved maps mint -> our action string
+    (e.g. 'BOUGHT re-look', 'stopped -43%', 'holding +12%')."""
+    radar_by_mint = radar_by_mint or {}
+    involved = involved or {}
+    rows = []
+    for mint, l in launches.items():
+        blocks = qualification_blocks(l, lcfg)
+        qualified = not blocks
+        veto = next((b for b in blocks
+                     if b not in ("too-fresh", "too-old", "graduated")), None)
+        stage = ("graduated" if l.complete
+                 else "qualified" if qualified
+                 else "vetoed" if veto and veto != "too-fresh"
+                 else "curve")
+        r = radar_by_mint.get(mint) or {}
+        rows.append({
+            "mint": mint,
+            "symbol": l.symbol or mint[:4],
+            "age_s": l.age_s,
+            "stage": stage,
+            "raised": round(l.sol_raised, 1),
+            "buyers": len([b for b in l.buyers.values() if b.get("sol", 0) > 0]),
+            "dev_buy": round(l.dev_buy_sol, 2),
+            "dev_sold": l.dev_sold,
+            "qualified": qualified,
+            "veto": veto,
+            "verdict": r.get("verdict"),
+            "score": r.get("score"),
+            "action": involved.get(mint),
+        })
+
+    # priority: coins we acted on > qualified > graduated > vetoed > newest
+    def rank(row):
+        return (0 if row["action"] else 1,
+                0 if row["qualified"] else 1,
+                0 if row["stage"] == "graduated" else 1,
+                0 if row["veto"] else 1,
+                -row["age_s"])   # newest last within a tier
+    rows.sort(key=rank)
+    return rows[:max(1, int(limit or 1))]
+
+
+def growth_rows(tracked: dict, now: float, stage_by_mint: dict | None = None,
+                involved: dict | None = None, window_h: float = 24.0,
+                limit: int = 12) -> list[dict]:
+    """Today's coins ranked by how much they've grown from birth. Pure over the
+    App's mcap high-water tracker so the daemon dumps it and the passive viewer
+    renders it. Each tracked entry: {symbol, birth_mcap, birth_t, peak_mcap,
+    last_mcap, last_t, approx}. multiple = last_mcap / birth_mcap; the ' ~'
+    approx flag marks coins whose birth we didn't catch (baseline = first
+    sight, not launchpad birth). stage_by_mint / involved layer the pipeline
+    detail and our action on top; whether we traded is a column, not a filter."""
+    stage_by_mint = stage_by_mint or {}
+    involved = involved or {}
+    rows = []
+    for mint, e in tracked.items():
+        birth = float(e.get("birth_mcap") or 0)
+        if birth <= 0 or (now - float(e.get("birth_t") or now)) > window_h * 3600:
+            continue
+        last = float(e.get("last_mcap") or 0)
+        peak = float(e.get("peak_mcap") or last)
+        st = stage_by_mint.get(mint) or {}
+        rows.append({
+            "mint": mint,
+            "symbol": e.get("symbol") or mint[:4],
+            "age_s": now - float(e.get("birth_t") or now),
+            "birth_mcap": birth,
+            "cur_mcap": last,
+            "peak_mcap": peak,
+            "mult": (last / birth) if birth else 0.0,
+            "peak_mult": (peak / birth) if birth else 0.0,
+            "approx": bool(e.get("approx")),
+            "last_known": (now - float(e.get("last_t") or now)) > 180,
+            "stage": st.get("stage"),
+            "veto": st.get("veto"),
+            "qualified": st.get("qualified"),
+            "verdict": st.get("verdict"),
+            "score": st.get("score"),
+            "dev_sold": st.get("dev_sold"),
+            "action": involved.get(mint),
+        })
+    rows.sort(key=lambda r: r["mult"], reverse=True)
+    return rows[:max(1, int(limit or 1))]
+
+
 def regime_allows(rate: float, n: int, lcfg, was_ok: bool) -> bool:
     min_samples = int(getattr(lcfg, "min_regime_samples", 10))
     if n < min_samples:

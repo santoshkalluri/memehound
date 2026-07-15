@@ -48,7 +48,45 @@ MOUSE_OFF = "\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1007r"
 MOUSE_SGR_RE = re.compile(r"^\x1b\[<(\d+);(\d+);(\d+)([Mm])$")
 
 RADAR_FILE = "radar.json"
+LAUNCHES_LIVE_FILE = "launches_live.json"
 UI_COMMANDS_FILE = "ui_commands.jsonl"
+
+
+def _launch_involved(trader, prices) -> dict:
+    """mint -> our action string for the launch pipeline (holding / exited)."""
+    out = {}
+    for mint, pos in getattr(trader, "positions", {}).items():
+        pct = None
+        try:
+            cur = prices.get(mint) if prices else None
+            entry = float(getattr(pos, "entry_price", 0) or 0)
+            if cur and entry:
+                pct = (float(cur) / entry - 1) * 100
+        except (TypeError, ValueError, ZeroDivisionError):
+            pct = None
+        out[mint] = ("holding" if pct is None else f"holding {pct:+.0f}%")
+    closes = getattr(trader, "recent_close_rows", None)
+    for row in (closes(60) if callable(closes) else []):  # most-recent wins
+        m = row.get("mint")
+        if m and m not in out:
+            pnl = row.get("pnl_usd")
+            out[m] = (f"{row.get('reason', 'closed')}"
+                      f"{'' if pnl is None else f' ${pnl:+.2f}'}")
+    return out
+
+
+def _stage_by_mint(launchlane, lcfg, ranked) -> dict:
+    """Pipeline stage/verdict per still-active launch, indexed by mint."""
+    from .launch import pipeline_rows
+    launches = getattr(launchlane, "launches", None)
+    if not launches:
+        return {}
+    radar_by_mint = {getattr(t, "mint", None):
+                     {"verdict": getattr(t, "verdict", None),
+                      "score": getattr(t, "score", None)}
+                     for t in (ranked or [])}
+    rows = pipeline_rows(launches, lcfg, radar_by_mint, limit=1000)
+    return {r["mint"]: r for r in rows}
 RADAR_KEYS = ("mint", "symbol", "price_usd", "score", "trend", "spark",
               "safety", "momentum", "liquidity_usd", "fdv",
               "market_cap_usd",
@@ -1189,6 +1227,11 @@ class App:
             self.trader.token_intel = self._st_token_intel
         self.loglines: deque[str] = deque(maxlen=30)
         self.launchlane = None          # set in watch() when the lane runs
+        # page-2 growth board: mint -> mcap high-water since first sight, so
+        # we can rank today's coins by how much they've grown from birth.
+        # {mint: {symbol, birth_mcap, birth_t, peak_mcap, last_mcap, last_t,
+        #         approx}}  approx = we did NOT catch its on-launchpad birth
+        self._growth: dict[str, dict] = {}
         self._lane_reasons = _LaneReasonCache()
         self.ranked: list[Token] = []
         self.prices: dict[str, float] = {}
@@ -1508,6 +1551,58 @@ class App:
                    self.ranked, self.scanner.scans,
                    self.scanner.last_scan_s, top_series,
                    ws_mb=round(ws_mb, 1))
+        # publish the growth board so the passive `top` viewer can render
+        # page 2 without an engine (same pattern as radar.json)
+        self._update_growth()
+        try:
+            rows = self.growth_board()
+            path = os.path.join(self.cfg.data_dir, LAUNCHES_LIVE_FILE)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"t": time.time(), "rows": rows}, f)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+    def _update_growth(self):
+        """Fold the current radar mcaps into the per-mint high-water tracker."""
+        now = time.time()
+        if getattr(self, "_growth", None) is None:
+            self._growth = {}
+        launches = getattr(getattr(self, "launchlane", None), "launches", {}) \
+            or {}
+        for t in (self.ranked or []):
+            mint = getattr(t, "mint", None)
+            mc = float(getattr(t, "market_cap_usd", 0) or 0)
+            if not mint or mc <= 0:
+                continue
+            e = self._growth.get(mint)
+            if e is None:
+                self._growth[mint] = {
+                    "symbol": getattr(t, "symbol", "") or mint[:4],
+                    "birth_mcap": mc, "birth_t": now,
+                    "peak_mcap": mc, "last_mcap": mc, "last_t": now,
+                    # approx unless we caught it on the launchpad this scan
+                    "approx": mint not in launches}
+            else:
+                e["last_mcap"] = mc
+                e["last_t"] = now
+                e["peak_mcap"] = max(e.get("peak_mcap", mc), mc)
+                if getattr(t, "symbol", ""):
+                    e["symbol"] = t.symbol
+        # prune anything born > 24h ago so the tracker can't grow unbounded
+        cutoff = now - 24 * 3600
+        for mint in [m for m, e in self._growth.items()
+                     if e.get("birth_t", now) < cutoff]:
+            self._growth.pop(mint, None)
+
+    def growth_board(self, limit: int = 12) -> list:
+        from .launch import growth_rows
+        stage = _stage_by_mint(getattr(self, "launchlane", None),
+                               self.cfg.launch, self.ranked)
+        return growth_rows(getattr(self, "_growth", None) or {}, time.time(),
+                           stage, _launch_involved(self.trader, self.prices),
+                           limit=limit)
 
     async def _strategy_call(self, label: str, tok: Token, coro):
         timeout = max(0.1, float(getattr(self.cfg.copy,
@@ -1782,6 +1877,8 @@ class App:
             lanes=lanes_snapshot(self.cfg, self.trader,
                                  self._lane_reasons.get(self.cfg)),
             token_registry=self.scanner.tokens,
+            trade_rows=self.trader.recent_trade_rows(),
+            launch_pipeline=self.growth_board(),
         )
 
     async def watch(self, minutes: float | None = None):
@@ -2671,8 +2768,10 @@ async def cmd_top(app: App):
     ledger_stamp: object = ledger_unset
     ledger_rows: list[dict] = []
 
+    trade_rows_cache: list[dict] = []
+
     def ledger_closes(t) -> list[dict]:
-        nonlocal ledger_stamp, ledger_rows
+        nonlocal ledger_stamp, ledger_rows, trade_rows_cache
         from .trader import LEDGER
         try:
             st = os.stat(os.path.join(data, LEDGER))
@@ -2681,8 +2780,17 @@ async def cmd_top(app: App):
             stamp = None
         if stamp != ledger_stamp:
             ledger_rows = t.recent_close_rows()
+            trade_rows_cache = t.recent_trade_rows()
             ledger_stamp = stamp
         return ledger_rows
+
+    def launch_pipeline_rows() -> list[dict]:
+        try:
+            with open(os.path.join(data, LAUNCHES_LIVE_FILE),
+                      encoding="utf-8") as f:
+                return (json.load(f) or {}).get("rows", []) or []
+        except (OSError, ValueError):
+            return []
 
     def render():
         if ui.page_key(app.page) == "pulse":
@@ -2734,6 +2842,8 @@ async def cmd_top(app: App):
             selected_position_mint=selected_mint,
             position_scroll=position_scroll,
             lanes=lanes_snapshot(app.cfg, t, lane_reasons.get(app.cfg)),
+            trade_rows=trade_rows_cache,
+            launch_pipeline=launch_pipeline_rows(),
         )
 
     await refresh_prices()

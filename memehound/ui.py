@@ -1546,6 +1546,122 @@ def happenings_lines(lines) -> list[str]:
     return out
 
 
+def _lane_badge(reason: str, roster: dict, slow: dict) -> str:
+    """Best-effort tier+hands badge for a ledger row's lane reason."""
+    leader = roster_wallet_for_source(position_source_wallet(reason), roster) \
+        or roster_wallet_for_source(position_source_wallet(reason), slow)
+    row = (roster or {}).get(leader) or (slow or {}).get(leader)
+    return (" " + leader_badge(row)) if row else ""
+
+
+def trade_ledger_panel(rows, roster: dict | None = None,
+                       slow_roster: dict | None = None,
+                       max_rows: int = 20, width: int = 100) -> Table:
+    """Page-2 top half: the live buy/sell tape from the ledger, newest first.
+    time · 🟩BUY/🟥SELL · symbol · lane+badge · size/frac · price · pnl · why."""
+    roster = roster or {}
+    slow_roster = slow_roster or {}
+    t = Table(box=box.SIMPLE_HEAD, expand=True, pad_edge=False,
+              padding=(0, 0), header_style="bold bright_black")
+    cols = (("time", "left", 8), ("side", "left", 4), ("token", "left", 10),
+            ("via", "left", 16), ("amt", "right", 7), ("price", "right", 10),
+            ("pnl", "right", 8), ("why", "left", 16))
+    for name, j, w in cols:
+        t.add_column(name, justify=j, no_wrap=True, width=w, overflow="crop")
+    for r in (rows or [])[:max(1, max_rows)]:
+        is_buy = r.get("kind") == "open"
+        stamp = time.strftime("%H:%M:%S", time.localtime(r.get("t", 0))) \
+            if r.get("t") else ""
+        side = Text("BUY", style="bold green") if is_buy \
+            else Text("SELL", style="bold red")
+        reason = str(r.get("reason") or "")
+        via = reason + _lane_badge(reason, roster, slow_roster) if is_buy \
+            else ""
+        if is_buy:
+            amt = f"{float(r.get('sol') or 0):.3f}◎"
+        else:
+            amt = f"{int(round(float(r.get('fraction') or 0) * 100))}%"
+        pnl = r.get("pnl_usd")
+        if pnl is None:
+            pnl_txt = Text("—", style="bright_black")
+        else:
+            pnl_txt = Text(f"${pnl:+.2f}",
+                           style="green" if pnl >= 0 else "red")
+        t.add_row(stamp, side, (r.get("symbol") or "?")[:10],
+                  via[:16], amt, fmt_price(r.get("price") or 0),
+                  pnl_txt, ("" if is_buy else reason)[:16])
+    return t
+
+
+_STAGE_STYLE = {"graduated": "magenta", "qualified": "green",
+                "vetoed": "yellow", "curve": "bright_black"}
+
+
+def _fmt_mcap(v: float) -> str:
+    v = float(v or 0)
+    if v <= 0:
+        return "?"
+    if v >= 1e6:
+        return f"${v/1e6:.1f}M"
+    if v >= 1e3:
+        return f"${v/1e3:.0f}k"
+    return f"${v:.0f}"
+
+
+def launch_pipeline_panel(rows, max_rows: int = 12, width: int = 100) -> Text:
+    """Page-2 growth board: today's coins ranked by how much they grew from
+    birth. SYM mint age | born $x → now $y (Nx · peak Mx) | stage verdict |
+    our action. ' ~' marks coins whose on-launchpad birth we didn't catch;
+    coins no longer scanned render dim (last-known)."""
+    txt = Text(no_wrap=True, overflow="crop")
+    rows = rows or []
+    if not rows:
+        txt.append("… no launches in flight …", style="bright_black italic")
+        return txt
+    for r in rows[:max(1, max_rows)]:
+        dim = bool(r.get("last_known"))
+        base = "bright_black" if dim else ""
+        age_s = float(r.get("age_s") or 0)
+        age = f"{age_s/3600:.0f}h" if age_s >= 3600 else f"{age_s/60:.0f}m"
+        approx = "~" if r.get("approx") else ""
+        txt.append(f"{(r.get('symbol') or '?')[:9]:<9} ",
+                   style=(base or "bold"))
+        txt.append(f"{(r.get('mint') or '')[:4]}… ", style="bright_black")
+        txt.append(f"{age:>3} ", style=(base or "cyan"))
+        mult = float(r.get("mult") or 0)
+        pk = float(r.get("peak_mult") or 0)
+        mstyle = base or ("green" if mult >= 1 else "red")
+        txt.append(f"│ {approx}{_fmt_mcap(r.get('birth_mcap'))}→"
+                   f"{_fmt_mcap(r.get('cur_mcap'))} ", style=base or "white")
+        txt.append(f"({mult:.1f}x·pk {pk:.0f}x) ", style=mstyle)
+        if dim:
+            txt.append("│ last-known ", style="bright_black")
+        elif r.get("dev_sold"):
+            txt.append("│ dev-sold ", style="bold red")
+        elif r.get("veto"):
+            txt.append(f"│ veto:{r['veto']} ", style="yellow")
+        elif r.get("qualified"):
+            txt.append("│ qualified ", style="green")
+        elif r.get("stage"):
+            txt.append(f"│ {r['stage']} ",
+                       style=_STAGE_STYLE.get(r["stage"], "white"))
+        v = r.get("verdict")
+        if v and not dim:
+            txt.append(f"{v} ")
+        action = r.get("action")
+        if action:
+            low = action.lower()
+            if any(w in low for w in ("bought", "holding")) or "+" in action:
+                style = "bold green"
+            elif any(w in low for w in ("stopped", "rug")) or "-$" in action:
+                style = "bold red"
+            else:
+                style = "bold white"
+            txt.append(f"│ {action}", style=base or style)
+        txt.append("\n")
+    return txt
+
+
 def feed_panel(lines: list[str], max_rows: int, width: int = 100,
                scroll: int = 0) -> Text:
     # collapse runs of the same message: bot storms read as one line ×N
@@ -1743,7 +1859,9 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
           position_scroll: int = 0,
           lanes: dict | None = None,
           token_registry: dict | None = None,
-          slow_roster: dict | None = None) -> Layout:
+          slow_roster: dict | None = None,
+          trade_rows: list | None = None,
+          launch_pipeline: list | None = None) -> Layout:
     page = page_key(page)
     # mcap for open bags is read from the in-memory token board only; when the
     # caller has no dedicated registry, index the ranked tokens we already hold.
@@ -1788,10 +1906,10 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
             feed_rows = max(5, (height - 7) * 3 // 5)
             lower_rows = max(4, height - feed_rows - 8)
         elif page == "intel":
-            body.split_column(Layout(name="pos", ratio=3),
+            body.split_column(Layout(name="ledger", ratio=3),
                               Layout(name="ops_lower", ratio=2))
-            body["ops_lower"].split_row(Layout(name="launches", ratio=1),
-                                        Layout(name="happenings", ratio=1))
+            body["ops_lower"].split_row(Layout(name="pipeline", ratio=3),
+                                        Layout(name="happenings", ratio=2))
             feed_rows = max(5, height - 7)
             lower_rows = max(4, (height - 9) * 2 // 5)
         else:
@@ -1817,8 +1935,8 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
             feed_rows = max(3, height // 2)
             lower_rows = max(3, height // 6)
         elif page == "intel":
-            body.split_column(Layout(name="pos", ratio=3),
-                              Layout(name="launches", ratio=1),
+            body.split_column(Layout(name="ledger", ratio=3),
+                              Layout(name="pipeline", ratio=2),
                               Layout(name="happenings", ratio=2))
             feed_rows = max(3, height // 4)
             lower_rows = max(3, height // 6)
@@ -1854,29 +1972,26 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
             title=radar_title,
             title_align="left", box=box.ROUNDED, border_style="bright_black"))
     if page == "intel":
-        pos_rows = max(6, feed_rows - lower_rows - 2) if wide else max(4, height // 3)
-        body["pos"].update(Panel(
-            positions_panel(trader, prices, roster=roster or {},
-                            selected_mint=selected_position_mint,
-                            max_rows=pos_rows, scroll=position_scroll,
-                            token_registry=token_registry,
-                            slow_roster=slow_roster or {}),
-            title=f"[bold]POSITIONS[/] [bright_black]open {s['open']} · "
-                  f"closed {s['closed']} · unrl ${unrealized_pnl:+.2f} · "
-                  f"banked ${open_banked:+.2f}[/]",
+        led_rows = max(6, feed_rows - lower_rows - 2) if wide else max(6, height // 3)
+        body["ledger"].update(Panel(
+            trade_ledger_panel(trade_rows, roster=roster or {},
+                               slow_roster=slow_roster or {},
+                               max_rows=led_rows, width=console.width - 6),
+            title=f"[bold]TRADE LEDGER[/] [bright_black]buys & sells · "
+                  f"newest first · day ${day_pnl:+.2f}[/]",
             title_align="left", box=box.ROUNDED, border_style="bright_black"))
-        ops_w = (console.width // 2 - 6) if wide else (console.width - 6)
-        launches = launch_feed_lines(feed)
-        body["launches"].update(Panel(
-            feed_panel(launches, lower_rows, ops_w),
-            title=f"[bold]LAUNCHES[/] [bright_black]new mints · "
-                  f"{len(launches)} recent[/]",
+        pipe_w = (console.width * 3 // 5 - 6) if wide else (console.width - 6)
+        body["pipeline"].update(Panel(
+            launch_pipeline_panel(launch_pipeline, lower_rows, pipe_w),
+            title=f"[bold]GROWTH BOARD[/] [bright_black]"
+                  f"today's coins by growth · {len(launch_pipeline or [])} · "
+                  f"born→now (x)[/]",
             title_align="left", box=box.ROUNDED, border_style="bright_black"))
+        hap_w = (console.width * 2 // 5 - 6) if wide else (console.width - 6)
         happenings = happenings_lines(feed)
         body["happenings"].update(Panel(
-            feed_panel(happenings, lower_rows, ops_w),
-            title="[bold]HAPPENINGS[/] [bright_black]trades · exits · "
-                  "lanes · flags[/]",
+            feed_panel(happenings, lower_rows, hap_w),
+            title="[bold]HAPPENINGS[/] [bright_black]events · flags[/]",
             title_align="left", box=box.ROUNDED, border_style="bright_black"))
     feed_w = ((console.width * 3 // 5 if page == "flow" and wide
                else console.width // 2 if page == "intel" and wide
