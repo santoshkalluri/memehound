@@ -118,3 +118,50 @@ def test_unknowns_never_flag():
                   "organic": 90.0})
     assert evidence_flags(p) == []
     assert evidence_compact(p) == "✓ no flags at entry"
+
+
+# ------------------------------------------------------------- top viewer
+class _PanelTrader:
+    def __init__(self, positions):
+        self.positions = positions
+        self.conv_scores = {}
+
+
+def test_positions_panel_renders_selected_evidence_card():
+    from rich.console import Console
+    from memehound import ui
+    p = pos_with({"phase": "distribution", "organic": 65.0, "quorum": 1,
+                  "first_seen_px": 0.2, "age_min": 41.0,
+                  "fb_total": 100, "fb_holding": 0},
+                 mint="M0", symbol="csdn")
+    console = Console(record=True, width=140, height=30)
+    console.print(ui.positions_panel(_PanelTrader({"M0": p}), {"M0": 0.57},
+                                     now=0.0, roster={}))
+    out = console.export_text()
+    assert "⚠" in out and "quorum 1/2" in out       # red flags lead
+    assert "buyers-in 0/100" in out
+    assert "lane whale-fomo" in out
+
+
+def test_positions_panel_old_position_shows_no_card():
+    # a pre-evidence position renders NO card (keeps the full row budget) and
+    # never crashes — the card is for positions that actually carry evidence
+    from rich.console import Console
+    from memehound import ui
+    p = Position.from_dict({"mint": "M0", "symbol": "old", "entry_price": 1.0,
+                            "qty": 10.0, "sol_in": 0.1, "usd_in": 10.0,
+                            "opened": 0.0, "reason": "copy:w"})
+    console = Console(record=True, width=140, height=30)
+    console.print(ui.positions_panel(_PanelTrader({"M0": p}), {"M0": 1.1},
+                                     now=0.0, roster={}))
+    out = console.export_text()
+    assert "evidence" not in out and "⚠" not in out
+
+
+def test_positions_panel_no_positions_no_card():
+    from rich.console import Console
+    from memehound import ui
+    console = Console(record=True, width=140, height=30)
+    console.print(ui.positions_panel(_PanelTrader({}), {}, now=0.0))
+    out = console.export_text()
+    assert "evidence" not in out and "⚠" not in out

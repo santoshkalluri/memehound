@@ -23,7 +23,7 @@ from rich.table import Table
 from rich.text import Text
 
 from .diagnostics import STATUS_ORDER
-from .models import leader_badge
+from .models import evidence_card, leader_badge
 
 SUB = "₀₁₂₃₄₅₆₇₈₉"
 WIDE_AT = 118          # columns needed for the two-pane layout + full table
@@ -1074,6 +1074,19 @@ def positions_panel(trader, prices: dict, now: float | None = None,
     selected_pos = selected_position_for_panel(
         trader.positions, selected_mint, prices)
     selected_mint = selected_pos.mint if selected_pos is not None else None
+    # evidence card for the selected position — rendered BELOW the table so
+    # the click row-mapping (rows counted from the panel top) is untouched;
+    # the row budget shrinks instead so the card is never layout-cropped.
+    # Only shown when the position carries known evidence (pre-evidence
+    # positions render nothing and keep the full row budget).
+    card_lines = []
+    if selected_pos is not None:
+        ev = getattr(selected_pos, "evidence", None)
+        if isinstance(ev, dict) and any(v is not None for v in ev.values()):
+            card_lines = evidence_card(selected_pos,
+                                       prices.get(selected_pos.mint))
+    if card_lines and max_rows:
+        max_rows = max(1, int(max_rows) - len(card_lines))
     all_positions = ordered_positions_by_pnl(trader.positions, prices)
     visible_positions, scroll, total_positions = position_window(
         all_positions, selected_mint, max_rows, scroll)
@@ -1114,9 +1127,15 @@ def positions_panel(trader, prices: dict, now: float | None = None,
                   "", "", "", "", "", "", "", "")
     sel_badge = (position_badge(selected_pos, roster, slow_roster)
                  if selected_pos is not None else "")
+    card = [Text(ln,
+                 style=("yellow" if i == 0 and ln.startswith("⚠") else
+                        "green" if i == 0 and ln.startswith("✓") else
+                        "bright_black"),
+                 no_wrap=True, overflow="crop")
+            for i, ln in enumerate(card_lines)]
     return Group(position_trade_controls(
         selected_pos, prices, scroll=scroll, visible=len(visible_positions),
-        total=total_positions, badge=sel_badge), t)
+        total=total_positions, badge=sel_badge), t, *card)
 
 
 def wallets_panel(wallets: dict, max_rows: int = 8) -> Table:
