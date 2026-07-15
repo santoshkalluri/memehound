@@ -193,6 +193,16 @@ DEFAULTS = {
         # conviction trim/fade may only take profit — selling red on "fading
         # conviction" locked in noise losses (febu: 3 red fades, then 10x)
         "fade_in_profit_only": True,
+        # blow-off bank (promoted from the ghost 2026-07-14, user approved):
+        # a buying frenzy while in profit IS the top, not the start — winner
+        # study 2026-07-11: vol5>=50k at the +50% mark had 0/24 winners
+        # continue to 3x. Sell half INTO the frenzy, trail the rest tight.
+        "blowoff_bank": False,
+        "blowoff_min_pnl_pct": 40,   # never below the first banking rung:
+                                     # the tell was measured at the +50% mark;
+                                     # a frenzy on a fresh +2% entry is the
+                                     # entry's own ignition, not a top
+        "blowoff_trail_pct": 25,     # ghost LADDER_BLOWOFF_KEEP = 0.75
         "trail_pct": 30,
         "stop_loss_pct": -35,
         "max_hold_min": 360,

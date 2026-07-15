@@ -259,6 +259,8 @@ class Position:
     entry_confl: str = ""        # ...and which families, e.g. "whale+kol"
     conv_trim: bool = False      # conviction ladder stages, each fires once
     conv_half: bool = False
+    blowoff_fired: bool = False  # banked half INTO a frenzy once (winner-study
+                                 # blow-off tell); trail runs tight from there
     hold: bool = False           # operator HOLD: judgment exits stand down;
                                  # only rug reflexes / reaper / manual sells
                                  # may close (h key, run.py hold <mint>)

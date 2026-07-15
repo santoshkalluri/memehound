@@ -16,6 +16,7 @@ from .audit import NullAudit, token_snapshot
 from . import learnscore
 from . import sources as S
 from .conviction import LIQ_RUG_RATIO, ConvictionEngine
+from .ghost import BLOWOFF_BR, BLOWOFF_TREND, BLOWOFF_VOL5, FEAT_FRESH_S
 from .models import Position, SOL_MINT, Token, USDC_MINT, WalletEvent
 from .v2gate import BlockedGate
 
@@ -1142,6 +1143,21 @@ class Trader:
         return len(recent) >= int(getattr(self.cfg.exits,
                                           "fade_churn_max_losses", 3))
 
+    @staticmethod
+    def _blowoff_reading(tok: Token | None, now: float) -> bool:
+        """Winner-study blow-off tells (2026-07-11): a frenzy print while in
+        profit is the top, not the start — vol5>=50k fired on 13 hit50 marks,
+        0/24 winners continued to 3x. Thresholds are shared with the ghost's
+        ladder (ghost.py) so the A/B and the real book read one definition.
+        Unknowns never fire: a stale/absent token reading returns False, and
+        the individual tells default below their bars (vol/trend 0, buy
+        ratio 0.5 on an empty tape)."""
+        if tok is None or now - getattr(tok, "seen_at", 0) >= FEAT_FRESH_S:
+            return False
+        return ((tok.vol_m5 or 0) >= BLOWOFF_VOL5
+                or tok.buy_ratio_m5 >= BLOWOFF_BR
+                or (tok.trend or 0) >= BLOWOFF_TREND)
+
     def _fade_age_ok(self, tok: Token) -> bool:
         """Momentum-fade applies only to young coins (graduation-aware age
         when observed). Unknown age keeps the fade armed — the launch coins
@@ -1489,6 +1505,11 @@ class Trader:
         is_slow = pos.reason.startswith("slow-copy")
         trail_pct = (float(getattr(e, "slow_trail_pct", 45)) if is_slow
                      else e.trail_pct)
+        if getattr(pos, "blowoff_fired", False):
+            # after a blow-off bank the top is in evidence — the remainder
+            # trails tight (ghost keep 0.75), never wider than the lane trail
+            trail_pct = min(trail_pct,
+                            float(getattr(e, "blowoff_trail_pct", 25)))
         max_hold_min = (float(getattr(e, "slow_max_hold_h", 72)) * 60
                         if is_slow else e.max_hold_min)
         if not pos.be_armed and pnl >= self.cfg.copy.breakeven_at_pct:
@@ -1563,6 +1584,21 @@ class Trader:
                 tok is not None and pos.entry_liq and tok.liquidity_usd
                 and tok.liquidity_usd / pos.entry_liq < LIQ_RUG_RATIO):
             await self.close(mint, price, "liquidity-rug", sol_price)
+        elif (getattr(e, "blowoff_bank", False) and not is_slow
+              and not pos.blowoff_fired and not pos.took_profit
+              and pnl >= float(getattr(e, "blowoff_min_pnl_pct", 40))
+              and self._blowoff_reading(tok, now)):
+            # sell INTO the frenzy (promoted from the ghost 2026-07-14): the
+            # book banks at fixed heights and trails after the peak — nothing
+            # sold AT the top until now. Slow-copy is excluded by lane
+            # doctrine: a 5-minute tape reading never judges a 2-day thesis.
+            if await self.close(mint, price, "blow-off-bank",
+                                sol_price, 0.5):
+                if mint in self.positions:
+                    p = self.positions[mint]
+                    p.blowoff_fired = True
+                    p.took_profit = True     # arms the (tight) trail and
+                    self.save()              # retires the fixed TP rungs
         elif not pos.took_profit and pnl >= e.take_profit_pct:
             if await self.close(mint, price, "take-profit-half",
                                 sol_price, 0.5):

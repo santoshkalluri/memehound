@@ -154,6 +154,13 @@ exits:
   early_tp_pct: 40         # at +40%: bank a quarter — most peaks never reach +100%
   early_tp_frac: 0.25
   fade_in_profit_only: true # conviction trim/fade only in profit; reds go to hard defenses
+  blowoff_bank: true       # sell 50% INTO a buying frenzy while in profit:
+                           # winner study 2026-07-11 — 0/24 winners survived a
+                           # vol5>=50k / breadth>=0.60 / trend>=10 print at the
+                           # +50% mark. Promoted from the ghost 2026-07-14.
+  blowoff_min_pnl_pct: 40  # never below the first banking rung — a frenzy on
+                           # a fresh +2% entry is ignition, not a top
+  blowoff_trail_pct: 25    # tight trail on the remainder (ghost keep 0.75)
   trail_pct: 30            # trailing stop distance from peak
   stop_loss_pct: -35
   max_hold_min: 360
