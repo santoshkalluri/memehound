@@ -1524,7 +1524,7 @@ def smart_wallet_trade_lines(lines: list[str]) -> list[str]:
 _LAUNCH_MARK = "🚀"
 _HAPPENING_MARKS = ("🟩", "🟥", "🟢", "👁", "⛔", "🕸", "💀", "🧠", "🛡",
                     "🔭", "🔥", "🧪", "🕵", "🌧", "☀", "⏳", "🎯", "🧾",
-                    "🐋", "🧲", "🌱", "🩹")
+                    "🐋", "🧲", "🌱", "🩹", "💎")
 _HAPPENING_KEYWORDS = ("re-look", "leader-keep", "blow-off", "convergence",
                        "sensor", "regime", "explore probe", "insider",
                        "park", "unpark")

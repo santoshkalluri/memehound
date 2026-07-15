@@ -1704,7 +1704,12 @@ class Trader:
         self.overall_spent_sol += sol
         self.overall_spent_usd += usd_in
         mode = "LIVE" if self.executor else "PAPER"
-        self.log(f"🟩 {mode} BUY {trade_label(tok.symbol, tok.mint)} "
+        # convergence is the golden signal — make it unmistakable in the log,
+        # the dashboard happenings feed, and anywhere else the line lands
+        # (mirrors the gold Discord card).
+        buy_mark = ("💎🔶 CONVERGENCE" if str(reason).startswith("convergence")
+                    else "🟩")
+        self.log(f"{buy_mark} {mode} BUY {trade_label(tok.symbol, tok.mint)} "
                  f"{sol:.3f} SOL @ ${entry:.8f} ({reason})")
         await self._journal_trade("open", mint=tok.mint, symbol=tok.symbol,
                                   sol=sol, price=entry, qty=qty, reason=reason,
