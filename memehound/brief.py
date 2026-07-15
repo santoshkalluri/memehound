@@ -84,6 +84,110 @@ def lane_split(ledger_path: str) -> dict[str, dict]:
     return lanes
 
 
+def leader_pnl(ledger_path: str) -> dict[str, dict]:
+    """Per-leader copy P&L keyed by the wallet short-code that appears in a
+    copy:XXXX reason. Joins closes to their opening lane (which carries the
+    leader), summing lifetime and trailing-7d realized P&L + close counts."""
+    out: dict[str, dict] = {}
+    live: dict[str, dict] = {}
+    week_start = time.time() - 7 * 86400
+    for path in _ledger_paths(ledger_path):
+        try:
+            fh = open(path, encoding="utf-8")
+        except OSError:
+            continue
+        with fh:
+            for line in fh:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                kind = row.get("kind")
+                if kind == "open":
+                    live[row.get("mint")] = row
+                elif kind == "close":
+                    o = live.get(row.get("mint"))
+                    reason = (o or {}).get("reason") or ""
+                    if float(row.get("fraction") or 1.0) >= 1.0:
+                        live.pop(row.get("mint"), None)
+                    if not reason.startswith("copy:"):
+                        continue
+                    short = reason.split(":", 1)[1]
+                    try:
+                        pnl = float(row.get("pnl_usd"))
+                    except (TypeError, ValueError):
+                        continue
+                    s = out.setdefault(short, {"pnl_usd": 0.0, "closes": 0,
+                                               "pnl_7d": 0.0})
+                    s["pnl_usd"] += pnl
+                    s["closes"] += 1
+                    if float(row.get("t") or 0.0) >= week_start:
+                        s["pnl_7d"] += pnl
+    return out
+
+
+def _leader_watch(cfg, min_closes: int = 5, top: int = 12) -> list[str]:
+    """A worst-first table of roster leaders we've actually copied, with the
+    insider verdict beside our realized P&L on them — the evidence a human
+    reviews to make kick/keep calls. Below it, the count of flagged leaders
+    with no copy history yet (transfer test pending)."""
+    from . import insider
+    from .models import leader_badge, hands_for_row
+    data_dir = cfg.data_dir
+    pnl = leader_pnl(os.path.join(data_dir, "ledger.jsonl"))
+    try:
+        with open(os.path.join(data_dir, "tracked.json"),
+                  encoding="utf-8") as f:
+            roster = json.load(f)
+    except (OSError, ValueError):
+        roster = {}
+
+    def verdict_of(row):
+        ins = (row or {}).get("insider")
+        return ins.get("verdict") if isinstance(ins, dict) else "clean"
+
+    # map short-code -> full roster row (via matches the leading chars)
+    def row_for(short):
+        for w, r in roster.items():
+            if w.startswith(short):
+                return r
+        return None
+
+    rows = []
+    for short, s in pnl.items():
+        if s["closes"] < min_closes:
+            continue
+        r = row_for(short)
+        badge = leader_badge(r, hands_for_row(r)) if r else "?"
+        # a leader no longer on the roster has no current verdict — say so,
+        # don't imply "clean"
+        verdict = verdict_of(r) if r else "—"
+        rows.append((s["pnl_usd"], short, badge, verdict,
+                     s["closes"], s["pnl_7d"]))
+    if not rows:
+        return []
+    rows.sort(key=lambda x: x[0])            # worst first
+    lines = ["", "## Leader watch (copied leaders, worst first)", "",
+             "| leader | badge | insider | copy P&L | closes | 7d |",
+             "|---|---|---|---|---|---|"]
+    for pnl_usd, short, badge, verdict, closes, pnl_7d in rows[:top]:
+        lines.append(f"| {short} | {badge} | {verdict} | ${pnl_usd:+.2f} "
+                     f"| {closes} | ${pnl_7d:+.2f} |")
+
+    # flagged-but-uncopied: rings/inconclusive with no copy record yet
+    copied = set(pnl)
+    pending = 0
+    for w, r in roster.items():
+        v = verdict_of(r)
+        if v in ("insider-ring", "insider-lineage", "sniper-profile"):
+            if not any(w.startswith(s) for s in copied):
+                pending += 1
+    if pending:
+        lines += ["", f"_{pending} flagged leaders have no copy history yet "
+                  f"— transfer test pending._"]
+    return lines
+
+
 def lane_status(cfg) -> dict[str, str]:
     c = cfg.copy
     return {
@@ -129,6 +233,7 @@ def render_brief(cfg, today: str | None = None) -> str:
     lines += ["", f"**Experiment lanes** (paper R&D — tuition, not losses): "
               f"today ${exp_day:+.2f}, lifetime ${exp_life:+.2f}", ""]
     lines += _lane_table(lanes, experiment, status)
+    lines += _leader_watch(cfg)
 
     autopsy_path = os.path.join(data_dir, "v2", f"autopsy-{today}.json")
     try:

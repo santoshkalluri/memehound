@@ -122,3 +122,81 @@ def test_lane_split_junk_pnl_still_retires_the_open(tmp_path):
     lanes = brief.lane_split(str(tmp_path / "ledger.jsonl"))
     assert lanes["launch"]["pnl_usd"] == 4.0        # joined to the NEW open
     assert "copy" in lanes and lanes["copy"]["closes"] == 0
+
+
+def _write_roster(tmp_path, roster):
+    with open(tmp_path / "tracked.json", "w", encoding="utf-8") as f:
+        json.dump(roster, f)
+
+
+def test_leader_watch_lists_copied_leaders_worst_first(tmp_path):
+    now = time.time()
+    rows = []
+    # BADLEAD: 6 closes, net -8; GOODLEAD: 5 closes, net +9
+    for i in range(6):
+        rows += [{"t": now, "kind": "open", "mint": f"b{i}",
+                  "reason": "copy:BADLEAD"},
+                 {"t": now + 1, "kind": "close", "mint": f"b{i}",
+                  "fraction": 1.0, "pnl_usd": -8.0 / 6}]
+    for i in range(5):
+        rows += [{"t": now, "kind": "open", "mint": f"g{i}",
+                  "reason": "copy:GOODLEAD"},
+                 {"t": now + 1, "kind": "close", "mint": f"g{i}",
+                  "fraction": 1.0, "pnl_usd": 9.0 / 5}]
+    # THINLEAD: only 3 closes → below min, excluded
+    for i in range(3):
+        rows += [{"t": now, "kind": "open", "mint": f"t{i}",
+                  "reason": "copy:THINLEAD"},
+                 {"t": now + 1, "kind": "close", "mint": f"t{i}",
+                  "fraction": 1.0, "pnl_usd": 1.0}]
+    _write_ledger(tmp_path, rows)
+    _write_roster(tmp_path, {
+        "BADLEAD" + "0" * 30: {"net_sol": 8.0, "win_rate": 0.5,
+                               "hands": "diamond",
+                               "insider": {"verdict": "insider-ring"}},
+        "GOODLEAD" + "1" * 30: {"net_sol": 15.0, "win_rate": 0.8,
+                                "hands": "diamond",
+                                "insider": {"verdict": "clean"}},
+    })
+    cfg = _cfg(tmp_path)
+    lines = brief._leader_watch(cfg)
+    body = "\n".join(lines)
+    assert "Leader watch" in body
+    assert "THINLEAD" not in body                       # below 5 closes
+    # worst (BADLEAD) appears before GOODLEAD in the table
+    assert body.index("BADLEAD") < body.index("GOODLEAD")
+    assert "insider-ring" in body and "S💎" in body
+
+
+def test_leader_watch_counts_uncopied_flagged(tmp_path):
+    now = time.time()
+    # one copied leader with >=5 closes, plus two flagged leaders never copied
+    rows = []
+    for i in range(5):
+        rows += [{"t": now, "kind": "open", "mint": f"c{i}",
+                  "reason": "copy:COPIED"},
+                 {"t": now + 1, "kind": "close", "mint": f"c{i}",
+                  "fraction": 1.0, "pnl_usd": 0.5}]
+    _write_ledger(tmp_path, rows)
+    _write_roster(tmp_path, {
+        "COPIED" + "0" * 34: {"net_sol": 5.0, "win_rate": 0.7,
+                              "insider": {"verdict": "clean"}},
+        "RINGONE" + "1" * 33: {"net_sol": 5.0, "win_rate": 0.7,
+                               "insider": {"verdict": "insider-ring"}},
+        "SNIPER1" + "2" * 33: {"net_sol": 5.0, "win_rate": 0.7,
+                               "insider": {"verdict": "sniper-profile"}},
+    })
+    lines = brief._leader_watch(_cfg(tmp_path))
+    body = "\n".join(lines)
+    assert "2 flagged leaders have no copy history" in body
+
+
+def test_leader_watch_absent_without_enough_closes(tmp_path):
+    now = time.time()
+    _write_ledger(tmp_path, [
+        {"t": now, "kind": "open", "mint": "m", "reason": "copy:X"},
+        {"t": now + 1, "kind": "close", "mint": "m", "fraction": 1.0,
+         "pnl_usd": 1.0},
+    ])
+    _write_roster(tmp_path, {})
+    assert brief._leader_watch(_cfg(tmp_path)) == []      # nobody hit 5 closes
