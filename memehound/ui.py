@@ -1647,38 +1647,50 @@ def _growth_action_cell(action: str | None, dim: bool) -> Text:
     return Text(action[:18], style=style)
 
 
+def day_pct_cell(pct: float, dim: bool = False) -> Text:
+    """Today's move — the growth board's ranking key. ▲/▼ + bold green/red."""
+    if dim:
+        return Text(f"{pct:+.0f}%", style="bright_black")
+    return Text(f"{'▲' if pct >= 0 else '▼'} {abs(pct):.0f}%",
+                style="bold green" if pct >= 0 else "bold red")
+
+
 def launch_pipeline_panel(rows, max_rows: int = 12, width: int = 100,
                           wide: bool = True) -> Table:
-    """Page-2 growth board: today's coins ranked by growth from birth —
-    page-1 table language (SIMPLE_HEAD, right-justified money, ▲/▼ colored
-    multiples). '~' marks coins whose on-launchpad birth we didn't catch;
-    coins no longer scanned render dim (last-known)."""
+    """Page-2 growth board: TODAY'S GAINERS, any age — ranked by today's move
+    (chg_h24), so a 6-month-old and a newborn compete on one board. Page-1
+    table language (SIMPLE_HEAD, right-justified money, ▲/▼ colored). '~' on
+    today% = derived from our own day-window, not the source; from-birth
+    multiple shows '—' unless we caught the birth; coins not seen in 3min dim."""
     t = Table(box=box.SIMPLE_HEAD, expand=True, pad_edge=False,
               padding=(0, 0), header_style="bold bright_black")
     cols = [("token", "left", 11), ("age", "right", 5),
-            ("born", "right", 8), ("now", "right", 9),
-            ("growth", "right", 9), ("peak", "right", 7),
-            ("stage", "left", 15), ("🟢", "left", 3),
-            ("ours", "left", 19)]
+            ("mcap", "right", 9), ("today", "right", 9),
+            ("×birth", "right", 8), ("stage", "left", 15),
+            ("🟢", "left", 3), ("ours", "left", 19)]
     if not wide:                      # narrow: money survives, detail yields
-        cols = [c for c in cols if c[0] not in ("peak", "🟢")]
+        cols = [c for c in cols if c[0] not in ("×birth", "🟢")]
     for name, j, w in cols:
         t.add_column(name, justify=j, no_wrap=True, width=w, overflow="crop")
     for r in (rows or [])[:max(1, max_rows)]:
         dim = bool(r.get("last_known"))
         base = "bright_black" if dim else ""
         age_min = float(r.get("age_s") or 0) / 60
-        approx = "~" if r.get("approx") else ""
+        day_mark = "~" if r.get("day_approx") else ""
+        mult = r.get("mult")
+        birth_txt = f"{mult:.1f}x" if mult else "—"
         sym = Text((r.get("symbol") or "?")[:11], style=base or "bold")
+        day = day_pct_cell(float(r.get("day_pct") or 0), dim)
+        if day_mark:
+            day = Text(day_mark, style="bright_black") + day
         cells = [sym,
                  Text(fmt_age(age_min), style=base or "cyan"),
-                 Text(approx + _fmt_mcap(r.get("birth_mcap")),
-                      style=base or "white"),
                  Text(_fmt_mcap(r.get("cur_mcap")), style=base or "white"),
-                 growth_mult_cell(float(r.get("mult") or 0), dim)]
+                 day]
         if wide:
-            cells.append(Text(f"{float(r.get('peak_mult') or 0):.0f}x",
-                              style="bright_black"))
+            cells.append(Text(birth_txt,
+                              style="bright_black" if not mult
+                              else (base or "white")))
         cells.append(_growth_stage_cell(r, dim))
         if wide:
             cells.append(Text(r.get("verdict") or "",
@@ -1686,8 +1698,8 @@ def launch_pipeline_panel(rows, max_rows: int = 12, width: int = 100,
         cells.append(_growth_action_cell(r.get("action"), dim))
         t.add_row(*cells)
     if not rows:
-        empty = [Text("no launches", style="dim"),
-                 Text("", style="dim"), Text("in flight", style="dim")]
+        empty = [Text("no gainers", style="dim"),
+                 Text("", style="dim"), Text("today", style="dim")]
         empty += [""] * (len(cols) - len(empty))
         t.add_row(*empty)
     return t
@@ -2011,8 +2023,8 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
             launch_pipeline_panel(launch_pipeline, pipe_rows,
                                   console.width - 6, wide=wide),
             title=f"[bold]GROWTH BOARD[/] [bright_black]"
-                  f"today's coins by growth · {len(launch_pipeline or [])} · "
-                  f"born→now[/]",
+                  f"today's gainers · any age · {len(launch_pipeline or [])} · "
+                  f"ranked by today's move[/]",
             title_align="left", box=box.ROUNDED, border_style="bright_black"))
         led_w = (console.width * 3 // 5 - 6) if wide else (console.width - 6)
         body["ledger"].update(Panel(

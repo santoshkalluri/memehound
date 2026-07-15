@@ -278,32 +278,49 @@ def pipeline_rows(launches: dict, lcfg, radar_by_mint: dict | None = None,
 def growth_rows(tracked: dict, now: float, stage_by_mint: dict | None = None,
                 involved: dict | None = None, window_h: float = 24.0,
                 limit: int = 12) -> list[dict]:
-    """Today's coins ranked by how much they've grown from birth. Pure over the
-    App's mcap high-water tracker so the daemon dumps it and the passive viewer
-    renders it. Each tracked entry: {symbol, birth_mcap, birth_t, peak_mcap,
-    last_mcap, last_t, approx}. multiple = last_mcap / birth_mcap; the ' ~'
-    approx flag marks coins whose birth we didn't catch (baseline = first
-    sight, not launchpad birth). stage_by_mint / involved layer the pipeline
-    detail and our action on top; whether we traded is a column, not a filter."""
+    """TODAY'S GAINERS, any age — every coin the registries currently know,
+    ranked by today's move. A 6-month-old and a newborn compete on the same
+    board. day_pct prefers the source's chg_h24; when absent it derives from
+    our own day-window baseline (day_base_mcap, earliest reading in the
+    trailing 24h) and is flagged day_approx (~). From-birth multiple renders
+    only when we actually caught the birth (approx=False), else None ('—').
+    Tracked entry: {symbol, birth_mcap, birth_t, peak_mcap, last_mcap, last_t,
+    approx, day_base_mcap, day_base_t, chg24, age_min}. Whether we traded is a
+    column, never a filter."""
     stage_by_mint = stage_by_mint or {}
     involved = involved or {}
     rows = []
     for mint, e in tracked.items():
-        birth = float(e.get("birth_mcap") or 0)
-        if birth <= 0 or (now - float(e.get("birth_t") or now)) > window_h * 3600:
-            continue
         last = float(e.get("last_mcap") or 0)
-        peak = float(e.get("peak_mcap") or last)
+        if last <= 0:
+            continue
+        if (now - float(e.get("last_t") or 0)) > window_h * 3600:
+            continue                     # not seen today → not on today's board
+        chg24 = e.get("chg24")
+        day_approx = chg24 is None
+        if day_approx:
+            base = float(e.get("day_base_mcap") or 0)
+            day_pct = ((last / base - 1) * 100) if base > 0 else None
+        else:
+            day_pct = float(chg24)
+        if day_pct is None:
+            continue                     # nothing to rank this coin by
+        birth = float(e.get("birth_mcap") or 0)
+        birth_known = birth > 0 and not e.get("approx")
+        age_min = e.get("age_min")
+        age_s = (float(age_min) * 60 if age_min
+                 else now - float(e.get("birth_t") or now))
         st = stage_by_mint.get(mint) or {}
         rows.append({
             "mint": mint,
             "symbol": e.get("symbol") or mint[:4],
-            "age_s": now - float(e.get("birth_t") or now),
-            "birth_mcap": birth,
+            "age_s": age_s,
+            "birth_mcap": birth if birth_known else None,
             "cur_mcap": last,
-            "peak_mcap": peak,
-            "mult": (last / birth) if birth else 0.0,
-            "peak_mult": (peak / birth) if birth else 0.0,
+            "peak_mcap": float(e.get("peak_mcap") or last),
+            "day_pct": day_pct,
+            "day_approx": day_approx,
+            "mult": (last / birth) if birth_known else None,
             "approx": bool(e.get("approx")),
             "last_known": (now - float(e.get("last_t") or now)) > 180,
             "stage": st.get("stage"),
@@ -314,7 +331,7 @@ def growth_rows(tracked: dict, now: float, stage_by_mint: dict | None = None,
             "dev_sold": st.get("dev_sold"),
             "action": involved.get(mint),
         })
-    rows.sort(key=lambda r: r["mult"], reverse=True)
+    rows.sort(key=lambda r: r["day_pct"], reverse=True)
     return rows[:max(1, int(limit or 1))]
 
 

@@ -47,24 +47,24 @@ _TRADES = [
 
 _NOW = time.time()
 _GROWTH = [
-    {"mint": "brainmint", "symbol": "brain", "age_s": 20 * 3600,
-     "birth_mcap": 8000, "cur_mcap": 348000, "peak_mcap": 1600000,
-     "mult": 43.5, "peak_mult": 200.0, "approx": True, "last_known": False,
-     "stage": "graduated", "veto": None, "qualified": False, "verdict": "🟢",
-     "score": 80, "dev_sold": False, "action": "copy +$2.58"},
-    {"mint": "RUNEmint", "symbol": "RUNE", "age_s": 2 * 3600,
-     "birth_mcap": 6000, "cur_mcap": 95000, "peak_mcap": 126000,
-     "mult": 15.8, "peak_mult": 21.0, "approx": False, "last_known": False,
-     "stage": "qualified", "veto": None, "qualified": True, "verdict": "🟢",
-     "score": 88, "dev_sold": False, "action": "BOUGHT re-look"},
-    {"mint": "HOPmint", "symbol": "HOPIUM", "age_s": 23 * 3600,
-     "birth_mcap": 18000, "cur_mcap": 6000, "peak_mcap": 40000,
-     "mult": 0.3, "peak_mult": 2.0, "approx": False, "last_known": False,
+    {"mint": "DERmint", "symbol": "DERIV", "age_s": 5 * 86400,
+     "cur_mcap": 30000, "peak_mcap": 40000, "day_pct": 200.0,
+     "day_approx": True, "mult": None, "approx": True, "last_known": False,
      "stage": "vetoed", "veto": "bundle-shaped-sizes", "qualified": False,
      "verdict": None, "score": None, "dev_sold": False, "action": None},
+    {"mint": "OLDmint", "symbol": "OLDBIG", "age_s": 180 * 86400,
+     "cur_mcap": 8_000_000, "peak_mcap": 9_000_000, "day_pct": 120.0,
+     "day_approx": False, "mult": None, "approx": True, "last_known": False,
+     "stage": None, "veto": None, "qualified": False, "verdict": "🟢",
+     "score": 70, "dev_sold": False, "action": "holding +5%"},
+    {"mint": "RUNEmint", "symbol": "RUNE", "age_s": 2 * 3600,
+     "cur_mcap": 95000, "peak_mcap": 126000, "day_pct": 60.0,
+     "day_approx": False, "mult": 15.8, "approx": False, "last_known": False,
+     "stage": "qualified", "veto": None, "qualified": True, "verdict": "🟢",
+     "score": 88, "dev_sold": False, "action": "BOUGHT re-look"},
     {"mint": "ZOMBmint", "symbol": "ZOMBIE", "age_s": 10 * 3600,
-     "birth_mcap": 20000, "cur_mcap": 4000, "peak_mcap": 25000,
-     "mult": 0.2, "peak_mult": 1.25, "approx": False, "last_known": True,
+     "cur_mcap": 4000, "peak_mcap": 25000, "day_pct": -60.0,
+     "day_approx": False, "mult": None, "approx": True, "last_known": True,
      "stage": "graduated", "veto": None, "qualified": False, "verdict": "🔴",
      "score": 20, "dev_sold": False, "action": None},
 ]
@@ -104,7 +104,7 @@ def test_ops_panels_match_page1_box_and_columns():
     assert "╭" in page1 and "╭" in out
     # growth board reads as aligned columns (page-1 SIMPLE_HEAD table), not
     # pipe-separated text — its header row carries the column names
-    for col in ("token", "born", "now", "growth", "stage", "ours"):
+    for col in ("token", "age", "mcap", "today", "stage", "ours"):
         assert col in out
     # trade ledger is columnar too
     for col in ("side", "price", "pnl"):
@@ -123,28 +123,29 @@ def test_trade_ledger_shows_buys_sells_and_colored_pnl():
     assert "re-look:stack" in out              # lane on the buy row
 
 
-def test_growth_board_ranks_by_multiple_and_shows_birth_to_now():
+def test_growth_board_ranks_any_age_by_today_move():
     out = _render()
-    # brain (43.5x) ranks above HOPIUM (0.3x) in the growth board (both only
-    # appear there — RUNE is confounded by the trade ledger above)
-    assert out.index("brain") < out.index("HOPIUM")
-    assert "$8k" in out and "$348k" in out     # born → now
-    assert "43.5x" in out
-    assert "200x" in out                       # peak multiple column
+    # a 180-day-old coin up 120% today outranks a young coin up 60% — any age
+    # competes by today's move; DERIV (+200%) tops the board
+    assert out.index("DERIV") < out.index("OLDBIG")
+    assert "OLDBIG" in out and "180" in out    # 6-month-old coin is on the board
+    assert "8.0M" in out                       # its mcap now
+    assert "120%" in out and "200%" in out     # today's moves
 
 
-def test_growth_board_marks_approx_and_last_known():
+def test_growth_board_marks_derived_and_last_known():
     out = _render()
-    assert "~$8k" in out                       # brain baseline is first-seen
+    assert "~" in out                          # DERIV today% derived (day_approx)
+    assert "15.8x" in out                      # RUNE birth known → ×birth column
     assert "last-known" in out                 # ZOMBIE no longer scanned
 
 
 def test_growth_board_carries_stage_and_our_action():
     out = _render()
     assert "qualified" in out                  # RUNE stage
-    assert "bundle-shaped-" in out             # HOPIUM veto (stage col)
+    assert "bundle-shaped-" in out             # DERIV veto (stage col)
     assert "BOUGHT re-look" in out             # our action column
-    assert "copy +$2.58" in out
+    assert "holding +5%" in out
 
 
 def test_happenings_excludes_heartbeat_keeps_events():
@@ -163,7 +164,7 @@ def test_ops_page_narrow_renders():
 def test_ops_page_empty_states():
     out = _render(trades=[], growth=[], feed=[])
     assert "TRADE LEDGER" in out
-    assert "no launches" in out
+    assert "no gainers" in out
 
 
 def test_page1_trade_untouched():
@@ -178,33 +179,108 @@ def test_page_label_reads_ops():
 
 # ---- pure growth_rows builder
 
-def test_growth_rows_ranks_and_windows():
+# ---- any-age day-gainer builder (replaces the born-<=24h tests)
+
+def test_growth_rows_ranks_any_age_by_today_move():
     now = 1_000_000.0
     tracked = {
-        "A": {"symbol": "A", "birth_mcap": 6000, "birth_t": now - 3600,
-              "peak_mcap": 120000, "last_mcap": 90000, "last_t": now - 30,
-              "approx": False},
-        "B": {"symbol": "B", "birth_mcap": 8000, "birth_t": now - 20 * 3600,
-              "peak_mcap": 1_600_000, "last_mcap": 400000, "last_t": now - 40,
-              "approx": True},
-        "OLD": {"symbol": "OLD", "birth_mcap": 5000,
-                "birth_t": now - 30 * 3600, "peak_mcap": 9000,
-                "last_mcap": 9000, "last_t": now - 100, "approx": False},
+        "OLD": {"symbol": "OLD", "birth_mcap": 5e6, "birth_t": now - 180 * 86400,
+                "peak_mcap": 8e6, "last_mcap": 8e6, "last_t": now - 30,
+                "approx": True, "chg24": 120.0, "age_min": 180 * 1440},
+        "NEW": {"symbol": "NEW", "birth_mcap": 6000, "birth_t": now - 3600,
+                "peak_mcap": 9000, "last_mcap": 9000, "last_t": now - 20,
+                "approx": False, "chg24": 40.0, "age_min": 60},
     }
     rows = growth_rows(tracked, now, limit=12)
-    syms = [r["symbol"] for r in rows]
-    assert syms == ["B", "A"]                  # 50x before 15x, OLD windowed out
-    assert rows[0]["approx"] is True
-    assert rows[1]["approx"] is False
+    # a 6-month-old coin up 120% today outranks a newborn up 40%
+    assert [r["symbol"] for r in rows] == ["OLD", "NEW"]
+    assert rows[0]["day_pct"] == 120.0
+    assert rows[0]["age_s"] > 100 * 86400          # old coin, still on the board
 
 
-def test_growth_rows_flags_last_known_and_empty():
+def test_growth_rows_birth_known_shows_multiple_else_none():
+    now = 1_000_000.0
+    tracked = {
+        "K": {"symbol": "K", "birth_mcap": 6000, "birth_t": now - 3600,
+              "peak_mcap": 9000, "last_mcap": 9000, "last_t": now - 20,
+              "approx": False, "chg24": 50.0, "age_min": 60},
+        "U": {"symbol": "U", "birth_mcap": 5e6, "birth_t": now - 86400,
+              "peak_mcap": 8e6, "last_mcap": 8e6, "last_t": now - 20,
+              "approx": True, "chg24": 30.0, "age_min": 1440},
+    }
+    by = {r["symbol"]: r for r in growth_rows(tracked, now)}
+    assert by["K"]["mult"] == 1.5                  # birth caught → multiple
+    assert by["U"]["mult"] is None                 # birth unknown → —
+
+
+def test_growth_rows_derives_day_pct_and_flags_approx():
+    now = 1_000_000.0
+    tracked = {"D": {"symbol": "D", "birth_mcap": 0, "birth_t": now - 5 * 86400,
+                     "peak_mcap": 30000, "last_mcap": 30000, "last_t": now - 40,
+                     "approx": True, "chg24": None, "day_base_mcap": 10000,
+                     "day_base_t": now - 20 * 3600, "age_min": 5 * 1440}}
+    r = growth_rows(tracked, now)[0]
+    assert r["day_approx"] is True                 # ~ derived, not from source
+    assert abs(r["day_pct"] - 200.0) < 1           # 30k/10k - 1 = 200%
+
+
+def test_growth_rows_excludes_not_seen_today():
+    now = 1_000_000.0
+    tracked = {"S": {"symbol": "S", "birth_mcap": 1000, "birth_t": now - 2 * 86400,
+                     "peak_mcap": 2000, "last_mcap": 1500, "last_t": now - 30 * 3600,
+                     "approx": False, "chg24": 200.0, "age_min": 2880}}
+    assert growth_rows(tracked, now) == []          # last seen >24h ago → off board
+
+
+def test_growth_tracker_persists_across_restart(tmp_path):
+    from memehound.app import App, GROWTH_TRACK_FILE
+
+    class _Cfg:
+        data_dir = str(tmp_path)
+
+    a = App.__new__(App)                 # skip heavy __init__
+    a.cfg = _Cfg()
+    a._growth = {"Mint": {"symbol": "M", "birth_mcap": 6000, "birth_t": 1.0,
+                          "peak_mcap": 90000, "last_mcap": 90000, "last_t": 2.0,
+                          "chg24": 50.0, "approx": False}}
+    a._save_growth()
+    assert (tmp_path / GROWTH_TRACK_FILE).exists()
+
+    b = App.__new__(App)                 # a fresh "restart" reloads the highs
+    b.cfg = _Cfg()
+    b._load_growth()
+    assert b._growth == a._growth        # not reset to 1.0x
+
+
+def test_growth_tracker_prunes_stale(tmp_path):
+    import time as _t
+    from memehound.app import App
+
+    class _Cfg:
+        data_dir = str(tmp_path)
+
+    a = App.__new__(App)
+    a.cfg = _Cfg()
+    a.ranked = []
+    a.launchlane = None
+    now = _t.time()
+    a._growth = {
+        "fresh": {"symbol": "F", "last_mcap": 100, "last_t": now - 60,
+                  "birth_t": now - 3600, "day_base_t": now - 3600},
+        "stale": {"symbol": "S", "last_mcap": 100, "last_t": now - 60 * 3600,
+                  "birth_t": now - 60 * 3600, "day_base_t": now - 60 * 3600},
+    }
+    a._update_growth()                   # no ranked → just prunes + saves
+    assert "fresh" in a._growth
+    assert "stale" not in a._growth      # last seen >48h ago
+
+
+def test_growth_rows_last_known_and_empty():
     now = 1_000_000.0
     tracked = {"S": {"symbol": "S", "birth_mcap": 1000, "birth_t": now - 600,
-                     "peak_mcap": 5000, "last_mcap": 3000,
-                     "last_t": now - 9000, "approx": False}}
-    rows = growth_rows(tracked, now, limit=12)
-    assert rows[0]["last_known"] is True        # last seen > 3 min ago
+                     "peak_mcap": 5000, "last_mcap": 3000, "last_t": now - 9000,
+                     "approx": False, "chg24": 10.0, "age_min": 10}}
+    assert growth_rows(tracked, now)[0]["last_known"] is True
     assert growth_rows({}, now) == []
 
 

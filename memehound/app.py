@@ -49,6 +49,7 @@ MOUSE_SGR_RE = re.compile(r"^\x1b\[<(\d+);(\d+);(\d+)([Mm])$")
 
 RADAR_FILE = "radar.json"
 LAUNCHES_LIVE_FILE = "launches_live.json"
+GROWTH_TRACK_FILE = "growth-track.json"
 UI_COMMANDS_FILE = "ui_commands.jsonl"
 
 
@@ -1227,11 +1228,11 @@ class App:
             self.trader.token_intel = self._st_token_intel
         self.loglines: deque[str] = deque(maxlen=30)
         self.launchlane = None          # set in watch() when the lane runs
-        # page-2 growth board: mint -> mcap high-water since first sight, so
-        # we can rank today's coins by how much they've grown from birth.
-        # {mint: {symbol, birth_mcap, birth_t, peak_mcap, last_mcap, last_t,
-        #         approx}}  approx = we did NOT catch its on-launchpad birth
-        self._growth: dict[str, dict] = {}
+        # page-2 growth board: mint -> today's-move tracker, persisted so a
+        # restart doesn't reset the board. {mint: {symbol, birth_mcap, birth_t,
+        # peak_mcap, last_mcap, last_t, day_base_mcap, day_base_t, chg24,
+        # age_min, approx}}  approx = we did NOT catch its on-launchpad birth
+        self._load_growth()
         self._lane_reasons = _LaneReasonCache()
         self.ranked: list[Token] = []
         self.prices: dict[str, float] = {}
@@ -1564,8 +1565,32 @@ class App:
         except OSError:
             pass
 
+    def _load_growth(self):
+        """Restore the growth tracker so a restart doesn't reset the board."""
+        self._growth = {}
+        try:
+            with open(os.path.join(self.cfg.data_dir, GROWTH_TRACK_FILE),
+                      encoding="utf-8") as f:
+                raw = json.load(f)
+            if isinstance(raw, dict):
+                self._growth = {m: e for m, e in raw.items()
+                                if isinstance(e, dict)}
+        except (OSError, ValueError):
+            self._growth = {}
+
+    def _save_growth(self):
+        path = os.path.join(self.cfg.data_dir, GROWTH_TRACK_FILE)
+        try:
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self._growth, f)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
     def _update_growth(self):
-        """Fold the current radar mcaps into the per-mint high-water tracker."""
+        """Fold the current radar mcaps into the per-mint tracker: session
+        high-water, a trailing-24h day baseline, and the source's chg_h24."""
         now = time.time()
         if getattr(self, "_growth", None) is None:
             self._growth = {}
@@ -1576,25 +1601,41 @@ class App:
             mc = float(getattr(t, "market_cap_usd", 0) or 0)
             if not mint or mc <= 0:
                 continue
+            chg24 = getattr(t, "chg_h24", None)
+            age_min = None
+            try:
+                age_min = t.age_min
+            except Exception:
+                age_min = None
             e = self._growth.get(mint)
             if e is None:
                 self._growth[mint] = {
                     "symbol": getattr(t, "symbol", "") or mint[:4],
                     "birth_mcap": mc, "birth_t": now,
                     "peak_mcap": mc, "last_mcap": mc, "last_t": now,
-                    # approx unless we caught it on the launchpad this scan
+                    "day_base_mcap": mc, "day_base_t": now,
+                    "chg24": chg24, "age_min": age_min,
+                    # approx birth unless we caught it on the launchpad now
                     "approx": mint not in launches}
             else:
                 e["last_mcap"] = mc
                 e["last_t"] = now
                 e["peak_mcap"] = max(e.get("peak_mcap", mc), mc)
+                e["chg24"] = chg24
+                if age_min is not None:
+                    e["age_min"] = age_min
                 if getattr(t, "symbol", ""):
                     e["symbol"] = t.symbol
-        # prune anything born > 24h ago so the tracker can't grow unbounded
-        cutoff = now - 24 * 3600
+                # roll the day baseline forward when it ages past 24h
+                if (now - float(e.get("day_base_t") or now)) > 24 * 3600:
+                    e["day_base_mcap"] = mc
+                    e["day_base_t"] = now
+        # prune coins not seen for >48h so the tracker can't grow unbounded
+        cutoff = now - 48 * 3600
         for mint in [m for m, e in self._growth.items()
-                     if e.get("birth_t", now) < cutoff]:
+                     if float(e.get("last_t") or 0) < cutoff]:
             self._growth.pop(mint, None)
+        self._save_growth()
 
     def growth_board(self, limit: int = 12) -> list:
         from .launch import growth_rows
