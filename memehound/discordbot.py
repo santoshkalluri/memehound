@@ -10,12 +10,11 @@ byte offset (persisted, rotation-safe), reads trader_state.json for the
 active-positions footer, and never writes into the trader's files (its own
 cursor lives in data/discord-push-state.json).
 
-Message shapes:
-    🟩 BUY HBULL 0.066 SOL @ $0.00116 (whale-fomo)
-    🟥 SELL HBULL 50% @ $0.00237 (+104%, take-profit-half) pnl +$1.45
-    📊 holding 3: HBULL +42% · febu −8% · BULLCAT +5%
-The footer rides every trade batch; a standalone heartbeat repeats it every
-discord.heartbeat_h hours (0 = off) so quiet stretches still show holdings.
+Messages are Discord EMBEDS (2026-07-15 redesign — plain text read badly on
+phones): a green-striped BUY card with the evidence flags and chart links,
+an outcome-colored SELL card with the pnl bold, and a holdings card. A
+burst of trades becomes up to 10 embeds in ONE post, the last one carrying
+the holdings footer. Embeds ride the same JSON POST — still no dependency.
 
 Run: .venv/bin/python -m memehound.discordbot (systemd/memehound-discord
 .service). With no webhook URL configured it logs one line and exits 0, so
@@ -31,12 +30,24 @@ import time
 import urllib.error
 import urllib.request
 
-from .models import evidence_compact, leader_badge
+from .models import evidence_card, evidence_flags, leader_badge
 
-DISCORD_LIMIT = 1990            # official cap 2000; keep headroom
 POLL_S = 2.0                    # batch window: rows landing together push together
 RETRIES = (2, 4, 8)             # seconds between webhook retry attempts
 STATE_FILE = "discord-push-state.json"
+
+# Discord embed hard limits (per docs; content-2000 no longer applies to us)
+EMBED_TITLE = 256
+EMBED_DESC = 4096
+EMBED_FIELD = 1024
+EMBED_FOOTER = 2048
+EMBED_TOTAL = 6000              # sum of text across all embeds in ONE message
+EMBEDS_PER_MSG = 10
+
+COLOR_BUY = 0x2ECC71            # green strip: money going in
+COLOR_WIN = 0x2ECC71            # sell that banked
+COLOR_LOSS = 0xE74C3C           # sell that paid tuition
+COLOR_INFO = 0x3498DB           # holdings / heartbeat
 
 
 # ------------------------------------------------------------------ readers
@@ -68,15 +79,28 @@ def money(x: float) -> str:
 
 
 def _px(p) -> str:
+    """$0.001163-style: sub-$1 prices keep 4 significant digits past the
+    leading zeros however small the price, so a 1e-8 coin doesn't render
+    as $0.000000."""
     if not p:
         return "?"
-    return f"${p:,.6f}".rstrip("0").rstrip(".") if p < 1 else f"${p:,.4f}"
+    if p >= 1:
+        return f"${p:,.4f}"
+    frac = f"{p:.12f}".split(".")[1]
+    lead = len(frac) - len(frac.lstrip("0"))
+    kept = frac[:lead + 4].rstrip("0")
+    return f"$0.{kept}" if kept else "?"
+
+
+def _clip(s: str, n: int) -> str:
+    s = str(s or "")
+    return s if len(s) <= n else s[: n - 1] + "…"
 
 
 def _via_with_badge(reason: str, roster: dict | None) -> str:
     """'copy:FLiYfD S💎' — append the leader's tier+hands when the reason
-    names a roster wallet. Unknown/rotated leaders read '?'; non-leader
-    reasons pass through unchanged."""
+    names a roster wallet. Unknown/rotated leaders pass through unchanged;
+    non-leader reasons pass through unchanged."""
     reason = str(reason or "")
     for pre, n in (("copy:", 5), ("slow-copy:", 10), ("inflow:", 7)):
         if reason.startswith(pre):
@@ -94,38 +118,75 @@ def _roster_match(code: str, roster: dict | None) -> dict | None:
     return roster[hits[0]] if len(hits) == 1 else None
 
 
-def fmt_trade_line(row: dict, entry_price: float | None = None,
-                   roster: dict | None = None,
-                   positions: dict | None = None) -> str | None:
-    """One push line per ledger row. entry_price (from the matching open,
-    when known) turns the sell into '(+104%, reason)'; roster adds the
-    leader's tier+hands badge to a copy/inflow via; positions (mint ->
-    state dict from trader_state.json) adds the compact evidence card to a
-    BUY so red flags reach the phone the moment the bot enters."""
+def _chart_links(mint: str) -> str:
+    """Clickable chart line — the phone taps through instead of copy-pasting
+    a CA around."""
+    if not mint:
+        return ""
+    return (f"[gmgn](https://gmgn.ai/sol/token/{mint})"
+            f" · [dexs](https://dexscreener.com/solana/{mint})")
+
+
+def _has_evidence(pos) -> bool:
+    return (isinstance(pos, dict) and isinstance(pos.get("evidence"), dict)
+            and any(v is not None for v in pos["evidence"].values()))
+
+
+def embed_trade(row: dict, entry_price: float | None = None,
+                roster: dict | None = None,
+                positions: dict | None = None) -> dict | None:
+    """One embed per ledger row. entry_price (from the matching open, when
+    known) turns the sell title into '(+104%, reason)'; roster adds the
+    leader's tier+hands badge; positions (mint -> state dict from
+    trader_state.json) adds the evidence card fields to a BUY so red flags
+    reach the phone the moment the bot enters."""
     kind = row.get("kind")
     sym = row.get("symbol") or (row.get("mint") or "?")[:8]
     price = row.get("price")
+    mint = row.get("mint") or ""
     via = _via_with_badge(row.get("reason", "?"), roster)
+    links = _chart_links(mint)
+
     if kind == "open":
-        line = (f"🟩 BUY {sym} {row.get('sol', 0):.3f} SOL"
-                f" @ {_px(price)} ({via})")
-        pos = (positions or {}).get(row.get("mint") or "")
-        if isinstance(pos, dict) and isinstance(pos.get("evidence"), dict) \
-                and any(v is not None for v in pos["evidence"].values()):
-            line += "\n   " + evidence_compact(pos)
-        return line
+        desc = [f"`{via}`"]
+        fields = []
+        pos = (positions or {}).get(mint)
+        if _has_evidence(pos):
+            flags = evidence_flags(pos)
+            if flags:
+                fields.append({"name": "⚠ flags", "inline": False,
+                               "value": _clip(" · ".join(flags), EMBED_FIELD)})
+            else:
+                desc.append("✓ no flags at entry")
+            # evidence_card: [compact, lane-line, facts-line] — the lane line
+            # duplicates the via above, the facts line is the keeper
+            fields.append({"name": "facts", "inline": False,
+                           "value": _clip(evidence_card(pos)[-1], EMBED_FIELD)})
+        if links:
+            desc.append(links)
+        return {"title": _clip(f"🟩 BUY {sym} — {row.get('sol', 0):.3f} SOL"
+                               f" @ {_px(price)}", EMBED_TITLE),
+                "color": COLOR_BUY,
+                "description": _clip("\n".join(desc), EMBED_DESC),
+                "fields": fields}
+
     if kind == "close":
         pnl = row.get("pnl_usd")
         if pnl is None:
             return None
-        dot = "🟢" if pnl >= 0 else "🔴"
         frac = row.get("fraction")
         part = (f" {int(frac * 100)}%"
                 if isinstance(frac, (int, float)) and 0 < frac < 1 else "")
         move = (f"{(price / entry_price - 1) * 100:+.0f}%, "
                 if price and entry_price else "")
-        return (f"{dot} SELL {sym}{part} @ {_px(price)}"
-                f" ({move}{via}) pnl {money(pnl)}")
+        desc = [f"**{money(pnl)}**"]
+        if links:
+            desc.append(links)
+        return {"title": _clip(f"🟥 SELL {sym}{part} @ {_px(price)}"
+                               f" ({move}{via})", EMBED_TITLE),
+                "color": COLOR_WIN if pnl >= 0 else COLOR_LOSS,
+                "description": _clip("\n".join(desc), EMBED_DESC),
+                "fields": []}
     return None
 
 
@@ -155,11 +216,20 @@ def _position_badge(p: dict, roster: dict) -> str:
     return leader_badge(row, hands=str(p.get("leader_hands") or ""))
 
 
+def _position_move(p: dict) -> str:
+    """'+42%' from the persisted price path, or '@$0.0012 2.0h' fallback."""
+    entry = p.get("entry_price") or 0
+    path = p.get("path") or []
+    last = path[-1][1] if path and len(path[-1]) >= 2 else None
+    if entry and last:
+        return f"{(last / entry - 1) * 100:+.0f}%"
+    age_h = (time.time() - (p.get("opened") or time.time())) / 3600
+    return f"@{_px(entry)} {age_h:.1f}h"
+
+
 def positions_footer(data_dir: str, roster: dict | None = None) -> str:
-    """'📊 holding 3: HBULL +42% (S💎) · febu −8%' — unrealized % from the
-    position's persisted price path (entry vs last recorded print); falls
-    back to entry price + age when no path point exists yet. The badge is
-    the leader's tier+hands where the via names one."""
+    """'📊 holding 3: HBULL +42% (S💎) · febu −8%' — rides trade batches as
+    the last embed's footer text."""
     st = _json(os.path.join(data_dir, "trader_state.json"), {})
     ps = st.get("positions") or {}
     if not ps:
@@ -169,47 +239,73 @@ def positions_footer(data_dir: str, roster: dict | None = None) -> str:
     bits = []
     for p in ps.values():
         sym = (p.get("symbol") or "?")[:10]
-        entry = p.get("entry_price") or 0
-        path = p.get("path") or []
-        last = path[-1][1] if path and len(path[-1]) >= 2 else None
-        if entry and last:
-            core = f"{sym} {(last / entry - 1) * 100:+.0f}%"
-        else:
-            age_h = (time.time() - (p.get("opened") or time.time())) / 3600
-            core = f"{sym} @{_px(entry)} {age_h:.1f}h"
+        core = f"{sym} {_position_move(p)}"
         badge = _position_badge(p, roster)
         bits.append(f"{core} ({badge})" if badge and badge != "?" else core)
     return f"📊 holding {len(ps)}: " + " · ".join(bits)
 
 
-def split_message(text: str, limit: int = DISCORD_LIMIT) -> list[str]:
-    """Split on line boundaries; a single overlong line is hard-cut."""
-    if len(text) <= limit:
-        return [text] if text.strip() else []
-    chunks, cur, cur_len = [], [], 0
-    for line in text.split("\n"):
-        while len(line) > limit:
-            head, line = line[:limit], line[limit:]
-            if cur:
-                chunks.append("\n".join(cur))
-                cur, cur_len = [], 0
-            chunks.append(head)
-        if cur_len + len(line) + 1 > limit:
-            chunks.append("\n".join(cur))
-            cur, cur_len = [], 0
-        cur.append(line)
-        cur_len += len(line) + 1
+def embed_holdings(data_dir: str, roster: dict | None = None,
+                   note: str = "") -> dict:
+    """Standalone holdings card (heartbeat): one inline field per position —
+    symbol / move / lane + badge — reads in a glance on a phone."""
+    st = _json(os.path.join(data_dir, "trader_state.json"), {})
+    ps = st.get("positions") or {}
+    if roster is None:
+        roster = load_rosters(data_dir)
+    e: dict = {"title": "📊 holdings", "color": COLOR_INFO, "fields": []}
+    if not ps:
+        e["description"] = "holding nothing"
+    else:
+        for p in list(ps.values())[:25]:          # embed hard cap: 25 fields
+            sym = (p.get("symbol") or "?")[:12]
+            badge = _position_badge(p, roster)
+            lane = str(p.get("reason") or "?")
+            val = _position_move(p) + f" · {lane}" + (f" {badge}" if badge
+                                                      else "")
+            e["fields"].append({"name": _clip(sym, 256), "inline": True,
+                                "value": _clip(val, EMBED_FIELD)})
+    if note:
+        e["footer"] = {"text": _clip(note, EMBED_FOOTER)}
+    return e
+
+
+def _embed_size(e: dict) -> int:
+    n = len(e.get("title", "") or "") + len(e.get("description", "") or "")
+    for f in e.get("fields") or []:
+        n += len(str(f.get("name", ""))) + len(str(f.get("value", "")))
+    n += len((e.get("footer") or {}).get("text", "") or "")
+    return n
+
+
+def pack_embeds(embeds: list[dict], per_msg: int = EMBEDS_PER_MSG,
+                total: int = EMBED_TOTAL) -> list[list[dict]]:
+    """Greedy-pack embeds into messages: ≤10 embeds AND ≤6000 chars each
+    (Discord counts text across every embed in the message)."""
+    msgs: list[list[dict]] = []
+    cur: list[dict] = []
+    size = 0
+    for e in embeds:
+        s = _embed_size(e)
+        if cur and (len(cur) >= per_msg or size + s > total):
+            msgs.append(cur)
+            cur, size = [], 0
+        cur.append(e)
+        size += s
     if cur:
-        chunks.append("\n".join(cur))
-    return [c for c in chunks if c.strip()]
+        msgs.append(cur)
+    return msgs
 
 
 # ------------------------------------------------------------------ webhook
-def post_webhook(url: str, text: str) -> bool:
-    """POST one message; retry with backoff. Returns False after the last
-    failure — the caller drops the batch rather than blocking the tail."""
-    body = json.dumps({"content": text,
-                       "allowed_mentions": {"parse": []}}).encode("utf-8")
+def post_webhook(url: str, payload) -> bool:
+    """POST one message (embeds dict, or a plain string for ad-hoc text);
+    retry with backoff. Returns False after the last failure — the caller
+    drops the batch rather than blocking the tail."""
+    if isinstance(payload, str):
+        payload = {"content": payload}
+    payload.setdefault("allowed_mentions", {"parse": []})
+    body = json.dumps(payload).encode("utf-8")
     for i, wait in enumerate((0,) + RETRIES):
         if wait:
             time.sleep(wait)
@@ -316,23 +412,25 @@ class LedgerTail:
 
 
 def format_batch(rows: list[dict], data_dir: str,
-                 entries: dict[str, float]) -> str:
+                 entries: dict[str, float]) -> list[dict]:
+    """Ledger rows -> embeds; the last embed carries the holdings footer so
+    every push ends with what we're holding, without repeating it 10x."""
     roster = load_rosters(data_dir)      # one read per batch, shared below
     # positions carry the evidence blob a BUY's ledger row doesn't; one read
     # per batch — a BUY racing the trader's save just misses the card, never
-    # crashes (the card is a bonus, the trade line is the contract)
+    # crashes (the card is a bonus, the trade embed is the contract)
     st = _json(os.path.join(data_dir, "trader_state.json"), {})
     positions = st.get("positions") or {}
-    lines = []
+    embeds = []
     for r in rows:
-        ln = fmt_trade_line(r, entries.get(r.get("mint") or ""), roster,
-                            positions)
-        if ln:
-            lines.append(ln)
-    if not lines:
-        return ""
-    lines.append(positions_footer(data_dir, roster))
-    return "\n".join(lines)
+        e = embed_trade(r, entries.get(r.get("mint") or ""), roster, positions)
+        if e:
+            embeds.append(e)
+    if not embeds:
+        return []
+    embeds[-1]["footer"] = {"text": _clip(positions_footer(data_dir, roster),
+                                          EMBED_FOOTER)}
+    return embeds
 
 
 # ------------------------------------------------------------------ main
@@ -350,13 +448,15 @@ def run_pusher(cfg, once: bool = False) -> int:
         try:
             rows = tail.poll()
             if rows:
-                text = format_batch(rows, data_dir, tail.entries)
-                for chunk in split_message(text):
-                    post_webhook(url, chunk)
-                tail.last_hb = time.time()   # batch carries the footer already
+                embeds = format_batch(rows, data_dir, tail.entries)
+                for group in pack_embeds(embeds):
+                    post_webhook(url, {"embeds": group})
+                if embeds:
+                    tail.last_hb = time.time()   # batch carries the footer
             elif hb_h and time.time() - tail.last_hb > hb_h * 3600:
                 stamp = dt.datetime.now().strftime("%H:%M")
-                post_webhook(url, f"{positions_footer(data_dir)}  ({stamp} heartbeat)")
+                hb = embed_holdings(data_dir, note=f"heartbeat {stamp}")
+                post_webhook(url, {"embeds": [hb]})
                 tail.last_hb = time.time()
             tail.save()
         except Exception as e:           # the pusher must never die

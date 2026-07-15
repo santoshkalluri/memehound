@@ -1,18 +1,22 @@
-"""2026-07-14 Discord trade pusher (webhook, zero-dependency).
+"""2026-07-14 Discord trade pusher (webhook, zero-dependency);
+2026-07-15 embed redesign ("the discord UI is shit").
 
 User ask: "a live message whenever the bot makes a trade and sells — and
-active positions as well." These tests cover the formatters, the
-rotation-safe ledger tail, the batching cap, and the no-webhook graceful
-exit. No test opens a socket: post_webhook is monkeypatched everywhere.
+active positions as well." These tests cover the embed formatters, the
+rotation-safe ledger tail, the 10-embed/6000-char packing, and the
+no-webhook graceful exit. No test opens a socket: post_webhook is
+monkeypatched everywhere.
 """
 import json
 import os
 import time
 
 from memehound import discordbot
-from memehound.discordbot import (DISCORD_LIMIT, LedgerTail, fmt_trade_line,
-                                  format_batch, positions_footer,
-                                  run_pusher, split_message)
+from memehound.discordbot import (COLOR_BUY, COLOR_INFO, COLOR_LOSS,
+                                  COLOR_WIN, EMBED_FIELD, EMBED_TOTAL,
+                                  LedgerTail, embed_holdings, embed_trade,
+                                  format_batch, pack_embeds,
+                                  positions_footer, run_pusher)
 
 
 def _write(path, rows):
@@ -27,31 +31,57 @@ def _data(tmp_path):
     return str(d)
 
 
+def _text(e):
+    """All human-visible text of one embed, for containment asserts."""
+    parts = [e.get("title", ""), e.get("description", "")]
+    parts += [f"{f.get('name')} {f.get('value')}" for f in e.get("fields") or []]
+    parts.append((e.get("footer") or {}).get("text", ""))
+    return "\n".join(str(p) for p in parts)
+
+
 # ------------------------------------------------------------- formatters
-def test_open_row_formats_as_buy():
-    ln = fmt_trade_line({"kind": "open", "symbol": "HBULL", "sol": 0.066,
-                         "price": 0.00116319, "reason": "whale-fomo"})
-    assert ln.startswith("🟩 BUY HBULL 0.066 SOL")
-    assert "whale-fomo" in ln and "$0.001163" in ln
+def test_open_row_formats_as_buy_embed():
+    e = embed_trade({"kind": "open", "symbol": "HBULL", "sol": 0.066,
+                     "price": 0.00116319, "reason": "whale-fomo",
+                     "mint": "MINT111"})
+    assert e["title"].startswith("🟩 BUY HBULL — 0.066 SOL")
+    assert "$0.001163" in e["title"]
+    assert e["color"] == COLOR_BUY
+    assert "`whale-fomo`" in e["description"]
 
 
-def test_close_row_carries_pnl_sign_and_move():
-    win = fmt_trade_line({"kind": "close", "symbol": "HBULL", "fraction": 0.5,
-                          "price": 0.00237, "pnl_usd": 1.45,
-                          "reason": "take-profit-half", "mint": "M"},
-                         entry_price=0.00116)
-    assert win.startswith("🟢") and "SELL HBULL 50%" in win
-    assert "+104%" in win and "+$1.45" in win
-    loss = fmt_trade_line({"kind": "close", "symbol": "X", "fraction": 1.0,
-                           "price": 0.9, "pnl_usd": -0.16,
-                           "reason": "momentum-fade"})
-    assert loss.startswith("🔴") and "-$0.16" in loss
-    assert "%" not in loss.split("(")[1].split(",")[0] or True  # no entry -> no move
+def test_buy_embed_links_carry_mint():
+    e = embed_trade({"kind": "open", "symbol": "X", "sol": 0.05,
+                     "price": 0.001, "reason": "whale-fomo",
+                     "mint": "MINTABC"})
+    assert "gmgn.ai/sol/token/MINTABC" in e["description"]
+    assert "dexscreener.com/solana/MINTABC" in e["description"]
+
+
+def test_close_embed_color_by_outcome_and_move():
+    win = embed_trade({"kind": "close", "symbol": "HBULL", "fraction": 0.5,
+                       "price": 0.00237, "pnl_usd": 1.45,
+                       "reason": "take-profit-half", "mint": "M"},
+                      entry_price=0.00116)
+    assert win["title"].startswith("🟥 SELL HBULL 50%")
+    assert "+104%" in win["title"] and win["color"] == COLOR_WIN
+    assert "**+$1.45**" in win["description"]
+    loss = embed_trade({"kind": "close", "symbol": "X", "fraction": 1.0,
+                        "price": 0.9, "pnl_usd": -0.16,
+                        "reason": "momentum-fade"})
+    assert loss["color"] == COLOR_LOSS and "**-$0.16**" in loss["description"]
 
 
 def test_close_without_pnl_is_silent():
-    assert fmt_trade_line({"kind": "close", "symbol": "X"}) is None
-    assert fmt_trade_line({"kind": "copy_rejected"}) is None
+    assert embed_trade({"kind": "close", "symbol": "X"}) is None
+    assert embed_trade({"kind": "copy_rejected"}) is None
+
+
+def test_tiny_price_keeps_sig_figs():
+    e = embed_trade({"kind": "open", "symbol": "DUST", "sol": 0.05,
+                     "price": 1.5e-07, "reason": "re-look:stack",
+                     "mint": "M"})
+    assert "$0.00000015" in e["title"]     # never renders as $0.000000
 
 
 def test_positions_footer_unrealized_pct(tmp_path):
@@ -75,21 +105,72 @@ def test_positions_footer_empty(tmp_path):
     assert positions_footer(d) == "📊 holding nothing"
 
 
-def test_batch_ends_with_footer(tmp_path):
+def test_batch_last_embed_carries_footer(tmp_path):
     d = _data(tmp_path)
     rows = [{"kind": "open", "symbol": "A", "sol": 0.1, "price": 1.0,
-             "reason": "copy:X", "mint": "MA"}]
-    text = format_batch(rows, d, {})
-    assert text.splitlines()[0].startswith("🟩 BUY A")
-    assert text.splitlines()[-1].startswith("📊 holding")
+             "reason": "copy:X", "mint": "MA"},
+            {"kind": "close", "symbol": "A", "fraction": 1.0, "price": 2.0,
+             "pnl_usd": 0.5, "reason": "trailing-stop", "mint": "MA"}]
+    embeds = format_batch(rows, d, {"MA": 1.0})
+    assert len(embeds) == 2
+    assert "footer" not in embeds[0]
+    assert embeds[-1]["footer"]["text"].startswith("📊 holding")
 
 
-def test_split_respects_discord_cap():
-    text = "\n".join(f"line {i} " + "x" * 80 for i in range(60))
-    chunks = split_message(text)
-    assert len(chunks) >= 2
-    assert all(len(c) <= DISCORD_LIMIT for c in chunks)
-    assert "line 0" in chunks[0] and "line 59" in chunks[-1]
+def test_holdings_embed_fields_and_heartbeat_note(tmp_path):
+    d = _data(tmp_path)
+    st = {"positions": {
+        "M0": {"symbol": "febu", "entry_price": 0.001,
+               "path": [[1, 0.0012]], "reason": "copy:WAAAA",
+               "leader": "WAAAA", "leader_hands": "paper"},
+        "M1": {"symbol": "solo", "entry_price": 0.002,
+               "path": [[1, 0.0018]], "reason": "whale-fomo"},
+    }}
+    json.dump(st, open(os.path.join(d, "trader_state.json"), "w"))
+    roster = {"WAAAA": {"net_sol": 5.0, "win_rate": 0.65, "hands": "paper"}}
+    e = embed_holdings(d, roster, note="heartbeat 08:35")
+    assert e["title"] == "📊 holdings" and e["color"] == COLOR_INFO
+    names = [f["name"] for f in e["fields"]]
+    assert "febu" in names and "solo" in names
+    febu = next(f for f in e["fields"] if f["name"] == "febu")
+    assert "+20%" in febu["value"] and "A🧻" in febu["value"]
+    solo = next(f for f in e["fields"] if f["name"] == "solo")
+    assert "-10%" in solo["value"] and "🧻" not in solo["value"]
+    assert e["footer"]["text"] == "heartbeat 08:35"
+
+
+def test_holdings_embed_empty(tmp_path):
+    d = _data(tmp_path)
+    e = embed_holdings(d)
+    assert e["description"] == "holding nothing" and e["fields"] == []
+
+
+# ------------------------------------------------------------- packing
+def test_pack_caps_at_ten_embeds_per_message():
+    embeds = [{"title": f"t{i}", "description": "x"} for i in range(23)]
+    msgs = pack_embeds(embeds)
+    assert [len(m) for m in msgs] == [10, 10, 3]
+
+
+def test_pack_respects_total_char_budget():
+    big = {"title": "t", "description": "x" * 2500}
+    msgs = pack_embeds([big, big, big])
+    assert [len(m) for m in msgs] == [2, 1]      # 3rd would cross 6000
+    assert all(sum(discordbot._embed_size(e) for e in m) <= EMBED_TOTAL
+               for m in msgs)
+
+
+def test_field_values_truncate_gracefully():
+    pos = {"M": {"reason": "whale-fomo", "entry_price": 1.0,
+                 "evidence": {"phase": "distribution", "quorum": 1,
+                              "organic": 5.0, "fb_total": 100,
+                              "fb_holding": 0, "first_seen_px": 0.001,
+                              "age_min": 999.0}}}
+    e = embed_trade({"kind": "open", "symbol": "X" * 300, "sol": 0.07,
+                     "price": 1.0, "reason": "whale-fomo", "mint": "M"},
+                    None, None, pos)
+    assert len(e["title"]) <= 256
+    assert all(len(str(f["value"])) <= EMBED_FIELD for f in e["fields"])
 
 
 # ------------------------------------------------------------- ledger tail
@@ -151,14 +232,14 @@ def test_no_webhook_exits_zero_quietly(tmp_path, cfg, capsys):
     assert "no webhook configured" in capsys.readouterr().out
 
 
-def test_once_cycle_posts_batch_and_heartbeat(tmp_path, cfg, monkeypatch):
+def test_once_cycle_posts_embeds_and_heartbeat(tmp_path, cfg, monkeypatch):
     d = _data(tmp_path)
     cfg._d["data_dir"] = d
     cfg._d["discord"]["webhook_url"] = "https://discord.example/webhook"
     base = os.path.join(d, "ledger.jsonl")
     sent = []
     monkeypatch.setattr(discordbot, "post_webhook",
-                        lambda url, text: sent.append(text) or True)
+                        lambda url, payload: sent.append(payload) or True)
     tail_seed = LedgerTail(d)                      # settle EOF cursor
     tail_seed.save()
     _write(base, [{"kind": "open", "symbol": "A", "mint": "MA",
@@ -166,7 +247,9 @@ def test_once_cycle_posts_batch_and_heartbeat(tmp_path, cfg, monkeypatch):
     rc = run_pusher(cfg, once=True)
     assert rc == 0
     assert len(sent) == 1
-    assert "🟩 BUY A" in sent[0] and "📊 holding" in sent[0]
+    embeds = sent[0]["embeds"]
+    assert embeds[0]["title"].startswith("🟩 BUY A")
+    assert embeds[-1]["footer"]["text"].startswith("📊 holding")
     # a second quiet cycle inside the heartbeat window sends nothing
     sent.clear()
     run_pusher(cfg, once=True)
@@ -177,95 +260,81 @@ def test_once_cycle_posts_batch_and_heartbeat(tmp_path, cfg, monkeypatch):
     st["last_hb"] = time.time() - 7 * 3600
     json.dump(st, open(st_path, "w"))
     run_pusher(cfg, once=True)
-    assert len(sent) == 1 and sent[0].startswith("📊 holding")
-    assert "heartbeat" in sent[0]
+    assert len(sent) == 1
+    hb = sent[0]["embeds"][0]
+    assert hb["title"] == "📊 holdings"
+    assert "heartbeat" in hb["footer"]["text"]
 
 
 # ------------------------------------------------------- leader tier+hands badge
-
-def test_trade_line_appends_leader_badge():
+def test_trade_embed_appends_leader_badge():
     roster = {"FLiYfD2zAAAA": {"net_sol": 200.0, "win_rate": 0.75,
                                "hands": "diamond"}}
-    buy = fmt_trade_line({"kind": "open", "symbol": "febu", "sol": 0.071,
-                          "price": 0.0002, "reason": "copy:FLiYfD"},
-                         None, roster)
-    assert "(copy:FLiYfD S💎)" in buy
-    sell = fmt_trade_line({"kind": "close", "symbol": "febu", "price": 0.0004,
-                           "pnl_usd": 1.45, "fraction": 0.5,
-                           "reason": "copy:FLiYfD"}, 0.0002, roster)
-    assert "(+100%, copy:FLiYfD S💎)" in sell
+    buy = embed_trade({"kind": "open", "symbol": "febu", "sol": 0.071,
+                       "price": 0.0002, "reason": "copy:FLiYfD"},
+                      None, roster)
+    assert "`copy:FLiYfD S💎`" in buy["description"]
+    sell = embed_trade({"kind": "close", "symbol": "febu", "price": 0.0004,
+                        "pnl_usd": 1.45, "fraction": 0.5,
+                        "reason": "copy:FLiYfD"}, 0.0002, roster)
+    assert "(+100%, copy:FLiYfD S💎)" in sell["title"]
 
 
-def test_trade_line_no_badge_for_non_leader_or_unknown():
+def test_trade_embed_no_badge_for_non_leader_or_unknown():
     roster = {"FLiYfD2zAAAA": {"net_sol": 200.0, "win_rate": 0.75,
                                "hands": "diamond"}}
-    # a lane with no leader is untouched
-    fresh = fmt_trade_line({"kind": "open", "symbol": "X", "sol": 0.05,
-                            "price": 0.001, "reason": "whale-fomo"}, None,
-                           roster)
-    assert fresh.endswith("(whale-fomo)")
-    # an unknown/rotated-off leader adds no "?" noise on the wire
-    unk = fmt_trade_line({"kind": "open", "symbol": "Y", "sol": 0.05,
-                          "price": 0.001, "reason": "copy:ZZZZ"}, None, roster)
-    assert unk.endswith("(copy:ZZZZ)")
-
-
-def test_positions_footer_carries_leader_badge(tmp_path):
-    d = _data(tmp_path)
-    roster = {"WAAAA": {"net_sol": 5.0, "win_rate": 0.65, "hands": "paper"}}
-    st = {"positions": {
-        "M0": {"symbol": "febu", "entry_price": 0.001,
-               "path": [[1, 0.0012]], "reason": "copy:WAAAA",
-               "leader": "WAAAA", "leader_hands": "paper"},
-        "M1": {"symbol": "solo", "entry_price": 0.002,
-               "path": [[1, 0.0018]], "reason": "whale-fomo"},
-    }}
-    json.dump(st, open(os.path.join(d, "trader_state.json"), "w"))
-    out = discordbot.positions_footer(d, roster)
-    assert "febu +20% (A🧻)" in out    # net 5/wr .65 = A tier, paper hands
-    assert "solo -10%" in out and "solo -10% (" not in out   # no badge on solo
+    fresh = embed_trade({"kind": "open", "symbol": "X", "sol": 0.05,
+                         "price": 0.001, "reason": "whale-fomo"}, None,
+                        roster)
+    assert "`whale-fomo`" in fresh["description"]
+    unk = embed_trade({"kind": "open", "symbol": "Y", "sol": 0.05,
+                       "price": 0.001, "reason": "copy:ZZZZ"}, None, roster)
+    assert "`copy:ZZZZ`" in unk["description"]      # no "?" noise on the wire
 
 
 # ------------------------------------------------ evidence card on BUY
-def test_buy_line_appends_evidence_flags():
+def test_buy_embed_carries_flags_field():
     pos = {"M": {"reason": "whale-fomo", "entry_price": 1.0,
                  "evidence": {"phase": "distribution", "quorum": 1,
                               "fb_total": 100, "fb_holding": 0}}}
-    buy = fmt_trade_line({"kind": "open", "symbol": "csdn", "sol": 0.07,
-                          "price": 1.0, "reason": "whale-fomo", "mint": "M"},
-                         None, None, pos)
-    assert buy.startswith("🟩 BUY csdn")
-    assert "⚠" in buy and "quorum 1/2" in buy and "buyers-in 0/100" in buy
+    buy = embed_trade({"kind": "open", "symbol": "csdn", "sol": 0.07,
+                       "price": 1.0, "reason": "whale-fomo", "mint": "M"},
+                      None, None, pos)
+    flags = next(f for f in buy["fields"] if f["name"] == "⚠ flags")
+    assert "quorum 1/2" in flags["value"]
+    assert "buyers-in 0/100" in flags["value"]
+    facts = next(f for f in buy["fields"] if f["name"] == "facts")
+    assert "quorum 1" in facts["value"]
 
 
-def test_buy_line_no_flags_when_clean():
+def test_buy_embed_clean_says_no_flags():
     pos = {"M": {"reason": "convergence", "entry_price": 1.0,
                  "evidence": {"phase": "markup", "quorum": 2, "organic": 80.0,
                               "fb_total": 100, "fb_holding": 80}}}
-    buy = fmt_trade_line({"kind": "open", "symbol": "X", "sol": 0.2,
-                          "price": 1.0, "reason": "convergence", "mint": "M"},
-                         None, None, pos)
-    assert "✓ no flags at entry" in buy
+    buy = embed_trade({"kind": "open", "symbol": "X", "sol": 0.2,
+                       "price": 1.0, "reason": "convergence", "mint": "M"},
+                      None, None, pos)
+    assert "✓ no flags at entry" in buy["description"]
+    assert not any(f["name"] == "⚠ flags" for f in buy["fields"])
 
 
-def test_buy_line_without_positions_is_unchanged():
-    # no positions blob (or a mint we don't hold) -> plain BUY, no card
-    buy = fmt_trade_line({"kind": "open", "symbol": "X", "sol": 0.05,
-                          "price": 0.001, "reason": "whale-fomo", "mint": "M"})
-    assert buy == "🟩 BUY X 0.050 SOL @ $0.001 (whale-fomo)"
-    empty = fmt_trade_line({"kind": "open", "symbol": "X", "sol": 0.05,
-                            "price": 0.001, "reason": "whale-fomo",
-                            "mint": "M"}, None, None, {"M": {"evidence": {}}})
-    assert "\n" not in empty
+def test_buy_embed_without_positions_has_no_card():
+    buy = embed_trade({"kind": "open", "symbol": "X", "sol": 0.05,
+                       "price": 0.001, "reason": "whale-fomo", "mint": "M"})
+    assert buy["fields"] == []
+    empty = embed_trade({"kind": "open", "symbol": "X", "sol": 0.05,
+                         "price": 0.001, "reason": "whale-fomo",
+                         "mint": "M"}, None, None, {"M": {"evidence": {}}})
+    assert empty["fields"] == []
 
 
-def test_close_line_never_carries_card():
+def test_close_embed_never_carries_card():
     pos = {"M": {"reason": "whale-fomo", "entry_price": 1.0,
                  "evidence": {"phase": "distribution", "quorum": 1}}}
-    sell = fmt_trade_line({"kind": "close", "symbol": "X", "fraction": 1.0,
-                           "price": 0.9, "pnl_usd": -0.1, "reason": "stop-loss",
-                           "mint": "M"}, 1.0, None, pos)
-    assert "⚠" not in sell and "\n" not in sell
+    sell = embed_trade({"kind": "close", "symbol": "X", "fraction": 1.0,
+                        "price": 0.9, "pnl_usd": -0.1, "reason": "stop-loss",
+                        "mint": "M"}, 1.0, None, pos)
+    assert sell["fields"] == [] and "⚠" not in _text(sell)
 
 
 def test_format_batch_reads_positions_from_state(tmp_path):
@@ -274,7 +343,9 @@ def test_format_batch_reads_positions_from_state(tmp_path):
                               "evidence": {"phase": "distribution",
                                            "quorum": 1}}}}
     json.dump(st, open(os.path.join(d, "trader_state.json"), "w"))
-    out = format_batch([{"kind": "open", "symbol": "csdn", "sol": 0.07,
-                         "price": 1.0, "reason": "whale-fomo", "mint": "M"}],
-                       d, {})
-    assert "🟩 BUY csdn" in out and "⚠" in out and "quorum 1/2" in out
+    embeds = format_batch([{"kind": "open", "symbol": "csdn", "sol": 0.07,
+                            "price": 1.0, "reason": "whale-fomo",
+                            "mint": "M"}], d, {})
+    assert embeds[0]["title"].startswith("🟩 BUY csdn")
+    assert any(f["name"] == "⚠ flags" and "quorum 1/2" in f["value"]
+               for f in embeds[0]["fields"])
