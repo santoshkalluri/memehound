@@ -671,18 +671,26 @@ def position_risk_cell(pos, score) -> Text:
     return position_meter(score)
 
 
-def position_mcap_cell(pos, registry: dict | None) -> Text:
-    """Market cap for the bag, read from the in-memory token registry only.
+_PUMP_SUPPLY = 1_000_000_000   # pump.fun family fixed supply → price × supply
 
-    mcap-staged trading needs the stage legible at a glance ($21.6k lottery
-    ticket vs a $3.9M runner). Falls back to FDV, then a dim placeholder when
-    the token is not on the board (no network calls on the render path).
+def position_mcap_cell(pos, registry: dict | None,
+                       price: float | None = None) -> Text:
+    """Market cap for the bag — LIVE.
+
+    Primary source is the position's live tracked price × the pump-family
+    fixed supply, so a held coin's mcap keeps updating even after it drops off
+    the radar (the registry-only read went stale the moment a coin stopped
+    being scanned). Falls back to the registry token / FDV, then a dim
+    placeholder. No network on the render path.
     """
-    tok = (registry or {}).get(getattr(pos, "mint", None))
     cap = 0.0
-    if tok is not None:
-        cap = (float(getattr(tok, "market_cap_usd", 0.0) or 0.0)
-               or float(getattr(tok, "fdv", 0.0) or 0.0))
+    if price and price > 0:
+        cap = float(price) * _PUMP_SUPPLY
+    if cap <= 0:
+        tok = (registry or {}).get(getattr(pos, "mint", None))
+        if tok is not None:
+            cap = (float(getattr(tok, "market_cap_usd", 0.0) or 0.0)
+                   or float(getattr(tok, "fdv", 0.0) or 0.0))
     if cap > 0:
         return Text(fmt_usd(cap), style="cyan")
     return Text("·", style="bright_black")
@@ -958,10 +966,10 @@ def radar_table(tokens, wide: bool, max_rows: int = 12,
         else:
             parts = []
             if copy_n:
-                parts.append(f"🧠{copy_n}")
+                parts.append(f"🧠 {copy_n}")
             if watch_n:
-                parts.append(f"👁{watch_n}")
-            smart_badge = " " + " ".join(parts)
+                parts.append(f"👁 {watch_n}")
+            smart_badge = " " + "  ".join(parts)
         suffix_width = cell_len(smart_badge)
         if include_compact:
             suffix_width += cell_len(compact_gmgn.plain)
@@ -1134,7 +1142,7 @@ def positions_panel(trader, prices: dict, now: float | None = None,
                        else "bold"),
                   via,
                   position_risk_cell(pos, c),
-                  position_mcap_cell(pos, token_registry),
+                  position_mcap_cell(pos, token_registry, current),
                   f"{position_remaining_sol(pos):.2f}",
                   Text(left_label, style="yellow"),
                   fmt_price(pos.entry_price),
@@ -1734,10 +1742,11 @@ def launch_pipeline_panel(rows, max_rows: int = 40, width: int = 100,
               padding=(0, 1), header_style="bold bright_black")
     cols = [("token", "left", 12), ("age", "right", 7),
             ("mcap", "right", 9), ("today", "right", 9),
-            ("×birth", "right", 7), ("stage", "left", 10),
+            ("×birth", "right", 7), ("smart", "left", 9),
+            ("stage", "left", 10),
             ("🟢", "center", 2), ("ours", "left", 16)]
     if not wide:                      # narrow: money survives, detail yields
-        cols = [c for c in cols if c[0] not in ("×birth", "🟢")]
+        cols = [c for c in cols if c[0] not in ("×birth", "🟢", "smart")]
     for name, j, w in cols:
         # 'ours' never crops (it can carry money); the rest crop cleanly
         t.add_column(name, justify=j, no_wrap=True,
@@ -1766,6 +1775,16 @@ def launch_pipeline_panel(rows, max_rows: int = 40, width: int = 100,
             cells.append(Text(birth_txt,
                               style="bright_black" if not mult
                               else (base or "white")))
+            # 🧠 copyable roster wallets / 👁 watch-only sensor wallets in it
+            cn = int(r.get("smart_copy") or 0)
+            wn = int(r.get("smart_watch") or 0)
+            parts = []
+            if cn:
+                parts.append(f"🧠 {cn}")
+            if wn:
+                parts.append(f"👁 {wn}")
+            cells.append(Text("  ".join(parts),
+                              style="bright_black" if dim else "magenta"))
         cells.append(_growth_stage_cell(r, dim))
         if wide:
             cells.append(Text(r.get("verdict") or "",

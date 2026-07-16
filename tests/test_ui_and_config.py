@@ -48,26 +48,28 @@ def _render_positions(trader, prices, registry, width=120):
     return console.export_text()
 
 
-def test_positions_panel_shows_mcap_column_and_humanizes():
+def test_positions_panel_mcap_is_live_from_price():
+    # mcap now tracks the LIVE price × pump supply, so it keeps updating even
+    # after the coin drops off the radar — price 0.0039 × 1e9 = $3.9M
     pos = _mcap_position("RUNNER", "BIG")
     trader = _McapTrader({"RUNNER": pos})
     registry = {"RUNNER": Token(mint="RUNNER", symbol="BIG",
-                                market_cap_usd=3_900_000.0)}
+                                market_cap_usd=1_000.0)}  # stale — ignored
 
-    out = _render_positions(trader, {"RUNNER": 1.0}, registry)
+    out = _render_positions(trader, {"RUNNER": 0.0039}, registry)
 
     assert "mcap" in out          # column header present
-    assert "3.9M" in out          # humanized market cap on the row
+    assert "3.9M" in out          # live price drives it, not the stale registry
 
 
-def test_positions_panel_mcap_falls_back_to_fdv_then_placeholder():
+def test_positions_panel_mcap_falls_back_to_registry_then_placeholder():
     known = _mcap_position("TICKET", "SML")
     unknown = _mcap_position("GHOST", "UNK")
     trader = _McapTrader({"TICKET": known, "GHOST": unknown})
-    # market_cap_usd unset -> FDV fallback; GHOST is not on the board at all.
+    # no live price (0.0) -> fall back to registry FDV; GHOST not on the board
     registry = {"TICKET": Token(mint="TICKET", symbol="SML", fdv=21_600.0)}
 
-    out = _render_positions(trader, {"TICKET": 1.0, "GHOST": 1.0}, registry)
+    out = _render_positions(trader, {"TICKET": 0.0, "GHOST": 0.0}, registry)
 
     assert "21.6k" in out         # FDV fallback humanized
     assert "·" in out        # dim placeholder for the unknown mint

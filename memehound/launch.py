@@ -345,6 +345,8 @@ def growth_rows(tracked: dict, now: float, stage_by_mint: dict | None = None,
             "score": st.get("score"),
             "dev_sold": st.get("dev_sold"),
             "action": involved.get(mint),
+            "smart_copy": int(e.get("smart_copy") or 0),   # 🧠 roster wallets
+            "smart_watch": int(e.get("smart_watch") or 0),  # 👁 sensor wallets
         })
     # LIVE rows first (ranked by today's move), stale rows only fill the tail
     rows.sort(key=lambda r: (r["stale"], -r["day_pct"]))

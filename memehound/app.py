@@ -1616,6 +1616,17 @@ class App:
                     else t.age_min
             except Exception:
                 age_min = None
+            # tier-split smart money on the coin: 🧠 copyable roster wallets
+            # vs 👁 watch-only sensor wallets (same split as the radar badge)
+            sb = getattr(t, "smart_buyers", None) or set()
+            roster_w = getattr(self, "store", None)
+            copy_n = watch_n = 0
+            if roster_w is not None:
+                for w in sb:
+                    if w in roster_w.wallets:
+                        copy_n += 1
+                    else:
+                        watch_n += 1
             e = self._growth.get(mint)
             if e is None:
                 self._growth[mint] = {
@@ -1623,6 +1634,7 @@ class App:
                     "birth_mcap": mc, "birth_t": now,
                     "peak_mcap": mc, "last_mcap": mc, "last_t": now,
                     "day_base_mcap": mc, "day_base_t": now,
+                    "smart_copy": copy_n, "smart_watch": watch_n,
                     "chg24": chg24, "age_min": age_min, "liq": liq,
                     # age_real True = age_min is the coin's real age (from the
                     # token); False = fell back to session first-seen (mark ~)
@@ -1635,6 +1647,10 @@ class App:
                 e["peak_mcap"] = max(e.get("peak_mcap", mc), mc)
                 e["chg24"] = chg24
                 e["liq"] = liq
+                # keep the high-water of each tier so a coin that briefly had
+                # smart money still shows it
+                e["smart_copy"] = max(int(e.get("smart_copy") or 0), copy_n)
+                e["smart_watch"] = max(int(e.get("smart_watch") or 0), watch_n)
                 if age_min is not None:
                     e["age_min"] = age_min
                     e["age_real"] = True
