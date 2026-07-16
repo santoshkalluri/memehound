@@ -1060,7 +1060,8 @@ def lanes_snapshot(cfg, trader, reasons: dict | None = None) -> dict:
     lcfg = cfg.launch
     live = trader.executor is not None
     open_n = len(trader.positions)
-    max_open = int(c.max_open_positions)
+    max_open = (trader._max_open() if hasattr(trader, "_max_open")
+                else int(getattr(c, "max_open_positions", 6)))
     full = open_n >= max_open
     budget = float(c.daily_sol_budget if live
                    else getattr(c, "paper_daily_sol_budget", c.daily_sol_budget))

@@ -674,6 +674,18 @@ class Trader:
             why = "consecutive losses -> cooldown"
         return why
 
+    def _max_open(self) -> int:
+        """Concurrent-position cap. On PAPER (executor is None) the cap is a
+        pure API-cost proxy — and the streaming governors already bound that
+        cost by shedding load — so paper runs a much wider cap so it can
+        MEASURE every runner instead of dropping them on a full lot. Live
+        keeps the disciplined capital cap."""
+        c = self.cfg.copy
+        live = int(getattr(c, "max_open_positions", 6))
+        if self.executor is None:
+            return int(getattr(c, "paper_max_open_positions", live))
+        return live
+
     # ------------------------------------------------------------ sizing
 
     def lane_size_mult(self, convergence: bool, leader: str = "") -> float:
@@ -794,7 +806,7 @@ class Trader:
                 del self.second_look[mint]      # some other lane got there
                 continue
             if (now - self.recently_closed.get(mint, 0) < REENTRY_COOLDOWN_S
-                    or len(self.positions) >= c.max_open_positions
+                    or len(self.positions) >= self._max_open()
                     or self.breaker(sol_price)):
                 continue                        # blocked now, retry next scan
             tok = await self.resolve_token(mint)
@@ -1302,7 +1314,7 @@ class Trader:
                                        "token": token_snapshot(tok)})
             return
         if (self._slow_open_count() >= int(getattr(c, "slow_max_open", 2))
-                or len(self.positions) >= c.max_open_positions
+                or len(self.positions) >= self._max_open()
                 or self.breaker(sol_price)):
             self.audit.write(
                 "strategy", "slow-copy",
@@ -1311,7 +1323,7 @@ class Trader:
                         if self._slow_open_count()
                         >= int(getattr(c, "slow_max_open", 2))
                         else "max-open-positions"
-                        if len(self.positions) >= c.max_open_positions
+                        if len(self.positions) >= self._max_open()
                         else "breaker"),
                 evidence={"slow_open": self._slow_open_count(),
                           "token": token_snapshot(tok)},
@@ -1466,7 +1478,7 @@ class Trader:
         """Non-golden lanes cap at max-reserved so seats stay free for
         convergence; convergence itself may use every slot."""
         c = self.cfg.copy
-        mx = int(c.max_open_positions)
+        mx = self._max_open()
         if self._is_golden(reason):
             return mx
         reserved = int(getattr(c, "reserved_convergence_slots", 0))
@@ -2282,12 +2294,12 @@ class Trader:
                 evidence=token_snapshot(tok),
             )
             return
-        if len(self.positions) >= c.max_open_positions or self.breaker(sol_price):
+        if len(self.positions) >= self._max_open() or self.breaker(sol_price):
             self.audit.write(
                 "strategy", "smart-inflow",
                 mint=tok.mint,
                 decision="skip",
-                reason=("max-open-positions" if len(self.positions) >= c.max_open_positions
+                reason=("max-open-positions" if len(self.positions) >= self._max_open()
                         else "breaker"),
                 evidence={"open_positions": len(self.positions),
                           "token": token_snapshot(tok)},
@@ -2456,12 +2468,12 @@ class Trader:
                           "token": token_snapshot(tok)},
             )
             return
-        if len(self.positions) >= c.max_open_positions or self.breaker(sol_price):
+        if len(self.positions) >= self._max_open() or self.breaker(sol_price):
             self.audit.write(
                 "strategy", "fresh-green",
                 mint=tok.mint,
                 decision="skip",
-                reason=("max-open-positions" if len(self.positions) >= c.max_open_positions
+                reason=("max-open-positions" if len(self.positions) >= self._max_open()
                         else "breaker"),
                 evidence={"open_positions": len(self.positions),
                           "token": token_snapshot(tok)},
@@ -2616,7 +2628,7 @@ class Trader:
                                        self.relook_count})
             return
         if (self._re_look_open_count() >= int(getattr(c, "re_look_max_open", 2))
-                or len(self.positions) >= c.max_open_positions
+                or len(self.positions) >= self._max_open()
                 or self.breaker(sol_price)):
             self.audit.write("strategy", "re-look", mint=tok.mint,
                              decision="skip", reason="capacity",
@@ -2662,7 +2674,7 @@ class Trader:
         cap = int(getattr(c, "explore_probes_per_day", 2))
         if cap <= 0 or self.explore_counts.get(lane, 0) >= cap:
             return False
-        if len(self.positions) >= c.max_open_positions or self.breaker(sol_price):
+        if len(self.positions) >= self._max_open() or self.breaker(sol_price):
             return False
         sol = round(float(getattr(c, "explore_size_sol", 0.05)), 4)
         if sol < 0.01:
@@ -2734,13 +2746,13 @@ class Trader:
                 evidence=token_snapshot(tok),
             )
             return
-        if len(self.positions) >= c.max_open_positions or self.breaker(sol_price):
+        if len(self.positions) >= self._max_open() or self.breaker(sol_price):
             self.audit.write(
                 "strategy", "whale-fomo",
                 mint=tok.mint,
                 decision="skip",
                 reason=("max-open-positions"
-                        if len(self.positions) >= c.max_open_positions
+                        if len(self.positions) >= self._max_open()
                         else "breaker"),
                 evidence={"open_positions": len(self.positions),
                           "token": token_snapshot(tok)},

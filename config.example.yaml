@@ -121,6 +121,7 @@ copy:
   base_sol: 0.1            # base position size (scaled 0.5-1.5x by token score)
   max_sol_per_trade: 0.25  # hard cap, never exceeded
   max_open_positions: 6
+  paper_max_open_positions: 40  # paper measures every runner; API cost is governed
   reserved_convergence_slots: 2  # seats the golden signal never waits for;
                            # convergence evicts the weakest drifting experiment
                            # on arrival (SOLdiers: entry came 24min late, all

@@ -119,6 +119,10 @@ DEFAULTS = {
         "min_closed_trades": 4,
         "min_win_rate": 0.55,
         "min_net_sol": 0.5,
+        "max_open_positions": 6,          # LIVE cap (real capital discipline)
+        "paper_max_open_positions": 40,   # PAPER cap: the point of paper is to
+        #   MEASURE every runner, and per-position API cost is already bounded
+        #   by the streaming governors — so don't drop runners on a full lot.
         "max_wallets": 40,
         "max_sensors": 20,        # watch-only near-misses; no copy entries
         "slow_min_hold_min": 180,   # slow candidate: median closed hold >= 3h…
@@ -150,7 +154,6 @@ DEFAULTS = {
         "enabled": True,
         "base_sol": 0.1,
         "max_sol_per_trade": 0.25,
-        "max_open_positions": 6,
         # VIP slots (2026-07-15): the golden signal (convergence) must never
         # wait behind stale drifting positions. A roster leader bought
         # SOLdiers 15min after birth; all 8 seats were squatted (3 by ONE
