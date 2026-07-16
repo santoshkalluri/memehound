@@ -914,7 +914,8 @@ def trade_position_max_rows(width: int, height: int) -> int:
 
 # ----------------------------------------------------------------- panels
 
-def radar_table(tokens, wide: bool, max_rows: int = 12) -> Table:
+def radar_table(tokens, wide: bool, max_rows: int = 12,
+                roster=None) -> Table:
     t = Table(box=box.SIMPLE_HEAD, expand=True, pad_edge=False,
               padding=(0, 1), header_style="bold bright_black")
     token_width = 15 if wide else 13
@@ -942,9 +943,25 @@ def radar_table(tokens, wide: bool, max_rows: int = 12) -> Table:
         name = tok.symbol if any(ch.isalnum() for ch in tok.symbol) \
             else tok.mint[:6] + "…"
         smart_count = len(tok.smart_buyers)
+        # split the brain badge by tier so the eye can tell a COPYABLE roster
+        # wallet (🧠) from a watch-only sensor/other tracked wallet (👁):
+        # 🧠 = we follow it, 👁 = we only watch it. e.g. "🧠2 👁1".
+        rset = set(roster or ())
+        copy_n = sum(1 for w in tok.smart_buyers if w in rset) if rset else 0
+        watch_n = smart_count - copy_n
         compact_gmgn = gmgn_cell(tok, compact=True) if not wide else Text()
         include_compact = not smart_count or compact_gmgn.plain != "·"
-        smart_badge = f" 🧠 {smart_count}" if smart_count else ""
+        if not smart_count:
+            smart_badge = ""
+        elif not rset:
+            smart_badge = f" 🧠 {smart_count}"          # no roster to split by
+        else:
+            parts = []
+            if copy_n:
+                parts.append(f"🧠{copy_n}")
+            if watch_n:
+                parts.append(f"👁{watch_n}")
+            smart_badge = " " + " ".join(parts)
         suffix_width = cell_len(smart_badge)
         if include_compact:
             suffix_width += cell_len(compact_gmgn.plain)
@@ -2072,7 +2089,7 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
                        "5m / 30m / 1h[/]")
         body["radar"].update(Panel(
             diagnostics_summary_panel(diagnostics, wide) if page == "diag"
-            else radar_table(tokens, wide, radar_rows),
+            else radar_table(tokens, wide, radar_rows, roster=roster),
             title=radar_title,
             title_align="left", box=box.ROUNDED, border_style="bright_black"))
     if page == "intel":
