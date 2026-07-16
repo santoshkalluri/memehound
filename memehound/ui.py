@@ -1736,23 +1736,25 @@ def launch_pipeline_panel(rows, max_rows: int = 40, width: int = 100,
     left-packed page-1 table language (fixed widths, no expand → no cavernous
     gaps). '~' on today% = derived from our day-window; from-birth multiple is
     '—' unless we caught the birth; coins not seen in 3min render dim."""
-    # expand=False packs columns to the left at their real widths (dense like
-    # a filled radar row) instead of stretching 8 columns across 150+ cols.
-    t = Table(box=box.SIMPLE_HEAD, expand=False, pad_edge=False,
+    # expand=True FILLS the terminal width (no cramped block floating in a sea
+    # of empty space) — the flex columns (token, ours) absorb the extra room.
+    t = Table(box=box.SIMPLE_HEAD, expand=True, pad_edge=False, width=width,
               padding=(0, 1), header_style="bold bright_black")
-    cols = [("token", "left", 12), ("age", "right", 7),
-            ("mcap", "right", 9), ("today", "right", 9),
-            ("×birth", "right", 7), ("smart", "left", 9),
-            ("stage", "left", 10),
-            ("🟢", "center", 2), ("ours", "left", 16)]
+    # (name, justify, min_width, ratio) — ratio>0 flexes to fill the width.
+    # token stays tight (symbols are short); the excess flows into the two
+    # text columns (stage, ours) so nothing balloons or floats.
+    cols = [("token", "left", 14, 0), ("age", "right", 7, 0),
+            ("mcap", "right", 9, 0), ("today", "right", 9, 0),
+            ("×birth", "right", 7, 0), ("smart", "left", 11, 0),
+            ("stage", "left", 12, 1),
+            ("🟢", "center", 2, 0), ("ours", "left", 18, 2)]
     if not wide:                      # narrow: money survives, detail yields
         cols = [c for c in cols if c[0] not in ("×birth", "🟢", "smart")]
-    for name, j, w in cols:
-        # 'ours' never crops (it can carry money); the rest crop cleanly
+    for name, j, w, ratio in cols:
         t.add_column(name, justify=j, no_wrap=True,
-                     width=None if name == "ours" else w,
-                     min_width=w if name == "ours" else None,
-                     overflow="fold" if name == "ours" else "crop")
+                     min_width=w,
+                     ratio=ratio or None,
+                     overflow="fold" if name == "ours" else "ellipsis")
     for r in (rows or [])[:max(1, max_rows)]:
         dim = bool(r.get("stale") or r.get("last_known"))
         base = "bright_black" if dim else ""
@@ -2119,19 +2121,17 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
         shown = min(len(launch_pipeline or []), grows)
         live_n = sum(1 for r in (launch_pipeline or [])[:grows]
                      if not (r.get("stale") or r.get("last_known")))
-        ultra = console.width > 150
         gb = launch_pipeline_panel(launch_pipeline, grows,
-                                   min(console.width - 6, 140), wide=wide)
+                                   max(60, console.width - 4), wide=wide)
         gb_panel = Panel(
             gb,
             title=f"[bold]GROWTH BOARD[/] [bright_black]"
                   f"today's gainers · any age · showing {shown} "
                   f"({live_n} live) · by today's move[/]",
-            title_align="left", box=box.ROUNDED, border_style="bright_black",
-            width=146 if ultra else None)
-        # cap the panel ~146 and left-anchor at ultrawide so it doesn't stretch
-        # into a cavernous blank; full width otherwise.
-        body["pipeline"].update(Align.left(gb_panel) if ultra else gb_panel)
+            title_align="left", box=box.ROUNDED, border_style="bright_black")
+        # full width — the table flexes (token/ours columns) to fill the whole
+        # terminal instead of floating as a cramped block in an empty margin.
+        body["pipeline"].update(gb_panel)
     if page == "ledger":
         # page 6 (key 's'): every buy & sell we made, full height, newest first
         summ = trade_ledger_summary(trade_rows)
