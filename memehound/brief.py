@@ -211,6 +211,59 @@ def _lane_table(lanes: dict[str, dict], names: list[str],
     return out
 
 
+def _second_chance(cfg, liq_min: float = 15000.0,
+                   age_min_m: float = 30.0) -> list[str]:
+    """Daily scoreboard for the WIFARG question: inside the safety-rejected
+    copy cohort (already shadow-marked as copy-skipped), how does the
+    deep-liquidity + settled-age subset perform? Measured 2026-07-15:
+    the filter cut the halving rate 59%->21% at ~same winner rate — this
+    section watches whether that holds before any gate is loosened."""
+    path = os.path.join(cfg.data_dir, "shadow-scored.jsonl")
+    day_cut = time.time() - 86400
+    cohort, day = [], []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    m = json.loads(line)
+                except ValueError:
+                    continue
+                if m.get("kind") != "copy-skipped":
+                    continue
+                f = m.get("f") or {}
+                if not (m.get("p0") and m.get("p240") is not None):
+                    continue
+                if (f.get("liq") or 0) < liq_min or (f.get("age") or 0) < age_min_m:
+                    continue
+                cohort.append(m)
+                if m.get("t0", 0) >= day_cut:
+                    day.append(m)
+    except OSError:
+        return []
+    if not cohort:
+        return []
+
+    def stats(ms):
+        outs = sorted(m["p240"] / m["p0"] for m in ms)
+        med = outs[len(outs) // 2]
+        win = sum(1 for x in outs if x >= 1.5)
+        rug = sum(1 for x in outs if x <= 0.5)
+        return len(outs), med, win, rug
+
+    n, med, win, rug = stats(cohort)
+    lines = ["", "## Second chance (safety-rejected, liq>=15k, age>=30m)", "",
+             f"- lifetime: {n} would-be entries | median 4h {med:.2f}x | "
+             f">=1.5x: {win} ({win / n * 100:.0f}%) | halved: {rug} "
+             f"({rug / n * 100:.0f}%)"]
+    if day:
+        dn, dmed, dwin, drug = stats(day)
+        lines.append(f"- last 24h: {dn} | median {dmed:.2f}x | >=1.5x {dwin} "
+                     f"| halved {drug}")
+    lines.append("- gate stays CLOSED until this cohort proves positive "
+                 "expectancy (evidence first)")
+    return lines
+
+
 def render_brief(cfg, today: str | None = None) -> str:
     today = today or date.today().isoformat()
     data_dir = cfg.data_dir
@@ -234,6 +287,7 @@ def render_brief(cfg, today: str | None = None) -> str:
               f"today ${exp_day:+.2f}, lifetime ${exp_life:+.2f}", ""]
     lines += _lane_table(lanes, experiment, status)
     lines += _leader_watch(cfg)
+    lines += _second_chance(cfg)
 
     autopsy_path = os.path.join(data_dir, "v2", f"autopsy-{today}.json")
     try:
