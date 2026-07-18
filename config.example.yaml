@@ -65,7 +65,8 @@ honeypot:
 
 tracker:
   websocket: true          # realtime push feed (falls back to polling if it drops)
-  ws_max_subs: 50          # helius free tier handles this comfortably
+  ws_max_subs: 600          # helius free tier handles this comfortably
+  watch_tier_max: 500       # stream this many extra profitable graded wallets (watch-only)
   poll_interval_s: 15      # poll cadence when the websocket is DOWN
   fallback_poll_s: 180     # WS is realtime; the net only catches its misses
   max_tx_per_poll: 6

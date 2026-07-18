@@ -1273,6 +1273,30 @@ class App:
                 self.tracker.track(w, meta.get("label", "slow"), priority=10)
         self.trader.slow_leaders = self.slow_wallets   # shared set, app syncs
 
+        # WATCH-TIER: we GRADED ~4,000 wallets but only streamed ~100 — blind
+        # to the smart money in the other 3,900 (they caught runners like
+        # Jimothy while invisible to us). Stream the best profitable graded
+        # wallets too (watch-only, priority 80 — below every copy tier, first
+        # to shed if the byte governor tightens) so their live buys register
+        # as smart-money on coins. The WSS budget is ~0.05% used, so this is
+        # nearly free. They don't trigger solo copies; they feed the signal.
+        self.watch_wallets: set[str] = set()
+        already = (set(self.store.wallets) | self.sensor_wallets
+                   | self.slow_wallets | set(cfg.tracked_wallets or []))
+        n_watch = int(getattr(cfg.tracker, "watch_tier_max", 0) or 0)
+        if n_watch > 0:
+            ranked = sorted(
+                (kv for kv in self.store.graded.items()
+                 if kv[0] not in already
+                 and float(kv[1].get("net_sol") or 0) > 0
+                 and int(kv[1].get("closed_trades") or 0) >= 3),
+                key=lambda kv: float(kv[1].get("net_sol") or 0), reverse=True)
+            for w, meta in ranked[:n_watch]:
+                self.watch_wallets.add(w)
+                self.tracker.track(w, "watch:" + grade_line(meta), priority=80)
+            self.log(f"👁 watch-tier: streaming {len(self.watch_wallets)} "
+                     f"extra graded wallets (of {len(self.store.graded)} graded)")
+
         def _leader_row(w: str):
             # live view over the in-process store: rosters first (freshest
             # revalidation), then the graded book. Feeds both the hands

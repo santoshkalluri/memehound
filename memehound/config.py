@@ -90,6 +90,7 @@ DEFAULTS = {
     "tracker": {
         "websocket": True,
         "ws_max_subs": 25,
+        "watch_tier_max": 0,      # extra profitable graded wallets streamed watch-only (0=off; deploy sets 500)
         "poll_interval_s": 15,      # cadence when websocket is down
         "fallback_poll_s": 180,     # relaxed cadence when websocket is live
         "max_tx_per_poll": 6,
