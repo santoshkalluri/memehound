@@ -136,6 +136,9 @@ copy:
   conviction_min_roster: 2     # roster-grade among them (sensors never lead)
   conviction_window_min: 60
   conviction_max_per_day: 6
+  transfer_test_max_loss_usd: 10.0  # copies lost $10+ in the window -> stop copying
+  transfer_test_min_closes: 10
+  transfer_test_window_d: 7.0
   max_pct_of_m5_vol: 2.0   # position ≤2% of 5-min volume so the exit is real
   convergence_window_min: 30  # ≥2 smart wallets buying within this = strongest signal
   convergence_boost: 1.5

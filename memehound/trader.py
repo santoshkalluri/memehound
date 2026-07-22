@@ -368,6 +368,30 @@ class Trader:
 
     # ------------------------------------------------------------ persistence
 
+    def _transfer_test_failed(self, wallet: str) -> str:
+        """Copyability is judged on OUR fills, not the leader's record: if
+        copying this leader lost >= transfer_test_max_loss_usd over >=
+        transfer_test_min_closes closes inside the trailing window, stop
+        copying him entirely — no half-size, no redemption on one winner.
+        (AGpLGB: -$104 over 40 closes in 7d while his own chain record
+        kept him streamed.) Revalidation of HIS record stays untouched;
+        shadow marks keep scoring him for a comeback case."""
+        c = self.cfg.copy
+        max_loss = float(getattr(c, "transfer_test_max_loss_usd", 0.0) or 0.0)
+        if max_loss <= 0:
+            return ""
+        window_d = float(getattr(c, "transfer_test_window_d", 7.0))
+        cutoff = time.time() - window_d * 86400
+        rows = [(t, p) for t, p in (self.leader_stats.get(wallet) or [])
+                if t >= cutoff]
+        if len(rows) < int(getattr(c, "transfer_test_min_closes", 10)):
+            return ""
+        total = sum(p for _t, p in rows)
+        if total > -max_loss:
+            return ""
+        return (f"copying lost ${-total:.0f} over {len(rows)} closes "
+                f"in {window_d:.0f}d")
+
     def _leader_muted(self, wallet: str) -> str:
         """A leader whose last K copies ALL lost money is muted for a while:
         their fills may be profitable for them, but copyability is measured
@@ -1298,6 +1322,19 @@ class Trader:
             return
         size_mult = 1.0
         if not convergence:
+            failed = self._transfer_test_failed(leader_wallet)
+            if failed:
+                # hard stop — measured on our own money, so no override
+                # (pile-in included) and no reduced-size compromise
+                self.shadow.mark("copy-muted", tok)  # comeback evidence
+                self.log(f"🚫 transfer test: {leader_wallet[:6]}… "
+                         f"({failed}) — not copying")
+                self.audit.write("copy", "skip", wallet=leader_wallet,
+                                 mint=ev.mint, decision="shadow-only",
+                                 reason="transfer-test",
+                                 evidence={"detail": failed,
+                                           "token": token_snapshot(tok)})
+                return
             muted = self._leader_muted(ev.wallet)
             if muted:
                 # copy-muted outcomes graded IDENTICAL to copy-taken (hit 0.40
@@ -1998,7 +2035,10 @@ class Trader:
             if pos.leader:
                 hist = self.leader_stats.setdefault(pos.leader, [])
                 hist.append([round(time.time(), 1), round(pos.realized_usd, 2)])
-                del hist[:-8]
+                # 60 rows ≈ a heavy week of copies: enough for the 7d
+                # transfer test (the old cap of 8 hid AGpLGB's 40-close
+                # bleed); the streak mute still reads only the tail
+                del hist[:-60]
             if len(self.recently_closed) > 100:
                 oldest = min(self.recently_closed, key=self.recently_closed.get)
                 del self.recently_closed[oldest]

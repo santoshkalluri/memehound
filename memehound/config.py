@@ -180,6 +180,12 @@ DEFAULTS = {
                                        # second, never lead)
         "conviction_window_min": 60,
         "conviction_max_per_day": 6,
+        # transfer test: stop copying a leader whose copies cost US real
+        # money in the trailing window, regardless of his own record.
+        # 0 = off. Deploy 10.
+        "transfer_test_max_loss_usd": 0.0,
+        "transfer_test_min_closes": 10,
+        "transfer_test_window_d": 7.0,
         "max_pct_of_m5_vol": 2.0,
         "convergence_window_min": 30,
         "convergence_boost": 1.5,

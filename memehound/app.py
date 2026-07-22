@@ -1822,7 +1822,11 @@ class App:
         else:
             await self.trader.on_wallet_event(
                 ev, await S.sol_price(),
-                copy_allowed=ev.wallet not in self.sensor_wallets)
+                # watch-tier wallets never earned the roster — like sensors
+                # they may SECOND a signal but must never trigger a solo
+                # copy (AGpLGB: failed its grade, copied anyway, -$104)
+                copy_allowed=(ev.wallet not in self.sensor_wallets
+                              and ev.wallet not in self.watch_wallets))
         self._sync_pool_subs()
 
     async def scan_cycle(self):
