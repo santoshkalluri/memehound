@@ -345,6 +345,13 @@ class Trader:
         # per 24h. Persisted (a restart must not refill the daily budget).
         self.relook_count = 0
         self.relook_last: dict[str, float] = {}   # mint -> last re-look entry ts
+        # pile-in override (the Jimothy fix): rolling 60-min book of every
+        # proven-wallet buy per mint — roster AND sensor — so accumulated
+        # team evidence can punch through the ops gates that refuse each
+        # buy one at a time. Counters persist (restart must not refill).
+        self.conviction_buys: dict[str, dict[str, tuple[float, bool]]] = {}
+        self.conviction_last: dict[str, float] = {}  # mint -> last override ts
+        self.conviction_count = 0                    # overrides fired today
         self.explore_counts: dict[str, int] = {}  # lane -> probes taken today
         # mints a copy/strategy path refused for safety/authorities — the
         # re-look "cleaned" branch re-enters them if they later green with
@@ -413,11 +420,15 @@ class Trader:
             # fresh day resets them (handled in _rollover for a live roll)
             self.relook_count = int(st.get("relook_count", 0) or 0)
             self.explore_counts = dict(st.get("explore_counts", {}) or {})
+            self.conviction_count = int(st.get("conviction_count", 0) or 0)
         # per-mint 24h re-look guard survives restarts regardless of day
         cut24 = time.time() - 86400
         self.relook_last = {m: ts for m, ts in
                             (st.get("relook_last") or {}).items()
                             if ts > cut24}
+        self.conviction_last = {m: ts for m, ts in
+                                (st.get("conviction_last") or {}).items()
+                                if ts > cut24}
         try:
             self.overall_spent_sol = float(st["overall_spent_sol"])
             self.overall_spent_usd = float(st["overall_spent_usd"])
@@ -470,7 +481,11 @@ class Trader:
               "relook_count": self.relook_count,
               "explore_counts": self.explore_counts,
               "relook_last": {m: ts for m, ts in self.relook_last.items()
-                              if ts > time.time() - 86400}}
+                              if ts > time.time() - 86400},
+              "conviction_count": self.conviction_count,
+              "conviction_last": {m: ts for m, ts
+                                  in self.conviction_last.items()
+                                  if ts > time.time() - 86400}}
         path = os.path.join(self.data_dir, STATE)
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -634,6 +649,7 @@ class Trader:
             self.day_realized_usd = 0.0
             self.relook_count = 0          # daily probe budgets reset with
             self.explore_counts = {}       # the trading day
+            self.conviction_count = 0
 
     def live_breaker_status(self, sol_price: float) -> str | None:
         """Pure read: why live trading would be halted, or None.
@@ -705,6 +721,60 @@ class Trader:
                     and hands_for_row(row) == "diamond":
                 return float(getattr(c, "stier_diamond_size_mult", 1.0) or 1.0)
         return 1.0
+
+    def _conviction_note_buy(self, mint: str, wallet: str, ts: float,
+                             is_roster: bool) -> None:
+        """Every proven-wallet buy feeds the pile-in book, gates or no gates."""
+        win = float(getattr(self.cfg.copy, "conviction_window_min", 60)) * 60
+        d = self.conviction_buys.setdefault(mint, {})
+        d[wallet] = (ts, is_roster or d.get(wallet, (0, False))[1])
+        cutoff = time.time() - win
+        for w in [w for w, (t, _r) in d.items() if t < cutoff]:
+            del d[w]
+        if not d:
+            self.conviction_buys.pop(mint, None)
+        if len(self.conviction_buys) > 2000:      # bound RAM on spam waves
+            oldest = sorted(self.conviction_buys,
+                            key=lambda m: max(t for t, _r
+                                              in self.conviction_buys[m]
+                                              .values()))[:500]
+            for m in oldest:
+                del self.conviction_buys[m]
+
+    def _conviction_state(self, mint: str,
+                          now: float) -> tuple[bool, dict[str, float]]:
+        """(override ready?, roster buys in window) for the pile-in check.
+
+        Ready = the team piled in: >= conviction_min_wallets distinct
+        (cluster-deduped) proven wallets bought inside the window, at least
+        conviction_min_roster of them roster-grade (a sensor seconds, never
+        leads). Measured on 10d of our own refusals: >=4 wallets ->
+        median 1.36x at 4h, 46% reached 1.5x, 13% halved.
+        """
+        c = self.cfg.copy
+        roster = {w: t for w, (t, r)
+                  in self.conviction_buys.get(mint, {}).items() if r}
+        if not getattr(c, "conviction_override", False):
+            return False, roster
+        win = float(getattr(c, "conviction_window_min", 60)) * 60
+        d = {w: t for w, (t, _r) in self.conviction_buys.get(mint, {}).items()
+             if t >= now - win}
+        roster = {w: t for w, t in d.items()
+                  if self.conviction_buys[mint][w][1]}
+        need = int(getattr(c, "conviction_min_wallets", 4))
+        if len(d) < need:
+            return False, roster
+        if len(roster) < int(getattr(c, "conviction_min_roster", 2)):
+            return False, roster
+        if self.clusters is not None \
+                and self.clusters.independent_count(d) < need:
+            return False, roster        # N wallets, one entity = one opinion
+        if now - self.conviction_last.get(mint, 0.0) < 86400:
+            return False, roster
+        if self.conviction_count >= int(getattr(c, "conviction_max_per_day",
+                                                6)):
+            return False, roster
+        return True, roster
 
     def _note_budget_refusal(self, tok: Token, reason: str) -> None:
         """Audit an entry the daily budget refused — one row per mint per
@@ -988,6 +1058,8 @@ class Trader:
         dest = (self.recent_buys if copy_allowed
                 else self.sensor_buys).setdefault(ev.mint, {})
         dest[ev.wallet] = ev.ts or now
+        self._conviction_note_buy(ev.mint, ev.wallet, ev.ts or now,
+                                  copy_allowed)
         roster = {w: t for w, t in self.recent_buys.get(ev.mint, {}).items()
                   if t >= cutoff}
         if roster:
@@ -1017,6 +1089,12 @@ class Trader:
         roster_present = bool(roster)
         convergence = independent >= 2 and roster_present
         sensor_assisted = convergence and bool(sensors)
+        # pile-in override (the Jimothy fix): when the team keeps piling
+        # into one coin, accumulated evidence may punch through the OPS
+        # gates below (slot caps, cooldown, sensor-only). Safety, rug,
+        # breaker, slip and chase gates are NEVER overridden.
+        conviction, conv_roster = self._conviction_state(ev.mint, now)
+        conviction_used: list[str] = []       # ops gates actually bypassed
         if len(combined) >= 2 and not convergence and roster_present:
             self.log(f"🕸 {len(combined)} wallets on {ev.mint[:6]}… but same "
                      f"cluster — convergence discounted")
@@ -1029,6 +1107,11 @@ class Trader:
                 # copy under the roster leader's name so leader-keep and the
                 # follow-out track a real proven wallet, not the sensor.
                 leader_wallet = max(roster, key=roster.get)
+            elif conviction and conv_roster:
+                # a sensor buy may TRIP the pile-in, but the entry books
+                # under the freshest roster leader — a sensor never leads
+                leader_wallet = max(conv_roster, key=conv_roster.get)
+                conviction_used.append("sensor-watch-only")
             else:
                 if independent >= 2 and not roster_present:
                     await self._mark_sensor_only(ev)
@@ -1073,28 +1156,23 @@ class Trader:
         if (not convergence and leader_cap
                 and ev.mint not in self.positions
                 and self._leader_position_count(leader_wallet) >= leader_cap):
-            self.audit.write(
-                "copy", "skip", wallet=ev.wallet, mint=ev.mint,
-                decision="skip", reason="leader-slot-cap",
-                evidence={"leader": leader_wallet,
-                          "held": self._leader_position_count(leader_wallet),
-                          "cap": leader_cap},
-            )
-            return
-        if ev.mint in self.positions or self._slot_full(entry_reason):
-            # convergence never trips this: open() evicts a weak experiment
-            # to seat it, so let it through to open() to do that.
-            if not convergence:
+            if conviction:
+                conviction_used.append("leader-slot-cap")
+            else:
                 self.audit.write(
-                    "copy", "skip",
-                    wallet=ev.wallet,
-                    mint=ev.mint,
-                    decision="skip",
-                    reason=("already-held" if ev.mint in self.positions
-                            else "max-open-positions"),
-                    evidence={"open_positions": len(self.positions)},
+                    "copy", "skip", wallet=ev.wallet, mint=ev.mint,
+                    decision="skip", reason="leader-slot-cap",
+                    evidence={"leader": leader_wallet,
+                              "held":
+                              self._leader_position_count(leader_wallet),
+                              "cap": leader_cap},
                 )
                 return
+        if ev.mint in self.positions or self._slot_full(entry_reason):
+            # convergence never trips this: open() evicts a weak experiment
+            # to seat it, so let it through to open() to do that. A pile-in
+            # passes the seat gate the same way — but holding the coin
+            # already is never a miss, so already-held always stands.
             if ev.mint in self.positions:
                 self.audit.write("copy", "skip", wallet=ev.wallet,
                                  mint=ev.mint, decision="skip",
@@ -1102,12 +1180,32 @@ class Trader:
                                  evidence={"open_positions":
                                            len(self.positions)})
                 return
+            if convergence:
+                pass
+            elif conviction:
+                conviction_used.append("max-open-positions")
+            else:
+                self.audit.write(
+                    "copy", "skip",
+                    wallet=ev.wallet,
+                    mint=ev.mint,
+                    decision="skip",
+                    reason="max-open-positions",
+                    evidence={"open_positions": len(self.positions)},
+                )
+                return
         if time.time() - self.recently_closed.get(ev.mint, 0) < REENTRY_COOLDOWN_S:
             # the leader re-buying a mint we just stopped out of is how a
-            # copy-bot martingales into a loser — same rule as every other lane
-            self.audit.write("copy", "skip", wallet=ev.wallet, mint=ev.mint,
-                             decision="skip", reason="reentry-cooldown")
-            return
+            # copy-bot martingales into a loser — same rule as every other
+            # lane. Exception: the whole team re-buying is not one leader
+            # martingaling, it is the pile-in signal itself.
+            if conviction:
+                conviction_used.append("reentry-cooldown")
+            else:
+                self.audit.write("copy", "skip", wallet=ev.wallet,
+                                 mint=ev.mint,
+                                 decision="skip", reason="reentry-cooldown")
+                return
 
         tok = None
         if self.resolve_token:
@@ -1236,8 +1334,24 @@ class Trader:
                                        "token": token_snapshot(tok)})
             return
         reason = ("convergence" if convergence
+                  else f"conviction:{leader_wallet[:6]}" if conviction_used
                   else f"copy:{leader_wallet[:6]}")
         ok = await self.open(tok, sol, reason, leader_wallet, sol_price)
+        if ok and conviction_used:
+            self.conviction_last[ev.mint] = now
+            self.conviction_count += 1
+            book = self.conviction_buys.get(ev.mint, {})
+            self.log(f"⚡ pile-in: {len(book)} proven wallets "
+                     f"({len(conv_roster)} roster) piled into {tok.symbol} — "
+                     f"forced entry past {', '.join(conviction_used)}")
+            self.audit.write(
+                "copy", "enter", wallet=leader_wallet, mint=ev.mint,
+                decision="enter", reason="conviction-override",
+                evidence={"bypassed": conviction_used,
+                          "wallets": len(book),
+                          "roster": len(conv_roster),
+                          "leader": leader_wallet,
+                          "count_today": self.conviction_count})
         if ok and sensor_assisted:
             # a sensor completed this pair — flag the position + audit so the
             # brief can grade sensor-assisted entries against pure-roster ones
@@ -1435,7 +1549,8 @@ class Trader:
         fade-churn breaker: a graded leader buying is information, a whale
         print on a churning mint is noise."""
         return (reason == "convergence"
-                or reason.split(":", 1)[0] in ("copy", "inflow", "slow-copy"))
+                or reason.split(":", 1)[0] in ("copy", "conviction",
+                                               "inflow", "slow-copy"))
 
     def _note_extra_buyer(self, ev) -> None:
         """Third-buyer diary (record only): a proven wallet — roster or
@@ -1512,8 +1627,10 @@ class Trader:
     @staticmethod
     def _is_golden(reason: str) -> bool:
         """Convergence (incl. sensor-assisted, which still books reason
-        'convergence') is the golden signal that gets reserved seats."""
-        return reason == "convergence"
+        'convergence') is the golden signal that gets reserved seats. A
+        pile-in carries the same weight: several proven wallets agreeing."""
+        return (reason == "convergence"
+                or reason.split(":", 1)[0] == "conviction")
 
     def _effective_max(self, reason: str) -> int:
         """Non-golden lanes cap at max-reserved so seats stay free for
@@ -1540,7 +1657,7 @@ class Trader:
         golden entry — never a copy/convergence/slow-copy, a HOLD, or a
         profit-locked winner."""
         lane = pos.reason.split(":", 1)[0]
-        if lane in ("copy", "convergence", "slow-copy"):
+        if lane in ("copy", "convergence", "conviction", "slow-copy"):
             return False
         if getattr(pos, "hold", False):
             return False

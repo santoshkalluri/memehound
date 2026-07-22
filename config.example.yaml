@@ -131,6 +131,11 @@ copy:
   daily_sol_budget: 1.5    # live-trading daily cap
   paper_daily_sol_budget: 75.0  # simulator cap; keep paper hunting for evidence
   paper_budget_ration: "hourly"  # spread the paper budget over the whole day
+  conviction_override: true    # pile-in: team evidence punches through ops gates
+  conviction_min_wallets: 4    # distinct proven buyers in the window
+  conviction_min_roster: 2     # roster-grade among them (sensors never lead)
+  conviction_window_min: 60
+  conviction_max_per_day: 6
   max_pct_of_m5_vol: 2.0   # position ≤2% of 5-min volume so the exit is real
   convergence_window_min: 30  # ≥2 smart wallets buying within this = strongest signal
   convergence_boost: 1.5

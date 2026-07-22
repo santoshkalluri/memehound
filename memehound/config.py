@@ -170,6 +170,16 @@ DEFAULTS = {
         "paper_budget_ration": "none", # "hourly" = accrue the paper budget
                                        # through the local day (no burning
                                        # it all by breakfast); deploy hourly
+        # pile-in override (the Jimothy fix): accumulated team evidence may
+        # punch through OPS gates (slot caps, cooldown, sensor-only). Safety,
+        # rug, breaker, slip and chase gates are never overridden. Measured
+        # on 10d of refusals: >=4 wallets/60min -> median 1.36x at 4h.
+        "conviction_override": False,  # deploy true
+        "conviction_min_wallets": 4,   # distinct cluster-deduped buyers
+        "conviction_min_roster": 2,    # roster-grade among them (sensors
+                                       # second, never lead)
+        "conviction_window_min": 60,
+        "conviction_max_per_day": 6,
         "max_pct_of_m5_vol": 2.0,
         "convergence_window_min": 30,
         "convergence_boost": 1.5,
