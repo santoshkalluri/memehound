@@ -1,9 +1,12 @@
 import json
 import os
+import time
 
 from v2.bridge import Bridge
 
-T0 = 1_783_400_000.0
+# relative to now: a frozen date ages past DORMANT_AFTER_D and every test
+# wallet turns dormant-alumni (this suite's known time-bomb class, cf 08aa5b6)
+T0 = time.time()
 
 
 def make(tmp_path, graded):
