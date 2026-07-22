@@ -17,6 +17,8 @@ class LogDB:
     structured events into indexed columns plus the full payload JSON.
     """
 
+    STAGE_SWEEP_INTERVAL_S = 300.0     # per-stage cap sweeps (tests override)
+
     def __init__(self, path: str, retention=None):
         self.path = path
         self.retention = dict(retention or {})
@@ -215,7 +217,11 @@ class LogDB:
         if not caps:
             return
         now = time.monotonic()
-        if now - self._stage_swept_at < 30.0:
+        # each sweep = a full count + one count per capped stage (~6 index
+        # scans of a multi-GB DB). At 30s that was ~10% CPU in every process
+        # holding the DB open; at 5min the overshoot between sweeps stays
+        # thousands of rows against caps in the millions.
+        if now - self._stage_swept_at < self.STAGE_SWEEP_INTERVAL_S:
             return
         self._stage_swept_at = now
         self._live_rows = self.count()      # periodic resync of the cache

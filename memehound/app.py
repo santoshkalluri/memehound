@@ -317,11 +317,9 @@ def logdb_status(cfg) -> tuple[str, str | None]:
             if acfg is not None else "memehound.db")
     path = os.path.join(cfg.data_dir, name)
     try:
+        from . import diagnostics as _diag
         size = db_file_size(path)
-        with sqlite3.connect(f"file:{path}?mode=ro", uri=True,
-                             timeout=2.0) as con:
-            events = int(con.execute(
-                "select count(*) from events").fetchone()[0])
+        events = _diag._cached_event_count(path)
     except (OSError, sqlite3.Error):
         return "log db     ✗ no memehound.db yet", "no log db"
     return f"log db     ✓ {events:,} events ({size / 2**20:.1f} MB)", None
@@ -2817,6 +2815,32 @@ async def cmd_top(app: App):
 
     data = app.cfg.data_dir
     trader_cache = _PassiveTraderCache(app.cfg, data)
+
+    class _StoreCache:
+        """Store() re-parses graded.json (4.5k wallets) — reload only when
+        a roster file actually changes, not once per rendered frame."""
+
+        def __init__(self):
+            self.store = None
+            self.stamp = None
+
+        def get(self):
+            s = self.store or scout_mod.Store(data)
+            stamp = tuple(_safe_mtime(p) for p in
+                          (s.path, s.slow_path, s.graded_path,
+                           s.sensors_path))
+            if self.store is None or stamp != self.stamp:
+                self.store = scout_mod.Store(data)
+                self.stamp = stamp
+            return self.store
+
+    def _safe_mtime(p):
+        try:
+            return os.path.getmtime(p)
+        except OSError:
+            return 0.0
+
+    _store_cache = _StoreCache()
     logpath = os.path.join(data, "watch.log")
     prices: dict[str, float] = {}
     solp = 0.0
@@ -2915,7 +2939,7 @@ async def cmd_top(app: App):
         diagnostics = diag_mod.passive_snapshot(
             app.cfg, app, meta, active_rows=diag_cache.rows,
             active_at=diag_cache.at)
-        _attach_store = scout_mod.Store(app.cfg.data_dir)  # fast + slow rosters
+        _attach_store = _store_cache.get()     # fast + slow rosters, mtime-cached
         return ui.build(
             console,
             mode=None,

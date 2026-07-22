@@ -335,6 +335,8 @@ class Trader:
                                     # evidence on opens (SolanaTracker)
         self.day_reserved_sol = 0.0               # budget held by in-flight buys
         self._budget_refusals: dict[str, float] = {}  # mint -> last audit ts
+        self._ledger_totals_cache: dict[str, tuple] = {}  # per-file P&L sums
+        self._ledger_rows_cache: dict[str, tuple] = {}    # per-file trade rows
         self.persist = True         # False = CLI one-shot beside the daemon          # mint -> closed ts
         self._regime_ok = True                                # log transitions once
         self.conv_scores: dict[str, float] = {}              # mint -> live conviction
@@ -535,20 +537,23 @@ class Trader:
             pass
         return paths
 
+    def _iter_rows_of(self, path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                rows = list(f)
+        except OSError:
+            return
+        for line in rows:
+            try:
+                row = json.loads(line)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                continue
+            if isinstance(row, dict):
+                yield row
+
     def _iter_ledger_rows(self):
         for path in self._ledger_paths():
-            try:
-                with open(path, encoding="utf-8") as f:
-                    rows = list(f)
-            except OSError:
-                continue
-            for line in rows:
-                try:
-                    row = json.loads(line)
-                except (TypeError, ValueError, json.JSONDecodeError):
-                    continue
-                if isinstance(row, dict):
-                    yield row
+            yield from self._iter_rows_of(path)
 
     def _ledger_spent_totals(self) -> tuple[float, float] | None:
         sol = 0.0
@@ -574,30 +579,75 @@ class Trader:
         return (sol, usd) if found else None
 
     def _ledger_realized_totals(self) -> tuple[float, float] | None:
+        """Lifetime + today realized P&L across ledger files.
+
+        Cached per file on (mtime, size, day): the top viewer calls this
+        every frame and was re-parsing ~24MB of JSON each time (48% of its
+        CPU). Rotated files parse once; the live file re-parses only when
+        a close lands; day rolls the cache so 'today' stays honest."""
         total = 0.0
         today_total = 0.0
         today = date.today()
         found = False
-        for row in self._iter_ledger_rows():
-            if row.get("kind") != "close":
-                continue
+        for path in self._ledger_paths():
             try:
-                pnl = float(row.get("pnl_usd"))
-            except (TypeError, ValueError):
+                stt = os.stat(path)
+            except OSError:
                 continue
-            found = True
-            total += pnl
-            try:
-                ts = float(row.get("t") or 0.0)
-            except (TypeError, ValueError):
-                ts = 0.0
-            if ts and date.fromtimestamp(ts) == today:
-                today_total += pnl
+            key = (stt.st_mtime, stt.st_size, str(today))
+            hit = self._ledger_totals_cache.get(path)
+            if hit and hit[0] == key:
+                f_total, f_today, f_found = hit[1], hit[2], hit[3]
+            else:
+                f_total = f_today = 0.0
+                f_found = False
+                for row in self._iter_rows_of(path):
+                    if row.get("kind") != "close":
+                        continue
+                    try:
+                        pnl = float(row.get("pnl_usd"))
+                    except (TypeError, ValueError):
+                        continue
+                    f_found = True
+                    f_total += pnl
+                    try:
+                        ts = float(row.get("t") or 0.0)
+                    except (TypeError, ValueError):
+                        ts = 0.0
+                    if ts and date.fromtimestamp(ts) == today:
+                        f_today += pnl
+                self._ledger_totals_cache[path] = (key, f_total, f_today,
+                                                   f_found)
+            total += f_total
+            today_total += f_today
+            found = found or f_found
         return (total, today_total) if found else None
+
+    def _ledger_trade_rows(self) -> list[dict]:
+        """All open/close rows across ledger files, per-file cached on
+        (mtime, size) — the dashboard asks for these every frame and was
+        re-parsing every ledger file each time. Rotated files parse once;
+        the live file re-parses only when a trade lands."""
+        out: list[dict] = []
+        for path in self._ledger_paths():
+            try:
+                stt = os.stat(path)
+            except OSError:
+                continue
+            key = (stt.st_mtime, stt.st_size)
+            hit = self._ledger_rows_cache.get(path)
+            if hit and hit[0] == key:
+                out.extend(hit[1])
+                continue
+            rows = [r for r in self._iter_rows_of(path)
+                    if r.get("kind") in ("open", "close")]
+            self._ledger_rows_cache[path] = (key, rows)
+            out.extend(rows)
+        return out
 
     def recent_close_rows(self, limit: int = 500) -> list[dict]:
         rows = [
-            row for row in self._iter_ledger_rows()
+            row for row in self._ledger_trade_rows()
             if row.get("kind") == "close"
         ]
         return rows[-max(1, int(limit or 1)):]
@@ -605,10 +655,7 @@ class Trader:
     def recent_trade_rows(self, limit: int = 40) -> list[dict]:
         """Last N buy+sell ledger rows, newest first — the page-2 trade
         ledger. Both opens and closes so the panel shows the full tape."""
-        rows = [
-            row for row in self._iter_ledger_rows()
-            if row.get("kind") in ("open", "close")
-        ]
+        rows = self._ledger_trade_rows()
         return rows[-max(1, int(limit or 1)):][::-1]
 
     async def _journal_trade(self, kind: str, **fields):

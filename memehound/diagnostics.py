@@ -49,21 +49,31 @@ def _section(obj, name: str):
         return None
 
 
+_json_count_cache: dict[str, tuple] = {}   # path -> ((mtime, size), result)
+
+
 def _read_json_count(path: str) -> tuple[str, str]:
     import json
 
-    if not os.path.exists(path):
+    try:
+        stt = os.stat(path)
+    except OSError:
         return "UNKNOWN", "missing"
+    key = (stt.st_mtime, stt.st_size)
+    hit = _json_count_cache.get(path)
+    if hit and hit[0] == key:               # graded.json is 4.5k wallets —
+        return hit[1]                       # parse on change, not per frame
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, ValueError) as e:
         return "FAIL", f"unreadable: {type(e).__name__}"
-    if isinstance(data, dict):
-        return "OK", str(len(data))
-    if isinstance(data, list):
-        return "OK", str(len(data))
-    return "WARN", type(data).__name__
+    if isinstance(data, (dict, list)):
+        result = ("OK", str(len(data)))
+    else:
+        result = ("WARN", type(data).__name__)
+    _json_count_cache[path] = (key, result)
+    return result
 
 
 # data-dir size is display-only garnish, but walking it was the single
@@ -163,6 +173,24 @@ def _event_bus_rows(app) -> list[DiagnosticRow]:
     return [DiagnosticRow("runtime", "event bus", status, " | ".join(parts))]
 
 
+_COUNT_TTL_S = 60.0
+_count_cache: dict[str, tuple[float, int]] = {}   # path -> (t, rows)
+
+
+def _cached_event_count(path: str, ttl_s: float = _COUNT_TTL_S) -> int:
+    """count(*) walks a ~140MB index on the live DB — fine once a minute,
+    ruinous once a frame (the top viewer read 1.27TB in 2.5h doing it)."""
+    now = time.time()
+    hit = _count_cache.get(path)
+    if hit and now - hit[0] < ttl_s:
+        return hit[1]
+    with sqlite3.connect(f"file:{path}?mode=ro", uri=True,
+                         timeout=1.0) as con:
+        rows = int(con.execute("select count(*) from events").fetchone()[0])
+    _count_cache[path] = (now, rows)
+    return rows
+
+
 def _logdb_row(cfg) -> DiagnosticRow:
     acfg = _section(cfg, "audit")
     if acfg is not None and not getattr(acfg, "db_enabled", True):
@@ -173,9 +201,7 @@ def _logdb_row(cfg) -> DiagnosticRow:
     if not os.path.exists(path):
         return DiagnosticRow("data", "sqlite", "UNKNOWN", "missing")
     try:
-        with sqlite3.connect(f"file:{path}?mode=ro", uri=True,
-                             timeout=1.0) as con:
-            rows = int(con.execute("select count(*) from events").fetchone()[0])
+        rows = _cached_event_count(path)
         size = db_file_size(path)
     except (OSError, sqlite3.Error) as e:
         return DiagnosticRow("data", "sqlite", "FAIL",

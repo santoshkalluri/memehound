@@ -632,3 +632,35 @@ def test_budget_refusal_writes_rate_limited_audit_row(cfg):
     t.day_spent_sol = 0.0
     run(t.open(make_tok(mint="B2"), 0.005, "copy", "", 80.0))
     assert len([r for r in rows if r[1] == "budget-refused"]) == 1
+
+
+def test_ledger_totals_cached_until_file_changes(cfg):
+    import json as _json
+
+    t = Trader(cfg, cfg.data_dir)
+    os.makedirs(cfg.data_dir, exist_ok=True)
+    path = os.path.join(cfg.data_dir, "ledger.jsonl")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(_json.dumps({"kind": "close", "t": time.time(),
+                             "pnl_usd": 5.0}) + "\n")
+    assert t._ledger_realized_totals() == (5.0, 5.0)
+
+    # same file, same mtime/size -> served from cache (no reparse)
+    parses = []
+    orig = t._iter_rows_of
+
+    def spy(p):
+        parses.append(p)
+        return orig(p)
+
+    t._iter_rows_of = spy
+    assert t._ledger_realized_totals() == (5.0, 5.0)
+    assert parses == []                      # cache hit, zero file reads
+
+    # a new close lands -> file grows -> reparse picks it up
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(_json.dumps({"kind": "close", "t": time.time() - 3 * 86400,
+                             "pnl_usd": 2.5}) + "\n")
+    total, today = t._ledger_realized_totals()
+    assert total == 7.5 and today == 5.0     # old row not counted as today
+    assert parses                            # reparsed after the change

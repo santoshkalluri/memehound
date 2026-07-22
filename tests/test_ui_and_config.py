@@ -3000,3 +3000,26 @@ def test_watchdog_notes_target_file_and_float_residue_flag(cfg, tmp_path):
     assert "Trade watchdog" in (
         tmp_path / "trade-watchdog-notes.md").read_text(encoding="utf-8")
     assert not (tmp_path / "CHANGELOG.md").exists()
+
+
+def test_event_count_is_cached_between_frames(tmp_path, monkeypatch):
+    """The viewer must not re-count the whole events table every frame."""
+    import sqlite3
+
+    from memehound import diagnostics as diag
+
+    db = str(tmp_path / "m.db")
+    con = sqlite3.connect(db)
+    con.execute("create table events (id integer primary key)")
+    con.execute("insert into events values (1)")
+    con.commit()
+
+    diag._count_cache.clear()
+    assert diag._cached_event_count(db) == 1
+    con.execute("insert into events values (2)")
+    con.commit()
+    assert diag._cached_event_count(db) == 1      # within TTL: cached
+    t, n = diag._count_cache[db]
+    diag._count_cache[db] = (t - 120, n)          # expire it
+    assert diag._cached_event_count(db) == 2      # refreshed
+    con.close()
