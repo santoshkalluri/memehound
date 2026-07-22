@@ -76,3 +76,29 @@ def test_launch_recheck_due_drains_once(cfg):
     assert lane.recheck_due() == ["M1"]
     assert lane.recheck_due() == []                   # drained
     assert "M2" in lane._recheck                      # not due yet
+
+
+def test_x_wave_refuses_rug_lineage_and_records_evidence():
+    kb = KolBook("/nonexistent.db", "/tmp")
+    rows = []
+
+    class Aud:
+        def write(self, stage, action, **kw):
+            rows.append((stage, action, kw))
+
+    now = time.time()
+    kb.blocked = lambda m: "creator-rugged-3x" if m == "RUGGY" else None
+
+    kb._note_wave("RUGGY", "alpha", now, audit=Aud())
+    kb._note_wave("RUGGY", "beta", now + 1, audit=Aud())
+    assert kb.wave_mints() == []                  # lineage veto held
+    assert kb.waves_blocked == 1
+    assert any(r[2].get("reason") == "rug-lineage" for r in rows)
+
+    kb._note_wave("CLEAN", "alpha", now, audit=Aud())
+    kb._note_wave("CLEAN", "alpha", now, audit=Aud())   # mentions pile up
+    kb._note_wave("CLEAN", "beta", now + 1, audit=Aud())
+    assert kb.wave_mints() == ["CLEAN"]
+    nom = [r for r in rows if r[2].get("decision") == "nominate"][-1]
+    assert nom[2]["evidence"]["handles"] == ["alpha", "beta"]
+    assert nom[2]["evidence"]["mentions"] == 3    # raw count recorded

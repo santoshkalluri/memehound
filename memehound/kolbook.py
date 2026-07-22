@@ -50,12 +50,17 @@ class KolBook:
         # x-wave discovery: mints the radar does NOT know yet, named by 2+
         # distinct handles inside WAVE_WINDOW_S, feed scanner._discover
         self._x_sightings: dict[str, dict[str, float]] = {}
+        self._x_mentions: dict[str, int] = {}     # raw count (evidence only)
         self._wave_emitted: dict[str, float] = {}
         self._wave_ready: list[str] = []
+        self.blocked = None       # app wires v2gate.reason (rug lineage)
+        self.waves_blocked = 0
 
-    def _note_wave(self, mint: str, handle: str, now: float) -> None:
+    def _note_wave(self, mint: str, handle: str, now: float,
+                   known: bool = False, audit=None) -> None:
         d = self._x_sightings.setdefault(mint, {})
         d[handle] = now
+        self._x_mentions[mint] = self._x_mentions.get(mint, 0) + 1
         cutoff = now - WAVE_WINDOW_S
         for h in [h for h, t in d.items() if t < cutoff]:
             del d[h]
@@ -65,11 +70,34 @@ class KolBook:
                                              default=0))[:1000]
             for m in stale:
                 self._x_sightings.pop(m, None)
+                self._x_mentions.pop(m, None)
         if (len(d) >= WAVE_MIN_HANDLES
                 and now - self._wave_emitted.get(mint, 0.0)
                 >= WAVE_EMIT_DEDUP_S):
+            # correlate with our own records BEFORE nominating: a coin from
+            # a known rugger's lineage being shilled on X is the trap, not
+            # a signal — never spend a look on it (recorded for the ledger)
+            block = self.blocked(mint) if self.blocked is not None else None
+            if block:
+                self.waves_blocked += 1
+                if audit is not None:
+                    audit.write("market", "x-wave", mint=mint,
+                                decision="reject", reason="rug-lineage",
+                                evidence={"lineage": block,
+                                          "handles": sorted(d),
+                                          "mentions":
+                                          self._x_mentions.get(mint, 0)})
+                return
             self._wave_emitted[mint] = now
             self._wave_ready.append(mint)
+            if audit is not None:
+                audit.write("market", "x-wave", mint=mint,
+                            decision="nominate",
+                            reason=f"{len(d)} handles",
+                            evidence={"handles": sorted(d),
+                                      "mentions":
+                                      self._x_mentions.get(mint, 0),
+                                      "known_to_radar": known})
 
     def wave_mints(self, limit: int = 10) -> list[str]:
         """Drain x-wave nominations for scanner._discover (source x-wave)."""
@@ -124,10 +152,12 @@ class KolBook:
                 continue
             tok = tokens.get(mint)
             if tok is None or not tok.price_usd:
-                # unknown to the radar — that is exactly the discovery gap:
-                # 90k X rows/day fed nothing. 2+ distinct handles naming
-                # the same unknown mint in 30min nominate it for a look.
-                self._note_wave(mint, handle.lower(), now)
+                # unknown or unpriced by the radar — that is exactly the
+                # discovery gap: 90k X rows/day fed nothing. 2+ distinct
+                # handles naming the same mint in 30min nominate it for a
+                # look (rug-lineage-checked against our own records first).
+                self._note_wave(mint, handle.lower(), now,
+                                known=tok is not None, audit=audit)
                 continue                # unpriced: never invent a price
             self._seen[key] = now
             before = len(shadow.marks)

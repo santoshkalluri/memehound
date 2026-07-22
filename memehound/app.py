@@ -2032,6 +2032,9 @@ class App:
             # handles on an unknown mint) enter discovery the same way
             self.scanner.launch_recheck = launchlane.recheck_due
             self.scanner.x_wave = self.kolbook.wave_mints
+            # x-wave correlates with our own records before nominating:
+            # rug-lineage coins shilled on X are refused at the door
+            self.kolbook.blocked = self.trader.v2gate.reason
             # v2 seam #3 (shadow): ears tee into a spine journal when
             # v2.spine_shadow is on; tee() is the plain callback when off
             self.spineshadow = SpineShadow(self.cfg, self.log)
