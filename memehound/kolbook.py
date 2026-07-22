@@ -25,6 +25,9 @@ BASE58_RE = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
 CALL_DEDUP_S = 6 * 3600      # one scored call per handle x mint per 6h
 FRESH_CALL_S = 600           # only mark tweets newer than this (t0 honesty)
 POLL_LIMIT = 500             # rows per poll — bounded reads, always
+WAVE_WINDOW_S = 30 * 60      # x-wave: distinct handles inside this window
+WAVE_MIN_HANDLES = 2         # nominate when this many name an unknown mint
+WAVE_EMIT_DEDUP_S = 6 * 3600  # one nomination per mint per 6h
 EXPORT_EVERY_S = 600.0
 TOP_K = 20                   # the "free pass" budget
 MIN_CALLS = 5                # below this a handle has no record, just luck
@@ -44,6 +47,35 @@ class KolBook:
         self._last_export = 0.0
         self.calls_marked = 0
         self.calls_seen = 0
+        # x-wave discovery: mints the radar does NOT know yet, named by 2+
+        # distinct handles inside WAVE_WINDOW_S, feed scanner._discover
+        self._x_sightings: dict[str, dict[str, float]] = {}
+        self._wave_emitted: dict[str, float] = {}
+        self._wave_ready: list[str] = []
+
+    def _note_wave(self, mint: str, handle: str, now: float) -> None:
+        d = self._x_sightings.setdefault(mint, {})
+        d[handle] = now
+        cutoff = now - WAVE_WINDOW_S
+        for h in [h for h, t in d.items() if t < cutoff]:
+            del d[h]
+        if len(self._x_sightings) > 3000:          # bound on spam storms
+            stale = sorted(self._x_sightings,
+                           key=lambda m: max(self._x_sightings[m].values(),
+                                             default=0))[:1000]
+            for m in stale:
+                self._x_sightings.pop(m, None)
+        if (len(d) >= WAVE_MIN_HANDLES
+                and now - self._wave_emitted.get(mint, 0.0)
+                >= WAVE_EMIT_DEDUP_S):
+            self._wave_emitted[mint] = now
+            self._wave_ready.append(mint)
+
+    def wave_mints(self, limit: int = 10) -> list[str]:
+        """Drain x-wave nominations for scanner._discover (source x-wave)."""
+        out, self._wave_ready = (self._wave_ready[:max(1, limit)],
+                                 self._wave_ready[max(1, limit):])
+        return out
 
     def _db(self) -> sqlite3.Connection | None:
         if self._con is None:
@@ -92,8 +124,11 @@ class KolBook:
                 continue
             tok = tokens.get(mint)
             if tok is None or not tok.price_usd:
-                continue                # not priced by the radar: skip,
-                                        # never invent a price
+                # unknown to the radar — that is exactly the discovery gap:
+                # 90k X rows/day fed nothing. 2+ distinct handles naming
+                # the same unknown mint in 30min nominate it for a look.
+                self._note_wave(mint, handle.lower(), now)
+                continue                # unpriced: never invent a price
             self._seen[key] = now
             before = len(shadow.marks)
             shadow.mark("kol-call", tok)

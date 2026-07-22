@@ -47,6 +47,8 @@ radar:
   min_vol_m5_usd: 500      # must actually be trading
   max_stale_s: 180         # retained tokens need a fresh market print
   re_examine_day_pct: 500  # a mint rejected pre-enrichment gets one forced
+  old_alive_min_liq_usd: 25000  # age gate stands down for old-but-ALIVE coins (revival class)
+  old_alive_min_vol5_usd: 2000
                            # fresh look when its day-move crosses this (0=off);
                            # MEMEDb was drive-by-rejected then did +31,582%
   re_examine_ttl_h: 6      # don't re-examine one mint sooner than this
@@ -267,6 +269,8 @@ launch:                    # pump.fun second-zero lane (PAPER ONLY)
   base_sol: 0.03           # tiny probes; this lane earns trust first
   max_positions: 2
   watch_min: 10
+  recheck_min: 20         # one radar re-look ~30min into life for births that raised real money
+  recheck_min_sol_raised: 3.0
   min_dev_buy_sol: 0.2
   max_dev_buy_sol: 5.0
   min_sol_raised: 3.0

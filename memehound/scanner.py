@@ -239,6 +239,8 @@ class Scanner:
         self.rpc = rpc
         self.audit = audit or NullAudit()
         self.v2hot = HotFeed(cfg)          # seam #2, off unless v2.book_radar
+        self.launch_recheck = None         # app wires LaunchLane.recheck_due
+        self.x_wave = None                 # app wires KolBook.wave_mints
         self.enricher = safety.Enricher(rpc, cfg)
         self.tokens: dict[str, Token] = {}
         self.history: dict[str, deque] = {}     # mint -> recent scores
@@ -303,10 +305,11 @@ class Scanner:
 
     async def _discover(self) -> dict[str, set[str]]:
         """mint -> which feeds surfaced it (source overlap is itself a signal)."""
-        profiles, boosts, newp, trend, pump, gmgn = await asyncio.gather(
+        # pump.fun's HTTP list is Cloudflare-dead (1,909 errors/day, 0 mints
+        # measured 07-21) — creates arrive via the PumpPortal WS instead
+        profiles, boosts, newp, trend, gmgn = await asyncio.gather(
             S.dex_profile_mints(), S.dex_boosted_mints(),
             S.gecko_pools("new_pools"), S.gecko_pools("trending_pools"),
-            S.pump_recent(),
             S.gmgn_market_tokens(getattr(self.cfg, "gmgn", None)),
         )
         found: dict[str, set[str]] = {}
@@ -328,12 +331,26 @@ class Scanner:
             if merge_pair_fields(tok, fields, trusted_pair):
                 _mark_pair_market_fresh(tok, fields)
             self.tokens[m] = tok
-        for m in pump:
-            add(m, "pumpfun")
         # seam #2: Token Book ignitions (CTO/KOL/FDV/overlap re-promotions)
         # re-enter discovery; the normal radar-gate/safety pipeline judges them
         for m, why in self.v2hot.mints().items():
             add(m, f"v2:{why}")
+        # launch lane hand-back: births that showed life get ONE more look
+        # after the 10-min watch window (the "ignites in dead air" class)
+        if self.launch_recheck is not None:
+            try:
+                for m in self.launch_recheck():
+                    add(m, "launch-recheck")
+            except Exception:
+                pass
+        # X firehose: a coin named by 2+ distinct tracked handles inside 30
+        # minutes enters discovery (was 90k rows/day feeding nothing)
+        if self.x_wave is not None:
+            try:
+                for m in self.x_wave():
+                    add(m, "x-wave")
+            except Exception:
+                pass
         for m, fields in gmgn.items():
             srcs = set(fields.get("_sources") or {"gmgn"})
             for src in srcs:

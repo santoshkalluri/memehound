@@ -72,6 +72,10 @@ DEFAULTS = {
         # snapshot gets one forced full look when its day-move crosses this,
         # once per TTL — MEMEDb was drive-by-rejected then did +31,582% unseen.
         "re_examine_day_pct": 500,   # chg_h24 that earns a fresh look (0 = off)
+        # old-but-alive waiver: age gate stands down for coins with a real
+        # pool AND live volume (the Jimothy/TROLL revival class). 0 = off.
+        "old_alive_min_liq_usd": 0,     # deploy 25000
+        "old_alive_min_vol5_usd": 2000,
         "re_examine_ttl_h": 6,       # don't re-examine one mint sooner than this
     },
     "score": {
@@ -337,6 +341,10 @@ DEFAULTS = {
         "base_sol": 0.03,           # tiny probes; this lane earns trust first
         "max_positions": 2,
         "watch_min": 10,            # how long a launch stays on the bench
+        "recheck_min": 0,           # minutes after prune: one radar re-look
+                                    # for births that raised real money
+                                    # (0 = off; deploy 20)
+        "recheck_min_sol_raised": 3.0,
         "min_dev_buy_sol": 0.2,     # dev skin-in-the-game sweet spot
         "max_dev_buy_sol": 5.0,     # above this the dev IS the exit liquidity
         "min_sol_raised": 3.0,      # real interest, not just the dev

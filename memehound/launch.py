@@ -427,6 +427,7 @@ class LaunchLane:
         self._funders: dict[str, str | None] = {}   # creator -> funder cache
         self.winner_buyers: list[str] = []   # early buyers of graduated
                                              # launches -> scout nominations
+        self._recheck: dict[str, float] = {}  # mint -> radar re-look due ts
         self._smartq: list[tuple[str, str]] = []  # (mint, wallet) pending
                                                   # funding-lineage vetting
         self._waves: dict[str, list] = {}    # word -> [weight, last_ts]:
@@ -808,6 +809,15 @@ class LaunchLane:
                     evidence={"funder": funder, "linked": sorted(linked)},
                 )
 
+    def recheck_due(self, limit: int = 20) -> list[str]:
+        """Mints whose post-watch radar look is due (drained once each)."""
+        now = time.time()
+        due = sorted((t, m) for m, t in self._recheck.items()
+                     if t <= now)[:max(1, limit)]
+        for _t, m in due:
+            del self._recheck[m]
+        return [m for _t, m in due]
+
     async def _sweep(self):
         """Read every watched curve in one RPC call; decide on qualifiers."""
         lcfg = self.cfg.launch
@@ -815,9 +825,23 @@ class LaunchLane:
         await self._vet_smart()      # insiders lose 🧲 before probes fire
         # prune: too old, graduated, or dead
         horizon = lcfg.watch_min * 60 + 300
+        recheck_min = float(getattr(lcfg, "recheck_min", 0) or 0)
+        recheck_floor = float(getattr(lcfg, "recheck_min_sol_raised", 3.0))
         for m in [m for m, l in self.launches.items()
                   if l.age_s > horizon and m not in self.trader.positions]:
-            await self._finalize(self.launches.pop(m))
+            launch = self.launches.pop(m)
+            # a birth that raised real money gets ONE radar look later —
+            # the watch window ends at ~10min, but the "ignites in dead
+            # air" class (MEMEDb) lights up after everyone stopped looking
+            if (recheck_min > 0 and not launch.dev_sold
+                    and launch.sol_raised >= recheck_floor):
+                self._recheck[m] = now + recheck_min * 60
+                if len(self._recheck) > 5000:      # bound on create storms
+                    oldest = sorted(self._recheck,
+                                    key=self._recheck.get)[:1000]
+                    for om in oldest:
+                        del self._recheck[om]
+            await self._finalize(launch)
         watch = [l for l in self.launches.values()
                  if l.age_s <= horizon or l.mint in self.trader.positions]
         if self.tape is not None:

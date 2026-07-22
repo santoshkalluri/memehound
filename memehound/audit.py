@@ -210,12 +210,20 @@ def radar_gate(tok, cfg, now: float | None = None) -> tuple[bool, list[str]]:
     if tok.vol_m5 < r.min_vol_m5_usd:
         reasons.append("low-m5-volume")
     age = tok.age_min
-    if (age is not None and age > r.max_age_min
-            # Token Book re-promotions (v2 hot tier) earned their way back
-            # with FRESH evidence — kol/cto/overlap/surge. Age is the wrong
-            # test for them; liquidity/volume gates above still apply.
-            and not any(s.startswith("v2:") for s in tok.sources)):
-        reasons.append("too-old")
+    if age is not None and age > r.max_age_min:
+        # Token Book re-promotions (v2 hot tier) earned their way back
+        # with FRESH evidence — kol/cto/overlap/surge. Age is the wrong
+        # test for them; liquidity/volume gates above still apply.
+        v2_promoted = any(s.startswith("v2:") for s in tok.sources)
+        # old-but-alive waiver: a deep pool with live volume is a market,
+        # not a stale pair. Birth date was hiding the revival class
+        # (Jimothy/TROLL/USELESS — $46M coins auto-rejected daily). 0 = off.
+        min_liq = float(getattr(r, "old_alive_min_liq_usd", 0) or 0)
+        alive = (min_liq > 0 and tok.liquidity_usd >= min_liq
+                 and tok.vol_m5 >= float(getattr(r, "old_alive_min_vol5_usd",
+                                                 0) or 0))
+        if not v2_promoted and not alive:
+            reasons.append("too-old")
     return not reasons, reasons
 
 
