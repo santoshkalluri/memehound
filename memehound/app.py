@@ -1871,10 +1871,14 @@ class App:
                     lane.insider_survivor_check(tok)
                 if tok.score >= 70 and tok.mint not in self._alerted:
                     self._alerted.add(tok.mint)
+                    # age_min is None for book re-promotions with no birth
+                    # timestamp — an unknown age must never abort the scan
+                    age = (f"{tok.age_min:.0f}m" if tok.age_min is not None
+                           else "?")
                     self.alert(f"🟢 {tok.symbol} score {tok.score:.0f} "
                                f"(trend {tok.trend:+.0f}) "
                                f"liq ${tok.liquidity_usd:,.0f} "
-                               f"age {tok.age_min:.0f}m  {tok.mint}")
+                               f"age {age}  {tok.mint}")
                 await self._strategy_call(
                     "fresh-green", tok,
                     self.trader.maybe_fresh_green(tok, solp))

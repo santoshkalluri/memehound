@@ -2882,3 +2882,87 @@ def test_positions_panel_no_badge_without_roster():
     console.print(ui.positions_panel(trader, {"M0": 0.0011}, now=0.0))
     out = console.export_text()
     assert "?" not in out
+
+
+def test_green_alert_survives_unknown_age(cfg, monkeypatch):
+    """A 🟢 token with no birth timestamp (age_min None) must not abort the
+    scan cycle — the alert prints 'age ?' and strategy calls still run."""
+    import asyncio
+    import time
+    from collections import deque
+
+    from memehound.app import App
+    from memehound.audit import NullAudit
+
+    async def sol_price():
+        return 100.0
+
+    async def jup_prices(_mints):
+        return {}
+
+    monkeypatch.setattr("memehound.sources.sol_price", sol_price)
+    monkeypatch.setattr("memehound.sources.jup_prices", jup_prices)
+
+    tok = Token(mint="M1", symbol="AGELESS", price_usd=0.01)
+    tok.verdict = "🟢"
+    tok.score = 80.0
+    tok.pair_created_ms = 0            # unknown birth → age_min is None
+    tok.seen_at = time.time()
+    assert tok.age_min is None
+
+    calls = []
+
+    class Scanner:
+        scans = 1
+        last_scan_s = 0.1
+        tokens = {"M1": tok}
+        price_hist = {}
+
+        async def scan(self):
+            return [tok]
+
+    class Shadow:
+        marks = []
+
+        def mark(self, kind, _tok):
+            calls.append(("mark", kind))
+
+        def pending_mints(self):
+            return set()
+
+    class Trader:
+        persist = True
+        positions = {}
+        shadow = Shadow()
+
+        async def maybe_fresh_green(self, _tok, _solp):
+            calls.append(("fresh-green", None))
+
+        async def maybe_re_look(self, _tok, _solp):
+            calls.append(("re-look", None))
+
+        async def refresh(self, _prices, _tokens, _solp):
+            pass
+
+        def save(self):
+            pass
+
+    app = App.__new__(App)
+    app.cfg = cfg
+    app.headless = False
+    app.loglines = deque(maxlen=30)
+    app.audit = NullAudit()
+    app.scanner = Scanner()
+    app.trader = Trader()
+    app.ws = None
+    app.poolfeed = None
+    app._alerted = set()
+    app._inflow_alerted = set()
+    app.ranked = []
+    app.prices = {}
+    app.sol = 0.0
+
+    asyncio.run(app.scan_cycle())          # must not raise
+
+    assert ("fresh-green", None) in calls  # cycle survived past the alert
+    assert any("age ?" in str(line) for line in app.loglines)
