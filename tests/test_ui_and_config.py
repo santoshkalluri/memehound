@@ -2966,3 +2966,37 @@ def test_green_alert_survives_unknown_age(cfg, monkeypatch):
 
     assert ("fresh-green", None) in calls  # cycle survived past the alert
     assert any("age ?" in str(line) for line in app.loglines)
+
+
+def test_watchdog_notes_target_file_and_float_residue_flag(cfg, tmp_path):
+    """Watchdog notes land in a data-dir file (not the repo CHANGELOG) and a
+    budget spent to within a penny of the cap still flags exhaustion."""
+    import json
+    import os
+
+    from memehound import app as app_mod
+
+    os.makedirs(cfg.data_dir, exist_ok=True)
+    with open(os.path.join(cfg.data_dir, "decisions.jsonl"), "w",
+              encoding="utf-8") as f:
+        f.write(json.dumps({"t": 999, "stage": "copy", "action": "skip",
+                            "decision": "reject",
+                            "reason": "size-too-small"}) + "\n")
+    with open(os.path.join(cfg.data_dir, "trader_state.json"), "w",
+              encoding="utf-8") as f:
+        # float residue: 25 SOL budget spent down to 24.999999999999996
+        json.dump({"positions": {},
+                   "day_spent_sol":
+                   cfg.copy.paper_daily_sol_budget - 4e-15}, f)
+
+    report = app_mod.trade_watchdog_report(cfg, interval_min=15, now=1000)
+    assert "daily-budget-exhausted" in report["flags"]
+
+    note = app_mod.format_trade_watchdog_note(report)
+    wrote = app_mod.append_changelog_note(
+        note, root=str(tmp_path), now=1000,
+        filename="trade-watchdog-notes.md")
+    assert wrote is True
+    assert "Trade watchdog" in (
+        tmp_path / "trade-watchdog-notes.md").read_text(encoding="utf-8")
+    assert not (tmp_path / "CHANGELOG.md").exists()

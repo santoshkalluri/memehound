@@ -893,7 +893,9 @@ def trade_watchdog_report(cfg, interval_min: float = 15.0,
         else getattr(cfg.copy, "daily_sol_budget", 0.0)
     )
     flags = []
-    if daily_budget and day_spent >= daily_budget:
+    # 0.01 = the trader's minimum entry size: once headroom drops below it
+    # nothing can open, and float residue (24.99999…) must still flag
+    if daily_budget and day_spent >= daily_budget - 0.01:
         flags.append("daily-budget-exhausted")
     max_open = int(getattr(cfg.copy, "max_open_positions", 0) or 0)
     if max_open and open_positions >= max_open:
@@ -950,11 +952,12 @@ def format_trade_watchdog_note(report: dict) -> str:
 
 
 def append_changelog_note(note: str, root: str | None = None,
-                          now: float | None = None) -> bool:
+                          now: float | None = None,
+                          filename: str = "CHANGELOG.md") -> bool:
     root = root or _repo_root()
     now = time.time() if now is None else now
     day = time.strftime("%F", time.localtime(now))
-    path = os.path.join(root, "CHANGELOG.md")
+    path = os.path.join(root, filename)
     bullet = textwrap.fill("- " + note, width=78,
                            subsequent_indent="  ") + "\n"
     try:
@@ -3351,7 +3354,7 @@ async def cmd_status(app: App) -> int:
 async def cmd_trade_watchdog(app: App, interval_min: float, loop: bool,
                              write_changelog: bool,
                              delay_first: bool = False) -> int:
-    """Check recent entry placement and write no-trade windows to changelog."""
+    """Check recent entry placement; log no-trade windows to the data dir."""
     first = True
     while True:
         if loop and delay_first and first:
@@ -3367,12 +3370,17 @@ async def cmd_trade_watchdog(app: App, interval_min: float, loop: bool,
             )
         else:
             note = format_trade_watchdog_note(report)
-            wrote = append_changelog_note(note) if write_changelog else False
+            # operational telemetry lives in the data dir — the repo
+            # CHANGELOG is for humans describing code changes
+            wrote = (append_changelog_note(
+                note, root=app.cfg.data_dir,
+                filename="trade-watchdog-notes.md")
+                if write_changelog else False)
             console.print(
                 "trade-watchdog: no new buys in last "
                 f"{interval_min:.0f}m"
-                + ("; CHANGELOG.md updated" if wrote
-                   else "; changelog unchanged")
+                + ("; watchdog notes updated" if wrote
+                   else "; notes unchanged")
             )
         if not loop:
             return 0
@@ -3602,7 +3610,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("status", help="health check (exit 0 healthy, 1 attention)")
     p = sub.add_parser("trade-watchdog",
                        help="check whether entries were placed recently; "
-                            "append no-trade windows to CHANGELOG.md")
+                            "append no-trade windows to "
+                            "data/trade-watchdog-notes.md")
     p.add_argument("--interval-min", type=float, default=15.0,
                    help="lookback window and loop cadence")
     p.add_argument("--loop", action="store_true",
