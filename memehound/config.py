@@ -167,6 +167,9 @@ DEFAULTS = {
         "max_positions_per_leader": 0,     # deploy 2 (0 = off)
         "daily_sol_budget": 1.5,       # live-trading daily cap
         "paper_daily_sol_budget": 25.0, # simulator cap; keep paper hunting
+        "paper_budget_ration": "none", # "hourly" = accrue the paper budget
+                                       # through the local day (no burning
+                                       # it all by breakfast); deploy hourly
         "max_pct_of_m5_vol": 2.0,
         "convergence_window_min": 30,
         "convergence_boost": 1.5,

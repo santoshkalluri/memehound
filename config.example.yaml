@@ -129,7 +129,8 @@ copy:
                            # seats squatted). Experiments cap at max-reserved.
   max_positions_per_leader: 2  # one wallet can't squat 3+ chairs (0 = off)
   daily_sol_budget: 1.5    # live-trading daily cap
-  paper_daily_sol_budget: 25.0  # simulator cap; keep paper hunting for evidence
+  paper_daily_sol_budget: 75.0  # simulator cap; keep paper hunting for evidence
+  paper_budget_ration: "hourly"  # spread the paper budget over the whole day
   max_pct_of_m5_vol: 2.0   # position ≤2% of 5-min volume so the exit is real
   convergence_window_min: 30  # ≥2 smart wallets buying within this = strongest signal
   convergence_boost: 1.5

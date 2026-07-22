@@ -334,6 +334,7 @@ class Trader:
         self.token_intel = None     # async callable(tok): slow-path token
                                     # evidence on opens (SolanaTracker)
         self.day_reserved_sol = 0.0               # budget held by in-flight buys
+        self._budget_refusals: dict[str, float] = {}  # mint -> last audit ts
         self.persist = True         # False = CLI one-shot beside the daemon          # mint -> closed ts
         self._regime_ok = True                                # log transitions once
         self.conv_scores: dict[str, float] = {}              # mint -> live conviction
@@ -705,11 +706,51 @@ class Trader:
                 return float(getattr(c, "stier_diamond_size_mult", 1.0) or 1.0)
         return 1.0
 
+    def _note_budget_refusal(self, tok: Token, reason: str) -> None:
+        """Audit an entry the daily budget refused — one row per mint per
+        hour so a hot signal retrying every scan can't flood the trail."""
+        now = time.time()
+        if now - self._budget_refusals.get(tok.mint, 0.0) < 3600:
+            return
+        self._budget_refusals[tok.mint] = now
+        if len(self._budget_refusals) > 500:
+            cutoff = now - 3600
+            self._budget_refusals = {m: t for m, t
+                                     in self._budget_refusals.items()
+                                     if t > cutoff}
+        self.audit.write(
+            "trade", "budget-refused",
+            mint=tok.mint,
+            decision="skip",
+            reason=reason,
+            evidence={"day_spent_sol": round(self.day_spent_sol, 3),
+                      "allowance": round(self._day_budget_allowance(), 3),
+                      "symbol": tok.symbol})
+
+    def _day_budget_allowance(self) -> float:
+        """SOL the daily budget allows spending as of NOW.
+
+        With copy.paper_budget_ration "hourly" the paper budget accrues
+        pro-rata through the local day (1-hour headstart) — before this,
+        the whole budget burned out by ~06:00 and the bot spectated for
+        the remaining 18 hours. Live mode and ration "none" keep the
+        flat cap.
+        """
+        c = self.cfg.copy
+        if self.executor is not None:
+            return float(c.daily_sol_budget)
+        budget = float(getattr(c, "paper_daily_sol_budget",
+                               c.daily_sol_budget))
+        if str(getattr(c, "paper_budget_ration", "none")) != "hourly":
+            return budget
+        lt = time.localtime()          # _rollover() keys on the LOCAL day
+        hours = lt.tm_hour + lt.tm_min / 60.0
+        return budget * min(1.0, (hours + 1.0) / 24.0)
+
     def _size_sol(self, tok: Token, convergence: bool, sol_price: float,
                   leader: str = "") -> float:
         c = self.cfg.copy
-        budget = (float(getattr(c, "paper_daily_sol_budget", c.daily_sol_budget))
-                  if self.executor is None else float(c.daily_sol_budget))
+        budget = self._day_budget_allowance()
         sol = c.base_sol * (0.5 + tok.score / 100.0)
         if convergence:
             sol *= c.convergence_boost
@@ -1563,13 +1604,17 @@ class Trader:
         if (tok.mint in self.positions or tok.mint in self._inflight
                 or self._slot_full(reason)):
             return False
-        budget = (float(getattr(c, "paper_daily_sol_budget",
-                                c.daily_sol_budget))
-                  if self.executor is None else float(c.daily_sol_budget))
-        sol = min(sol, max(0.0, budget - self.day_spent_sol
-                           - self.day_reserved_sol))
-        if sol < 0.01:
+        headroom = max(0.0, self._day_budget_allowance()
+                       - self.day_spent_sol - self.day_reserved_sol)
+        clipped = min(sol, headroom)
+        if clipped < 0.01:
+            if sol >= 0.01:
+                # the budget (not the stake size) blocked this entry —
+                # refusals used to vanish silently, so 18 idle hours a
+                # day left no trace of what they cost
+                self._note_budget_refusal(tok, reason)
             return False
+        sol = clipped
         self._inflight.add(tok.mint)
         self._opening.add(tok.mint)
         self.day_reserved_sol += sol

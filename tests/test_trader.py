@@ -577,3 +577,58 @@ def test_reentry_cooldown_survives_restart(cfg):
     t2 = Trader(cfg, cfg.data_dir)                # deploy/crash restart
     assert t2.recently_closed.get("MINT1"), \
         "restart cleared the 1h re-buy lock"
+
+
+def test_hourly_ration_spreads_paper_budget(cfg, monkeypatch):
+    import time as _t
+
+    # default ration "none": full budget available at any hour
+    t = Trader(cfg, cfg.data_dir)
+    assert t._day_budget_allowance() == cfg.copy.paper_daily_sol_budget
+
+    cfg._d["copy"]["paper_budget_ration"] = "hourly"
+    t = Trader(cfg, cfg.data_dir)
+    early = _t.struct_time((2026, 7, 21, 0, 30, 0, 1, 202, -1))
+    monkeypatch.setattr("memehound.trader.time.localtime", lambda: early)
+    # 00:30 local + 1h headstart -> 1.5/24 of the budget
+    want = cfg.copy.paper_daily_sol_budget * 1.5 / 24
+    assert abs(t._day_budget_allowance() - want) < 1e-6
+
+    late = _t.struct_time((2026, 7, 21, 23, 30, 0, 1, 202, -1))
+    monkeypatch.setattr("memehound.trader.time.localtime", lambda: late)
+    assert t._day_budget_allowance() == cfg.copy.paper_daily_sol_budget
+
+    # live mode ignores the ration: flat live cap
+    class Executor:
+        pass
+
+    tl = Trader(cfg, cfg.data_dir, executor=Executor())
+    monkeypatch.setattr("memehound.trader.time.localtime", lambda: early)
+    assert tl._day_budget_allowance() == cfg.copy.daily_sol_budget
+
+
+def test_budget_refusal_writes_rate_limited_audit_row(cfg):
+    cfg._d["copy"]["paper_daily_sol_budget"] = 0.5
+    t = Trader(cfg, cfg.data_dir)
+    rows = []
+
+    class Aud:
+        def write(self, stage, action, **kw):
+            rows.append((stage, action, kw))
+
+    t.audit = Aud()
+    t.day_spent_sol = 0.5              # budget gone
+
+    assert run(t.open(make_tok(mint="B1"), 0.1, "copy", "", 80.0)) is False
+    refusals = [r for r in rows if r[1] == "budget-refused"]
+    assert len(refusals) == 1
+    assert refusals[0][2]["reason"] == "copy"
+
+    # same mint within the hour: no second row
+    run(t.open(make_tok(mint="B1"), 0.1, "copy", "", 80.0))
+    assert len([r for r in rows if r[1] == "budget-refused"]) == 1
+
+    # a dust-sized request is a size problem, not a budget refusal
+    t.day_spent_sol = 0.0
+    run(t.open(make_tok(mint="B2"), 0.005, "copy", "", 80.0))
+    assert len([r for r in rows if r[1] == "budget-refused"]) == 1
