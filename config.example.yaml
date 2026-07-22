@@ -224,7 +224,7 @@ exits:
                            # a fresh +2% entry is ignition, not a top
   blowoff_trail_pct: 25    # tight trail on the remainder (ghost keep 0.75)
   trail_pct: 30            # trailing stop distance from peak
-  stop_loss_pct: -35
+  stop_loss_pct: -20   # was -35: coins that touch -20% recover 2/28; the 15-point ride was pure loss (~$230/wk)
   max_hold_min: 360
   slow_max_hold_h: 72      # slow-copy positions ride a day-scale clock...
   slow_trail_pct: 45       # ...and a wider trail (leader exit is the thesis)
