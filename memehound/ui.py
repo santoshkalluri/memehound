@@ -905,10 +905,28 @@ def lanes_panel(lanes: dict) -> Group:
     budget = float(book.get("budget", 0.0))
     line.append(f"{spent:.1f}/{budget:.0f} SOL",
                 style="yellow" if budget and spent >= budget else "bold")
+    # SIGNALS strip: the loud stuff at a glance — flags, pile-ins, golds
+    sig_lines = []
+    now = time.time()
+    for s in lanes.get("signals") or []:
+        age_min = max(0.0, (now - float(s.get("t") or now)) / 60)
+        age = (f"{age_min:.0f}m" if age_min < 90
+               else f"{age_min / 60:.1f}h")
+        ln = Text(f" {s.get('icon', '·')} ")
+        ln.append(f"{str(s.get('sym', '?'))[:10]:<10} ", style="bold")
+        ln.append(f"{str(s.get('what', ''))[:16]:<16}", style="magenta")
+        ln.append(f" {age}", style="bright_black")
+        sig_lines.append(ln)
+    if sig_lines:
+        sig_head = Text(" SIGNALS ", style="bold bright_black")
+        sig_head.append("🌕 flag · ⚡ pile-in · 💎 gold", style="bright_black")
+        sig_block = [sig_head, *sig_lines]
+    else:
+        sig_block = []
     # side panel is hitbox-free: the safe home for the keymap hint
     hint = Text(" h ", style="bold yellow")
     hint.append("✋hold selected — bot exits stand down", style="bright_black")
-    return Group(t, line, hint)
+    return Group(t, line, *sig_block, hint)
 
 
 def trade_position_max_rows(width: int, height: int) -> int:

@@ -337,6 +337,7 @@ class Trader:
         self._budget_refusals: dict[str, float] = {}  # mint -> last audit ts
         self._ledger_totals_cache: dict[str, tuple] = {}  # per-file P&L sums
         self._ledger_rows_cache: dict[str, tuple] = {}    # per-file trade rows
+        self._log_once_at: dict[tuple, float] = {}        # feed line dedupe
         self.persist = True         # False = CLI one-shot beside the daemon          # mint -> closed ts
         self._regime_ok = True                                # log transitions once
         self.conv_scores: dict[str, float] = {}              # mint -> live conviction
@@ -369,6 +370,19 @@ class Trader:
         self._load()
 
     # ------------------------------------------------------------ persistence
+
+    def _log_once(self, key: tuple, msg: str, every_s: float = 300.0):
+        """Rate-limit repeat-y feed lines (same mint, same story) to one per
+        window — the full detail always lands in the audit trail anyway."""
+        now = time.time()
+        if now - self._log_once_at.get(key, 0.0) < every_s:
+            return
+        self._log_once_at[key] = now
+        if len(self._log_once_at) > 2000:
+            cutoff = now - every_s
+            self._log_once_at = {k: t for k, t in self._log_once_at.items()
+                                 if t > cutoff}
+        self.log(msg)
 
     def _transfer_test_failed(self, wallet: str) -> str:
         """Copyability is judged on OUR fills, not the leader's record: if
@@ -1167,8 +1181,9 @@ class Trader:
         conviction, conv_roster = self._conviction_state(ev.mint, now)
         conviction_used: list[str] = []       # ops gates actually bypassed
         if len(combined) >= 2 and not convergence and roster_present:
-            self.log(f"🕸 {len(combined)} wallets on {ev.mint[:6]}… but same "
-                     f"cluster — convergence discounted")
+            self._log_once(("cluster", ev.mint),
+                           f"🕸 {len(combined)} wallets on {ev.mint[:6]}… "
+                           f"but same cluster — convergence discounted")
 
         # sensor-triggered events never copy solo. They ride a pair only when
         # it already contains a roster leader; otherwise they are recorded.
@@ -1349,8 +1364,10 @@ class Trader:
                 )
                 return
         if not convergence and tok.chg_m5 > c.max_chase_m5_pct:
-            self.log(f"🐢 {ev.wallet[:6]}… is chasing {tok.symbol} "
-                     f"(+{tok.chg_m5:.0f}% m5) — not compounding lateness")
+            self._log_once(("chase", ev.mint),
+                           f"🐢 {ev.wallet[:6]}… is chasing {tok.symbol} "
+                           f"(+{tok.chg_m5:.0f}% m5) — not compounding "
+                           f"lateness")
             self.journal("copy_chase_skip", mint=ev.mint, wallet=ev.wallet,
                          chg_m5=round(tok.chg_m5, 1))
             self.shadow.mark("copy-skipped", tok)

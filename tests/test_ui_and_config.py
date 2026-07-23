@@ -3023,3 +3023,49 @@ def test_event_count_is_cached_between_frames(tmp_path, monkeypatch):
     diag._count_cache[db] = (t - 120, n)          # expire it
     assert diag._cached_event_count(db) == 2      # refreshed
     con.close()
+
+
+def test_signals_strip_in_lanes_snapshot_and_panel(cfg):
+    import json
+    import os
+    import time as _t
+
+    from memehound import ui
+    from memehound.app import recent_signals
+
+    os.makedirs(cfg.data_dir, exist_ok=True)
+    with open(os.path.join(cfg.data_dir, "mooner-flags.json"), "w",
+              encoding="utf-8") as f:
+        json.dump({"recent": [{"t": _t.time() - 60, "symbol": "MOON",
+                               "trigger": "x-chorus"}]}, f)
+
+    class T:
+        def recent_trade_rows(self, _n=60):
+            return [{"kind": "open", "t": _t.time() - 30, "symbol": "PILE",
+                     "reason": "conviction:abc123"},
+                    {"kind": "open", "t": _t.time() - 10, "symbol": "GOLD",
+                     "reason": "convergence"},
+                    {"kind": "open", "t": _t.time() - 5, "symbol": "COPY",
+                     "reason": "copy:xyz"}]
+
+    sigs = recent_signals(cfg, T())
+    icons = [s["icon"] for s in sigs]
+    assert icons == ["💎", "⚡", "🌕"]        # newest first, copy excluded
+
+    from rich.console import Console
+    con = Console(record=True, width=54)
+    con.print(ui.lanes_panel({"rows": [], "book": {}, "signals": sigs}))
+    text = con.export_text()
+    assert "SIGNALS" in text and "MOON" in text and "PILE" in text
+
+
+def test_trader_log_once_rate_limits(cfg):
+    from memehound.trader import Trader
+
+    t = Trader(cfg, cfg.data_dir)
+    lines = []
+    t.log = lines.append
+    t._log_once(("chase", "M1"), "line one")
+    t._log_once(("chase", "M1"), "line two")       # same key: suppressed
+    t._log_once(("chase", "M2"), "line three")     # other mint: passes
+    assert lines == ["line one", "line three"]

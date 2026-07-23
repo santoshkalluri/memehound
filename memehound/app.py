@@ -1127,7 +1127,41 @@ def lanes_snapshot(cfg, trader, reasons: dict | None = None) -> dict:
                      "block": block_for(lane)})
     return {"rows": rows,
             "book": {"open": open_n, "max": max_open,
-                     "spent": round(spent, 2), "budget": round(budget, 2)}}
+                     "spent": round(spent, 2), "budget": round(budget, 2)},
+            "signals": recent_signals(cfg, trader)}
+
+
+def recent_signals(cfg, trader, limit: int = 4) -> list[dict]:
+    """The loud stuff, newest first, for the page-1 SIGNALS strip:
+    🌕 mooner flags · ⚡ pile-in entries · 💎 convergence entries.
+    Works in the daemon AND the passive viewer (files + cached rows only)."""
+    out = []
+    try:
+        with open(os.path.join(cfg.data_dir, "mooner-flags.json"),
+                  encoding="utf-8") as f:
+            for r in (json.load(f).get("recent") or [])[-10:]:
+                out.append({"t": float(r.get("t") or 0), "icon": "🌕",
+                            "sym": r.get("symbol") or "?",
+                            "what": str(r.get("trigger") or "flag")})
+    except (OSError, ValueError):
+        pass
+    try:
+        for r in trader.recent_trade_rows(60):
+            if r.get("kind") != "open":
+                continue
+            reason = str(r.get("reason") or "")
+            if reason.startswith("conviction:"):
+                out.append({"t": float(r.get("t") or 0), "icon": "⚡",
+                            "sym": r.get("symbol") or "?",
+                            "what": "pile-in"})
+            elif reason == "convergence":
+                out.append({"t": float(r.get("t") or 0), "icon": "💎",
+                            "sym": r.get("symbol") or "?",
+                            "what": "gold entry"})
+    except Exception:
+        pass
+    out.sort(key=lambda r: -r["t"])
+    return out[:limit]
 
 
 class _LaneReasonCache:
