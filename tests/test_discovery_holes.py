@@ -102,3 +102,30 @@ def test_x_wave_refuses_rug_lineage_and_records_evidence():
     nom = [r for r in rows if r[2].get("decision") == "nominate"][-1]
     assert nom[2]["evidence"]["handles"] == ["alpha", "beta"]
     assert nom[2]["evidence"]["mentions"] == 3    # raw count recorded
+
+
+def test_foreign_launchpad_births_are_queued_not_dropped():
+    from memehound.feeds import PumpPortalCreates
+
+    emitted = []
+    said = []
+    f = PumpPortalCreates(emitted.append, said.append)
+
+    bonk = {"txType": "create", "pool": "bonk", "mint": "BMINT1",
+            "traderPublicKey": "CRE", "symbol": "EVE"}
+    f._handle(dict(bonk))
+    f._handle(dict(bonk))                       # repeat mint: deduped
+    f._handle({"txType": "create", "pool": "moonshot", "mint": "MMINT1",
+               "traderPublicKey": "CRE", "symbol": "HOOD"})
+
+    assert emitted == []                        # launch lane never sees them
+    assert f.drain_foreign() == [("BMINT1", "bonk"), ("MMINT1", "moonshot")]
+    assert f.drain_foreign() == []              # drained once
+    assert f.foreign_counts == {"bonk": 2, "moonshot": 1}
+    assert any("foreign-launchpad births" in s for s in said)
+
+    # pump.fun creates still flow to the lane untouched
+    f._handle({"txType": "create", "pool": "pump", "mint": "PMINT1",
+               "traderPublicKey": "CRE", "symbol": "OK",
+               "bondingCurveKey": "CURVE"})
+    assert emitted and emitted[0]["mint"] == "PMINT1"

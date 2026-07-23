@@ -18,6 +18,7 @@ import asyncio
 import base64
 import contextlib
 import time
+from collections import deque
 
 from .ws import WsFeed
 
@@ -346,6 +347,13 @@ class PumpPortalCreates:
         self.last_event = 0.0
         self.odd_shapes = 0
         self._warned_shape = False
+        # foreign-launchpad births (bonk/moonshot/... on the same stream):
+        # queued for radar nomination, never for the pump-only launch lane
+        self._foreign_queue: deque = deque(maxlen=2000)
+        self._foreign_seen: dict[str, float] = {}
+        self.foreign_counts: dict[str, int] = {}   # venue -> today's births
+        self._foreign_day = ""
+        self._foreign_said = 0.0
         # ---- optional subscriptions (flags default OFF in config.py)
         self.migrations = bool(migrations)
         self.account_trades = bool(account_trades) and self.has_key
@@ -529,7 +537,12 @@ class PumpPortalCreates:
         if msg.get("txType") != "create":
             return None                    # sub acks, migrations, etc.
         if msg.get("pool") not in (None, "pump"):
-            return None                    # other launchpads share the stream
+            # other launchpads share the free stream. Their curve mechanics
+            # aren't ours (no launch-lane watch), but throwing the BIRTH
+            # away made a growing slice of the market invisible (EVE 35x /
+            # HOOD / poopfart, 2026-07-22): queue the mint for the radar.
+            self._note_foreign(msg)
+            return None
         mint = msg.get("mint")
         curve = msg.get("bondingCurveKey")
         creator = msg.get("traderPublicKey")
@@ -551,9 +564,44 @@ class PumpPortalCreates:
                 "dev_buy_sol": float(msg.get("solAmount") or 0.0),
                 "mayhem": bool(msg.get("is_mayhem_mode"))}
 
+    def _note_foreign(self, msg: dict):
+        mint = msg.get("mint")
+        if not mint:
+            return
+        now = time.time()
+        day = time.strftime("%F", time.localtime(now))
+        if day != self._foreign_day:
+            self._foreign_day = day
+            self.foreign_counts = {}
+        venue = str(msg.get("pool") or "other")[:16]
+        self.foreign_counts[venue] = self.foreign_counts.get(venue, 0) + 1
+        if now - self._foreign_seen.get(mint, 0.0) < 6 * 3600:
+            return
+        self._foreign_seen[mint] = now
+        if len(self._foreign_seen) > 20000:
+            cutoff = now - 6 * 3600
+            self._foreign_seen = {m: t for m, t in self._foreign_seen.items()
+                                  if t > cutoff}
+        self._foreign_queue.append((mint, venue))
+        if now - self._foreign_said >= 3600:      # 1 count line per hour
+            self._foreign_said = now
+            total = sum(self.foreign_counts.values())
+            top = sorted(self.foreign_counts.items(),
+                         key=lambda kv: -kv[1])[:4]
+            detail = ", ".join(f"{v} {n}" for v, n in top)
+            self.say(f"🌍 foreign-launchpad births today: {total} ({detail})")
+
+    def drain_foreign(self, limit: int = 40) -> list[tuple[str, str]]:
+        """(mint, venue) births for scanner discovery — drained once each."""
+        out = []
+        while self._foreign_queue and len(out) < limit:
+            out.append(self._foreign_queue.popleft())
+        return out
+
     def stats(self) -> dict:
         out = {"source": self.name, "bytes_in": self.bytes_in,
                "events": dict(self.events), "odd_shapes": self.odd_shapes,
+               "foreign_births": dict(self.foreign_counts),
                "last_event_age_s": (round(time.time() - self.last_event, 1)
                                     if self.last_event else None)}
         if self.account_trades:

@@ -241,6 +241,7 @@ class Scanner:
         self.v2hot = HotFeed(cfg)          # seam #2, off unless v2.book_radar
         self.launch_recheck = None         # app wires LaunchLane.recheck_due
         self.x_wave = None                 # app wires KolBook.wave_mints
+        self.foreign_births = None         # app wires feed.drain_foreign
         self.enricher = safety.Enricher(rpc, cfg)
         self.tokens: dict[str, Token] = {}
         self.history: dict[str, deque] = {}     # mint -> recent scores
@@ -349,6 +350,15 @@ class Scanner:
             try:
                 for m in self.x_wave():
                     add(m, "x-wave")
+            except Exception:
+                pass
+        # foreign-launchpad births (bonk/moonshot/... ride PumpPortal's
+        # free stream): radar-visible from birth, judged by the same gates.
+        # The pump-only launch lane never touches them.
+        if self.foreign_births is not None:
+            try:
+                for m, venue in self.foreign_births():
+                    add(m, f"birth:{venue}")
             except Exception:
                 pass
         for m, fields in gmgn.items():

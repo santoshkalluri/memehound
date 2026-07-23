@@ -2122,6 +2122,10 @@ class App:
                 spent_path=os.path.join(self.cfg.data_dir,
                                         "pumpportal-events.json"),
                 roster_sync_s=float(getattr(ppcfg, "roster_sync_s", 60)))
+            # foreign-launchpad births -> radar nominations (2026-07-22:
+            # EVE/HOOD/poopfart class was invisible — we dropped their
+            # free birth notices at the door)
+            self.scanner.foreign_births = programfeed.drain_foreign
             # the tape rides launch.tape_rpc_url when set (post-upgrade: the
             # paid key, whose 10M pool absorbs the x5 budget), else key #2 —
             # a pool separate from HTTP reads either way
