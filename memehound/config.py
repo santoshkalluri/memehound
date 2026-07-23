@@ -271,6 +271,18 @@ DEFAULTS = {
         "regime_lookback": 12,      # ...measured over this many recent signals
         "min_regime_samples": 6,    # no autonomous entries before this evidence
     },
+    # mooner flag (2026-07-22 research): record-only alerts, never trades.
+    # T1: min_wallets distinct tracked buys in wallet_window + organic tape
+    # or accum phase (34% -> 10x measured). T2: curated handle first mention
+    # or min_handles distinct X voices (42% mooned out-of-sample).
+    "mooner": {
+        "enabled": False,              # deploy true
+        "min_wallets": 5,
+        "wallet_window_min": 180,
+        "min_handles": 3,
+        "handle_window_min": 360,
+        "discord_per_hour": 6,
+    },
     "exits": {
         "take_profit_pct": 100,
         # most winners peak below +100% and banked NOTHING (capture-of-peak

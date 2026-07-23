@@ -203,7 +203,38 @@ COLOR_ALERT = 0xE67E22          # orange: insider-flow warning on a held coin
 
 
 def embed_alert(row: dict) -> dict | None:
-    """A held-coin insider-flow alert (from data/discord-alerts.jsonl)."""
+    """An alert-tail row (data/discord-alerts.jsonl): insider-flow warning
+    or a mooner flag."""
+    if row.get("kind") == "mooner-flag":
+        sym = row.get("symbol") or (row.get("mint") or "?")[:8]
+        mint = row.get("mint") or ""
+        trigger = row.get("trigger") or "?"
+        detail = row.get("detail") or {}
+        head = {"wallet-pile": "our wallets are piling in",
+                "trusted-voice": "a proven caller just named it",
+                "x-chorus": "multiple X voices naming it"}.get(trigger,
+                                                               trigger)
+        desc = [f"**{head}**"]
+        if detail.get("wallets"):
+            desc.append(f"tracked wallets in window: "
+                        f"**{detail['wallets']}**")
+        if detail.get("handle"):
+            desc.append(f"caller: `@{detail['handle']}`")
+        if detail.get("n"):
+            desc.append(f"distinct voices: **{detail['n']}**")
+        if row.get("price"):
+            desc.append(f"price at flag: {_px(row['price'])}")
+        if row.get("liq"):
+            desc.append(f"pool: ${row['liq']:,.0f}")
+        desc.append("act fast — measured flag→peak is ~35min; "
+                    "half out at 2x, stop at −50%")
+        links = _chart_links(mint)
+        if links:
+            desc.append(links)
+        return {"title": _clip(f"🌕 MOONER FLAG — {sym}", EMBED_TITLE),
+                "color": 0x9B59B6,
+                "description": _clip("\n".join(desc), EMBED_DESC),
+                "fields": []}
     if row.get("kind") != "insider-flow":
         return None
     sym = row.get("symbol") or (row.get("mint") or "?")[:8]

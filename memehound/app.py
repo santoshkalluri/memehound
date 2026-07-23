@@ -1213,6 +1213,10 @@ class App:
         self.trader = Trader(cfg, cfg.data_dir, executor,
                              self.resolve_token, self.alert,
                              clusters=self.clusters, audit=self.audit)
+        from .moonerflag import MoonerFlag
+        self.moonerflag = MoonerFlag(cfg, self.log, self.audit,
+                                     shadow=self.trader.shadow)
+        self.kolbook.on_call = self.moonerflag.note_handle
         # tiny sells of mints we HOLD must never be dust-filtered
         self.tracker.hold_check = lambda mint: mint in self.trader.positions
         # priority-fee calibration (fees.priority_estimate): the recommended
@@ -1814,6 +1818,10 @@ class App:
         label_part = f" {label}" if label else ""
         self.log(f"👁{label_part} {ev.wallet} {ev.side} {sym} "
                  f"{ev.sol_amount:.2f} SOL")
+        if ev.side == "BUY":
+            # mooner flag: every tracked buy feeds the pile counter
+            self.moonerflag.note_buy(ev.mint, ev.wallet, ev.ts or time.time(),
+                                     tok=tok)
         if ev.wallet in self.slow_wallets:
             # slow roster routes to its own lane — never the fast copy path
             await self.trader.on_slow_event(ev, await S.sol_price())

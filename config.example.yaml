@@ -213,6 +213,14 @@ copy:
   regime_lookback: 12      # ...measured over this many recent signals
   min_regime_samples: 6    # no autonomous entries before this evidence
 
+mooner:                    # mooner flag: record-only Discord alerts (research 2026-07-22)
+  enabled: true
+  min_wallets: 5           # distinct tracked buys in the window -> T1 (with organic tape)
+  wallet_window_min: 180
+  min_handles: 3           # distinct X voices -> T2 (curated handle fires alone)
+  handle_window_min: 360
+  discord_per_hour: 6      # ping cap; overflow still recorded + shadow-marked
+
 exits:
   take_profit_pct: 100     # at +100%: sell half, trail the rest (moonbag)
   early_tp_pct: 40         # at +40%: bank a quarter — most peaks never reach +100%

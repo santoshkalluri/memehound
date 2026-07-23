@@ -55,6 +55,7 @@ class KolBook:
         self._wave_ready: list[str] = []
         self.blocked = None       # app wires v2gate.reason (rug lineage)
         self.waves_blocked = 0
+        self.on_call = None       # app wires MoonerFlag.note_handle
 
     def _note_wave(self, mint: str, handle: str, now: float,
                    known: bool = False, audit=None) -> None:
@@ -147,6 +148,11 @@ class KolBook:
             self.calls_seen += 1
             if now - float(t) > FRESH_CALL_S:
                 continue                # stale tweet: t0 would be a lie
+            if self.on_call is not None:
+                try:                    # mooner flag sees every fresh call,
+                    self.on_call(mint, handle, now, tokens.get(mint))
+                except Exception:
+                    pass                # alerts never break the book
             key = (handle.lower(), mint)
             if now - self._seen.get(key, 0.0) < CALL_DEDUP_S:
                 continue

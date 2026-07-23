@@ -120,6 +120,12 @@ def test_watch_tier_wallets_never_lead_a_copy(cfg):
     app.watch_wallets = {"WATCHY"}
     app._sync_pool_subs = lambda: None
 
+    class MF:
+        def note_buy(self, *_a, **_k):
+            pass
+
+    app.moonerflag = MF()
+
     run(app.on_event(buy("WATCHY")))
     run(app.on_event(buy("ROSTERGUY")))
     assert sent == [False, True]
