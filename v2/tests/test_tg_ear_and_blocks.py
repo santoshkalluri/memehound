@@ -206,3 +206,64 @@ def test_hot_map_exports_ignitions_but_never_blocked(tmp_path):
     assert bridge.hot_map() == {}
     bridge.book.rows["HOT1"]["blocked"] = None
     assert bridge.hot_map() == {"HOT1": "cto_signal"}
+
+
+# -- Solbix community calls (@csolbix) ------------------------------------------
+
+def test_solbix_call_and_outcome_map_to_distinct_kinds_and_carry_caller():
+    call = tg_to_event(json.dumps({
+        "mint": "8YEAVjdKTqAm4T7J62ou6w7xgJ1ZTfFun1TQcLGWpump",
+        "channel": "@csolbix", "feed_key": "@csolbix",
+        "feed_title": "Solbix Community Calls",
+        "feed_kind": "telegram_channel",
+        "alert_types": ["solbix_call"],
+        "symbol": "LOOONGINU", "market_cap_usd": 67920.0,
+        "caller": "pumper228", "caller_total_calls": 40, "caller_avg_x": 2.6,
+        "platform": "PumpFun",
+        "message_at": "2026-07-24T16:09:26+00:00",
+        "observed_at": "2026-07-24T16:09:28+00:00"}))
+    assert call.kind == "community_call"
+    assert call.source == "gmgn_tg"
+    assert call.payload["caller"] == "pumper228"
+    assert call.payload["caller_avg_x"] == 2.6
+    assert call.payload["caller_total_calls"] == 40
+    assert call.payload["platform"] == "PumpFun"
+    assert call.fields["caller_avg_x"].value == 2.6
+    assert call.fields["market_cap_usd"].value == 67920.0
+    assert round(call.lag_s) == 2
+
+    outcome = tg_to_event(json.dumps({
+        "mint": "8YEAVjdKTqAm4T7J62ou6w7xgJ1ZTfFun1TQcLGWpump",
+        "channel": "@csolbix", "feed_title": "Solbix Community Calls",
+        "alert_types": ["solbix_outcome"],
+        "symbol": "LOOONGINU", "market_cap_usd": 140546.0,
+        "outcome_x": 2.07, "outcome_elapsed_s": 240,
+        "mc_when_called_usd": 67920.0, "mc_now_usd": 140546.0,
+        "observed_at": "2026-07-24T16:13:53+00:00"}))
+    assert outcome.kind == "call_outcome"
+    assert outcome.payload["outcome_x"] == 2.07
+    assert outcome.payload["outcome_elapsed_s"] == 240
+    assert outcome.payload["mc_when_called_usd"] == 67920.0
+    assert outcome.fields["outcome_x"].value == 2.07
+    assert outcome.fields["mc_when_called_usd"].value == 67920.0
+    assert outcome.fields["mc_now_usd"].value == 140546.0
+
+
+def test_solbix_rows_reach_the_book_without_igniting_it_alone(tmp_path):
+    from v2.tokenbook import REPROMOTE_KINDS
+
+    assert "community_call" not in REPROMOTE_KINDS
+    assert "call_outcome" not in REPROMOTE_KINDS
+
+    data, bridge = make(tmp_path)
+    write_rows(data / "gmgn_telegram_adapter.jsonl", [
+        {"mint": "MSOLBIX", "channel": "@csolbix",
+         "alert_types": ["solbix_call"], "caller": "kadzko",
+         "observed_at": T0},
+        {"mint": "MSOLBIX", "channel": "@csolbix",
+         "alert_types": ["solbix_outcome"], "outcome_x": 5.1,
+         "observed_at": T0 + 600},
+    ])
+    assert bridge.drain_once() == 2
+    assert "MSOLBIX" in bridge.book.rows
+    assert bridge.book.rows["MSOLBIX"]["tier"] != "hot"

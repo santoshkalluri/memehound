@@ -44,6 +44,11 @@ TG_KIND = {
     "pump_dev_sold": "dev_sold", "pump_dev_bought": "dev_bought",
     "new_pool": "new_pool", "pump_completed": "pump_completed",
     "pump_koth": "koth", "lp_burn": "lp_burn",
+    # Solbix Community Calls: a caller nomination, and the later X-milestone
+    # outcome for that same call. Neither is in REPROMOTE_KINDS — a single
+    # community call must not ignite the book on its own; it counts as one
+    # more source in the overlap window.
+    "solbix_call": "community_call", "solbix_outcome": "call_outcome",
 }
 
 
@@ -217,7 +222,9 @@ def tg_to_event(line: str) -> Event | None:
                 break
     kind = kind or ("wallet_trade" if wallet and not mint else "tg_nomination")
     ev_fields = {}
-    for k in ("market_cap_usd", "liquidity_usd", "holders", "richness_score"):
+    for k in ("market_cap_usd", "liquidity_usd", "holders", "richness_score",
+              # Solbix: caller track record + the call/outcome market caps
+              "caller_avg_x", "outcome_x", "mc_when_called_usd", "mc_now_usd"):
         if d.get(k) is not None:
             ev_fields[k] = d[k]
     return Event(kind=kind, source=source,
@@ -238,7 +245,14 @@ def tg_to_event(line: str) -> Event | None:
                           "sol_amount": d.get("sol_amount"),
                           "usd_value": d.get("usd_value"),
                           "platform": d.get("platform"),
-                          "age": d.get("age")})
+                          "age": d.get("age"),
+                          "caller": d.get("caller"),
+                          "caller_avg_x": d.get("caller_avg_x"),
+                          "caller_total_calls": d.get("caller_total_calls"),
+                          "outcome_x": d.get("outcome_x"),
+                          "outcome_elapsed_s": d.get("outcome_elapsed_s"),
+                          "mc_when_called_usd": d.get("mc_when_called_usd"),
+                          "mc_now_usd": d.get("mc_now_usd")})
 
 
 class Bridge:
