@@ -139,6 +139,7 @@ copy:
   conviction_min_roster: 2     # roster-grade among them (sensors never lead)
   conviction_window_min: 60
   conviction_max_per_day: 6
+  conviction_sensor_waiver: 8  # 8+ independent sensors trip the pile-in without roster co-timing
   transfer_test_max_loss_usd: 10.0  # copies lost $10+ in the window -> stop copying
   transfer_test_min_closes: 10
   transfer_test_window_d: 7.0
@@ -226,6 +227,7 @@ mooner:                    # mooner flag: record-only Discord alerts (research 2
   min_handles: 3           # distinct X voices -> T2 (curated handle fires alone)
   handle_window_min: 360
   discord_per_hour: 6      # ping cap; overflow still recorded + shadow-marked
+  voice_per_handle_day: 3   # a caller who calls everything calls nothing
 
 exits:
   take_profit_pct: 100     # at +100%: sell half, trail the rest (moonbag)

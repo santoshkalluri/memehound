@@ -40,6 +40,8 @@ class MoonerFlag:
         self._curated_mtime = 0.0
         self._discord_hour = 0
         self._discord_sent = 0
+        self._voice_day = ""
+        self._voice_counts: dict[str, int] = {}
         self.fired: dict[str, float] = {}
         self.flag_rows: list[dict] = []      # recent, for the UI panel
         self._load()
@@ -52,7 +54,8 @@ class MoonerFlag:
 
     @property
     def enabled(self) -> bool:
-        return bool(self._mcfg("enabled", False))
+        return (bool(self._mcfg("enabled", False))
+                and not getattr(self, "force_disabled", False))
 
     def _state_path(self) -> str:
         return os.path.join(self.data_dir, STATE_FILE)
@@ -127,6 +130,17 @@ class MoonerFlag:
             del d[h]
         self._bound(self._handles)
         if handle in self.curated():
+            # per-handle daily cap (2026-07-24: one handle fired 20x/day and
+            # trusted-voice precision fell to 25% vs the 42% measured on
+            # FIRST mentions — a caller who calls everything calls nothing)
+            day = time.strftime("%F")
+            if day != self._voice_day:
+                self._voice_day, self._voice_counts = day, {}
+            cap = int(self._mcfg("voice_per_handle_day", 0) or 0)
+            n = self._voice_counts.get(handle, 0)
+            if cap and n >= cap:
+                return
+            self._voice_counts[handle] = n + 1
             self._fire(mint, tok, "trusted-voice",
                        {"handle": handle, "handles": len(d)})
         elif len(d) >= int(self._mcfg("min_handles", 3)):

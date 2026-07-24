@@ -127,3 +127,16 @@ def test_disabled_by_default(cfg):
     for i in range(8):
         mf.note_buy(MINT, f"W{i}", now + i, tok=hot_tok())
     assert not mf.audit.rows
+
+
+def test_trusted_voice_per_handle_daily_cap(cfg):
+    mf, _ = flag_for(cfg, voice_per_handle_day=2)
+    with open(os.path.join(cfg.data_dir, "mooner-handles.json"), "w",
+              encoding="utf-8") as f:
+        json.dump({"handles": ["loudguy"]}, f)
+    now = time.time()
+    for i in range(4):
+        mf.note_handle(f"V{i}" + MINT[2:], "loudguy", now + i, tok=hot_tok())
+    fired = [r for r in mf.audit.rows if r[1] == "mooner-flag"
+             and r[2]["reason"] == "trusted-voice"]
+    assert len(fired) == 2                         # capped, not 4

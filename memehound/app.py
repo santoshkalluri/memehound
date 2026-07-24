@@ -1142,10 +1142,17 @@ def lanes_snapshot(cfg, trader, reasons: dict | None = None) -> dict:
             "signals": recent_signals(cfg, trader)}
 
 
+_signals_cache: dict = {"t": 0.0, "rows": []}
+
+
 def recent_signals(cfg, trader, limit: int = 4) -> list[dict]:
     """The loud stuff, newest first, for the page-1 SIGNALS strip:
     🌕 mooner flags · ⚡ pile-in entries · 💎 convergence entries.
-    Works in the daemon AND the passive viewer (files + cached rows only)."""
+    Works in the daemon AND the passive viewer (files + cached rows only).
+    5s TTL — page-2 profiling showed per-frame reparses at 5.7% CPU."""
+    now_t = time.time()
+    if now_t - _signals_cache["t"] < 5.0:
+        return _signals_cache["rows"][:limit]
     out = []
     try:
         with open(os.path.join(cfg.data_dir, "mooner-flags.json"),
@@ -1172,6 +1179,7 @@ def recent_signals(cfg, trader, limit: int = 4) -> list[dict]:
     except Exception:
         pass
     out.sort(key=lambda r: -r["t"])
+    _signals_cache["t"], _signals_cache["rows"] = now_t, out
     return out[:limit]
 
 
@@ -1405,6 +1413,12 @@ class App:
         # a passive one-shot racing the daemon's ghost saves violates the
         # same two-engines-one-book rule the flags above protect
         self.trader.ghost.enabled = False
+        # the daemon is the sole DB-retention enforcer: a viewer sweeping
+        # caps too burned 14%+ CPU and raced the daemon (page-2 profile)
+        db = getattr(self.audit, "_db", None)
+        if db is not None:
+            db.enforce_retention = False
+        self.moonerflag.force_disabled = True   # viewer never pings/refires
         self.log("👓 daemon owns the book — running read-only")
 
     async def _st_token_intel(self, tok: Token):
@@ -2885,6 +2899,9 @@ class _PassiveTraderCache:
         return self._trader
 
 
+_launches_cache: dict = {}
+
+
 async def cmd_top(app: App):
     """Read-only live dashboard attached to the running watch daemon.
 
@@ -2997,9 +3014,15 @@ async def cmd_top(app: App):
 
     def launch_pipeline_rows() -> list[dict]:
         try:
-            with open(os.path.join(data, LAUNCHES_LIVE_FILE),
-                      encoding="utf-8") as f:
-                return (json.load(f) or {}).get("rows", []) or []
+            path = os.path.join(data, LAUNCHES_LIVE_FILE)
+            st = os.stat(path)
+            key = (st.st_mtime, st.st_size)
+            if _launches_cache.get("key") == key:
+                return _launches_cache["rows"]
+            with open(path, encoding="utf-8") as f:
+                rows = (json.load(f) or {}).get("rows", []) or []
+            _launches_cache["key"], _launches_cache["rows"] = key, rows
+            return rows
         except (OSError, ValueError):
             return []
 

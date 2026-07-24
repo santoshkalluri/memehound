@@ -883,11 +883,17 @@ class Trader:
         need = int(getattr(c, "conviction_min_wallets", 4))
         if len(d) < need:
             return False, roster
-        if len(roster) < int(getattr(c, "conviction_min_roster", 2)):
-            return False, roster
-        if self.clusters is not None \
-                and self.clusters.independent_count(d) < need:
+        independent = (self.clusters.independent_count(d)
+                       if self.clusters is not None else len(d))
+        if independent < need:
             return False, roster        # N wallets, one entity = one opinion
+        if len(roster) < int(getattr(c, "conviction_min_roster", 2)):
+            # sensor waiver (2026-07-24: the gate NEVER fired in 3 days —
+            # looong had 21 distinct sensors in one hour and 0 roster
+            # co-timing): a heavy independent sensor pile IS the signal
+            waiver = int(getattr(c, "conviction_sensor_waiver", 0) or 0)
+            if not waiver or independent < waiver:
+                return False, roster
         if now - self.conviction_last.get(mint, 0.0) < 86400:
             return False, roster
         if self.conviction_count >= int(getattr(c, "conviction_max_per_day",
@@ -1262,10 +1268,14 @@ class Trader:
                 # copy under the roster leader's name so leader-keep and the
                 # follow-out track a real proven wallet, not the sensor.
                 leader_wallet = max(roster, key=roster.get)
-            elif conviction and conv_roster:
-                # a sensor buy may TRIP the pile-in, but the entry books
-                # under the freshest roster leader — a sensor never leads
-                leader_wallet = max(conv_roster, key=conv_roster.get)
+            elif conviction:
+                # a sensor buy may TRIP the pile-in; the entry books under
+                # the freshest roster leader when one is in the window. A
+                # sensor-waiver pile (no roster co-timing) books under the
+                # triggering sensor — its copies still feed leader stats
+                # and the transfer test like any leader.
+                if conv_roster:
+                    leader_wallet = max(conv_roster, key=conv_roster.get)
                 conviction_used.append("sensor-watch-only")
             else:
                 if independent >= 2 and not roster_present:

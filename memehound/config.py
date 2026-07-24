@@ -184,6 +184,8 @@ DEFAULTS = {
                                        # second, never lead)
         "conviction_window_min": 60,
         "conviction_max_per_day": 6,
+        "conviction_sensor_waiver": 0, # >=N independent sensors waive the
+                                       # roster leg (0=off; deploy 8)
         # transfer test: stop copying a leader whose copies cost US real
         # money in the trailing window, regardless of his own record.
         # 0 = off. Deploy 10.
@@ -290,6 +292,8 @@ DEFAULTS = {
         "min_handles": 3,
         "handle_window_min": 360,
         "discord_per_hour": 6,
+        "voice_per_handle_day": 0,     # trusted-voice flags per handle/day
+                                       # (0=off; deploy 3)
     },
     "exits": {
         "take_profit_pct": 100,

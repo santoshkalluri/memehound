@@ -18,6 +18,11 @@ class LogDB:
     """
 
     STAGE_SWEEP_INTERVAL_S = 300.0     # per-stage cap sweeps (tests override)
+    # passive consumers (the top viewer) flip this off: retention sweeps are
+    # 6 index scans of a multi-GB DB plus gzip archiving — the DAEMON is the
+    # sole enforcer; a read-mostly viewer doing it too burned 14%+ CPU
+    # (page-2 profile 2026-07-24) and raced the daemon's own sweeps
+    enforce_retention = True
 
     def __init__(self, path: str, retention=None):
         self.path = path
@@ -186,7 +191,7 @@ class LogDB:
             fh.close()
 
     def _enforce_retention(self) -> None:
-        if not self._retention_enabled():
+        if not self.enforce_retention or not self._retention_enabled():
             return
         max_rows = self._retention_max_rows()
         if self._live_rows is None:

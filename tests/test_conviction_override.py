@@ -178,3 +178,24 @@ def test_pile_in_counters_survive_restart(cfg):
     t2 = Trader(cfg, cfg.data_dir)
     assert t2.conviction_count == 3                # restart must not refill
     assert MINT in t2.conviction_last
+
+
+def test_sensor_waiver_trips_pile_in_without_roster(cfg):
+    """B1 2026-07-24: 8+ independent sensors waive the roster leg (the gate
+    never fired in 3 days; looong had 21 sensors and no roster co-timing)."""
+    arm(cfg, conviction_sensor_waiver=8, conviction_min_wallets=4)
+    cfg._d["copy"]["sensor_quorum"] = True
+    tok = good_tok()
+    t = trader_for(cfg, tok)
+    t.recently_closed[MINT] = time.time()          # ops gate to punch through
+    now = time.time()
+
+    async def flow():
+        for i in range(7):
+            await t.on_wallet_event(buy(f"S{i}"), 80.0, copy_allowed=False)
+        assert MINT not in t.positions             # 7 sensors: not enough
+        await t.on_wallet_event(buy("S7"), 80.0, copy_allowed=False)
+
+    run(flow())
+    assert MINT in t.positions                     # 8th sensor tripped it
+    assert t.positions[MINT].reason.startswith("conviction:")
