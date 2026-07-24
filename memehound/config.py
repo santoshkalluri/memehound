@@ -190,6 +190,12 @@ DEFAULTS = {
         "transfer_test_max_loss_usd": 0.0,
         "transfer_test_min_closes": 10,
         "transfer_test_window_d": 7.0,
+        # accum-confluence paper lane + hold-share boost (audit 2026-07-24)
+        "accum_paper": False,          # deploy true: 39% moon10 measured
+        "accum_per_day": 6,
+        "accum_size_sol": 0.06,
+        "hold_share_boost": 1.0,       # deploy 1.25: >=50% of buyers still
+                                       # net-holding lifts moon10 15%->21%
         "max_pct_of_m5_vol": 2.0,
         "convergence_window_min": 30,
         "convergence_boost": 1.5,

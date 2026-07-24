@@ -339,6 +339,7 @@ class Trader:
         self._ledger_rows_cache: dict[str, tuple] = {}    # per-file trade rows
         self._log_once_at: dict[tuple, float] = {}        # feed line dedupe
         self.micro_bags: dict[str, dict] = {}   # trailed remainders (paper)
+        self._hold_flow: dict[str, dict] = {}   # mint -> wallet -> [bought, net]
         self.persist = True         # False = CLI one-shot beside the daemon          # mint -> closed ts
         self._regime_ok = True                                # log transitions once
         self.conv_scores: dict[str, float] = {}              # mint -> live conviction
@@ -349,6 +350,8 @@ class Trader:
         # per 24h. Persisted (a restart must not refill the daily budget).
         self.relook_count = 0
         self.relook_last: dict[str, float] = {}   # mint -> last re-look entry ts
+        self.accum_count = 0                      # accum-confluence lane/day
+        self.accum_last: dict[str, float] = {}
         # pile-in override (the Jimothy fix): rolling 60-min book of every
         # proven-wallet buy per mint — roster AND sensor — so accumulated
         # team evidence can punch through the ops gates that refuse each
@@ -462,6 +465,7 @@ class Trader:
             self.relook_count = int(st.get("relook_count", 0) or 0)
             self.explore_counts = dict(st.get("explore_counts", {}) or {})
             self.conviction_count = int(st.get("conviction_count", 0) or 0)
+            self.accum_count = int(st.get("accum_count", 0) or 0)
         # per-mint 24h re-look guard survives restarts regardless of day
         cut24 = time.time() - 86400
         self.relook_last = {m: ts for m, ts in
@@ -528,7 +532,8 @@ class Trader:
               "conviction_last": {m: ts for m, ts
                                   in self.conviction_last.items()
                                   if ts > time.time() - 86400},
-              "micro_bags": self.micro_bags}
+              "micro_bags": self.micro_bags,
+              "accum_count": self.accum_count}
         path = os.path.join(self.data_dir, STATE)
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -738,6 +743,7 @@ class Trader:
             self.relook_count = 0          # daily probe budgets reset with
             self.explore_counts = {}       # the trading day
             self.conviction_count = 0
+            self.accum_count = 0
 
     def live_breaker_status(self, sol_price: float) -> str | None:
         """Pure read: why live trading would be halted, or None.
@@ -863,6 +869,35 @@ class Trader:
                                                 6)):
             return False, roster
         return True, roster
+
+    def _note_hold_flow(self, mint: str, wallet: str, side: str,
+                        tokens: float) -> None:
+        if not tokens:
+            return
+        d = self._hold_flow.setdefault(mint, {})
+        cur = d.get(wallet, [0.0, 0.0])       # [bought, net]
+        if (side or "").upper() == "BUY":
+            cur = [cur[0] + tokens, cur[1] + tokens]
+        else:
+            cur = [cur[0], cur[1] - tokens]
+        d[wallet] = cur
+        d["_t"] = time.time()                 # mint-level recency stamp
+        if len(self._hold_flow) > 2000:
+            stale = sorted(self._hold_flow,
+                           key=lambda m: self._hold_flow[m].get("_t", 0))[:500]
+            for m in stale:
+                self._hold_flow.pop(m, None)
+
+    def hold_share(self, mint: str) -> tuple[float, int]:
+        """(share of tracked buyers still net-holding >10% of what they
+        bought, buyer count) — the 'are they STILL in it' reading."""
+        d = self._hold_flow.get(mint) or {}
+        rows = [(v[0], v[1]) for w, v in d.items()
+                if isinstance(v, list) and v[0] > 0]
+        if not rows:
+            return 0.0, 0
+        holding = sum(1 for b, n in rows if n > 0.1 * b)
+        return holding / len(rows), len(rows)
 
     def _note_budget_refusal(self, tok: Token, reason: str) -> None:
         """Audit an entry the daily budget refused — one row per mint per
@@ -1088,6 +1123,12 @@ class Trader:
         # leader-keep bookkeeping (real book): track OUR leader's flow on the
         # held position so a >=50% sell releases a kept clock (_exit_ladder).
         self._note_leader_flow(ev.mint, ev.wallet, ev.side, ev.token_amount)
+        # hold-share map (audit 2026-07-24): per-mint {wallet: net tokens} —
+        # BUYS add, SELLS SUBTRACT (tok.smart_buyers only ever grew).
+        # "smart wallets still HOLDING" lifted moon10 precision 15% -> 21%
+        # on the same coins; convergence sizing reads this at entry.
+        self._note_hold_flow(ev.mint, ev.wallet, ev.side,
+                             ev.token_amount or 0.0)
         if ev.side == "BUY" and ev.token_amount:
             self._leader_buy_tokens[(ev.mint, ev.wallet)] = (
                 ev.token_amount, ev.ts or time.time())
@@ -1305,7 +1346,15 @@ class Trader:
             return
         if convergence:
             tok.smart_buyers |= set(buys)
+            share, holders_n = self.hold_share(ev.mint)
             self.shadow.mark("convergence", tok)
+            if self.shadow.marks:
+                self.shadow.marks[-1]["f"]["hold_share"] = round(share, 2)
+            # buyers STILL net-holding = the strongest version of the
+            # signal (audit 2026-07-24: moon10 15% -> 21% on same coins);
+            # applied to sizing below
+            hold_boost = (float(getattr(c, "hold_share_boost", 1.0))
+                          if holders_n >= 3 and share >= 0.5 else 1.0)
         elif independent_wide >= 2:
             # ≥2 independent clusters inside the wide window but NOT the
             # normal one: shadow-score it, change nothing about the entry
@@ -1437,7 +1486,8 @@ class Trader:
         self.shadow.mark("copy-taken", tok)   # same phantom basis as skips
 
         sol = round(self._size_sol(tok, convergence, sol_price,
-                                   leader=leader_wallet) * size_mult, 4)
+                                   leader=leader_wallet) * size_mult
+                    * (hold_boost if convergence else 1.0), 4)
         if sol < 0.01:
             self.audit.write("copy", "skip", wallet=ev.wallet, mint=ev.mint,
                              decision="skip", reason="size-too-small",
@@ -3009,6 +3059,63 @@ class Trader:
             reason=branch if ok else "entry-gate",
             evidence={"branch": branch, "size_sol": sol,
                       "token": token_snapshot(tok)})
+
+    async def maybe_accum(self, tok: Token, sol_price: float):
+        """Accum-confluence lane (audit 2026-07-24, 5,696 labeled coins):
+        2+ hype families lit AND quiet-accumulation phase = 51.8% went 5x /
+        39.3% went 10x (base 4.8%), ~4 signals/day. Paper, no regime gate;
+        every safety gate applies; the lane's own ledger grades it."""
+        c = self.cfg.copy
+        if self.executor is not None or tok.mint in self.positions:
+            return
+        if tok.phase != "quiet-accum" or (tok.confluence or 0) < 2:
+            return
+        self.shadow.mark("accum-confluence", tok)
+        if not getattr(c, "accum_paper", False):
+            self.audit.write("strategy", "accum", mint=tok.mint,
+                             decision="shadow-only", reason="disabled",
+                             evidence={"token": token_snapshot(tok)})
+            return
+        now = time.time()
+        if now - self.accum_last.get(tok.mint, 0) < 86400:
+            return
+        if now - self.recently_closed.get(tok.mint, 0) < REENTRY_COOLDOWN_S:
+            return
+        self._rollover()
+        if self.accum_count >= int(getattr(c, "accum_per_day", 6)):
+            self.audit.write("strategy", "accum", mint=tok.mint,
+                             decision="skip", reason="daily-cap",
+                             evidence={"count": self.accum_count})
+            return
+        if len(self.positions) >= self._max_open() or self.breaker(sol_price):
+            self.audit.write("strategy", "accum", mint=tok.mint,
+                             decision="skip", reason="capacity")
+            return
+        # same safety bar as every other lane
+        trip_min = self.cfg.honeypot.min_roundtrip_pct
+        if (tok.safety < c.require_safety
+                or tok.mint_renounced is not True
+                or tok.freeze_renounced is not True
+                or (tok.roundtrip_pct is not None
+                    and tok.roundtrip_pct < trip_min)):
+            self.audit.write("strategy", "accum", mint=tok.mint,
+                             decision="reject", reason="safety",
+                             evidence={"token": token_snapshot(tok)})
+            return
+        sol = round(float(getattr(c, "accum_size_sol", 0.06)), 4)
+        if sol < 0.01:
+            return
+        ok = await self.open(tok, sol, "accum", "", sol_price)
+        if ok:
+            self.accum_count += 1
+            self.accum_last[tok.mint] = now
+            self.log(f"🌱 accum-confluence entry {tok.symbol}: "
+                     f"{tok.confluence} families lit while accumulating")
+        self.audit.write("strategy", "accum", mint=tok.mint,
+                         decision="enter" if ok else "blocked",
+                         reason="accum-confluence" if ok else "entry-gate",
+                         evidence={"size_sol": sol,
+                                   "token": token_snapshot(tok)})
 
     async def _maybe_explore_probe(self, lane: str, tok: Token,
                                    sol_price: float) -> bool:

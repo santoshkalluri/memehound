@@ -1429,6 +1429,15 @@ class App:
         except Exception:
             summary = None
         if not summary:
+            keys = getattr(st_mod, "last_unparsed_keys", None)
+            if keys and not getattr(self, "_st_shape_warned", False):
+                self._st_shape_warned = True
+                self.log(f"🧾 st first-buyers payload shape unrecognized — "
+                         f"row keys: {keys} (evidence stays unknown, "
+                         f"never fiction)")
+                self.audit.write("api", "st-first-buyers", decision="skip",
+                                 reason="unparsed-shape",
+                                 evidence={"keys": keys})
             return
         tok.st_first_buyers = int(summary["first_buyers"])
         tok.st_first_buyers_holding = int(summary["holding"])
@@ -1922,6 +1931,11 @@ class App:
                     reason=tok.phase,
                     evidence=token_snapshot(tok),
                 )
+                # accum-confluence (audit 2026-07-24: 39% went 10x): the
+                # mooner flag pings, the paper lane measures with money
+                self.moonerflag.note_scan(tok)
+                await self._strategy_call(
+                    "accum", tok, self.trader.maybe_accum(tok, solp))
         for tok in self.ranked:
             if tok.verdict == "🟢":
                 self.trader.shadow.mark("green", tok)

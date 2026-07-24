@@ -141,6 +141,10 @@ copy:
   transfer_test_max_loss_usd: 10.0  # copies lost $10+ in the window -> stop copying
   transfer_test_min_closes: 10
   transfer_test_window_d: 7.0
+  accum_paper: true        # accum-confluence lane: confl>=2 + quiet-accum = 39% moon10 measured
+  accum_per_day: 6
+  accum_size_sol: 0.06
+  hold_share_boost: 1.25   # >=50% of tracked buyers still holding -> bigger convergence stake
   max_pct_of_m5_vol: 2.0   # position ≤2% of 5-min volume so the exit is real
   convergence_window_min: 30  # ≥2 smart wallets buying within this = strongest signal
   convergence_boost: 1.5

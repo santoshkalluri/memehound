@@ -218,23 +218,46 @@ def summarize_first_buyers(res) -> dict | None:
     holding = sold = 0
     realized = 0.0
     for r in rows:
-        held = _f(r.get("held") if r.get("held") is not None
-                  else r.get("holding") if r.get("holding") is not None
-                  else r.get("balance"))
-        bought = _f(r.get("total_buy_amount") or r.get("bought")
-                    or r.get("total_bought") or r.get("buy_amount"))
+        held = _first_num(r, "held", "holding", "balance", "amount",
+                          "current_amount", "tokens_held", "holdingAmount")
+        sold_amt = _first_num(r, "sold", "sold_amount", "total_sold",
+                              "soldAmount")
+        bought = _first_num(r, "total_buy_amount", "bought", "total_bought",
+                            "buy_amount", "boughtAmount")
+        base = bought if bought > 0 else held + sold_amt
         still = bool(r.get("still_holding")) or (
-            held > 0 and (bought <= 0 or held / bought > 0.1))
+            held > 0 and (base <= 0 or held / base > 0.1))
         holding += int(still)
         sold += int(not still)
-        realized += _f((r.get("total") if isinstance(r.get("total"),
-                                                     (int, float)) else None)
-                       or r.get("realized") or r.get("realized_pnl_usd")
-                       or r.get("realizedPnl"))
+        realized += _first_num(r, "total", "realized", "realized_pnl_usd",
+                               "realizedPnl", "realized_usd", "pnl")
     n = len(rows)
+    if n >= 5 and holding == 0 and realized == 0.0:
+        # every buyer reading "fully exited, zero PnL" = the field names
+        # moved, not reality (audit 2026-07-24: 821/821 rows degenerate —
+        # the evidence card was fiction). Report UNKNOWN, keep one raw
+        # sample so the next probe fixes the mapping for real.
+        global last_unparsed_keys
+        last_unparsed_keys = sorted(rows[0].keys())[:16]
+        return None
     return {"first_buyers": n, "holding": holding, "sold": sold,
             "sold_pct": round(100.0 * sold / n, 1),
             "realized_usd": round(realized, 2)}
+
+
+last_unparsed_keys: list | None = None
+
+
+def _first_num(r: dict, *keys) -> float:
+    for k in keys:
+        v = r.get(k)
+        if isinstance(v, (int, float)):
+            return float(v)
+        if isinstance(v, str):
+            f = _f(v, default=None)
+            if f is not None:
+                return f
+    return 0.0
 
 
 async def first_buyers(cfg, budget: StBudget, mint: str) -> dict | None:

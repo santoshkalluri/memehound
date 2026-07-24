@@ -133,6 +133,19 @@ class MoonerFlag:
             self._fire(mint, tok, "x-chorus",
                        {"handles": sorted(d)[:8], "n": len(d)})
 
+    def note_scan(self, tok):
+        """T3 accum-confluence (audit 2026-07-24: 51.8% moon5+/39.3% moon10,
+        ~4/day — the strongest tested signal): 2+ hype families lit while
+        the coin is still in quiet accumulation."""
+        if not self.enabled or tok is None:
+            return
+        if (getattr(tok, "phase", "") == "quiet-accum"
+                and (getattr(tok, "confluence", 0) or 0) >= 2):
+            self._fire(tok.mint, tok, "accum-confluence",
+                       {"confluence": tok.confluence,
+                        "phase": tok.phase,
+                        "tape": getattr(tok, "tape_organic", None)})
+
     @staticmethod
     def _bound(book: dict, cap: int = 3000):
         if len(book) > cap:
