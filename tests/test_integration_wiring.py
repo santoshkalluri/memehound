@@ -50,6 +50,47 @@ def test_accum_lane_respects_safety_and_conditions(cfg):
     assert MINT not in t.positions
 
 
+class _SpyAudit:
+    def __init__(self):
+        self.rows = []
+
+    def write(self, stage, action, **fields):
+        self.rows.append({"stage": stage, "action": action, **fields})
+
+
+def test_accum_lane_rejects_red_verdict(cfg):
+    cfg._d["copy"]["accum_paper"] = True
+    t = Trader(cfg, cfg.data_dir, audit=(audit := _SpyAudit()))
+    red = accum_tok()
+    red.verdict = "🔴"
+    run(t.maybe_accum(red, 80.0))
+    assert MINT not in t.positions
+    rows = [r for r in audit.rows
+            if r["action"] == "accum" and r.get("reason") == "red-verdict"]
+    assert rows and rows[-1]["decision"] == "reject"
+
+
+def test_accum_lane_liquidity_floor_with_curve_unknown_pass(cfg):
+    """radar_gate's exact rule: thin measured liquidity rejects, but a
+    curve-phase pair reading 0 is UNKNOWN, not thin — it passes."""
+    cfg._d["copy"]["accum_paper"] = True
+    t = Trader(cfg, cfg.data_dir, audit=(audit := _SpyAudit()))
+    thin = accum_tok()
+    thin.liquidity_usd = t.cfg.radar.min_liquidity_usd - 1
+    run(t.maybe_accum(thin, 80.0))
+    assert MINT not in t.positions
+    rows = [r for r in audit.rows if r["action"] == "accum"
+            and r.get("reason") == "low-liquidity"]
+    assert rows and rows[-1]["decision"] == "reject"
+
+    m2 = "M2" + MINT[2:]
+    curve = accum_tok(mint=m2)
+    curve.liquidity_usd = 0.0
+    curve.dex = "pumpfun"                     # curve phase: 0 liq is unknown
+    run(t.maybe_accum(curve, 80.0))
+    assert m2 in t.positions
+
+
 def test_hold_share_subtracts_sells(cfg):
     t = Trader(cfg, cfg.data_dir)
     t._note_hold_flow(MINT, "W1", "BUY", 100.0)

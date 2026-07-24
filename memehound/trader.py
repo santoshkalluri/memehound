@@ -18,7 +18,7 @@ from . import sources as S
 from .conviction import LIQ_RUG_RATIO, ConvictionEngine
 from .ghost import BLOWOFF_BR, BLOWOFF_TREND, BLOWOFF_VOL5, FEAT_FRESH_S
 from .models import (Position, SOL_MINT, Token, USDC_MINT, WalletEvent,
-                     hands_for_row, wallet_tier)
+                     hands_for_row, is_curve_dex, wallet_tier)
 from .v2gate import BlockedGate
 
 LEDGER = "ledger.jsonl"
@@ -3124,6 +3124,23 @@ class Trader:
             self.audit.write("strategy", "accum", mint=tok.mint,
                              decision="reject", reason="safety",
                              evidence={"token": token_snapshot(tok)})
+            return
+        if tok.verdict == "🔴":
+            self.audit.write("strategy", "accum", mint=tok.mint,
+                             decision="reject", reason="red-verdict",
+                             evidence={"token": token_snapshot(tok)})
+            return
+        # liquidity floor — radar_gate's exact rule: curve-phase pairs read
+        # liquidity 0 from pair sources (no pool reserve exists yet); that
+        # zero is UNKNOWN, not thin, so it passes like it does at the radar
+        curve_liq_unknown = (tok.liquidity_usd <= 0
+                             and is_curve_dex(getattr(tok, "dex", "")))
+        if (tok.liquidity_usd < self.cfg.radar.min_liquidity_usd
+                and not curve_liq_unknown):
+            self.audit.write("strategy", "accum", mint=tok.mint,
+                             decision="reject", reason="low-liquidity",
+                             evidence={"liquidity_usd": tok.liquidity_usd,
+                                       "token": token_snapshot(tok)})
             return
         sol = round(float(getattr(c, "accum_size_sol", 0.06)), 4)
         if sol < 0.01:
