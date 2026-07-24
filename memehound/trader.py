@@ -345,6 +345,11 @@ class Trader:
         self._ledger_rows_cache: dict[str, tuple] = {}    # per-file trade rows
         self._log_once_at: dict[tuple, float] = {}        # feed line dedupe
         self.micro_bags: dict[str, dict] = {}   # trailed remainders (paper)
+        # lifetime realized P&L from closed micro-bags: bags leave the
+        # position book at keep time, so their money lives NOWHERE in
+        # positions/closed — without this accumulator the retained
+        # fallback and the equity curve silently drop every bag close
+        self.bag_realized_total = 0.0
         self._hold_flow: dict[str, dict] = {}   # mint -> wallet -> [bought, net]
         self.persist = True         # False = CLI one-shot beside the daemon          # mint -> closed ts
         self._regime_ok = True                                # log transitions once
@@ -482,6 +487,11 @@ class Trader:
                                 if ts > cut24}
         self.micro_bags = dict(st.get("micro_bags") or {})
         try:
+            self.bag_realized_total = float(st.get("bag_realized_total")
+                                            or 0.0)
+        except (TypeError, ValueError):
+            self.bag_realized_total = 0.0
+        try:
             self.overall_spent_sol = float(st["overall_spent_sol"])
             self.overall_spent_usd = float(st["overall_spent_usd"])
         except (KeyError, TypeError, ValueError):
@@ -539,6 +549,7 @@ class Trader:
                                   in self.conviction_last.items()
                                   if ts > time.time() - 86400},
               "micro_bags": self.micro_bags,
+              "bag_realized_total": self.bag_realized_total,
               "accum_count": self.accum_count}
         path = os.path.join(self.data_dir, STATE)
         tmp = path + ".tmp"
@@ -2537,6 +2548,7 @@ class Trader:
         fill = px * (1 - haircut)
         realized = (fill - b["entry_price"]) * b["qty"]
         self.day_realized_usd += realized
+        self.bag_realized_total += realized
         mult = fill / b["keep_px"] if b["keep_px"] else 0
         self.log(f"🎒 micro-bag close {b['symbol']}: ${realized:+.2f} "
                  f"({mult:.2f}x the kept price, {why})")
@@ -2624,7 +2636,8 @@ class Trader:
             total = (sum(p.realized_usd for p in self.closed)
                      + sum(p.realized_usd for p in self.positions.values())
                      + sum(p.unrealized_usd(prices.get(m, p.entry_price))
-                           for m, p in self.positions.items()))
+                           for m, p in self.positions.items())
+                     + self.bag_realized_total)   # bag money is real money
             self.equity.append([round(now, 1), round(total, 2)])
             del self.equity[:-288]
         self.shadow.fill(prices)
@@ -3280,9 +3293,11 @@ class Trader:
         open_unreal = sum(p.unrealized_usd(prices.get(m, p.entry_price))
                           for m, p in self.positions.items())
         open_banked = sum(p.realized_usd for p in self.positions.values())
-        # banked profit on still-open positions (post take-profit-half) counts
+        # banked profit on still-open positions (post take-profit-half) counts;
+        # closed micro-bags live in neither book, so their accumulator rides
+        # too — bag money must never go invisible when the ledger is unreadable
         retained_realized = (sum(p.realized_usd for p in self.closed)
-                             + open_banked)
+                             + open_banked + self.bag_realized_total)
         ledger_realized = self._ledger_realized_totals()
         if ledger_realized:
             realized, day_realized = ledger_realized

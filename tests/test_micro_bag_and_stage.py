@@ -119,6 +119,26 @@ def test_bags_survive_restart(cfg):
     assert MINT in t2.micro_bags
 
 
+def test_bag_pnl_visible_without_ledger_and_survives_restart(cfg):
+    """Closed bags live in neither positions nor closed — bag_realized_total
+    keeps their money visible in pnl_summary's retained fallback (no ledger
+    read) and it persists across restarts."""
+    t = Trader(arm(cfg), cfg.data_dir)
+    run(t.open(micro_tok(), 0.1, "copy:LEAD", "LEAD", 80.0))
+    run(t.close(MINT, 2.0, "trailing-stop", 80.0))
+    t._sweep_micro_bags({MINT: 5.0}, 80.0)
+    t._ledger_realized_totals = lambda: None        # retained fallback only
+    base = t.pnl_summary({})["realized_usd"]
+    t._sweep_micro_bags({MINT: 2.9}, 80.0)          # bag closes green
+    bag_pnl = t.bag_realized_total
+    assert bag_pnl > 0
+    assert abs(t.pnl_summary({})["realized_usd"]
+               - round(base + bag_pnl, 2)) < 0.05
+    # accumulator survives a restart
+    t2 = Trader(arm(cfg), cfg.data_dir)
+    assert abs(t2.bag_realized_total - bag_pnl) < 1e-9
+
+
 def _ghost(cfg, tmp_path):
     cfg._d.setdefault("ghost", {})["enabled"] = True
     cfg._d["ghost"]["stage_ladder"] = True
