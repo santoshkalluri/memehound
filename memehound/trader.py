@@ -51,13 +51,13 @@ WHALE_FOMO_MIN_ORGANIC = 40         # tape must be known AND organic (None fails
 # exits allowed to close an operator-HELD position: rug reflexes and the
 # reaper (a dead route is a fact, not a judgment); manual-* passes by prefix
 HOLD_EXEMPT_REASONS = {"rug-risk", "liquidity-rug", "warden-rug",
-                       "dead-token", "dev-sold"}
+                       "dead-token", "dev-sold", "route-stop"}
 # rug-class exits — every close(why=...) reason that means "the coin is
 # dying", grep-verified across trader.py + positionwarden.py. The micro-bag
 # keep must never trail a remainder of one of these (audit 2026-07-24:
 # warden-rug and rug-risk exits were keeping 12% bags of rugging coins).
 RUG_EXIT_REASONS = frozenset({"rug-risk", "liquidity-rug", "warden-rug",
-                              "dead-token", "dev-sold"})
+                              "dead-token", "dev-sold", "route-stop"})
 
 
 def trade_label(symbol: str, mint: str) -> str:
@@ -310,6 +310,8 @@ class Trader:
         # restart mid-watch just forfeits that one re-entry)
         self.second_look: dict[str, dict] = {}    # mint -> {leader_px, t, wallet}
         self.last_price_at: dict[str, float] = {}            # mint -> ts (reaper)
+        self.last_route_check: dict[str, float] = {}         # mint -> ts (route stop)
+        self.route_strikes: dict[str, int] = {}              # mint -> consecutive thin quotes
         self.recently_closed: dict[str, float] = {}
         # ticker-level relaunch guard: fresh-green LOSSES block the SYMBOL,
         # not just the mint — relaunch waves mint a fresh address every time
@@ -982,6 +984,18 @@ class Trader:
         if sol_price and tok.vol_m5:
             vol_cap = (tok.vol_m5 * c.max_pct_of_m5_vol / 100.0) / sol_price
             sol = min(sol, vol_cap)
+        # pool-depth cap: conviction says HOW MUCH we believe, the pool says
+        # HOW MUCH we can carry back out. Binds AFTER every conviction
+        # multiplier on purpose — the 3x convergence boost is exactly the
+        # lane that built the stakes we could not exit (BLACKJIM class).
+        # A curve-phase liquidity of 0 is UNKNOWN, not thin (HOPIUM
+        # 2026-07-14) — skip the cap there and let the m5-volume cap bind
+        # instead. Sizing to zero on a false zero would be the worse bug.
+        pool_pct = float(getattr(c, "max_pct_of_pool", 0.0) or 0.0)
+        if pool_pct > 0 and sol_price:
+            liq = float(getattr(tok, "liquidity_usd", 0.0) or 0.0)
+            if liq > 0:
+                sol = min(sol, (liq * pool_pct / 100.0) / sol_price)
         # lane-aware per-trade ceiling: the global cap was clipping the
         # concentration boost back down (convergence 3x -> effective ~1.5x).
         # Convergence and S-diamond copies get a higher ceiling; every other
@@ -2281,6 +2295,12 @@ class Trader:
         self.ghost.on_price(mint, price, now, cond=cond, veto=veto,
                             feats=feats, mcap=mcap)
         pos.peak_price = max(pos.peak_price, price)
+        # route health runs BEFORE the price ladder: the whole point is to
+        # leave while the door is still open, and every rule below waits on
+        # a print that arrives after the liquidity is gone. Self-rate-limited
+        # and a no-op unless exits.route_stop is on.
+        if await self._route_stop_check(mint, pos, price, sol_price, now):
+            return
         pnl = pos.pnl_pct(price)
         held_min = (now - pos.opened) / 60
         # slow-copy positions live on a day-scale clock: wide trail, long
@@ -2490,6 +2510,96 @@ class Trader:
                 return 0.0
         return price
 
+    async def _route_retention(self, pos: Position, price: float,
+                               sol_price: float) -> tuple[str, float]:
+        """What fraction of the PRINTED mark the real exit route still returns.
+
+        Quotes the whole stack out to SOL and compares the realizable price
+        against the feed print. Liquidity dies before price prints, so this
+        sees the door shrinking while the tape still looks fine — the 31%
+        of stop-outs already past -35% by the time price confirmed.
+
+        ("quoted", pct)  — Jupiter answered; pct 0 means no route at all
+        ("unknown", 0.0) — Jupiter unreachable: never judge on an outage
+        """
+        if price <= 0 or sol_price <= 0 or pos.qty <= 0:
+            return "unknown", 0.0
+        raw = int(pos.qty * 10 ** pos.decimals)
+        if raw <= 0:
+            return "unknown", 0.0
+        quote = await S.jup_quote(pos.mint, SOL_MINT, raw,
+                                  self.cfg.copy.slippage_bps)
+        out_sol = float((quote or {}).get("outAmount") or 0) / 1e9
+        if out_sol <= 0:
+            # no route for THIS token, or Jupiter itself is down. Same
+            # control probe the reaper uses — a feed outage must never be
+            # booked as a collapsed route.
+            control = await S.jup_quote(SOL_MINT, USDC_MINT, 10 ** 9)
+            if not (control or {}).get("outAmount"):
+                return "unknown", 0.0
+            return "quoted", 0.0
+        realizable = out_sol * sol_price / pos.qty
+        return "quoted", 100.0 * realizable / price
+
+    async def _route_stop_check(self, mint: str, pos: Position, price: float,
+                                sol_price: float, now: float) -> bool:
+        """Route-health exit — fires when the exit door shrinks, before the
+        price stop notices. Returns True when the position was closed.
+
+        The price stop stays fully armed as the backstop; this only ever
+        leaves EARLIER, never later.
+        """
+        e = self.cfg.exits
+        if not getattr(e, "route_stop", False):
+            return False
+        # explicit 0 means "check every ladder call" — don't let `or 60`
+        # silently resurrect the default on a deliberate zero
+        interval = getattr(e, "route_check_interval_s", None)
+        interval = 60.0 if interval is None else float(interval)
+        if now - self.last_route_check.get(mint, 0.0) < interval:
+            return False
+        # dust is not worth a quote call (and its route is always thin)
+        if price * pos.qty < float(getattr(e, "route_min_pos_usd", 5.0) or 0.0):
+            return False
+        self.last_route_check[mint] = now
+        status, retention = await self._route_retention(pos, price, sol_price)
+        if status == "unknown":
+            self.audit.write("trade", "route_check_deferred", mint=mint,
+                             decision="wait", reason="feed-outage")
+            return False
+        soft = float(getattr(e, "route_exit_retention_pct", 85.0))
+        hard = float(getattr(e, "route_hard_retention_pct", 70.0))
+        need = max(1, int(getattr(e, "route_confirm", 2) or 1))
+        if retention >= soft:
+            self.route_strikes.pop(mint, None)
+            return False
+        strikes = self.route_strikes.get(mint, 0) + 1
+        self.route_strikes[mint] = strikes
+        # a shallow degrade needs confirmation (one bad quote is noise); a
+        # hard one does not — waiting is the exact latency we are buying out
+        if retention > hard and strikes < need:
+            self.audit.write("trade", "route_degraded", mint=mint,
+                             decision="watch", reason="route-thin",
+                             evidence={"retention_pct": round(retention, 1),
+                                       "soft_pct": soft, "hard_pct": hard,
+                                       "strikes": strikes, "need": need})
+            return False
+        self.log(f"🚪 route stop on {pos.symbol}: exit returns "
+                 f"{retention:.0f}% of mark (floor {soft:.0f}%)")
+        self.journal("route_stop", mint=mint, symbol=pos.symbol,
+                     retention_pct=round(retention, 1), strikes=strikes)
+        self.audit.write("trade", "route_stop", mint=mint, decision="exit",
+                         reason="route-collapsed",
+                         evidence={"retention_pct": round(retention, 1),
+                                   "soft_pct": soft, "hard_pct": hard,
+                                   "strikes": strikes, "price": price})
+        self.route_strikes.pop(mint, None)
+        # book at the price the ROUTE quoted, not the tape print — that
+        # realizable number is the whole point of the check
+        fill = price * retention / 100.0 if retention > 0 else 0.0
+        return await self.close(mint, fill, "route-stop", sol_price,
+                                force=True)
+
     async def _reaper_verdict(self, pos: Position,
                               sol_price: float) -> tuple[str, float]:
         """A dead-token verdict needs live evidence. Returns:
@@ -2612,6 +2722,14 @@ class Trader:
         # second-look watches ride the same sweep (runs every scan)
         await self._second_look_sweep(sol_price)
 
+        # route-stop bookkeeping is per-OPEN-position; drop closed mints so a
+        # re-entry starts with a clean strike count
+        for m in list(self.route_strikes):
+            if m not in self.positions:
+                self.route_strikes.pop(m, None)
+        for m in list(self.last_route_check):
+            if m not in self.positions:
+                self.last_route_check.pop(m, None)
         # GC the convergence windows so multi-day runs don't accrete mints
         cutoff = now - self.cfg.copy.convergence_window_min * 60
         for m in list(self.recent_buys):

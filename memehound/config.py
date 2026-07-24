@@ -199,6 +199,12 @@ DEFAULTS = {
         "hold_share_boost": 1.0,       # deploy 1.25: >=50% of buyers still
                                        # net-holding lifts moon10 15%->21%
         "max_pct_of_m5_vol": 2.0,
+        # pool-depth stake cap (deploy 1.0): stake <= this % of the entry
+        # pool, applied AFTER every conviction multiplier. Conviction sizes
+        # belief; the pool sizes the exit. 0 = off. A curve-phase liquidity
+        # of 0 is unknown, not thin — the cap skips it rather than sizing to
+        # zero (HOPIUM 2026-07-14).
+        "max_pct_of_pool": 0.0,
         "convergence_window_min": 30,
         "convergence_boost": 1.5,
         "convergence_size_mult": 1.0,     # concentration sizing (deploy 3.0)
@@ -355,6 +361,22 @@ DEFAULTS = {
         # the clock.
         "leader_keep": False,
         "dead_after_min": 10,       # no price/route this long -> write it off as a loss
+        # ROUTE STOP (deploy true): the price stop is the last to know —
+        # 31% of stop-outs fired already past -35% because liquidity dies
+        # before price prints. This quotes the real exit for the whole stack
+        # and leaves when the realizable price falls away from the mark.
+        # The price stop stays armed as the backstop; this only ever leaves
+        # EARLIER. A Jupiter outage is never an exit (control probe, same as
+        # the reaper). dead-token is the terminal case of the same disease.
+        "route_stop": False,
+        "route_check_interval_s": 60,     # per position; one quote per check.
+                                          # 0 = every ladder call (a tick can
+                                          # fire every ~2s per position — that
+                                          # is a Jupiter rate-limit risk)
+        "route_exit_retention_pct": 85.0, # below this = thin (needs confirm)
+        "route_hard_retention_pct": 70.0, # below this = leave on first read
+        "route_confirm": 2,               # consecutive thin quotes in [hard,soft)
+        "route_min_pos_usd": 5.0,         # dust: not worth the quote call
     },
     "alerts": {
         "webhook_url": "",          # optional: Discord webhook or any JSON endpoint
