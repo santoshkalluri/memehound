@@ -1385,6 +1385,13 @@ class Trader:
             )
             return
         size_mult = 1.0
+        if (not convergence and not conviction_used
+                and self.lane_size_mult(False, leader_wallet) <= 1.0):
+            # solo scalp-copies leak by construction (measured 48h: leader
+            # +14.6% median on his wins -> us -3.0% on the same coins; all
+            # copy profit comes from runners). Plain solo copies ride at
+            # reduced stake; convergence/pile-in/S💎-led keep full size.
+            size_mult *= float(getattr(c, "solo_copy_size_mult", 1.0))
         if not convergence:
             failed = self._transfer_test_failed(leader_wallet)
             if failed:
@@ -1416,7 +1423,7 @@ class Trader:
                                      evidence={"muted": muted,
                                                "token": token_snapshot(tok)})
                     return
-                size_mult = mult
+                size_mult *= mult      # composes with the solo-copy discount
                 self.log(f"🔇 {ev.wallet[:6]}… muted ({muted}) — copying at "
                          f"{mult:.0%} size")
                 self.audit.write("copy", "size", wallet=ev.wallet,

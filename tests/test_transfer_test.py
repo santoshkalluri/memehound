@@ -129,3 +129,19 @@ def test_watch_tier_wallets_never_lead_a_copy(cfg):
     run(app.on_event(buy("WATCHY")))
     run(app.on_event(buy("ROSTERGUY")))
     assert sent == [False, True]
+
+
+def test_solo_copies_ride_at_reduced_stake(cfg):
+    cfg._d["copy"]["solo_copy_size_mult"] = 0.5
+    full = trader_for(cfg, good_tok())
+    cfg2 = cfg
+    run(full.on_wallet_event(buy("SOLOGUY"), 80.0, copy_allowed=True))
+    assert MINT in full.positions
+    half_sol = full.positions[MINT].sol_in
+
+    cfg._d["copy"]["solo_copy_size_mult"] = 1.0
+    m2 = "M2" + MINT[2:]
+    t2 = trader_for(cfg, good_tok(mint=m2))
+    run(t2.on_wallet_event(buy("SOLOGUY", mint=m2), 80.0, copy_allowed=True))
+    full_sol = t2.positions[m2].sol_in
+    assert abs(half_sol - full_sol * 0.5) < 1e-6

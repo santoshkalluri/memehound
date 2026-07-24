@@ -229,6 +229,8 @@ DEFAULTS = {
         "slippage_bps": 250,
         "sim_haircut_pct": 1.5,
         "max_entry_slip_pct": 10,   # skip copies filling >10% over the leader
+        "solo_copy_size_mult": 1.0, # plain solo copies stake mult (deploy 0.5:
+                                    # scalp-copies leak, runners pay)
         "max_chase_m5_pct": 30,     # don't copy a leader chasing a +30% 5-min candle
         "second_look": True,        # re-examine slip/chase skips: 310 graded skips
                                     # had median -34.8%@1h (guards right) but 14
