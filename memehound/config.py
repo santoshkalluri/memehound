@@ -287,6 +287,11 @@ DEFAULTS = {
     },
     "exits": {
         "take_profit_pct": 100,
+        # micro-bag (2026-07-24 backtest: +28% book, red ~flat): a micro-cap
+        # FULL exit keeps a trailed remainder. 0 = off (deploy 25000).
+        "micro_bag_liq_max": 0,
+        "micro_bag_frac": 0.12,
+        "micro_bag_trail_pct": 40,
         # most winners peak below +100% and banked NOTHING (capture-of-peak
         # 0.15, autopsy 07-10): an earlier quarter banks the mid-size runs
         "early_tp_pct": 40,
@@ -485,6 +490,8 @@ DEFAULTS = {
                                     # each key under its own 1 rps ceiling)
     "ghost": {                      # paper-on-paper A/B sidecar (ghost.py)
         "enabled": False,
+        "stage_ladder": False,      # 2026-07-24 hybrid A/B: micro entries
+                                    # (pool < 25k) ride +150/+300 rungs
         "moonshot_ladder": False,   # winner-study 2026-07-11 exit ladder:
                                     # bank 25% at +50% (50% on blow-off tape),
                                     # trail 50%-wide until 5x, then 30%

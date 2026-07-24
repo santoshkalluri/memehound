@@ -1828,6 +1828,8 @@ class App:
     def _price_fill_mints(self, prices: dict[str, float],
                           now: float) -> list[str]:
         open_need = [m for m in self.trader.positions if m not in prices]
+        open_need += [m for m in getattr(self.trader, "micro_bags", {})
+                      if m not in prices and m not in open_need]
         # ghost-held mints (real bot exited, ghost still riding) price on the
         # same sweep — a handful of extra free Jupiter lookups at most
         ghost = getattr(self.trader, "ghost", None)

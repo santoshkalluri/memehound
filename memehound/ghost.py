@@ -96,6 +96,21 @@ FEAT_FRESH_S = 600           # mark-time features stick this long (like cond);
 # "we sold the lot and it went 2M→100M without us". Winners only: a shallow
 # bank plus a deep trail CAN print a small loser, and losers never bag.
 BAG_FRAC = 0.20
+
+# stage-scaled micro ladder (backtest 2026-07-24, 162 replayed positions:
+# +79% vs the current ladder, robust +$454..490 across knob sweeps; cost =
+# median trade turns red — the moonshot side of the two-trader doctrine)
+STAGE_LIQ_MAX = 25_000       # "micro" = entry pool below this
+STAGE_R1_X = 2.5             # first bank at +150% (real book banks +40%)
+STAGE_R2_X = 4.0             # second bank at +300%
+STAGE_STOP_X = 0.80          # same -20% stop as the real book
+STAGE_TRAIL_KEEP = 0.50      # wide 50% trail once R1 armed...
+STAGE_TIGHT_KEEP = 0.70      # ...tighten to 30% past 5x
+STAGE_TIGHT_X = 5.0
+STAGE_BAG_FRAC = 0.12        # final close keeps a trailed moonbag
+STAGE_BAG_TRAIL = 0.40       # bag sells 40% off its own peak
+STAGE_CONFIRM_X = 1.4        # below the real book's first rung the A/B is
+                             # non-differential: mirror the real close
 # --- leader-keep (ghost.leader_keep) -----------------------------------------
 # a leader sell of >=50% of the tokens we watched them accumulate since our
 # entry counts as "leader exited" — smaller trims are how diamond hands bank
@@ -110,6 +125,7 @@ class Ghost:
         # new opens follow this policy; in-flight positions keep the policy
         # they opened under (recorded per-position as p["policy"])
         self.moonshot = bool(getattr(g, "moonshot_ladder", False)) if g else False
+        self.stage = bool(getattr(g, "stage_ladder", False)) if g else False
         self.diamond = bool(getattr(g, "diamond_bag", False)) if g else False
         self.leader_keep = bool(getattr(g, "leader_keep", False)) if g else False
         self.log = log or (lambda *_: None)
@@ -148,7 +164,9 @@ class Ghost:
                 "thin": bool(entry_liq and entry_liq < THIN_LIQ_USD),
                 "state": "open", "opened": now, "last_px_t": now,
                 "last_px": price,
-                "policy": "ladder" if self.moonshot else "classic",
+                "policy": ("stage" if (self.stage and entry_liq
+                                       and entry_liq < STAGE_LIQ_MAX)
+                           else "ladder" if self.moonshot else "classic"),
                 # leader-keep bookkeeping: who led us in, their measured
                 # temperament, and their observed token flow since our entry
                 # (the trigger buy seeds it — zero seed = unobservable =
@@ -218,6 +236,10 @@ class Ghost:
             p["feat_t"] = now
         if mcap:
             p["mcap"] = mcap
+        if p.get("policy") == "stage":
+            self._stage(p, price, now)     # handles its own moonbag trail
+            self._save(now)
+            return
         if p["state"] == "moonbag":
             self._save(now)
             return
@@ -263,6 +285,73 @@ class Ghost:
                           "peak": p["peak"], "banked": round(p["banked"], 2),
                           "pnl": round(p["banked"] - p["invested"], 2)})
         self._save(now)
+
+    # --------------------------------------------------- stage-scaled micro
+    def _stage(self, p: dict, price: float, now: float):
+        """Micro-caps hold for +150%/+300% behind the same -20% stop; wide
+        trail; final close keeps a 12% moonbag trailed 40% off its peak."""
+        mint = p["mint"]
+        x = price / p["e"]
+        if p["state"] == "moonbag":
+            p["bag_peak"] = max(p.get("bag_peak", price), price)
+            if price <= p["bag_peak"] * (1 - STAGE_BAG_TRAIL):
+                p["banked"] += p["tokens"] * price
+                p["tokens"] = 0.0
+                p["state"] = "closed"
+                self._ledger({"t": now, "ev": "stage-bag-close",
+                              "mint": mint, "price": price,
+                              "policy": "stage",
+                              "banked": round(p["banked"], 2),
+                              "pnl": round(p["banked"] - p["invested"], 2)})
+            return
+        if not p.get("sb1") and x <= STAGE_STOP_X:
+            p["banked"] += p["tokens"] * price
+            p["tokens"] = 0.0
+            p["state"] = "closed"
+            self._ledger({"t": now, "ev": "stage-stop", "mint": mint,
+                          "price": price, "policy": "stage",
+                          "banked": round(p["banked"], 2),
+                          "pnl": round(p["banked"] - p["invested"], 2)})
+            return
+        if not p.get("sb1") and x >= STAGE_R1_X:
+            sell = p["tokens"] * 0.25
+            p["tokens"] -= sell
+            p["banked"] += sell * price
+            p["sb1"] = True
+            self._ledger({"t": now, "ev": "stage-bank1", "mint": mint,
+                          "price": price, "usd": round(sell * price, 2)})
+        elif p.get("sb1") and not p.get("sb2") and x >= STAGE_R2_X:
+            sell = p["tokens"] * 0.5
+            p["tokens"] -= sell
+            p["banked"] += sell * price
+            p["sb2"] = True
+            self._ledger({"t": now, "ev": "stage-bank2", "mint": mint,
+                          "price": price, "usd": round(sell * price, 2)})
+        if (p.get("sb1") and p["tokens"] > 0
+                and p["peak"] >= STAGE_R1_X * p["e"]):
+            keep = (STAGE_TIGHT_KEEP if p["peak"] >= STAGE_TIGHT_X * p["e"]
+                    else STAGE_TRAIL_KEEP)
+            if price <= keep * p["peak"]:
+                bag = p["tokens"] * STAGE_BAG_FRAC
+                p["banked"] += (p["tokens"] - bag) * price
+                p["tokens"] = bag
+                p["bag_peak"] = price
+                p["state"] = "moonbag"
+                self._ledger({"t": now, "ev": "stage-trail-close",
+                              "mint": mint, "price": price,
+                              "peak": p["peak"], "policy": "stage",
+                              "banked": round(p["banked"], 2),
+                              "pnl": round(p["banked"] - p["invested"], 2)})
+                return
+        if (p["state"] == "open" and not p.get("sb1")
+                and now - p["opened"] > 360 * 60):
+            p["banked"] += p["tokens"] * price
+            p["tokens"] = 0.0
+            p["state"] = "closed"
+            self._ledger({"t": now, "ev": "stage-maxhold", "mint": mint,
+                          "price": price, "policy": "stage",
+                          "banked": round(p["banked"], 2),
+                          "pnl": round(p["banked"] - p["invested"], 2)})
 
     # ------------------------------------------------------- moonshot ladder
     def _ladder(self, p: dict, price: float, now: float):
@@ -449,7 +538,9 @@ class Ghost:
             # "confirmed" = the policy's first divergence point: the +50%
             # bank for the ladder, add-1 (1.75x) for the classic policy —
             # so each A/B isolates behavior past its own checkpoint
-            bar = (LADDER_BANK_X if p.get("policy") in ("ladder", "leader-keep")
+            bar = (STAGE_CONFIRM_X if p.get("policy") == "stage"
+                   else LADDER_BANK_X
+                   if p.get("policy") in ("ladder", "leader-keep")
                    else CONFIRM1_X)
             if p["peak"] < bar * p["e"] and not p.get("kept"):
                 px = price or 0.0

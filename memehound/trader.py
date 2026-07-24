@@ -338,6 +338,7 @@ class Trader:
         self._ledger_totals_cache: dict[str, tuple] = {}  # per-file P&L sums
         self._ledger_rows_cache: dict[str, tuple] = {}    # per-file trade rows
         self._log_once_at: dict[tuple, float] = {}        # feed line dedupe
+        self.micro_bags: dict[str, dict] = {}   # trailed remainders (paper)
         self.persist = True         # False = CLI one-shot beside the daemon          # mint -> closed ts
         self._regime_ok = True                                # log transitions once
         self.conv_scores: dict[str, float] = {}              # mint -> live conviction
@@ -469,6 +470,7 @@ class Trader:
         self.conviction_last = {m: ts for m, ts in
                                 (st.get("conviction_last") or {}).items()
                                 if ts > cut24}
+        self.micro_bags = dict(st.get("micro_bags") or {})
         try:
             self.overall_spent_sol = float(st["overall_spent_sol"])
             self.overall_spent_usd = float(st["overall_spent_usd"])
@@ -525,7 +527,8 @@ class Trader:
               "conviction_count": self.conviction_count,
               "conviction_last": {m: ts for m, ts
                                   in self.conviction_last.items()
-                                  if ts > time.time() - 86400}}
+                                  if ts > time.time() - 86400},
+              "micro_bags": self.micro_bags}
         path = os.path.join(self.data_dir, STATE)
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -2058,6 +2061,33 @@ class Trader:
             fill = proceeds_usd / sell_qty if sell_qty else pos.entry_price
         else:
             fill = price * (1 - haircut)
+            # MICRO-BAG (backtest 2026-07-24: +28% book P&L, red rate ~flat):
+            # a micro-cap full exit keeps a small trailed remainder — 14/106
+            # sub-$25k-pool exits ran 3x+ AFTER we sold everything (max 283x).
+            # Bags that just sit LOSE (-$111); the 40% peak-trail flips them
+            # (+$144). Paper only; rug-reflex exits keep nothing.
+            ecfg = self.cfg.exits
+            bag_liq = float(getattr(ecfg, "micro_bag_liq_max", 0) or 0)
+            if (fraction >= 1.0 and bag_liq > 0
+                    and (getattr(pos, "entry_liq", 0) or 0) < bag_liq
+                    and why not in ("dev-sold", "liquidity-rug",
+                                    "dead-token")
+                    and mint not in self.micro_bags and pos.qty > 0):
+                bag_qty = pos.qty * float(getattr(ecfg, "micro_bag_frac",
+                                                  0.12))
+                pos.qty -= bag_qty
+                now_t = time.time()
+                self.micro_bags[mint] = {
+                    "mint": mint, "symbol": pos.symbol, "qty": bag_qty,
+                    "entry_price": pos.entry_price, "keep_px": fill,
+                    "peak": fill, "last_px": fill, "last_px_t": now_t,
+                    "t": now_t, "from": why}
+                self.log(f"🎒 micro-bag: keeping "
+                         f"{getattr(ecfg, 'micro_bag_frac', 0.12):.0%} of "
+                         f"{pos.symbol} to trail (entry pool "
+                         f"${getattr(pos, 'entry_liq', 0):,.0f})")
+                self.journal("bag_kept", mint=mint, symbol=pos.symbol,
+                             qty=bag_qty, price=fill, exit_reason=why)
             sell_qty = pos.qty * fraction
         realized = (fill - pos.entry_price) * sell_qty
         pos.realized_usd += realized
@@ -2408,11 +2438,54 @@ class Trader:
         self.last_price_at[mint] = now
         await self._exit_ladder(mint, pos, tok, price, sol_price, now)
 
+    def _sweep_micro_bags(self, prices: dict, sol_price: float):
+        """Trail the kept remainders: sell a bag when it falls
+        micro_bag_trail_pct off its post-keep peak; a bag with no price
+        print for 24h books at its last known print (never rides blind)."""
+        e = self.cfg.exits
+        trail = float(getattr(e, "micro_bag_trail_pct", 40)) / 100.0
+        haircut = self.cfg.copy.sim_haircut_pct / 100.0
+        now = time.time()
+        for mint in list(self.micro_bags):
+            b = self.micro_bags[mint]
+            px = prices.get(mint) or 0.0
+            if px > 0:
+                b["peak"] = max(b["peak"], px)
+                b["last_px"], b["last_px_t"] = px, now
+                if px <= b["peak"] * (1 - trail):
+                    self._close_micro_bag(mint, px, "micro-bag-trail",
+                                          haircut)
+            elif now - b.get("last_px_t", b["t"]) > 24 * 3600:
+                self._close_micro_bag(mint, b.get("last_px")
+                                      or b["keep_px"], "micro-bag-stale",
+                                      haircut)
+
+    def _close_micro_bag(self, mint: str, px: float, why: str,
+                         haircut: float):
+        b = self.micro_bags.pop(mint, None)
+        if not b:
+            return
+        fill = px * (1 - haircut)
+        realized = (fill - b["entry_price"]) * b["qty"]
+        self.day_realized_usd += realized
+        mult = fill / b["keep_px"] if b["keep_px"] else 0
+        self.log(f"🎒 micro-bag close {b['symbol']}: ${realized:+.2f} "
+                 f"({mult:.2f}x the kept price, {why})")
+        self.journal("close", mint=mint, symbol=b["symbol"], fraction=1.0,
+                     price=fill, pnl_usd=round(realized, 2), reason=why,
+                     entry_price=b["entry_price"], mode="PAPER")
+        self.audit.write("trade", "micro-bag", mint=mint, decision="close",
+                         reason=why,
+                         evidence={"pnl_usd": round(realized, 2),
+                                   "kept_at": b["keep_px"], "peak": b["peak"],
+                                   "from": b.get("from")})
+
     async def refresh(self, prices: dict[str, float],
                       tokens: dict[str, Token], sol_price: float):
         """Run the exit ladder over every open position."""
         e = self.cfg.exits
         now = time.time()
+        self._sweep_micro_bags(prices, sol_price)
         for mint in list(self.positions):
             pos = self.positions.get(mint)
             if pos is None:     # closed mid-sweep by tick/warden/manual —
