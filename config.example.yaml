@@ -33,6 +33,7 @@ event_bus:
   raw_archive_enabled: true
   raw_archive_dir: raw     # compressed provider payload archive under data/
   raw_archive_max_payload_bytes: 2000000
+  raw_archive_keep_days: 7 # day-dirs older than this are pruned hourly (0 = keep forever)
 
 pricing:
   jupiter_cache_ttl_s: 30   # reuse routed prices inside one scan burst

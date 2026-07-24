@@ -52,6 +52,12 @@ WHALE_FOMO_MIN_ORGANIC = 40         # tape must be known AND organic (None fails
 # reaper (a dead route is a fact, not a judgment); manual-* passes by prefix
 HOLD_EXEMPT_REASONS = {"rug-risk", "liquidity-rug", "warden-rug",
                        "dead-token", "dev-sold"}
+# rug-class exits — every close(why=...) reason that means "the coin is
+# dying", grep-verified across trader.py + positionwarden.py. The micro-bag
+# keep must never trail a remainder of one of these (audit 2026-07-24:
+# warden-rug and rug-risk exits were keeping 12% bags of rugging coins).
+RUG_EXIT_REASONS = frozenset({"rug-risk", "liquidity-rug", "warden-rug",
+                              "dead-token", "dev-sold"})
 
 
 def trade_label(symbol: str, mint: str) -> str:
@@ -2128,8 +2134,7 @@ class Trader:
             bag_liq = float(getattr(ecfg, "micro_bag_liq_max", 0) or 0)
             if (fraction >= 1.0 and bag_liq > 0
                     and (getattr(pos, "entry_liq", 0) or 0) < bag_liq
-                    and why not in ("dev-sold", "liquidity-rug",
-                                    "dead-token")
+                    and why not in RUG_EXIT_REASONS
                     and mint not in self.micro_bags and pos.qty > 0):
                 bag_qty = pos.qty * float(getattr(ecfg, "micro_bag_frac",
                                                   0.12))
@@ -2499,7 +2504,8 @@ class Trader:
     def _sweep_micro_bags(self, prices: dict, sol_price: float):
         """Trail the kept remainders: sell a bag when it falls
         micro_bag_trail_pct off its post-keep peak; a bag with no price
-        print for 24h books at its last known print (never rides blind)."""
+        print for 24h is dead-route — books at ZERO (never rides blind,
+        never books a rugged coin at its stale pre-rug print)."""
         e = self.cfg.exits
         trail = float(getattr(e, "micro_bag_trail_pct", 40)) / 100.0
         haircut = self.cfg.copy.sim_haircut_pct / 100.0
@@ -2514,9 +2520,10 @@ class Trader:
                     self._close_micro_bag(mint, px, "micro-bag-trail",
                                           haircut)
             elif now - b.get("last_px_t", b["t"]) > 24 * 3600:
-                self._close_micro_bag(mint, b.get("last_px")
-                                      or b["keep_px"], "micro-bag-stale",
-                                      haircut)
+                # 24h without a print = the route is dead — book at ZERO
+                # (reaper semantics), never at the last print: a bag whose
+                # coin rugged must not book its stale pre-rug price
+                self._close_micro_bag(mint, 0.0, "micro-bag-dead", haircut)
 
     def _close_micro_bag(self, mint: str, px: float, why: str,
                          haircut: float):

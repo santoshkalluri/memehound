@@ -51,14 +51,42 @@ def test_micro_full_exit_keeps_trailed_bag(cfg):
 
 def test_no_bag_on_rug_exits_or_big_pools(cfg):
     t = Trader(arm(cfg), cfg.data_dir)
-    run(t.open(micro_tok(), 0.1, "copy:LEAD", "LEAD", 80.0))
-    run(t.close(MINT, 0.5, "dev-sold", 80.0))
-    assert MINT not in t.micro_bags                 # rug reflex keeps nothing
+    # EVERY rug-class reason keeps nothing — the audit found warden-rug and
+    # rug-risk exits trailing 12% bags of rugging coins
+    from memehound.trader import RUG_EXIT_REASONS
+    assert {"dev-sold", "liquidity-rug", "dead-token",
+            "warden-rug", "rug-risk"} <= set(RUG_EXIT_REASONS)
+    for i, why in enumerate(sorted(RUG_EXIT_REASONS)):
+        m = f"R{i}" + MINT[2:]
+        run(t.open(micro_tok(mint=m), 0.1, "copy:LEAD", "LEAD", 80.0))
+        run(t.close(m, 0.5, why, 80.0, force=True))
+        assert m not in t.micro_bags, why           # rug reflex keeps nothing
 
     m2 = "M2" + MINT[2:]
     run(t.open(micro_tok(mint=m2, liq=80_000), 0.1, "copy:LEAD", "L", 80.0))
     run(t.close(m2, 2.0, "trailing-stop", 80.0))
     assert m2 not in t.micro_bags                   # big pool: old behavior
+
+
+def test_priceless_24h_bag_books_dead_at_zero(cfg):
+    """A bag with no print for 24h is a dead route: book at 0 (reaper
+    semantics), never at the last print — a rugged coin's stale pre-rug
+    price must not become its exit fill."""
+    t = Trader(arm(cfg), cfg.data_dir)
+    run(t.open(micro_tok(), 0.1, "copy:LEAD", "LEAD", 80.0))
+    run(t.close(MINT, 2.0, "trailing-stop", 80.0))
+    bag = t.micro_bags[MINT]
+    bag["last_px_t"] = time.time() - 25 * 3600      # priceless for 25h
+    day0 = t.day_realized_usd
+    t._sweep_micro_bags({}, 80.0)                   # no print this pass either
+    assert MINT not in t.micro_bags
+    booked = t.day_realized_usd - day0
+    # full loss of the bag's basis: fill 0, realized = -entry * qty
+    assert abs(booked - (-bag["entry_price"] * bag["qty"])) < 1e-9
+    # ledger row carries the dead reason at a zero fill
+    rows = [r for r in t.recent_close_rows() if r.get("reason") ==
+            "micro-bag-dead"]
+    assert rows and rows[-1]["price"] == 0.0
 
 
 def test_bags_survive_restart(cfg):
