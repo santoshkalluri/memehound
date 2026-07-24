@@ -1,0 +1,16 @@
+[Unit]
+Description=memehound trade watchdog — 15-minute entry-placement checks
+After=memehound.service
+Wants=memehound.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/user/f2/memehound
+ExecStart=/home/user/f2/memehound/.venv/bin/python run.py trade-watchdog --loop --interval-min 15 --delay-first
+Restart=on-failure
+RestartSec=30
+StandardOutput=append:/home/user/f2/memehound/data/trade-watchdog.log
+StandardError=append:/home/user/f2/memehound/data/trade-watchdog.log
+
+[Install]
+WantedBy=default.target
