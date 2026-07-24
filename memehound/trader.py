@@ -1515,6 +1515,8 @@ class Trader:
         if ok and conviction_used:
             self.conviction_last[ev.mint] = now
             self.conviction_count += 1
+            self.save()       # counter to disk NOW — a deploy restart
+                              # must not refund the daily override cap
             book = self.conviction_buys.get(ev.mint, {})
             self.log(f"⚡ pile-in: {len(book)} proven wallets "
                      f"({len(conv_roster)} roster) piled into {tok.symbol} — "
@@ -2527,6 +2529,8 @@ class Trader:
 
     def _close_micro_bag(self, mint: str, px: float, why: str,
                          haircut: float):
+        self._rollover()      # a bag closing after midnight books into the
+                              # NEW day, same as every position close
         b = self.micro_bags.pop(mint, None)
         if not b:
             return
@@ -2544,6 +2548,8 @@ class Trader:
                          evidence={"pnl_usd": round(realized, 2),
                                    "kept_at": b["keep_px"], "peak": b["peak"],
                                    "from": b.get("from")})
+        self.save()           # a restart must not resurrect the closed bag
+                              # and book its pnl twice
 
     async def refresh(self, prices: dict[str, float],
                       tokens: dict[str, Token], sol_price: float):
@@ -3066,6 +3072,8 @@ class Trader:
         if ok:
             self.relook_count += 1
             self.relook_last[tok.mint] = now
+            self.save()       # counter to disk NOW — a deploy restart
+                              # must not refund the daily re-look cap
             self.log(f"🔎 re-look ({branch}) {tok.symbol}: memory-book "
                      f"re-entry at ${tok.market_cap_usd:,.0f} mcap")
         self.audit.write(
@@ -3124,6 +3132,8 @@ class Trader:
         if ok:
             self.accum_count += 1
             self.accum_last[tok.mint] = now
+            self.save()       # counter to disk NOW — a deploy restart
+                              # must not refund the daily accum cap
             self.log(f"🌱 accum-confluence entry {tok.symbol}: "
                      f"{tok.confluence} families lit while accumulating")
         self.audit.write("strategy", "accum", mint=tok.mint,

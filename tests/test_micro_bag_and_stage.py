@@ -89,6 +89,27 @@ def test_priceless_24h_bag_books_dead_at_zero(cfg):
     assert rows and rows[-1]["price"] == 0.0
 
 
+def test_closed_bag_cannot_resurrect_or_double_book_after_restart(cfg):
+    """_close_micro_bag saves immediately: a restart between the bag close
+    and the next periodic save used to reload the bag from disk and book
+    its pnl a second time on the next sweep."""
+    t = Trader(arm(cfg), cfg.data_dir)
+    run(t.open(micro_tok(), 0.1, "copy:LEAD", "LEAD", 80.0))
+    run(t.close(MINT, 2.0, "trailing-stop", 80.0))
+    assert MINT in t.micro_bags
+    t._sweep_micro_bags({MINT: 5.0}, 80.0)
+    t._sweep_micro_bags({MINT: 2.9}, 80.0)          # 42% off peak: close
+    assert MINT not in t.micro_bags
+    day_after_close = t.day_realized_usd
+    # restart straight off disk (no save() call here — the close itself
+    # must have persisted)
+    t2 = Trader(arm(cfg), cfg.data_dir)
+    assert MINT not in t2.micro_bags                # bag did not resurrect
+    assert abs(t2.day_realized_usd - day_after_close) < 1e-9
+    t2._sweep_micro_bags({MINT: 2.9}, 80.0)         # nothing left to book
+    assert abs(t2.day_realized_usd - day_after_close) < 1e-9
+
+
 def test_bags_survive_restart(cfg):
     t = Trader(arm(cfg), cfg.data_dir)
     run(t.open(micro_tok(), 0.1, "copy:LEAD", "LEAD", 80.0))
