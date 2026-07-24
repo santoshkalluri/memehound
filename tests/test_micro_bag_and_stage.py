@@ -154,6 +154,33 @@ def test_ghost_stage_policy_micro_only(cfg, tmp_path):
     assert g.pos["BIGGY1"]["policy"] != "stage"
 
 
+def test_ghost_stage_cycle_writes_exactly_one_final_row(cfg, tmp_path):
+    """The cumulative pnl trail (stage-trail-close -> stage-bag-close)
+    double-counts if summed naively; final=True marks exactly the one
+    terminal row per position lifetime."""
+    import json as _json
+    import os as _os
+
+    _os.makedirs(cfg.data_dir, exist_ok=True)
+    g = _ghost(cfg, tmp_path)
+    g.on_open("F1", "F", 1.0, 10.0, entry_liq=10_000)
+    g.on_price("F1", 2.6)                           # bank1
+    g.on_price("F1", 4.1)                           # bank2
+    g.on_price("F1", 2.0)                           # trail -> moonbag
+    g.on_price("F1", 5.0)                           # bag peak
+    g.on_price("F1", 2.9)                           # bag close (terminal)
+    assert g.pos["F1"]["state"] == "closed"
+    rows = [_json.loads(ln) for ln in
+            open(_os.path.join(cfg.data_dir, "ghost-ledger.jsonl"))]
+    rows = [r for r in rows if r["mint"] == "F1"]
+    finals = [r for r in rows if r.get("final")]
+    assert len(finals) == 1
+    assert finals[0]["ev"] == "stage-bag-close"
+    # the non-final cumulative trail row still exists, pnl untouched
+    assert any(r["ev"] == "stage-trail-close" and not r.get("final")
+               for r in rows)
+
+
 def test_ghost_stage_stop_and_rungs(cfg, tmp_path):
     g = _ghost(cfg, tmp_path)
     g.on_open("S1", "S", 1.0, 10.0, entry_liq=10_000)

@@ -39,6 +39,16 @@ an unobserved leader falls back to the ladder. Measured motive: 10/40
 roster wallets hold live bags (one 26 bags, one 70% kept 23.6 days) while
 our copies clock out at 6h — the febu complaint, A/B-tested before any
 real behavior changes.
+
+Ledger `"final": True` (2026-07-24): rows whose `pnl` carries the RUNNING
+banked-minus-invested total appear more than once per position (e.g.
+trail-close -> dust-sweep on the same coin) — summing every pnl row
+double-counts. Every row written at the moment a position fully dies
+(state -> "closed": mirror-close, stage-stop, stage-maxhold,
+stage-bag-close, ladder-trail-close, leader-exit-close, dust-sweep, dead;
+plus the vault's terminal vault-rug / vault-floor-dead) is stamped
+final=True, so consumers sum pnl over final rows only — exactly one per
+position lifetime. pnl semantics on every row are unchanged.
 """
 from __future__ import annotations
 
@@ -195,6 +205,7 @@ class Ghost:
                 p["banked"] += p["tokens"] * (p.get("last_px") or 0)
                 p["tokens"], p["state"] = 0.0, "closed"
                 self._ledger({"t": now, "ev": "dust-sweep", "mint": p["mint"],
+                              "final": True,
                               "pnl": round(p["banked"] - p["invested"], 2)})
         closed = [m for m, p in self.pos.items() if p["state"] == "closed"]
         if len(closed) > 400:
@@ -300,7 +311,7 @@ class Ghost:
                 p["state"] = "closed"
                 self._ledger({"t": now, "ev": "stage-bag-close",
                               "mint": mint, "price": price,
-                              "policy": "stage",
+                              "policy": "stage", "final": True,
                               "banked": round(p["banked"], 2),
                               "pnl": round(p["banked"] - p["invested"], 2)})
             return
@@ -309,7 +320,7 @@ class Ghost:
             p["tokens"] = 0.0
             p["state"] = "closed"
             self._ledger({"t": now, "ev": "stage-stop", "mint": mint,
-                          "price": price, "policy": "stage",
+                          "price": price, "policy": "stage", "final": True,
                           "banked": round(p["banked"], 2),
                           "pnl": round(p["banked"] - p["invested"], 2)})
             return
@@ -349,7 +360,7 @@ class Ghost:
             p["tokens"] = 0.0
             p["state"] = "closed"
             self._ledger({"t": now, "ev": "stage-maxhold", "mint": mint,
-                          "price": price, "policy": "stage",
+                          "price": price, "policy": "stage", "final": True,
                           "banked": round(p["banked"], 2),
                           "pnl": round(p["banked"] - p["invested"], 2)})
 
@@ -420,6 +431,7 @@ class Ghost:
                     p["state"] = "closed"
                     self._ledger({"t": now, "ev": "ladder-trail-close",
                                   "mint": mint, "price": price,
+                                  "final": True,
                                   "peak": p["peak"], "keep": keep,
                                   "policy": p.get("policy"),
                                   "bag_usd": round(bag * price, 2),
@@ -491,7 +503,7 @@ class Ghost:
                     p["state"] = "closed"
                     self._ledger({"t": now, "ev": "leader-exit-close",
                                   "mint": mint, "price": px,
-                                  "peak": p["peak"],
+                                  "final": True, "peak": p["peak"],
                                   "policy": p.get("policy"),
                                   "banked": round(p["banked"], 2),
                                   "pnl": round(p["banked"] - p["invested"],
@@ -548,7 +560,8 @@ class Ghost:
                 p["tokens"] = 0.0
                 p["state"] = "closed"
                 self._ledger({"t": now, "ev": "mirror-close", "mint": mint,
-                              "price": px, "peak": p["peak"],
+                              "price": px, "final": True,
+                              "peak": p["peak"],
                               "policy": p.get("policy"),
                               "banked": round(p["banked"], 2),
                               "pnl": round(p["banked"] - p["invested"], 2)})
@@ -568,7 +581,7 @@ class Ghost:
                     p["tokens"] = 0.0
                     p["state"] = "closed"
                     self._ledger({"t": now, "ev": "dead", "mint": p["mint"],
-                                  "peak": p["peak"],
+                                  "final": True, "peak": p["peak"],
                                   "policy": p.get("policy"),
                                   "banked": round(p["banked"], 2),
                                   "pnl": round(p["banked"] - p["invested"], 2)})

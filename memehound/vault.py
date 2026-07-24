@@ -140,9 +140,13 @@ class GhostVault:
         b["realized_usd"] = round(b["qty"] * price, 2)
         b["state"] = state
         b["closed_at"] = now
+        # terminal for the bag: final=True marks the one row per bag
+        # lifetime that consumers may sum without double-counting
+        # (see ghost.py header)
         self._ledger({"t": now, "ev": ev, "mint": b["mint"],
                       "symbol": b["symbol"], "price": price,
                       "usd": b["realized_usd"], "peak": b["peak"],
+                      "final": True,
                       "forgone_usd": b["forgone_usd"], **extra})
         self._save(now, force=True)
 
