@@ -549,15 +549,23 @@ class Trader:
         return sol, usd
 
     def _ledger_paths(self) -> list[str]:
-        paths = [os.path.join(self.data_dir, LEDGER)]
+        """CHRONOLOGICAL: rotated generations (ascending numeric suffix)
+        first, the live file LAST — recent_trade_rows/recent_close_rows
+        tail-slice the concatenation, so the live file must come last or
+        'recent' silently reads the rotation's stale tail. Sum-style
+        readers (_ledger_realized_totals) don't care, but they get the
+        honest order for free. Mirrors brief._ledger_paths."""
+        rotated: list[tuple[int, str]] = []
+        prefix = LEDGER + "."
         try:
-            for name in sorted(os.listdir(self.data_dir)):
-                prefix = LEDGER + "."
+            for name in os.listdir(self.data_dir):
                 if name.startswith(prefix) and name[len(prefix):].isdigit():
-                    paths.append(os.path.join(self.data_dir, name))
+                    rotated.append((int(name[len(prefix):]),
+                                    os.path.join(self.data_dir, name)))
         except OSError:
             pass
-        return paths
+        return ([path for _, path in sorted(rotated)]
+                + [os.path.join(self.data_dir, LEDGER)])
 
     def _iter_rows_of(self, path):
         try:
@@ -724,7 +732,7 @@ class Trader:
         path = os.path.join(self.data_dir, LEDGER)
         try:                                   # rotate a huge audit trail
             if os.path.getsize(path) > 20 * 2**20:
-                os.replace(path, path + "." + time.strftime("%Y%m%d%H%M"))
+                os.replace(path, path + "." + time.strftime("%Y%m%d%H%M%S"))
         except OSError:
             pass
         row = {"t": round(time.time(), 1), "kind": kind, **fields}

@@ -664,3 +664,31 @@ def test_ledger_totals_cached_until_file_changes(cfg):
     total, today = t._ledger_realized_totals()
     assert total == 7.5 and today == 5.0     # old row not counted as today
     assert parses                            # reparsed after the change
+
+
+def test_recent_rows_come_from_live_ledger_after_rotation(cfg):
+    """_ledger_paths must be chronological (rotations first, live LAST):
+    the tail-slice readers (recent_trade_rows / recent_close_rows) were
+    returning the ROTATED file's stale tail whenever a rotation existed."""
+    t = Trader(cfg, cfg.data_dir)
+    os.makedirs(cfg.data_dir, exist_ok=True)
+    live = os.path.join(cfg.data_dir, "ledger.jsonl")
+    old = time.time() - 3 * 86400
+    with open(live + ".202607211219", "w", encoding="utf-8") as f:
+        f.write(json.dumps({"kind": "close", "t": old, "mint": "OLD",
+                            "pnl_usd": 1.0}) + "\n")
+    with open(live + ".20260722000000", "w", encoding="utf-8") as f:
+        f.write(json.dumps({"kind": "close", "t": old + 3600, "mint": "MID",
+                            "pnl_usd": 1.0}) + "\n")
+    with open(live, "w", encoding="utf-8") as f:
+        f.write(json.dumps({"kind": "close", "t": time.time(), "mint": "NEW",
+                            "pnl_usd": 2.0}) + "\n")
+    paths = t._ledger_paths()
+    assert paths[-1] == live                      # live file last
+    assert paths[0].endswith(".202607211219")     # oldest rotation first
+    # tail-slices now read the LIVE file's rows
+    assert t.recent_close_rows(limit=1)[0]["mint"] == "NEW"
+    assert t.recent_trade_rows(limit=1)[0]["mint"] == "NEW"
+    # sum-based reader still counts every generation
+    total, _today = t._ledger_realized_totals()
+    assert total == 4.0
