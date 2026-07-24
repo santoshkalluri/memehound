@@ -2124,6 +2124,7 @@ class Trader:
         await self._journal_trade(
             "close", mint=mint, symbol=pos.symbol, fraction=fraction,
             price=fill, pnl_usd=round(realized, 2), reason=why,
+            entry_price=pos.entry_price,      # page-6 % column
             mode=mode, risk_flags=getattr(pos, "risk_flags", []) or [])
         self.save()
         return True

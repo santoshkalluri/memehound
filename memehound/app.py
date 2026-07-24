@@ -476,6 +476,17 @@ def _top_flow_scrolls_after_key(page: str | int | None, scrolls, key: str,
     feed_scroll, trades_scroll, memehound_scroll, wallets_scroll = (
         _normal_flow_scrolls(scrolls)
     )
+    if ui.page_key(page) == "ledger":
+        # page 6: one shared offset scrolls both the PROFITS and LOSSES
+        # columns (wheel anywhere on the page, or PgUp/PgDn)
+        wheel = _mouse_wheel_event(key)
+        delta = wheel[0] if wheel is not None \
+            else _top_scroll_delta_after_key(key)
+        if delta is None:
+            return (feed_scroll, trades_scroll, memehound_scroll,
+                    wallets_scroll), False
+        return (feed_scroll, _scroll_offset(trades_scroll, delta),
+                memehound_scroll, wallets_scroll), True
     if ui.page_key(page) != "flow":
         return (feed_scroll, trades_scroll, memehound_scroll,
                 wallets_scroll), False

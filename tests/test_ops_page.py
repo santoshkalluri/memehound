@@ -80,7 +80,9 @@ def _render(page="intel", width=150, trades=_TRADES, growth=_GROWTH,
         scan_n=5, scan_s=9.0, scan_age=None, tokens=[], trader=_Trader(),
         prices={}, feed=feed, n_wallets=70, breaker=None, attach_mode=False,
         page=page, token_registry={}, roster={}, slow_roster={},
-        trade_rows=trades, launch_pipeline=growth))
+        trade_rows=trades, launch_pipeline=growth,
+        ledger_closes=[r for r in (trades or [])
+                       if r.get("kind") == "close"]))
     return console.export_text()
 
 
@@ -198,15 +200,12 @@ def test_page2_is_growth_board_only():
 
 def test_trades_page_shows_all_buys_sells():
     out = _render(page="ledger")
-    assert "TRADES" in out
+    assert "PROFITS" in out and "LOSSES" in out
     assert "GROWTH BOARD" not in out           # growth board is page 2, not here
-    assert "BUY" in out and "SELL" in out
     assert "RUNE" in out
-    assert "$+0.61" in out                     # a bank (colored pnl)
-    assert "$-1.20" in out                     # a loss
-    assert "re-look:stack" in out              # lane+leader on the buy row
-    # summary header: today's realized / count / win rate
-    assert "closed" in out and "wr" in out
+    assert "$+0.61" in out                     # a win, left panel
+    assert "$-1.20" in out                     # a loss, right panel
+    assert "take-profit-qua" in out            # exit reason column
 
 
 def test_trades_page_summary_counts_today_only():
@@ -237,7 +236,7 @@ def test_ops_panels_match_page1_box_and_columns():
     for col in ("token", "age", "mcap", "today", "stage", "ours"):
         assert col in out
     # trades page is columnar too
-    for col in ("side", "price", "pnl", "why"):
+    for col in ("token", "pnl", "exit"):
         assert col in ledger
     # rows render inside a SIMPLE_HEAD table (header underline rule present)
     assert "────" in out and "────" in ledger
@@ -289,7 +288,7 @@ def test_s_key_opens_trades_page_off_page1():
 def test_ops_page_narrow_renders():
     out = _render(width=100)
     assert "GROWTH BOARD" in out
-    assert _render(page="ledger", width=100).count("TRADES") >= 1
+    assert _render(page="ledger", width=100).count("PROFITS") >= 1
 
 
 def test_ops_page_empty_states():
@@ -297,7 +296,7 @@ def test_ops_page_empty_states():
     assert "GROWTH BOARD" in out
     assert "no gainers" in out
     led = _render(page="ledger", trades=[])
-    assert "TRADES" in out or "TRADES" in led
+    assert "no closes" in led
 
 
 def test_page1_trade_untouched():

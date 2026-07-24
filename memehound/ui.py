@@ -1662,6 +1662,48 @@ def trade_ledger_panel(rows, roster: dict | None = None,
     return t
 
 
+def pnl_split_panel(closes, win_side: bool, max_rows: int = 20,
+                    scroll: int = 0) -> Table:
+    """Page-6 half: winners-only or losers-only closes, newest first.
+    One shared scroll offset moves both halves together."""
+    t = Table(box=box.SIMPLE_HEAD, expand=True, pad_edge=False,
+              padding=(0, 0), header_style="bold bright_black")
+    cols = (("time", "left", 8), ("token", "left", 11),
+            ("pnl", "right", 9), ("%", "right", 7), ("exit", "left", 15))
+    for name, j, w in cols:
+        t.add_column(name, justify=j, no_wrap=True, width=w, overflow="crop")
+    rows = [r for r in (closes or [])
+            if (r.get("pnl_usd") or 0) > 0] if win_side else \
+           [r for r in (closes or []) if (r.get("pnl_usd") or 0) < 0]
+    rows = rows[::-1]                       # newest first
+    window = rows[scroll:scroll + max(1, max_rows)]
+    for r in window:
+        stamp = time.strftime("%H:%M:%S", time.localtime(r.get("t", 0))) \
+            if r.get("t") else ""
+        pnl = float(r.get("pnl_usd") or 0)
+        style = "green" if win_side else "red"
+        entry = r.get("entry_price") or 0
+        px = r.get("price") or 0
+        pct = f"{(px / entry - 1) * 100:+.0f}%" if entry and px else "·"
+        t.add_row(Text(stamp, style="bright_black"),
+                  Text((r.get("symbol") or "?")[:11], style="bold"),
+                  Text(f"${pnl:+.2f}", style=style),
+                  Text(pct, style=style),
+                  Text(str(r.get("reason") or "")[:15],
+                       style="bright_black"))
+    if not window:
+        t.add_row("", Text("no closes", style="dim"), "", "", "")
+    return t
+
+
+def pnl_split_totals(closes) -> tuple[int, float, int, float]:
+    """(win count, win $, loss count, loss $) for the page-6 titles."""
+    wins = [r for r in (closes or []) if (r.get("pnl_usd") or 0) > 0]
+    losses = [r for r in (closes or []) if (r.get("pnl_usd") or 0) < 0]
+    return (len(wins), sum(r["pnl_usd"] for r in wins),
+            len(losses), sum(r["pnl_usd"] for r in losses))
+
+
 _STAGE_STYLE = {"graduated": "magenta", "qualified": "green",
                 "vetoed": "yellow", "curve": "bright_black"}
 
@@ -2067,7 +2109,7 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
             feed_rows = max(5, height - 7)
             lower_rows = feed_rows
         elif page == "ledger":
-            body.split_column(Layout(name="ledger"))
+            body.split_row(Layout(name="wins"), Layout(name="losses"))
             feed_rows = max(5, height - 7)
             lower_rows = feed_rows
         else:
@@ -2097,8 +2139,9 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
             feed_rows = max(3, height - 7)
             lower_rows = feed_rows
         elif page == "ledger":
-            body.split_column(Layout(name="ledger"))
-            feed_rows = max(3, height - 7)
+            # narrow terminals stack the two halves instead of side-by-side
+            body.split_column(Layout(name="wins"), Layout(name="losses"))
+            feed_rows = max(3, (height - 10) // 2)
             lower_rows = feed_rows
         else:
             rows = [Layout(name="radar", ratio=3)]
@@ -2151,16 +2194,23 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
         # terminal instead of floating as a cramped block in an empty margin.
         body["pipeline"].update(gb_panel)
     if page == "ledger":
-        # page 6 (key 's'): every buy & sell we made, full height, newest first
-        summ = trade_ledger_summary(trade_rows)
-        body["ledger"].update(Panel(
-            trade_ledger_panel(trade_rows, roster=roster or {},
-                               slow_roster=slow_roster or {},
-                               max_rows=max(8, feed_rows),
-                               width=console.width - 6),
-            title=f"[bold]TRADES[/] [bright_black]my buys & sells · newest "
-                  f"first · today {summ}[/]",
-            title_align="left", box=box.ROUNDED, border_style="bright_black"))
+        # page 6 (key 's'): profits left, losses right, shared scroll
+        closes = ledger_closes or []
+        wn, wsum, ln_, lsum = pnl_split_totals(closes)
+        scroll = max(0, int(trades_scroll or 0))
+        scroll_tag = f" · ↑{scroll}" if scroll else ""
+        body["wins"].update(Panel(
+            pnl_split_panel(closes, True, max_rows=max(8, feed_rows),
+                            scroll=scroll),
+            title=f"[bold green]PROFITS[/] [bright_black]{wn} closes · "
+                  f"+${wsum:.2f} · newest first{scroll_tag}[/]",
+            title_align="left", box=box.ROUNDED, border_style="green"))
+        body["losses"].update(Panel(
+            pnl_split_panel(closes, False, max_rows=max(8, feed_rows),
+                            scroll=scroll),
+            title=f"[bold red]LOSSES[/] [bright_black]{ln_} closes · "
+                  f"-${abs(lsum):.2f} · newest first{scroll_tag}[/]",
+            title_align="left", box=box.ROUNDED, border_style="red"))
     feed_w = ((console.width * 3 // 5 if page == "flow" and wide
                else console.width // 2 if page == "intel" and wide
                else console.width * 2 // 5 if wide

@@ -3069,3 +3069,32 @@ def test_trader_log_once_rate_limits(cfg):
     t._log_once(("chase", "M1"), "line two")       # same key: suppressed
     t._log_once(("chase", "M2"), "line three")     # other mint: passes
     assert lines == ["line one", "line three"]
+
+
+def test_page6_pnl_split_panels_and_scroll(cfg):
+    import time as _t
+
+    from rich.console import Console
+
+    from memehound import ui
+
+    now = _t.time()
+    closes = ([{"t": now - i, "kind": "close", "symbol": f"W{i}",
+                "pnl_usd": 1.0 + i, "price": 2.0, "entry_price": 1.0,
+                "reason": "trailing-stop"} for i in range(3)]
+              + [{"t": now - 10 - i, "kind": "close", "symbol": f"L{i}",
+                  "pnl_usd": -2.0, "price": 0.8, "entry_price": 1.0,
+                  "reason": "stop-loss"} for i in range(2)])
+    wn, wsum, ln_, lsum = ui.pnl_split_totals(closes)
+    assert (wn, ln_) == (3, 2) and wsum == 6.0 and lsum == -4.0
+
+    con = Console(record=True, width=70)
+    con.print(ui.pnl_split_panel(closes, True, max_rows=10))
+    text = con.export_text()
+    assert "W0" in text and "L0" not in text          # winners only
+    assert "+100%" in text                            # % from entry_price
+
+    con2 = Console(record=True, width=70)
+    con2.print(ui.pnl_split_panel(closes, True, max_rows=1, scroll=1))
+    t2 = con2.export_text()
+    assert "W1" in t2 and "W0" not in t2              # scroll skips newest
