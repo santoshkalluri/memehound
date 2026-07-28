@@ -1972,23 +1972,19 @@ def feed_panel(lines: list[str], max_rows: int, width: int = 100,
 
 
 def money_strip(*, in_play_usd: float, open_pnl_usd: float, day_usd: float,
-                spent_sol: float, sol_usd: float, live: bool,
-                has_open: bool) -> Text:
-    """One line in plain words for the operator: how much money is out
-    working right now, what it has made today, and what it has deployed
-    today. 'made today' is realized (ledger-true); the up/down segment is
-    the paper move on whatever is still open (incl. micro-bags at mark).
-    All-time pnl deliberately lives elsewhere (header 'total pnl', page-6
-    ledger subtitle) — repeating it here was redundant."""
+                live: bool, has_open: bool) -> Text:
+    """One line in plain words for the operator: money on the table now,
+    how it's doing, and profit locked today. 'made today' is realized
+    (ledger-true); the up/down segment is the paper move on whatever is
+    still open (incl. micro-bags at mark). All-time pnl lives elsewhere
+    (header 'total pnl', page-6 subtitle). A turnover/'spent today' figure
+    was tried and removed — recycled-stake totals read as money lost
+    (operator 2026-07-28); day_spent_sol stays visible on the pulse page
+    for anyone who wants the busy-ness number."""
     def amt(v: float, signed: bool = False) -> str:
         mag = f"{abs(v):,.0f}" if abs(v) >= 100 else f"{abs(v):.2f}"
         sign = ("+" if v >= 0 else "-") if signed else ""
         return f"{sign}${mag}"
-
-    def sol_amt(v: float) -> str:
-        if v >= 100:
-            return f"{v:,.0f}"
-        return f"{v:.1f}" if v >= 10 else f"{v:.2f}"
 
     # explicit colors everywhere: a Panel subtitle inherits the border
     # style, and dark-green "MONEY" on a dark terminal is invisible
@@ -2004,12 +2000,6 @@ def money_strip(*, in_play_usd: float, open_pnl_usd: float, day_usd: float,
     t.append("made today ", style="white")
     t.append(amt(day_usd, signed=True),
              style="bold green" if day_usd >= 0 else "bold red")
-    t.append(" · ", style="bright_black")
-    t.append("spent today ", style="white")
-    spent = f"{sol_amt(max(0.0, spent_sol))} SOL"
-    if sol_usd:
-        spent += f" ({amt(max(0.0, spent_sol) * sol_usd)})"
-    t.append(spent, style="bold cyan")
     if live:
         # the warning earns its place only when money is real; in paper
         # mode silence is the label
@@ -2226,8 +2216,7 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
             pass
     money = money_strip(
         in_play_usd=in_play, open_pnl_usd=unrealized_pnl + bag_mark,
-        day_usd=day_pnl, spent_sol=s.get("day_spent_sol", 0.0) or 0.0,
-        sol_usd=float(sol or 0.0), live=(mode == "LIVE"),
+        day_usd=day_pnl, live=(mode == "LIVE"),
         has_open=bool(positions) or bag_mark > 0)
     regime = None
     try:

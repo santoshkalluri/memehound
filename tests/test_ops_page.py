@@ -455,7 +455,7 @@ def test_money_strip_renders_on_trade_and_ledger_pages():
         line = next(l for l in out.splitlines() if "MONEY" in l)
         assert "in play" in line
         assert "made today +$2.00" in line       # fake trader: day 2.0
-        assert "spent today 0.50 SOL ($75.00)" in line  # 0.5 SOL @ $150
+        assert "spent today" not in line         # turnover confused the operator
         assert "made all time" not in line       # header already shows total
         assert "practice" not in line            # paper mode stays silent
         assert "REAL MONEY" not in line          # PAPER render

@@ -12,31 +12,28 @@ def _styled_parts(t):
 
 def test_money_strip_plain_words_and_sign_styling():
     m = ui.money_strip(in_play_usd=42.0, open_pnl_usd=3.1, day_usd=12.0,
-                       spent_sol=23.8, sol_usd=76.3, live=False,
-                       has_open=True)
+                       live=False, has_open=True)
     parts = _styled_parts(m)
     assert "in play $42.00" in m.plain
     assert ("up $3.10 right now", "green") in parts
     assert ("+$12.00", "bold green") in parts            # made today
-    assert ("23.8 SOL ($1,816)", "bold cyan") in parts   # >=$100 -> whole $
-    # redundant all-time (header/page-6 already show it) and the
-    # patronizing "practice mode" tail are gone; paper mode stays silent
+    # redundant all-time and the turnover figure are gone (operator:
+    # recycled-stake totals read as money lost); paper mode stays silent
     assert "made all time" not in m.plain
+    assert "spent today" not in m.plain
     assert "practice" not in m.plain
     assert "REAL MONEY" not in m.plain
     # losses go red, and a live executor screams REAL MONEY;
     # no sol price -> SOL amount only, no USD guess
     m = ui.money_strip(in_play_usd=0.0, open_pnl_usd=-2.0, day_usd=-5.0,
-                       spent_sol=0.5, sol_usd=0.0, live=True, has_open=True)
+                       live=True, has_open=True)
     parts = _styled_parts(m)
     assert ("down $2.00 right now", "red") in parts
     assert ("-$5.00", "bold red") in parts
-    assert ("0.50 SOL", "bold cyan") in parts
     assert ("REAL MONEY", "bold red") in parts
     # nothing open: the up/down segment stays out of the way
     m = ui.money_strip(in_play_usd=0.0, open_pnl_usd=0.0, day_usd=0.0,
-                       spent_sol=0.0, sol_usd=73.0, live=False,
-                       has_open=False)
+                       live=False, has_open=False)
     assert "right now" not in m.plain
 
 
