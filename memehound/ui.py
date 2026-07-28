@@ -1971,11 +1971,48 @@ def feed_panel(lines: list[str], max_rows: int, width: int = 100,
     return txt
 
 
+def money_strip(*, in_play_usd: float, open_pnl_usd: float, day_usd: float,
+                life_usd: float, live: bool, has_open: bool) -> Text:
+    """One line in plain words for the operator: how much money is out
+    working right now, and how much it has made — today and ever. 'made'
+    numbers are realized (ledger-true); the up/down segment is the paper
+    move on whatever is still open (incl. micro-bags at mark)."""
+    def amt(v: float, signed: bool = False) -> str:
+        mag = f"{abs(v):,.0f}" if abs(v) >= 100 else f"{abs(v):.2f}"
+        sign = ("+" if v >= 0 else "-") if signed else ""
+        return f"{sign}${mag}"
+
+    # explicit colors everywhere: a Panel subtitle inherits the border
+    # style, and dark-green "MONEY" on a dark terminal is invisible
+    t = Text()
+    t.append("MONEY  ", style="bold white")
+    t.append(f"in play {amt(in_play_usd)}", style="bold white")
+    if has_open:
+        up = open_pnl_usd >= 0
+        t.append(" · ", style="bright_black")
+        t.append(f"{'up' if up else 'down'} {amt(abs(open_pnl_usd))} "
+                 "right now", style="green" if up else "red")
+    t.append(" · ", style="bright_black")
+    t.append("made today ", style="white")
+    t.append(amt(day_usd, signed=True),
+             style="bold green" if day_usd >= 0 else "bold red")
+    t.append(" · ", style="bright_black")
+    t.append("made all time ", style="white")
+    t.append(amt(life_usd, signed=True),
+             style="bold green" if life_usd >= 0 else "bold red")
+    t.append(" · ", style="bright_black")
+    if live:
+        t.append("REAL MONEY", style="bold red")
+    else:
+        t.append("practice mode", style="bright_black")
+    return t
+
+
 def header_bar(*, mode, daemon, ws_live, pushes, sol, scan_n, scan_age,
                n_radar, n_wallets, breaker, day_pnl_usd, total_pnl_usd,
                overall_spent_sol, regime, unrealized_pnl_usd=0.0,
                db=None, page=None, compact: bool = False,
-               width: int | None = None) -> Panel:
+               width: int | None = None, money: Text | None = None) -> Panel:
     def assemble(show_clock: bool, show_db: bool, show_unrl: bool) -> Text:
         h = Text()
         h.append(" memehound ", style="bold white on dark_green")
@@ -2037,7 +2074,7 @@ def header_bar(*, mode, daemon, ws_live, pushes, sol, scan_n, scan_age,
                 break
             h = assemble(*flags)
     return Panel(Align.left(h), box=box.HEAVY, border_style="dark_green",
-                 padding=0)
+                 padding=0, subtitle=money, subtitle_align="left")
 
 
 def _diagnostic_rows(snapshot, *, groups: set[str] | None = None,
@@ -2159,6 +2196,28 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
     total_pnl = s.get("total_pnl_usd", realized_pnl + unrealized_pnl)
     day_pnl = s.get("day_realized_usd", 0.0)
     overall_spent_sol = s.get("overall_spent_sol", 0.0)
+    # MONEY strip inputs — all from state already in RAM, nothing re-parsed.
+    # "in play" = cost basis of the open book; micro-bags have no basis left
+    # (free remainders) so they ride the up/down number at mark instead.
+    positions = getattr(trader, "positions", None) or {}
+    in_play = 0.0
+    for p in positions.values():
+        usd = float(getattr(p, "usd_in", 0.0) or 0.0)
+        if not usd:
+            usd = (float(getattr(p, "qty", 0.0) or 0.0)
+                   * float(getattr(p, "entry_price", 0.0) or 0.0))
+        in_play += usd
+    bag_mark = 0.0
+    for m, b in (getattr(trader, "micro_bags", None) or {}).items():
+        try:
+            bag_mark += (float(b.get("qty") or 0.0)
+                         * float((prices or {}).get(m) or 0.0))
+        except (TypeError, ValueError):
+            pass
+    money = money_strip(
+        in_play_usd=in_play, open_pnl_usd=unrealized_pnl + bag_mark,
+        day_usd=day_pnl, life_usd=realized_pnl, live=(mode == "LIVE"),
+        has_open=bool(positions) or bag_mark > 0)
     regime = None
     try:
         regime = trader.shadow.recent_hit_rate()
@@ -2238,7 +2297,7 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
         total_pnl_usd=total_pnl, unrealized_pnl_usd=unrealized_pnl,
         overall_spent_sol=overall_spent_sol,
         regime=regime, db=db, page=page, compact=not wide,
-        width=console.width))
+        width=console.width, money=money))
     if page not in ("flow", "intel", "ledger"):
         radar_title = (f"[bold]DIAGNOSTICS[/] [bright_black]"
                        f"{getattr(diagnostics, 'worst_status', 'UNKNOWN')}[/]"

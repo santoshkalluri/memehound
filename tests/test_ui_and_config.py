@@ -6,6 +6,33 @@ from memehound.models import Position, Token
 from memehound.scanner import note_price_sample, window_change_pct
 
 
+def _styled_parts(t):
+    return [(t.plain[s.start:s.end], str(s.style)) for s in t.spans]
+
+
+def test_money_strip_plain_words_and_sign_styling():
+    m = ui.money_strip(in_play_usd=42.0, open_pnl_usd=3.1, day_usd=12.0,
+                       life_usd=906.4, live=False, has_open=True)
+    parts = _styled_parts(m)
+    assert "in play $42.00" in m.plain
+    assert ("up $3.10 right now", "green") in parts
+    assert ("+$12.00", "bold green") in parts            # made today
+    assert ("+$906", "bold green") in parts              # >=100 -> whole $
+    assert ("practice mode", "bright_black") in parts
+    # losses go red, and a live executor screams REAL MONEY
+    m = ui.money_strip(in_play_usd=0.0, open_pnl_usd=-2.0, day_usd=-5.0,
+                       life_usd=-120.0, live=True, has_open=True)
+    parts = _styled_parts(m)
+    assert ("down $2.00 right now", "red") in parts
+    assert ("-$5.00", "bold red") in parts
+    assert ("-$120", "bold red") in parts
+    assert ("REAL MONEY", "bold red") in parts
+    # nothing open: the up/down segment stays out of the way
+    m = ui.money_strip(in_play_usd=0.0, open_pnl_usd=0.0, day_usd=0.0,
+                       life_usd=0.0, live=False, has_open=False)
+    assert "right now" not in m.plain
+
+
 def test_fmt_price_subscript_notation():
     assert ui.fmt_price(3.427e-05) == "0.0₄3427"
     assert ui.fmt_price(1.3e-09) == "0.0₈13"

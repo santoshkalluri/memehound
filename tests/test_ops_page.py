@@ -445,3 +445,15 @@ def test_pipeline_rows_classifies_stage():
     assert rows["VETO"]["stage"] == "vetoed"
     assert rows["VETO"]["veto"] == "dev-buy-too-high"
     assert rows["CURVE"]["stage"] == "curve"
+
+
+# ---- MONEY strip: the operator's one-line answer on every page
+
+def test_money_strip_renders_on_trade_and_ledger_pages():
+    for page in ("trade", "ledger"):
+        out = _render(page=page)
+        line = next(l for l in out.splitlines() if "MONEY" in l)
+        assert "in play" in line
+        assert "made today +$2.00" in line       # fake trader: day 2.0
+        assert "made all time +$5.00" in line    # fake trader: realized 5.0
+        assert "practice mode" in line           # _render runs mode=PAPER
