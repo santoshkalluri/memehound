@@ -89,6 +89,139 @@ def _lifetime_realized(data_dir: str, ttl: float = 60.0) -> float:
     return total
 
 
+# ghost-vs-real readers: per-file (mtime, size) caches, the
+# trader._ledger_totals_cache idiom — pulse renders per-frame and these
+# files run tens of MB; a full re-parse per frame is the 47% CPU incident
+_GHOST_LEDGER_CACHE: dict[str, tuple] = {}   # path -> (key, pnl, mints)
+_REAL_CLOSE_CACHE: dict[str, tuple] = {}     # path -> (key, [(mint, pnl)])
+
+
+def _real_ledger_paths(data_dir: str) -> list[str]:
+    """Rotated generations + the live file — mirrors trader._ledger_paths
+    (order is irrelevant here: sums only)."""
+    rotated: list[tuple[int, str]] = []
+    prefix = "ledger.jsonl."
+    try:
+        for name in os.listdir(data_dir):
+            if name.startswith(prefix) and name[len(prefix):].isdigit():
+                rotated.append((int(name[len(prefix):]),
+                                os.path.join(data_dir, name)))
+    except OSError:
+        pass
+    return ([path for _, path in sorted(rotated)]
+            + [os.path.join(data_dir, "ledger.jsonl")])
+
+
+def _ghost_ledger_totals(path: str) -> tuple[float, frozenset]:
+    """Ghost lifetime booked P&L + the mints the ghost ever mirrored.
+    Sums pnl over final=True rows ONLY: non-final pnl rows carry the
+    RUNNING banked-minus-invested total and appear more than once per
+    position (ghost.py module doc) — summing them double-counts. The
+    ghost_state.json aggregate is a window, not a lifetime: housekeeping
+    drops closed records past 400 (~$693 of old losses silently gone,
+    2026-07-27 audit)."""
+    try:
+        stt = os.stat(path)
+    except OSError:
+        return 0.0, frozenset()
+    key = (stt.st_mtime, stt.st_size)
+    hit = _GHOST_LEDGER_CACHE.get(path)
+    if hit and hit[0] == key:
+        return hit[1], hit[2]
+    total = 0.0
+    mints = set()
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    row = json.loads(line)
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                if row.get("ev") == "open" and row.get("mint"):
+                    mints.add(row["mint"])
+                if row.get("final") is True:
+                    try:
+                        total += float(row.get("pnl") or 0.0)
+                    except (TypeError, ValueError):
+                        pass
+    except OSError:
+        return 0.0, frozenset()
+    _GHOST_LEDGER_CACHE[path] = (key, total, frozenset(mints))
+    return total, frozenset(mints)
+
+
+def _real_close_rows(data_dir: str) -> list[tuple[str, float]]:
+    """(mint, pnl_usd) for every close row across the real ledgers —
+    the matched-mint filter runs on the cached rows, so a growing ghost
+    universe never forces a re-parse."""
+    out: list[tuple[str, float]] = []
+    for path in _real_ledger_paths(data_dir):
+        try:
+            stt = os.stat(path)
+        except OSError:
+            continue
+        key = (stt.st_mtime, stt.st_size)
+        hit = _REAL_CLOSE_CACHE.get(path)
+        if hit and hit[0] == key:
+            out.extend(hit[1])
+            continue
+        rows: list[tuple[str, float]] = []
+        try:
+            with open(path, encoding="utf-8") as fh:
+                for line in fh:
+                    if '"close"' not in line:
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except (TypeError, ValueError):
+                        continue
+                    if (not isinstance(row, dict)
+                            or row.get("kind") != "close"):
+                        continue
+                    try:
+                        rows.append((str(row.get("mint") or ""),
+                                     float(row.get("pnl_usd"))))
+                    except (TypeError, ValueError):
+                        continue
+        except OSError:
+            continue
+        _REAL_CLOSE_CACHE[path] = (key, rows)
+        out.extend(rows)
+    return out
+
+
+def _gvr_numbers(data_dir: str, st: dict, gp: dict) -> dict:
+    """One ruler both sides: booked = cash actually banked on closes
+    (ghost final rows vs real closes on the SAME mints the ghost
+    mirrored — whole-book real vs ghost lifetime is apples/oranges);
+    riding = P&L not yet in the booked line, shown apart. Real open
+    positions mark at the ghost mirror's last_px (same price source as
+    the ghost side; entry price when the mirror has none = 0 unrealized,
+    trader's own equity fallback)."""
+    ghost_booked, mints = _ghost_ledger_totals(
+        os.path.join(data_dir, "ghost-ledger.jsonl"))
+    real_booked = sum(pnl for mint, pnl in _real_close_rows(data_dir)
+                      if mint in mints)
+    ghost_riding = 0.0
+    for p in gp.values():
+        if p.get("state") in ("open", "moonbag"):
+            # live paper position's running P&L: banked cash + MTM value
+            # - invested (its banked never reaches a final row until death)
+            ghost_riding += ((p.get("banked") or 0)
+                            + (p.get("tokens") or 0) * (p.get("last_px") or 0)
+                            - (p.get("invested") or 0))
+    real_riding = 0.0
+    for m, p in (st.get("positions") or {}).items():
+        entry = float(p.get("entry_price") or 0)
+        px = float((gp.get(m) or {}).get("last_px") or 0) or entry
+        real_riding += (px - entry) * float(p.get("qty") or 0)
+    return {"ghost_booked": ghost_booked, "real_booked": real_booked,
+            "ghost_riding": ghost_riding, "real_riding": real_riding,
+            "shared": len(mints)}
+
+
 def _money(v: float) -> Text:
     s = f"{v:+,.2f}$" if abs(v) < 10_000 else f"{v:+,.0f}$"
     return Text(s, style="green" if v > 0 else "red" if v < 0 else "dim")
@@ -170,40 +303,38 @@ def _governors(data_dir: str, cfg) -> Panel:
 
 
 def _ghost(data_dir: str) -> Panel:
+    """The old panel compared a 400-record ghost window (+ unrealized MTM)
+    against trader_state's last-200 closes (realized only) — it showed
+    ghost +$60 ahead while the matched measurement read ghost -$613 over
+    7d. Now both sides sum booked cash over the same mints, lifetime, and
+    riding paper marks sit on their own labeled lines."""
     st = _json(os.path.join(data_dir, "trader_state.json"), {})
     gp = (_json(os.path.join(data_dir, "ghost_state.json"), {})
           .get("pos") or {})
-    # ghost aggregates (mirror of Ghost.stats, from the published state)
-    invested = banked = riding = 0.0
     states: dict[str, int] = {}
     for p in gp.values():
         states[p.get("state", "?")] = states.get(p.get("state", "?"), 0) + 1
-        invested += p.get("invested") or 0
-        banked += p.get("banked") or 0
-        if p.get("state") in ("open", "moonbag"):
-            riding += (p.get("tokens") or 0) * (p.get("last_px") or 0)
-    marked = banked + riding - invested
-    # real side over the same span: closes since the ghost's first open
-    t0 = min((p.get("opened") or time.time() for p in gp.values()),
-             default=time.time())
-    real = sum(float(c.get("realized_usd") or 0)
-               for c in st.get("closed") or []
-               if float(c.get("closed") or 0) >= t0)
+    n = _gvr_numbers(data_dir, st, gp)
     t = Table(box=box.SIMPLE_HEAD, expand=True, pad_edge=False)
     t.add_column("", width=7)
     t.add_column("P&L", justify="right")
     t.add_column("detail", justify="right", style="dim")
-    t.add_row("real", _money(real), f"{len(gp)} mirrored entries")
-    t.add_row("ghost", _money(marked),
-              f"banked {banked:+.2f} riding {riding:.2f}")
-    delta = marked - real
+    t.add_row("real", _money(n["real_booked"]),
+              f"closes on {n['shared']} shared coins")
+    t.add_row("ghost", _money(n["ghost_booked"]), "final ledger rows")
+    delta = n["ghost_booked"] - n["real_booked"]
     t.add_row(Text("edge", style="bold"), _money(delta),
               f"open {states.get('open', 0)} bag "
               f"{states.get('moonbag', 0)} closed {states.get('closed', 0)}")
+    t.add_row(Text("riding", style="dim"), _money(n["ghost_riding"]),
+              "ghost marks (paper)")
+    t.add_row(Text("riding", style="dim"), _money(n["real_riding"]),
+              "real open, unbooked")
     style = ("green" if delta > 0 else "red" if delta < 0
              else "bright_black")
     return Panel(t, box=box.ROUNDED,
-                 title="[bold]GHOST VS REAL[/] [bright_black]A/B[/]",
+                 title="[bold]GHOST VS REAL[/] [bright_black]same coins · "
+                 "booked cash only[/]",
                  title_align="left", border_style=style)
 
 
