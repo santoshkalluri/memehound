@@ -87,6 +87,10 @@ DEFAULTS = {
         "green_momentum": 45,
         "yellow_safety": 40,
         "min_organic_green": 40,    # tape below this can't go green (None = unknown, allowed)
+        "organic_unknown_passes": True,  # legacy: tape-unknown passes the
+                                    # manufactured-tape check on tape-GATED
+                                    # lanes (fresh-green); radar verdict
+                                    # keeps unknown-not-guilty either way
         "first_seen_anchor": True,  # dock momentum when price ≥10x our first
                                     # sighting (bought febu at 10x above first
                                     # sight, unaware)

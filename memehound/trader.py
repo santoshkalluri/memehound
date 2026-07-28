@@ -2925,6 +2925,24 @@ class Trader:
                 evidence=token_snapshot(tok),
             )
             return                    # no martingale re-buys of a fresh loser
+        # tape-unknown gate (2026-07-28): the 🟢 verdict lets tape_organic
+        # None pass the manufactured-tape check (unknown-not-guilty is radar
+        # doctrine and stays) — but this LANE gates on tape organics, and in
+        # tape-starved hours "unknown" meant buying blind: starved fresh-green
+        # entries measured -$72 net at 29% wr vs fed +$9 at 50% (z=+2.0).
+        # score.organic_unknown_passes false = unknown is not-passed HERE
+        # only; the radar verdict and every other consumer are untouched.
+        if (not bool(getattr(self.cfg.score, "organic_unknown_passes", True))
+                and tok.tape_organic is None):
+            self.shadow.mark("fresh-green", tok)   # keep scoring the signal
+            self.audit.write(
+                "strategy", "fresh-green",
+                mint=tok.mint,
+                decision="skip",
+                reason="tape-organic-unknown",
+                evidence=token_snapshot(tok),
+            )
+            return
         # "fresh" is measured from when the coin became a real market, not
         # from token birth: a launchpad coin graduating after minute 30 was
         # structurally unbuyable (curve life = liq reads 0, post-graduation =

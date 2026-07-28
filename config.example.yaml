@@ -64,6 +64,9 @@ score:
   green_momentum: 45       # ... and momentum ≥ this
   yellow_safety: 40
   min_organic_green: 40    # tape-forensics floor: manufactured tape can't go 🟢
+  organic_unknown_passes: false  # tape-unknown is NOT a pass on tape-gated lanes
+                           # (fresh-green); the radar verdict itself still treats
+                           # unknown as not-guilty
   first_seen_anchor: true  # -8 momentum when price ≥10x our first sighting
                            # (bought febu at 10x above first sight, unaware)
 
