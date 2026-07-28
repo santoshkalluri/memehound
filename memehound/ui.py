@@ -1662,46 +1662,122 @@ def trade_ledger_panel(rows, roster: dict | None = None,
     return t
 
 
+_EXIT_SHORT = {
+    "blow-off-bank": "blowoff", "trailing-stop": "trail",
+    "tp-quarter": "tp¼", "tp-half": "tp½", "stop-loss": "stop",
+    "leader-exit": "leader", "leader-sold": "leader",
+    "momentum-fade": "fade", "micro-bag-trail": "bag",
+    "micro-bag-dead": "bag0", "micro-bag-stale": "bag",
+    "conviction-trim": "trim", "route-stop": "route",
+    "take-profit-quarter": "tp¼", "take-profit-half": "tp½",
+    "dead-token": "dead", "liquidity-rug": "rug", "warden-rug": "rug",
+    "rug-risk": "rug", "dev-sold": "dev", "break-even-stop": "b/e",
+    "max-hold": "clock", "manual-all": "manual", "manual": "manual",
+    "second-chance": "2nd", "evicted-for-convergence": "evict",
+}
+
+_EPISODE_GAP_S = 6 * 3600     # closes on one mint this far apart = new trade
+
+
+def pnl_coin_rows(closes) -> list[dict]:
+    """Fold raw close rows into ONE row per coin trade (episode).
+
+    The ledger writes a row per partial sell — blow-off half, tp-quarter,
+    trail, micro-bag scraps — which made page 6 unreadable (one coin =
+    3-5 rows, dollars scattered). An episode = all closes on a mint with
+    <6h gaps. Returns dicts: t (last close), symbol, pnl, pct (return on
+    basis, when derivable), exits ("blowoff+trail+bag"), n (closes)."""
+    by_mint: dict[str, list[dict]] = {}
+    for r in (closes or []):
+        if r.get("pnl_usd") is None:
+            continue
+        by_mint.setdefault(r.get("mint") or r.get("symbol") or "?",
+                           []).append(r)
+    out = []
+    for rows in by_mint.values():
+        rows.sort(key=lambda r: r.get("t") or 0)
+        ep: list[dict] = []
+        for r in rows:
+            if ep and (r.get("t") or 0) - (ep[-1].get("t") or 0) \
+                    > _EPISODE_GAP_S:
+                out.append(_fold_episode(ep))
+                ep = []
+            ep.append(r)
+        if ep:
+            out.append(_fold_episode(ep))
+    return out
+
+
+def _fold_episode(rows: list[dict]) -> dict:
+    pnl = sum(float(r.get("pnl_usd") or 0) for r in rows)
+    basis = 0.0
+    for r in rows:
+        entry, px = r.get("entry_price") or 0, r.get("price") or 0
+        move = (px / entry - 1) if entry and px else 0.0
+        if abs(move) > 1e-3 and r.get("pnl_usd"):
+            basis += abs(float(r["pnl_usd"]) / move)
+    exits, seen = [], set()
+    for r in rows:
+        tag = _EXIT_SHORT.get(str(r.get("reason") or ""),
+                              str(r.get("reason") or "")[:6])
+        if tag and tag not in seen:
+            seen.add(tag)
+            exits.append(tag)
+    # basis is reconstructed from per-row moves, so it's an estimate — a
+    # trade can't lose more than 100% of what went in; floor the display.
+    pct = (pnl / basis * 100) if basis > 0.05 else None
+    if pct is not None:
+        pct = max(pct, -100.0)
+    return {"t": rows[-1].get("t") or 0,
+            "symbol": rows[-1].get("symbol") or "?",
+            "pnl": pnl,
+            "pct": pct,
+            "exits": "+".join(exits), "n": len(rows)}
+
+
 def pnl_split_panel(closes, win_side: bool, max_rows: int = 20,
                     scroll: int = 0) -> Table:
-    """Page-6 half: winners-only or losers-only closes, newest first.
+    """Page-6 half: one row per COIN trade, biggest result first.
     One shared scroll offset moves both halves together."""
     t = Table(box=box.SIMPLE_HEAD, expand=True, pad_edge=False,
               padding=(0, 0), header_style="bold bright_black")
-    cols = (("time", "left", 8), ("token", "left", 11),
-            ("pnl", "right", 9), ("%", "right", 7), ("exit", "left", 15))
+    cols = (("when", "left", 6), ("token", "left", 11),
+            ("made" if win_side else "lost", "right", 9),
+            ("%", "right", 7), ("how it ended", "left", 20))
     for name, j, w in cols:
         t.add_column(name, justify=j, no_wrap=True, width=w, overflow="crop")
-    rows = [r for r in (closes or [])
-            if (r.get("pnl_usd") or 0) > 0] if win_side else \
-           [r for r in (closes or []) if (r.get("pnl_usd") or 0) < 0]
-    rows = rows[::-1]                       # newest first
-    window = rows[scroll:scroll + max(1, max_rows)]
-    for r in window:
-        stamp = time.strftime("%H:%M:%S", time.localtime(r.get("t", 0))) \
-            if r.get("t") else ""
-        pnl = float(r.get("pnl_usd") or 0)
+    coins = [c for c in pnl_coin_rows(closes)
+             if (c["pnl"] > 0) == win_side and c["pnl"] != 0]
+    coins.sort(key=lambda c: -abs(c["pnl"]))          # biggest money first
+    window = coins[scroll:scroll + max(1, max_rows)]
+    now = time.time()
+    for c in window:
+        age_s = max(0, now - c["t"])
+        stamp = (f"{age_s/60:.0f}m" if age_s < 3600
+                 else f"{age_s/3600:.0f}h" if age_s < 86400
+                 else f"{age_s/86400:.0f}d")
         style = "green" if win_side else "red"
-        entry = r.get("entry_price") or 0
-        px = r.get("price") or 0
-        pct = f"{(px / entry - 1) * 100:+.0f}%" if entry and px else "·"
+        pct = f"{c['pct']:+.0f}%" if c["pct"] is not None else "·"
+        how = c["exits"] + (f" ×{c['n']}" if c["n"] > 1 else "")
         t.add_row(Text(stamp, style="bright_black"),
-                  Text((r.get("symbol") or "?")[:11], style="bold"),
-                  Text(f"${pnl:+.2f}", style=style),
+                  Text(c["symbol"][:11], style="bold"),
+                  Text(f"${c['pnl']:+.2f}", style=style),
                   Text(pct, style=style),
-                  Text(str(r.get("reason") or "")[:15],
-                       style="bright_black"))
+                  Text(how[:20], style="bright_black"))
     if not window:
-        t.add_row("", Text("no closes", style="dim"), "", "", "")
+        t.add_row("", Text("no trades", style="dim"), "", "",
+                  Text("no closed trades yet", style="dim"))
     return t
 
 
 def pnl_split_totals(closes) -> tuple[int, float, int, float]:
-    """(win count, win $, loss count, loss $) for the page-6 titles."""
-    wins = [r for r in (closes or []) if (r.get("pnl_usd") or 0) > 0]
-    losses = [r for r in (closes or []) if (r.get("pnl_usd") or 0) < 0]
-    return (len(wins), sum(r["pnl_usd"] for r in wins),
-            len(losses), sum(r["pnl_usd"] for r in losses))
+    """(winning coins, win $, losing coins, loss $) for the page-6 titles.
+    Coin-level, matching the panels — NOT raw partial-close counts."""
+    coins = pnl_coin_rows(closes)
+    wins = [c for c in coins if c["pnl"] > 0]
+    losses = [c for c in coins if c["pnl"] < 0]
+    return (len(wins), sum(c["pnl"] for c in wins),
+            len(losses), sum(c["pnl"] for c in losses))
 
 
 _STAGE_STYLE = {"graduated": "magenta", "qualified": "green",
@@ -2194,22 +2270,40 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
         # terminal instead of floating as a cramped block in an empty margin.
         body["pipeline"].update(gb_panel)
     if page == "ledger":
-        # page 6 (key 's'): profits left, losses right, shared scroll
+        # page 6 (key 's'): profits left, losses right, ONE ROW PER COIN,
+        # biggest money first, shared scroll. Headline numbers (today +
+        # lifetime) live on the panels so the page answers "how are we
+        # doing" without cross-referencing other pages.
         closes = ledger_closes or []
         wn, wsum, ln_, lsum = pnl_split_totals(closes)
         scroll = max(0, int(trades_scroll or 0))
         scroll_tag = f" · ↑{scroll}" if scroll else ""
+        try:
+            s = trader.pnl_summary(prices)
+            today = s.get("day_realized_usd") or 0.0
+            life = s.get("realized_usd") or 0.0
+            head = (f"[bold]today "
+                    f"[{'green' if today >= 0 else 'red'}]{today:+.2f}[/] · "
+                    f"all time [{'green' if life >= 0 else 'red'}]"
+                    f"{life:+.2f}[/][/]")
+        except Exception:
+            head = ""
+        window_net = wsum + lsum
         body["wins"].update(Panel(
             pnl_split_panel(closes, True, max_rows=max(8, feed_rows),
                             scroll=scroll),
-            title=f"[bold green]PROFITS[/] [bright_black]{wn} closes · "
-                  f"+${wsum:.2f} · newest first{scroll_tag}[/]",
+            title=f"[bold green]WINNING COINS[/] [bright_black]{wn} coins · "
+                  f"+${wsum:.2f} · biggest first{scroll_tag}[/]",
+            subtitle=head, subtitle_align="right",
             title_align="left", box=box.ROUNDED, border_style="green"))
         body["losses"].update(Panel(
             pnl_split_panel(closes, False, max_rows=max(8, feed_rows),
                             scroll=scroll),
-            title=f"[bold red]LOSSES[/] [bright_black]{ln_} closes · "
-                  f"-${abs(lsum):.2f} · newest first{scroll_tag}[/]",
+            title=f"[bold red]LOSING COINS[/] [bright_black]{ln_} coins · "
+                  f"-${abs(lsum):.2f} · biggest first{scroll_tag}[/]",
+            subtitle=f"[bright_black]shown period net "
+                     f"{window_net:+.2f}[/]",
+            subtitle_align="right",
             title_align="left", box=box.ROUNDED, border_style="red"))
     feed_w = ((console.width * 3 // 5 if page == "flow" and wide
                else console.width // 2 if page == "intel" and wide

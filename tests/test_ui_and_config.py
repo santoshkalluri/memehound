@@ -3097,4 +3097,45 @@ def test_page6_pnl_split_panels_and_scroll(cfg):
     con2 = Console(record=True, width=70)
     con2.print(ui.pnl_split_panel(closes, True, max_rows=1, scroll=1))
     t2 = con2.export_text()
-    assert "W1" in t2 and "W0" not in t2              # scroll skips newest
+    assert "W1" in t2 and "W0" not in t2              # scroll skips biggest
+
+
+def test_page6_folds_partial_closes_into_one_coin_row(cfg):
+    """RETCATE regression: blow-off half + trail + bag = 3 ledger rows but
+    ONE trade — page 6 must show one row with the summed dollars and the
+    exit chain, not scatter the coin across the page."""
+    import time as _t
+
+    from rich.console import Console
+
+    from memehound import ui
+
+    now = _t.time()
+    closes = [
+        {"t": now - 300, "kind": "close", "mint": "RC", "symbol": "RETCATE",
+         "pnl_usd": 42.57, "price": 4.6e-5, "entry_price": 1.7e-5,
+         "reason": "blow-off-bank"},
+        {"t": now - 200, "kind": "close", "mint": "RC", "symbol": "RETCATE",
+         "pnl_usd": 107.75, "price": 1.0e-4, "entry_price": 1.7e-5,
+         "reason": "trailing-stop"},
+        {"t": now - 100, "kind": "close", "mint": "RC", "symbol": "RETCATE",
+         "pnl_usd": 30.13, "price": 1.9e-4, "entry_price": 1.7e-5,
+         "reason": "micro-bag-trail"},
+    ]
+    coins = ui.pnl_coin_rows(closes)
+    assert len(coins) == 1
+    c = coins[0]
+    assert abs(c["pnl"] - 180.45) < 0.01
+    assert c["exits"] == "blowoff+trail+bag" and c["n"] == 3
+
+    con = Console(record=True, width=70)
+    con.print(ui.pnl_split_panel(closes, True, max_rows=10))
+    text = con.export_text()
+    assert text.count("RETCATE") == 1                 # one row, not three
+    assert "+180.45" in text and "×3" in text
+
+    # a second trade on the same mint >6h later is its own row
+    closes.append({"t": now + 7 * 3600, "kind": "close", "mint": "RC",
+                   "symbol": "RETCATE", "pnl_usd": -1.0, "price": 1.0,
+                   "entry_price": 2.0, "reason": "stop-loss"})
+    assert len(ui.pnl_coin_rows(closes)) == 2
