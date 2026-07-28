@@ -195,6 +195,106 @@ class HeliusMintTape:
                 await meter
 
 
+class PoolFeedGovernor:
+    """Daily byte budget for the pool feed (tick-level exit subscriptions) —
+    the tape governor's sibling, for the last unbudgeted WSS consumer
+    (measured 2026-07-28: 125 MB/h average over 93 logged hours ≈ 3,000
+    MB/day ≈ 60k credits/day, bursts to 839 MB/h; the tape and wallet
+    feeds were already governed).
+
+    Wraps an existing feed (WsFeed or MirrorFeed — bytes_in meters the
+    Helius primary only) instead of owning one. sync() reconciles the
+    wanted set; over the hourly pro-rata ration only the critical set
+    (REAL live positions) stays subscribed — paper/ghost pairs shed first
+    and always, live exits never go blind. Day spend persists across
+    restarts (governor doctrine since the 2026-07-07 burn: 8 same-day
+    restarts each granted a fresh budget and the cap never bound)."""
+
+    # hysteresis, same band as the tape: once shedding, re-arm only when
+    # spend falls 10% under the accrued allowance — without it, spend rides
+    # the pro-rata line and every sync flips shed/re-arm (243 flips/day
+    # measured on the tape before its band).
+    REARM_FRAC = 0.9
+
+    def __init__(self, feed, mb_per_day: float, spent_path: str, say):
+        self.feed = feed
+        self.mb_per_day = float(mb_per_day)
+        self.spent_path = spent_path
+        self.say = say
+        self.shedding = False
+        self._day = None
+        self._day_start_bytes = 0
+        self._carry_mb = 0.0
+        self._persisted = 0.0
+
+    def _load_carry(self, day: int) -> float:
+        if not self.spent_path:
+            return 0.0
+        try:
+            import json
+            d = json.load(open(self.spent_path, encoding="utf-8"))
+            return float(d["mb"]) if int(d.get("day", -1)) == day else 0.0
+        except (OSError, ValueError, KeyError):
+            return 0.0
+
+    def _persist_spend(self, now: float):
+        if not self.spent_path or now - self._persisted < 30:
+            return
+        self._persisted = now
+        try:
+            import json
+            import os
+            tmp = self.spent_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"day": self._day,
+                           "mb": round(self.spent_today_mb(), 2)}, fh)
+            os.replace(tmp, self.spent_path)
+        except OSError:
+            pass
+
+    def spent_today_mb(self) -> float:
+        day = time.gmtime().tm_yday
+        if day != self._day:
+            self._day = day
+            self._day_start_bytes = self.feed.bytes_in
+            self._carry_mb = self._load_carry(day)
+        return (self._carry_mb
+                + (self.feed.bytes_in - self._day_start_bytes) / 1e6)
+
+    def allowed_mb(self, now: float | None = None) -> float:
+        """Hourly pro-rata through the UTC day with a one-hour headstart
+        (the tape's ration shape): the budget lasts all day instead of the
+        burstiest hours draining it before the US session."""
+        now = time.time() if now is None else now
+        g = time.gmtime(now)
+        utc_s = g.tm_hour * 3600 + g.tm_min * 60 + g.tm_sec
+        return self.mb_per_day * min(1.0, (utc_s + 3600) / 86400.0)
+
+    def sync(self, want: dict[str, str], critical: set[str],
+             now: float | None = None):
+        """Reconcile subscriptions to `want` (pair -> mint); over budget,
+        only the critical pairs (real open positions) stay subscribed."""
+        allowed = self.allowed_mb(now)
+        if self.shedding:
+            allowed *= self.REARM_FRAC
+        over = self.spent_today_mb() >= allowed
+        self._persist_spend(time.time() if now is None else now)
+        if over != self.shedding:
+            self.shedding = over
+            if over:
+                self.say("🌧 pool feed budget spent — live-position subs "
+                         "only until the ration re-accrues")
+            else:
+                self.say("☀ pool feed budget re-armed — full pool "
+                         "subscriptions resume")
+        keep = set(p for p in want if p in critical) if over else set(want)
+        for pair in list(self.feed.wanted):
+            if pair not in keep:
+                self.feed.unwant(pair)
+        for pair in keep:
+            self.feed.want(pair)
+
+
 class TapeFleet:
     """N mint-tape feeds on separate keyed pools, one logical tape.
 

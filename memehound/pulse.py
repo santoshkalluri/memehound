@@ -280,6 +280,8 @@ def _governors(data_dir: str, cfg) -> Panel:
     caps += [
         ("wallet", "wallet-wss-spent.json", "mb",
          float(getattr(cfg.tracker, "ws_mb_per_day", 0) or 1)),
+        ("pool", "pool-wss-spent.json", "mb",
+         float(getattr(cfg.tracker, "pool_ws_mb_per_day", 0) or 1)),
         ("http", "rpc-calls-today.json", "calls",
          float(getattr(cfg, "rpc_day_call_budget", 0) or 1)),
     ]

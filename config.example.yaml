@@ -79,6 +79,10 @@ tracker:
   fallback_poll_s: 180     # WS is realtime; the net only catches its misses
   poll_floor_s: 3.0        # sweep floor: with 600+ tracked wallets the floor IS the
                            # sweep rate (1.2s = 72k sig-calls/day; 3s = 28.8k)
+  ws_mb_per_day: 2000      # wallet-feed byte budget: past this the governor sheds the
+                           # sensor tier (priority >= 50); roster keeps streaming
+  pool_ws_mb_per_day: 3000 # pool-feed byte budget (hourly pro-rata): over it, only REAL
+                           # live positions keep tick subs; day spend survives restarts
   max_tx_per_poll: 6
   min_sol_amount: 0.1      # ignore trades smaller than this (dust/noise)
 

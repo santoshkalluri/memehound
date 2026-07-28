@@ -103,6 +103,8 @@ DEFAULTS = {
         "fallback_poll_s": 180,     # relaxed cadence when websocket is live
         "poll_floor_s": 1.2,        # sweep floor between wallet polls (legacy;
                                     # binds when roster > fallback/floor wallets)
+        "pool_ws_mb_per_day": 0,    # pool-feed byte budget (0 = ungoverned
+                                    # legacy; deploy sets 3000)
         "max_tx_per_poll": 6,
         "min_sol_amount": 0.1,
     },

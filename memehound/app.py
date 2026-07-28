@@ -1306,6 +1306,7 @@ class App:
         self._ui_command_offset: int = 0
         self.ws: WsFeed | None = None
         self.poolfeed: WsFeed | None = None     # tick-level exit subscriptions
+        self.poolgov = None                     # PoolFeedGovernor when budgeted
         self.pair_to_mint: dict[str, str] = {}
         self.poolq: asyncio.Queue = asyncio.Queue(maxsize=200)
         self._pool_last: dict[str, float] = {}
@@ -1503,6 +1504,14 @@ class App:
         want = {p.pair_address: m for m, p in self.trader.positions.items()
                 if p.pair_address}
         self.pair_to_mint = want
+        if self.poolgov is not None:
+            # over budget the governor sheds paper pairs; REAL (live
+            # executor) positions are critical and never lose their ticks —
+            # paper exits fall back to the scan-loop re-price cadence
+            critical = (set(want) if self.trader.executor is not None
+                        else set())
+            self.poolgov.sync(want, critical)
+            return
         for pair in want:
             self.poolfeed.want(pair)
         for pair in list(self.poolfeed.wanted):
@@ -2100,6 +2109,19 @@ class App:
             self.tracker.ws = self.ws
             for w in self.tracker.wallets:
                 self.ws.want(w, priority=self.tracker.priorities.get(w, 100))
+            # pool-feed byte governor (tracker.pool_ws_mb_per_day, 0 = off):
+            # the last unbudgeted WSS consumer — measured 2026-07-28 at
+            # ~3,000 MB/day avg (125 MB/h over 93h, bursts to 839 MB/h)
+            # ≈ 60k credits/day. Meters the Helius primary only (MirrorFeed
+            # reads pass through).
+            pool_budget = float(getattr(self.cfg.tracker,
+                                        "pool_ws_mb_per_day", 0) or 0)
+            if pool_budget > 0:
+                from .feeds import PoolFeedGovernor
+                self.poolgov = PoolFeedGovernor(
+                    self.poolfeed, pool_budget,
+                    os.path.join(self.cfg.data_dir, "pool-wss-spent.json"),
+                    self.log)
             self._sync_pool_subs()              # restored positions subscribe now
 
         launchlane = programfeed = None
@@ -2756,8 +2778,25 @@ class App:
             # bridge feeds data/gmgn_telegram_adapter.jsonl. Re-enable only if the
             # v1-direct path is wanted again.
             # tasks.append(asyncio.create_task(gmgn_wallet_sync()))
+        async def pool_wss_governor():
+            """Re-judge the pool-feed budget between position events —
+            _sync_pool_subs only runs on open/close/restore, but the byte
+            spend accrues continuously while subscribed."""
+            while not stop.is_set():
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=60)
+                    return
+                except asyncio.TimeoutError:
+                    pass
+                try:
+                    self._sync_pool_subs()
+                except Exception:
+                    pass
+
         if self.poolfeed is not None:
             tasks.append(asyncio.create_task(self.poolfeed.run(stop)))
+            if self.poolgov is not None:
+                tasks.append(asyncio.create_task(pool_wss_governor()))
         if launchlane is not None:
             tasks.append(asyncio.create_task(launchlane.run(stop)))
             tasks.append(asyncio.create_task(programfeed.run(stop)))
