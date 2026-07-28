@@ -217,6 +217,10 @@ copy:
                            # observed); "creation" = legacy age-from-birth
   fresh_green_symbol_cooldown_h: 4  # a fresh-green LOSS on ticker X blocks new
                            # mints with the same ticker (relaunch-wave guard)
+  fresh_green_old_alive: true  # age gate stands down for old-but-ALIVE greens
+                           # on the radar's old_alive_* bars (revival class:
+                           # deep pool + live volume is a market, not a stale
+                           # pair; measured median 1.55x in 4h over 16 coins)
   strategy_timeout_s: 20   # cap slow entry checks so radar keeps publishing
   regime_min_hit: 0.35     # autonomous lane parks below this hit rate
   regime_lookback: 12      # ...measured over this many recent signals

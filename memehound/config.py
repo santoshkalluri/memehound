@@ -281,6 +281,12 @@ DEFAULTS = {
         "fresh_green_age_from": "graduation",  # graduation = age from the
                                  # curve→pool flip when observed (HOPIUM
                                  # dead-zone fix); "creation" = legacy birth age
+        "fresh_green_old_alive": False,  # age gate stands down for old-but-
+                                    # ALIVE greens on the radar's
+                                    # old_alive_* bars (16 revival coins at
+                                    # liq>=25k+vol5>=2k went median 1.55x in
+                                    # 4h, none below 1.0x; ORANGECOIN alone
+                                    # ate 1,121 age refusals in one day)
         "fresh_green_symbol_cooldown_h": 4,  # a fresh-green loss on ticker X
                                     # blocks new mints with the same ticker:
                                     # relaunch waves (USOH x8 distinct mints,

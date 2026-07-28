@@ -2935,7 +2935,23 @@ class Trader:
         age = tok.trade_age_min if age_mode == "graduation" else tok.age_min
         age_src = ("grad" if age_mode == "graduation" and tok.graduated_at
                    else "birth")
-        if age is None or age > c.fresh_green_max_age_min:
+        # old-but-alive waiver, same bars the radar's age gate uses
+        # (radar.old_alive_*): the radar keeps revival-class coins as
+        # candidates since 07-21, but this wall still refused them all —
+        # they green endlessly and no lane may buy (ORANGECOIN: 1,121 age
+        # refusals in one day; 16 revival greens at liq>=25k + vol5>=2k
+        # went median 1.55x in 4h, none below 1.0x). ONLY the age refusal
+        # stands down; every other gate below still applies.
+        old_alive = False
+        if age is not None and age > c.fresh_green_max_age_min:
+            r = self.cfg.radar
+            waiver_liq = float(getattr(r, "old_alive_min_liq_usd", 0) or 0)
+            waiver_v5 = float(getattr(r, "old_alive_min_vol5_usd", 0) or 0)
+            old_alive = (bool(getattr(c, "fresh_green_old_alive", False))
+                         and waiver_liq > 0
+                         and tok.liquidity_usd >= waiver_liq
+                         and tok.vol_m5 >= waiver_v5)
+        if (age is None or age > c.fresh_green_max_age_min) and not old_alive:
             self.audit.write(
                 "strategy", "fresh-green",
                 mint=tok.mint,
@@ -2947,6 +2963,9 @@ class Trader:
                           "token": token_snapshot(tok)},
             )
             return
+        # revival entries must stay separable from young fresh-greens in
+        # every downstream measurement: marks, audit rows, position card
+        fg_extra = {"old_alive": 1} if old_alive else None
         min_liq = float(getattr(self.cfg.radar, "min_liquidity_usd", 0) or 0)
         if tok.liquidity_usd < min_liq:
             # the radar now keeps curve-phase liq-unknown coins as candidates
@@ -2982,7 +3001,7 @@ class Trader:
             # relaunch wave: same TICKER, fresh mint every time — the
             # per-mint cooldown is blind to it (USOH x8 cost -$32 in one
             # night). Keep scoring the signal; refuse the spend.
-            self.shadow.mark("fresh-green", tok)
+            self.shadow.mark("fresh-green", tok, extra=fg_extra)
             self.audit.write(
                 "strategy", "fresh-green",
                 mint=tok.mint,
@@ -2999,7 +3018,7 @@ class Trader:
             # parked by flag: the signal still shadow-marks, so the regime
             # scoreboard keeps learning while the lane sits out (the 07-12
             # park returned before mark() and went evidence-blind)
-            self.shadow.mark("fresh-green", tok)
+            self.shadow.mark("fresh-green", tok, extra=fg_extra)
             self.audit.write(
                 "strategy", "fresh-green",
                 mint=tok.mint,
@@ -3026,7 +3045,8 @@ class Trader:
                      f"{rate:.0%} hit over last {n} signals — fresh-green "
                      f"{'hunting' if regime_ok else 'parked'}")
         if not regime_ok:
-            self.shadow.mark("fresh-green", tok)   # keep measuring while parked
+            # keep measuring while parked
+            self.shadow.mark("fresh-green", tok, extra=fg_extra)
             # exploration probe: a parked lane may still take a couple of real
             # samples a day so its gate re-arms from outcomes, not just marks
             if await self._maybe_explore_probe("fresh-green", tok, sol_price):
@@ -3052,10 +3072,15 @@ class Trader:
                           "token": token_snapshot(tok)},
             )
             return
-        self.shadow.mark("fresh-green", tok)
+        self.shadow.mark("fresh-green", tok, extra=fg_extra)
         sol = round(self._size_sol(tok, False, sol_price) * 0.5, 4)
         if sol >= 0.01:
             ok = await self.open(tok, sol, "fresh-green", "", sol_price)
+            if ok and old_alive:
+                pos = self.positions.get(tok.mint)
+                if pos is not None and isinstance(pos.evidence, dict):
+                    pos.evidence["old_alive"] = True   # rides the card + state
+                    self.save()
             # audit AFTER the entry gates: a lineage/price/slot refusal used
             # to print "enter" every scan tick (BIRKIN x20, 2026-07-12)
             self.audit.write(
@@ -3063,7 +3088,8 @@ class Trader:
                 mint=tok.mint,
                 decision="enter" if ok else "blocked",
                 reason="fresh-green" if ok else "entry-gate",
-                evidence={"size_sol": sol, "hit_rate": round(rate, 3),
+                evidence={"size_sol": sol, "old_alive": old_alive,
+                          "hit_rate": round(rate, 3),
                           "samples": n, "token": token_snapshot(tok)},
             )
         else:
