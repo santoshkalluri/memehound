@@ -30,6 +30,10 @@ DEFAULTS = {
         "db_retention_api_max_rows": 250_000,
         "db_retention_gmgn_max_rows": 250_000,
         "db_retention_archive_keep_days": 30,
+        # full evidence sheet per (mint, stage) at most once per N minutes;
+        # unchanged repeats inside the window are slimmed to a marker.
+        # 0 = legacy: full sheet on every row.
+        "evidence_dedupe_min": 0,
     },
     "mirror_ws_url": "",   # logsSubscribe-capable 2nd provider (e.g. QN)
     "alchemy": {           # free-tier keys (30M CU/mo each): never the hot path

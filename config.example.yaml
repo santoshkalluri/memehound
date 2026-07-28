@@ -23,6 +23,11 @@ audit:
   # db_retention_archive_keep_days: 90    # prune gzip archives after N days
   db_enabled: true         # mirror structured events into SQLite for indexed review
   db_file: memehound.db
+  # per-(mint,stage) full evidence at most once/hour; unchanged repeats are
+  # slimmed to a marker (measured flood: ~430k identical gmgn rows/day left
+  # decisions.jsonl with ~85 min of history). First look and any
+  # decision/reason change always write the full sheet. 0 disables.
+  evidence_dedupe_min: 60
 
 event_bus:
   enabled: true            # fan out normalized/raw events without blocking trading

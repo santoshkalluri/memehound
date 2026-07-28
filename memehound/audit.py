@@ -10,6 +10,7 @@ import json
 import os
 import sys
 import time
+from collections import OrderedDict
 from collections.abc import Mapping
 
 from .eventbus import build_event_bus
@@ -43,6 +44,10 @@ def _db_retention_config(acfg, data_dir: str) -> dict:
     return retention_config(acfg, data_dir)
 
 class AuditTrail:
+    # dedupe map bound: ~20k live (mint, stage) pairs; oldest evicted first.
+    # RAM-only on purpose — a restart just costs one extra full row per mint.
+    EVIDENCE_DEDUPE_MAX = 20_000
+
     def __init__(self, cfg):
         acfg = _get(cfg, "audit")
         self.enabled = bool(_get(acfg, "enabled", True))
@@ -58,6 +63,12 @@ class AuditTrail:
         self._db: LogDB | None = None
         self.errors = 0
         self.last_error = ""
+        # evidence dedupe: a (mint, stage) pair writes its FULL evidence sheet
+        # at most once per window; unchanged repeats in between are slimmed to
+        # a marker. 0 = legacy (full sheet every row).
+        self.evidence_dedupe_s = (
+            float(_get(acfg, "evidence_dedupe_min", 0) or 0) * 60.0)
+        self._evidence_seen: OrderedDict[tuple, tuple] = OrderedDict()
 
     @property
     def db(self) -> LogDB | None:
@@ -67,11 +78,49 @@ class AuditTrail:
             self._db = LogDB(self.db_path, retention=self.db_retention)
         return self._db
 
+    def _dedupe_evidence(self, stage: str, action: str, fields: dict,
+                         now: float) -> None:
+        """Slim repeat evidence in place — BEFORE the row fans out, so every
+        sink (decisions.jsonl, event bus, events db) sees the same slim row.
+
+        The evidence sheets exist on purpose (post-mortems need the sheet at
+        decision time — the WIFARG lesson), but since 07-24 the scanner
+        re-stamps the same mints with identical ~2.6KB sheets every ~45s scan
+        (~430k gmgn rows/day; decisions.jsonl retained ~85 minutes). Dedupe
+        keeps the information and drops the repetition: first-ever look gets
+        the full sheet, an unchanged repeat inside the window carries a tiny
+        marker, and any decision/reason change gets the full sheet again
+        immediately — transitions are exactly what forensics needs."""
+        window = self.evidence_dedupe_s
+        if window <= 0:
+            return
+        mint = fields.get("mint")
+        evidence = fields.get("evidence")
+        if not mint or not isinstance(evidence, Mapping):
+            return
+        key = (mint, stage)
+        sig = (action, fields.get("decision"), fields.get("reason"))
+        seen = self._evidence_seen
+        prev = seen.get(key)
+        if prev is not None and prev[1] == sig and now - prev[0] < window:
+            seen.move_to_end(key)
+            # keep the symbol readable on slim rows (it normally rides the sheet)
+            if fields.get("symbol") is None and evidence.get("symbol") is not None:
+                fields["symbol"] = evidence["symbol"]
+            fields["evidence"] = {"evidence_ref": "hourly"}
+            return
+        seen[key] = (now, sig)
+        seen.move_to_end(key)
+        while len(seen) > self.EVIDENCE_DEDUPE_MAX:
+            seen.popitem(last=False)
+
     def write(self, stage: str, action: str, **fields) -> None:
         if not self.enabled:
             return
         raw = fields.pop("raw", None)
-        row = {"t": round(time.time(), 1), "stage": stage, "action": action}
+        now = time.time()
+        self._dedupe_evidence(stage, action, fields, now)
+        row = {"t": round(now, 1), "stage": stage, "action": action}
         row.update({k: _clean(v) for k, v in fields.items()
                     if v is not None})
         try:
