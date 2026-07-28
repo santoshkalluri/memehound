@@ -243,6 +243,8 @@ DEFAULTS = {
         "re_look_size_sol": 0.06,       # flat probe size
         "re_look_max_open": 2,          # concurrent re-look positions
         "re_look_per_day": 8,           # daily entry cap (persisted counter)
+        "re_look_ration": "day",        # "hourly" = cap accrues pro-rata over
+                                        # the local day (legacy "day" = flat)
         "re_look_stack_max_age_h": 6,   # "stack" branch: graduation-aware age
         "re_look_min_organic": 40,      # "stack" branch: tape floor (unknown fails)
         # EXPLORATION budget: a regime-parked lane may still take this many

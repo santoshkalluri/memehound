@@ -188,6 +188,8 @@ copy:
   re_look_size_sol: 0.06   # flat probe size
   re_look_max_open: 2      # concurrent re-look positions
   re_look_per_day: 24  # was 8: AORP went green 116x, refused 105x on daily-cap       # daily entry cap (persisted)
+  re_look_ration: hourly   # cap accrues pro-rata over the local day (1h headstart);
+                           # "day" = legacy flat cap (burned out by early morning)
   re_look_stack_max_age_h: 6   # stack branch: graduation-aware age ceiling
   re_look_min_organic: 40  # stack branch: tape floor (unknown fails)
   # EXPLORATION probes: a regime-parked lane may still take this many real

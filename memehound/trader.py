@@ -3183,6 +3183,23 @@ class Trader:
         return sum(1 for p in self.positions.values()
                    if p.reason.startswith("re-look"))
 
+    def _re_look_allowance(self, lt: time.struct_time | None = None) -> int:
+        """Entries the re-look cap allows as of NOW.
+
+        copy.re_look_ration "hourly" accrues the daily cap pro-rata through
+        the LOCAL day (1-hour headstart) — mirrors _day_budget_allowance.
+        Measured 2026-07-28: since the cap went 8->24 on 07-22, all 24
+        entries were spent by 06:00-14:00 local every day (last three days
+        by 07:00/09:00/07:00) — a flat cap makes re-look a US-night-only
+        lane. "day" keeps the legacy flat cap."""
+        c = self.cfg.copy
+        cap = int(getattr(c, "re_look_per_day", 8))
+        if str(getattr(c, "re_look_ration", "day")) != "hourly":
+            return cap
+        lt = time.localtime() if lt is None else lt   # _rollover() keys on
+        hours = lt.tm_hour + lt.tm_min / 60.0         # the LOCAL day
+        return int(cap * min(1.0, (hours + 1.0) / 24.0))
+
     async def maybe_re_look(self, tok: Token, sol_price: float):
         """The 4th trigger: re-enter a coin the memory book already knows —
         one we saw early and passed on (or refused), that has since proved
@@ -3220,11 +3237,13 @@ class Trader:
         if now - self.recently_closed.get(tok.mint, 0) < REENTRY_COOLDOWN_S:
             return
         self._rollover()
-        if self.relook_count >= int(getattr(c, "re_look_per_day", 8)):
+        cap_now = self._re_look_allowance()
+        if self.relook_count >= cap_now:
             self.audit.write("strategy", "re-look", mint=tok.mint,
                              decision="skip", reason="daily-cap",
                              evidence={"branch": branch, "count":
-                                       self.relook_count})
+                                       self.relook_count,
+                                       "cap_now": cap_now})
             return
         if (self._re_look_open_count() >= int(getattr(c, "re_look_max_open", 2))
                 or len(self.positions) >= self._max_open()
