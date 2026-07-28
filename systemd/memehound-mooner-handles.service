@@ -1,0 +1,9 @@
+[Unit]
+Description=memehound weekly mooner-handles rebuild (curated X-handle list)
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/user/f2/memehound
+ExecStart=/home/user/f2/memehound/.venv/bin/python scripts/build-mooner-handles.py
+TimeoutStartSec=1800
