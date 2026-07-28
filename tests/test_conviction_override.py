@@ -55,10 +55,12 @@ def test_pile_in_breaks_reentry_cooldown(cfg):
     tok = good_tok()
     t = trader_for(cfg, tok)
     t.recently_closed[MINT] = time.time()          # cooldown armed
+    now = time.time()
 
     async def flow():
-        for w in ("W1", "W2", "W3"):
-            await t.on_wallet_event(buy(w), 80.0, copy_allowed=True)
+        for i, w in enumerate(("W1", "W2", "W3")):
+            await t.on_wallet_event(buy(w, ts=now - 540 + i * 180), 80.0,
+                                    copy_allowed=True)
             assert MINT not in t.positions         # cooldown still holds
         await t.on_wallet_event(buy("W4"), 80.0, copy_allowed=True)
 
@@ -82,8 +84,9 @@ def test_pile_in_books_conviction_lane_without_convergence(cfg):
                                          # inside 60m pile-in window
 
     async def flow():
-        for w in ("W1", "W2", "W3"):
-            await t.on_wallet_event(buy(w, ts=old), 80.0, copy_allowed=True)
+        for i, w in enumerate(("W1", "W2", "W3")):
+            await t.on_wallet_event(buy(w, ts=old + i * 120), 80.0,
+                                    copy_allowed=True)
         assert MINT not in t.positions
         await t.on_wallet_event(buy("W4"), 80.0, copy_allowed=True)
 
@@ -113,10 +116,12 @@ def test_pile_in_never_overrides_safety(cfg):
     bad.verdict = "🔴"
     t = trader_for(cfg, bad)
     t.recently_closed[MINT] = time.time()
+    now = time.time()
 
     async def flow():
-        for w in ("W1", "W2", "W3", "W4"):
-            await t.on_wallet_event(buy(w), 80.0, copy_allowed=True)
+        for i, w in enumerate(("W1", "W2", "W3", "W4")):
+            await t.on_wallet_event(buy(w, ts=now - 540 + i * 180), 80.0,
+                                    copy_allowed=True)
 
     run(flow())
     assert MINT not in t.positions
@@ -192,10 +197,53 @@ def test_sensor_waiver_trips_pile_in_without_roster(cfg):
 
     async def flow():
         for i in range(7):
-            await t.on_wallet_event(buy(f"S{i}"), 80.0, copy_allowed=False)
+            await t.on_wallet_event(buy(f"S{i}", ts=now - 420 + i * 60),
+                                    80.0, copy_allowed=False)
         assert MINT not in t.positions             # 7 sensors: not enough
         await t.on_wallet_event(buy("S7"), 80.0, copy_allowed=False)
 
     run(flow())
     assert MINT in t.positions                     # 8th sensor tripped it
     assert t.positions[MINT].reason.startswith("conviction:")
+
+
+def test_pile_in_burst_veto_refuses_bundles(cfg):
+    """EPIK study 2026-07-27: piles whose buys land pairwise within seconds
+    are one bundle hitting one coin — every such fire halved or died."""
+    arm(cfg)
+    tok = good_tok()
+    t = trader_for(cfg, tok)
+    t.recently_closed[MINT] = time.time()          # ops gate to punch through
+    now = time.time()
+
+    async def flow():
+        for i, w in enumerate(("W1", "W2", "W3", "W4")):
+            await t.on_wallet_event(buy(w, ts=now - 4.5 + i * 1.5), 80.0,
+                                    copy_allowed=True)
+
+    run(flow())
+    assert MINT not in t.positions                 # same-seconds pile = bundle
+    assert t.conviction_count == 0
+
+
+def test_pile_in_freshness_refuses_stale_quorum(cfg):
+    """Fire only near quorum formation: a pile whose 4th wallet arrived long
+    ago (e.g. rediscovered when a daily cap resets) measured median 0.26x."""
+    arm(cfg)
+    tok = good_tok()
+    t = trader_for(cfg, tok)
+    t.recently_closed[MINT] = time.time()
+    now = time.time()
+    old = now - 40 * 60                            # quorum formed 40 min ago
+
+    async def flow():
+        for i, w in enumerate(("W1", "W2", "W3", "W4")):
+            await t.on_wallet_event(buy(w, ts=old + i * 120), 80.0,
+                                    copy_allowed=True)
+        assert MINT not in t.positions
+        # a 5th buy NOW must not resurrect the stale pile
+        await t.on_wallet_event(buy("W5"), 80.0, copy_allowed=True)
+
+    run(flow())
+    assert MINT not in t.positions
+    assert t.conviction_count == 0

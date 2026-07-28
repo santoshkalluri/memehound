@@ -140,6 +140,8 @@ copy:
   conviction_window_min: 60
   conviction_max_per_day: 6
   conviction_sensor_waiver: 8  # 8+ independent sensors trip the pile-in without roster co-timing
+  conviction_burst_veto: true  # pile landing pairwise <=2s = bundle, refuse (EPIK study: 100% died)
+  conviction_fresh_min: 15     # only fire while the quorum is forming, never on a stale pile
   transfer_test_max_loss_usd: 10.0  # copies lost $10+ in the window -> stop copying
   transfer_test_min_closes: 10
   transfer_test_window_d: 7.0

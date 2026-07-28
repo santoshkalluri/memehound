@@ -46,28 +46,72 @@ def test_passes_bar(cfg):
 
 def test_clusters_union_and_discount(tmp_path):
     c = Clusters(str(tmp_path / "c.json"))
-    for m in ("m1", "m2"):
+    for i, m in enumerate(("m1", "m2", "m3")):       # 3 mints, same-second
         for w in ("w1", "w2", "w3"):
-            c.add_buy(w, m, 1000.0)
+            c.add_buy(w, m, 1000.0 + i * 100)
     assert c.same("w1", "w3")
     assert c.independent_count(["w1", "w2", "w3"]) == 1
     assert c.independent_count(["w1", "outsider"]) == 2
-    # one co-buy alone does NOT link
+    # two co-bought mints alone do NOT link under the tight rule
     c2 = Clusters(str(tmp_path / "c2.json"))
-    c2.add_buy("a", "mX", 1000.0)
-    c2.add_buy("b", "mX", 1010.0)
+    for i, m in enumerate(("mX", "mY")):
+        c2.add_buy("a", m, 1000.0 + i * 100)
+        c2.add_buy("b", m, 1002.0 + i * 100)
     assert not c2.same("a", "b")
 
 
 def test_clusters_persist_and_rebuild(tmp_path):
     path = str(tmp_path / "c.json")
     c = Clusters(path)
-    for m in ("m1", "m2"):
-        c.add_buy("a", m, 1000.0)
-        c.add_buy("b", m, 1010.0)
+    for i, m in enumerate(("m1", "m2", "m3")):
+        c.add_buy("a", m, 1000.0 + i * 100)
+        c.add_buy("b", m, 1002.0 + i * 100)
     c.save(force=True)
     c2 = Clusters(path)
     assert c2.same("a", "b")
+
+
+def test_clusters_herding_never_links(tmp_path):
+    """EPIK regression (2026-07-27): independent wallets that chase the same
+    trending coins tens of seconds apart must NOT fuse — the old 180s/2-mint
+    rule chained 91% of the tracked universe into one blob and pile-in could
+    never fire (13 real buyers counted as 2 opinions)."""
+    c = Clusters(str(tmp_path / "c.json"))
+    wallets = [f"w{i}" for i in range(13)]
+    for j in range(6):                       # 6 shared trending mints
+        for i, w in enumerate(wallets):
+            c.add_buy(w, f"trend{j}", 1000.0 + j * 3600 + i * 30)
+    assert c.independent_count(wallets) == len(wallets)
+
+
+def test_clusters_size_cap(tmp_path):
+    """No union may grow a cluster past MAX_CLUSTER_WALLETS — a 'cluster'
+    holding half the graded universe is herding, not one hand."""
+    from memehound.clusters import MAX_CLUSTER_WALLETS
+    c = Clusters(str(tmp_path / "c.json"))
+    wallets = [f"w{i}" for i in range(MAX_CLUSTER_WALLETS + 10)]
+    for j in range(4):                       # tight same-second bundles
+        for w in wallets:
+            c.add_buy(w, f"m{j}", 1000.0 + j * 100)
+    biggest = max(len(c.cluster_of(w)) for w in wallets)
+    assert biggest <= MAX_CLUSTER_WALLETS
+    assert c.independent_count(wallets) >= 2
+
+
+def test_clusters_legacy_book_resets(tmp_path):
+    """A pre-v2 clusters.json (old loose-rule evidence) is discarded on load."""
+    import json
+    path = str(tmp_path / "c.json")
+    with open(path, "w") as f:
+        json.dump({"a|b": ["m1", "m2", "m3"]}, f)    # legacy bare-map format
+    c = Clusters(path)
+    assert not c.same("a", "b")
+    # and the new format round-trips
+    for i, m in enumerate(("m1", "m2", "m3")):
+        c.add_buy("a", m, 1000.0 + i * 100)
+        c.add_buy("b", m, 1002.0 + i * 100)
+    c.save(force=True)
+    assert Clusters(path).same("a", "b")
 
 
 # ---------------------------------------------------- winner-seller discovery

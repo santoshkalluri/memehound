@@ -889,6 +889,20 @@ class Trader:
                        if self.clusters is not None else len(d))
         if independent < need:
             return False, roster        # N wallets, one entity = one opinion
+        # burst veto (EPIK study 2026-07-27): piles whose buys land pairwise
+        # within seconds are one bundle hitting one coin — measured 100%
+        # halve-or-die. A real pile spreads over minutes.
+        if getattr(c, "conviction_burst_veto", True):
+            ts_sorted = sorted(d.values())
+            gaps = [b - a for a, b in zip(ts_sorted, ts_sorted[1:])]
+            if gaps and sum(1 for g in gaps if g <= 2.0) / len(gaps) >= 0.5:
+                return False, roster
+        # freshness: fire only near quorum formation (the need-th distinct
+        # wallet's arrival), not on a stale pile rediscovered when a daily
+        # cap resets (stale fires measured median 0.26x vs 0.58x fresh).
+        fresh_min = float(getattr(c, "conviction_fresh_min", 15))
+        if now - sorted(d.values())[need - 1] > fresh_min * 60:
+            return False, roster
         if len(roster) < int(getattr(c, "conviction_min_roster", 2)):
             # sensor waiver (2026-07-24: the gate NEVER fired in 3 days —
             # looong had 21 distinct sensors in one hour and 0 roster

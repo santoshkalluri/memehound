@@ -186,6 +186,9 @@ DEFAULTS = {
         "conviction_max_per_day": 6,
         "conviction_sensor_waiver": 0, # >=N independent sensors waive the
                                        # roster leg (0=off; deploy 8)
+        "conviction_burst_veto": True, # refuse piles that land pairwise <=2s
+                                       # (bundle, not a team: 100% died)
+        "conviction_fresh_min": 15,    # quorum must have formed this recently
         # transfer test: stop copying a leader whose copies cost US real
         # money in the trailing window, regardless of his own record.
         # 0 = off. Deploy 10.

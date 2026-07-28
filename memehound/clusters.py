@@ -4,8 +4,15 @@ independent smart money.
 The scam we're defending against (watched it live on day one): N wallets run
 by one entity all buy the same token minutes apart. To a naive copy-trader
 that looks like "convergence" — the strongest buy signal. Here, wallets that
-co-buy the same mint within a tight window on ≥2 distinct mints get unioned
-into one cluster, and convergence only counts *independent* clusters.
+co-buy the same mint within a tight window on several distinct mints get
+unioned into one cluster, and convergence only counts *independent* clusters.
+
+The failure mode we're ALSO defending against (EPIK, 2026-07-27): our tracked
+universe is *selected* for buying the same trending coins fast, so a loose
+co-buy rule chains the whole roster into one blob (measured: 584 of 640
+wallets fused, 13 independent EPIK buyers counted as 2, pile-in could never
+fire). Hence: bundle-tight window, more repeat evidence, and a hard cluster
+size cap — no real single operator runs half the graded universe.
 """
 from __future__ import annotations
 
@@ -13,9 +20,11 @@ import json
 import os
 import time
 
-CO_BUY_WINDOW_S = 180      # buys this close together count as co-buys
-CLUSTER_AFTER_MINTS = 2    # co-buying this many distinct mints = one entity
+CO_BUY_WINDOW_S = 10       # buys this close together count as co-buys
+CLUSTER_AFTER_MINTS = 3    # co-buying this many distinct mints = one entity
+MAX_CLUSTER_WALLETS = 15   # unions that would exceed this are refused
 SAVE_EVERY_S = 30
+_FORMAT_V = 2              # evidence gathered under the old loose rule is void
 
 
 class Clusters:
@@ -28,7 +37,12 @@ class Clusters:
         if os.path.exists(path):
             try:
                 with open(path, encoding="utf-8") as f:
-                    self.pair_mints = json.load(f)
+                    raw = json.load(f)
+                if isinstance(raw, dict) and raw.get("_v") == _FORMAT_V:
+                    self.pair_mints = raw.get("pairs", {})
+                # legacy format (bare pair map): evidence was gathered under
+                # the 180s/2-mint rule that fused the roster — discard it,
+                # real farms re-link within hours under the tight rule.
             except (OSError, ValueError):
                 self.pair_mints = {}
         for key, mints in self.pair_mints.items():
@@ -46,10 +60,20 @@ class Clusters:
             self.parent[w], w = root, self.parent[w]
         return root
 
-    def _union(self, a: str, b: str):
+    def _cluster_size(self, w: str) -> int:
+        root = self._find(w)
+        # roots never appear as parent-map keys — count them explicitly
+        return len({x for x in self.parent
+                    if self._find(x) == root} | {root, w})
+
+    def _union(self, a: str, b: str) -> bool:
         ra, rb = self._find(a), self._find(b)
-        if ra != rb:
-            self.parent[rb] = ra
+        if ra == rb:
+            return False
+        if self._cluster_size(a) + self._cluster_size(b) > MAX_CLUSTER_WALLETS:
+            return False        # a "cluster" that big is herding, not one hand
+        self.parent[rb] = ra
+        return True
 
     # ---- intake
 
@@ -66,8 +90,9 @@ class Clusters:
             mints = self.pair_mints.setdefault(key, [])
             if mint not in mints:
                 mints.append(mint)
-                if len(mints) == CLUSTER_AFTER_MINTS and not self.same(w, wallet):
-                    self._union(w, wallet)
+                if (len(mints) >= CLUSTER_AFTER_MINTS
+                        and not self.same(w, wallet)
+                        and self._union(w, wallet)):
                     newly_linked = w
         rows.append((wallet, ts))
         if len(self.recent) > 300:      # GC dead mints on multi-day runs
@@ -108,7 +133,7 @@ class Clusters:
             os.makedirs(os.path.dirname(self.path), exist_ok=True)
             tmp = self.path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(self.pair_mints, f)
+                json.dump({"_v": _FORMAT_V, "pairs": self.pair_mints}, f)
             os.replace(tmp, self.path)
         except OSError:
             pass
