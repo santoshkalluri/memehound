@@ -77,6 +77,8 @@ tracker:
   watch_tier_max: 500       # stream this many extra profitable graded wallets (watch-only)
   poll_interval_s: 15      # poll cadence when the websocket is DOWN
   fallback_poll_s: 180     # WS is realtime; the net only catches its misses
+  poll_floor_s: 3.0        # sweep floor: with 600+ tracked wallets the floor IS the
+                           # sweep rate (1.2s = 72k sig-calls/day; 3s = 28.8k)
   max_tx_per_poll: 6
   min_sol_amount: 0.1      # ignore trades smaller than this (dust/noise)
 

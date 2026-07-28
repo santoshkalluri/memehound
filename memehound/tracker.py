@@ -201,6 +201,17 @@ class Tracker:
             events += await self.process_sig(addr, sig)
         return events
 
+    def poll_pace(self, n_wallets: int, ws_live: bool) -> float:
+        """Seconds between sweep polls. The floor binds once the roster is
+        bigger than interval/floor wallets (608 tracked as of 2026-07-28:
+        180/608 << floor, so the floor IS the sweep rate — 1.2s = 72k
+        getSignaturesForAddress/day). tracker.poll_floor_s raises it; the
+        WS feed is realtime and this sweep only catches its misses."""
+        interval = float(self.cfg.tracker.fallback_poll_s if ws_live
+                         else self.cfg.tracker.poll_interval_s)
+        floor = float(getattr(self.cfg.tracker, "poll_floor_s", 1.2) or 1.2)
+        return max(interval / max(n_wallets, 1), floor)
+
     async def run(self, stop: asyncio.Event):
         """Workers for the fast path + a round-robin polling sweep. The sweep
         relaxes to fallback cadence while the WebSocket is healthy."""
@@ -213,9 +224,7 @@ class Tracker:
                     await asyncio.sleep(2)
                     continue
                 ws_live = self.ws is not None and self.ws.connected
-                interval = float(self.cfg.tracker.fallback_poll_s if ws_live
-                                 else self.cfg.tracker.poll_interval_s)
-                per = max(interval / len(wallets), 1.2)
+                per = self.poll_pace(len(wallets), ws_live)
                 for addr in wallets:
                     if stop.is_set():
                         return
