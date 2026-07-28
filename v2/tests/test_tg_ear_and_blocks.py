@@ -267,3 +267,71 @@ def test_solbix_rows_reach_the_book_without_igniting_it_alone(tmp_path):
     assert bridge.drain_once() == 2
     assert "MSOLBIX" in bridge.book.rows
     assert bridge.book.rows["MSOLBIX"]["tier"] != "hot"
+
+
+# -- gmgn rich fields: RECORD-ONLY retention into the book ----------------------
+
+RICH_ROW = {
+    "mint": "MRICH", "channel": "@gmgnsignals",
+    "feed_title": "KOL FOMO", "alert_types": ["kol_fomo"],
+    "message_at": "2026-07-28T09:00:00+00:00",
+    "observed_at": "2026-07-28T09:00:02+00:00",
+    "market_cap_usd": 208600.0, "liquidity_usd": 50200.0, "holders": 773,
+    "txs_5m": 2245, "volume_5m_usd": 114900.0,
+    "change_5m_pct": 65.57, "change_1h_pct": 4876.5, "change_6h_pct": 4876.5,
+    "top10_holder_pct": 19.64, "progress_pct": 34.89,
+    "nomint": True, "blacklist": True, "burned": True, "renounced": False,
+    "dev_buy_sol": 1.98, "dev_sell_sol": 3.26,
+    "dev_holding_before_pct": 24.12, "dev_holding_after_pct": 18.09,
+    "dev_balance_sol": 13.14, "dev_balance_usd": 964.82, "dev_wealth": "rich",
+    "rug_prob_pct": 42.1, "kol_buy_count": 6, "kol_inflow_usd": 3222.234,
+    "kol_inflow_sol": 43.8996, "kol_buys": 11, "kol_sells": 0,
+    "dex_spend_usd": 299.0,
+}
+RICH_NAMES = ("txs_5m", "volume_5m_usd", "change_5m_pct", "change_1h_pct",
+              "change_6h_pct", "top10_holder_pct", "progress_pct", "nomint",
+              "blacklist", "burned", "renounced", "dev_buy_sol",
+              "dev_sell_sol", "dev_holding_before_pct",
+              "dev_holding_after_pct", "dev_balance_sol", "dev_balance_usd",
+              "dev_wealth", "rug_prob_pct", "kol_buy_count", "kol_inflow_usd",
+              "kol_inflow_sol", "kol_buys", "kol_sells", "dex_spend_usd")
+
+
+def test_tg_rich_fields_survive_into_the_book_latest_per_mint(tmp_path):
+    ev = tg_to_event(json.dumps(RICH_ROW))
+    for name in RICH_NAMES:
+        assert ev.fields[name].value == RICH_ROW[name], name
+    # booleans keep their False (renounced) — falsy is not absent
+    assert ev.fields["renounced"].value is False
+
+    data, bridge = make(tmp_path)
+    write_rows(data / "gmgn_telegram_adapter.jsonl", [RICH_ROW])
+    assert bridge.drain_once() == 1
+    assert bridge.book.field("MRICH", "rug_prob_pct") == 42.1
+    assert bridge.book.field("MRICH", "kol_inflow_sol") == 43.8996
+    assert bridge.book.field("MRICH", "dev_wealth") == "rich"
+
+    # a later sighting overwrites in place: latest-per-mint, never per-event
+    newer = dict(RICH_ROW, message_at="2026-07-28T09:10:00+00:00",
+                 observed_at="2026-07-28T09:10:02+00:00", rug_prob_pct=66.7)
+    write_rows(data / "gmgn_telegram_adapter.jsonl", [newer])
+    assert bridge.drain_once() == 1
+    assert bridge.book.field("MRICH", "rug_prob_pct") == 66.7
+    assert bridge.book.rows["MRICH"]["sightings"] == 2
+
+    rich = bridge.book.rich_fields("MRICH")
+    assert rich["rug_prob_pct"]["value"] == 66.7
+    assert rich["rug_prob_pct"]["source"] == "gmgn_tg"
+    assert rich["rug_prob_pct"]["staleness_s"] >= 0
+    assert bridge.book.rich_fields("NEVER-SEEN") == {}
+
+
+def test_tg_row_without_rich_lines_stores_no_rich_keys():
+    ev = tg_to_event(json.dumps({
+        "mint": "MPLAIN", "alert_types": ["new_pool"],
+        "message_at": "2026-07-28T09:00:00+00:00",
+        "observed_at": "2026-07-28T09:00:01+00:00",
+        "market_cap_usd": 2400.0}))
+    for name in RICH_NAMES:
+        assert name not in ev.fields, name
+    assert ev.fields["market_cap_usd"].value == 2400.0

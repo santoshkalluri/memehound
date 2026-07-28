@@ -147,6 +147,18 @@ class TokenBook:
             return None
         return (now or time.time()) - f.seen_at
 
+    def rich_fields(self, mint: str, now: float | None = None) -> dict:
+        """Latest merged value per field with provenance and staleness — the
+        read path for "latest rich fields for mint X". RECORD-ONLY consumers:
+        nothing may gate or size on these until the ledger judges them."""
+        row = self.rows.get(mint)
+        if not row:
+            return {}
+        now = now or time.time()
+        return {name: {"value": f.value, "source": f.source,
+                       "seen_at": f.seen_at, "staleness_s": now - f.seen_at}
+                for name, f in row["fields"].items()}
+
     # -- persistence (atomic snapshot; §6) ---------------------------------------
     def save(self, path: str) -> None:
         tmp = path + ".tmp"

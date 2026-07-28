@@ -223,6 +223,17 @@ def tg_to_event(line: str) -> Event | None:
     kind = kind or ("wallet_trade" if wallet and not mint else "tg_nomination")
     ev_fields = {}
     for k in ("market_cap_usd", "liquidity_usd", "holders", "richness_score",
+              # gmgn rich lines — RECORD-ONLY: the book keeps latest-per-mint
+              # for the ledger to judge later; nothing gates or sizes on these
+              "txs_5m", "volume_5m_usd",
+              "change_5m_pct", "change_1h_pct", "change_6h_pct",
+              "top10_holder_pct", "progress_pct",
+              "nomint", "blacklist", "burned", "renounced",
+              "dev_buy_sol", "dev_sell_sol",
+              "dev_holding_before_pct", "dev_holding_after_pct",
+              "dev_balance_sol", "dev_balance_usd", "dev_wealth",
+              "rug_prob_pct", "kol_buy_count", "kol_inflow_usd",
+              "kol_inflow_sol", "kol_buys", "kol_sells", "dex_spend_usd",
               # Solbix: caller track record + the call/outcome market caps
               "caller_avg_x", "outcome_x", "mc_when_called_usd", "mc_now_usd"):
         if d.get(k) is not None:
