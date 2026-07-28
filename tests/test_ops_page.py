@@ -26,7 +26,7 @@ class _Trader:
         return {"realized_usd": 5.0, "unrealized_usd": -1.0, "open": 2,
                 "closed": 10, "open_banked_usd": 0.0, "open_total_usd": -1.0,
                 "total_pnl_usd": 4.0, "day_realized_usd": 2.0,
-                "overall_spent_sol": 1.0}
+                "overall_spent_sol": 1.0, "day_spent_sol": 0.5}
 
     def breaker_status(self, _s):
         return None
@@ -73,10 +73,10 @@ _FEED = ["01:35:00 🔥 confluence: 6 tokens", "01:35:10 🛰 heartbeat noise",
 
 
 def _render(page="intel", width=150, trades=_TRADES, growth=_GROWTH,
-            feed=_FEED, height=42):
+            feed=_FEED, height=42, mode="PAPER"):
     console = Console(record=True, width=width, height=height)
     console.print(ui.build(
-        console, mode="PAPER", daemon=None, ws_live=True, pushes=0, sol=150,
+        console, mode=mode, daemon=None, ws_live=True, pushes=0, sol=150,
         scan_n=5, scan_s=9.0, scan_age=None, tokens=[], trader=_Trader(),
         prices={}, feed=feed, n_wallets=70, breaker=None, attach_mode=False,
         page=page, token_registry={}, roster={}, slow_roster={},
@@ -455,5 +455,11 @@ def test_money_strip_renders_on_trade_and_ledger_pages():
         line = next(l for l in out.splitlines() if "MONEY" in l)
         assert "in play" in line
         assert "made today +$2.00" in line       # fake trader: day 2.0
-        assert "made all time +$5.00" in line    # fake trader: realized 5.0
-        assert "practice mode" in line           # _render runs mode=PAPER
+        assert "spent today 0.50 SOL ($75.00)" in line  # 0.5 SOL @ $150
+        assert "made all time" not in line       # header already shows total
+        assert "practice" not in line            # paper mode stays silent
+        assert "REAL MONEY" not in line          # PAPER render
+    # the warning appears only when the executor is live
+    line = next(l for l in _render(page="trade", mode="LIVE").splitlines()
+                if "MONEY" in l)
+    assert "REAL MONEY" in line
