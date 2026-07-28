@@ -83,6 +83,8 @@ tracker:
                            # sensor tier (priority >= 50); roster keeps streaming
   pool_ws_mb_per_day: 3000 # pool-feed byte budget (hourly pro-rata): over it, only REAL
                            # live positions keep tick subs; day spend survives restarts
+  sensor_tx_per_day: 6000  # tx-fetch cap for watch-only wallets (priority >= 50);
+                           # copy tiers are never capped; hourly pro-rata ration
   max_tx_per_poll: 6
   min_sol_amount: 0.1      # ignore trades smaller than this (dust/noise)
 

@@ -284,6 +284,8 @@ def _governors(data_dir: str, cfg) -> Panel:
          float(getattr(cfg.tracker, "pool_ws_mb_per_day", 0) or 1)),
         ("http", "rpc-calls-today.json", "calls",
          float(getattr(cfg, "rpc_day_call_budget", 0) or 1)),
+        # (no sensor-fetch row: those calls are a subset of the http meter —
+        # listing them here would double-count the credit estimate)
     ]
     worst = 0.0
     for name, fname, key, cap in caps:

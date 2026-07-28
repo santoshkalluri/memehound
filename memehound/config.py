@@ -105,6 +105,8 @@ DEFAULTS = {
                                     # binds when roster > fallback/floor wallets)
         "pool_ws_mb_per_day": 0,    # pool-feed byte budget (0 = ungoverned
                                     # legacy; deploy sets 3000)
+        "sensor_tx_per_day": 0,     # watch-only (priority>=50) tx-fetch cap
+                                    # (0 = uncapped legacy; deploy sets 6000)
         "max_tx_per_poll": 6,
         "min_sol_amount": 0.1,
     },

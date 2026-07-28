@@ -53,6 +53,17 @@ class Tracker:
         self.seen: OrderedDict[str, None] = OrderedDict()
         self.sigq: asyncio.Queue = asyncio.Queue(maxsize=500)
         self._burst: dict[str, deque] = {}     # wallet -> recent enqueue times
+        # sensor-tier getTransaction budget (tracker.sensor_tx_per_day):
+        # watch-only wallets (priority >= 50: own-ws sensors + 500-strong
+        # watch tier) drive ~7.5k audited tx fetches/day; copy tiers
+        # (priority < 50) are never capped. Day spend survives restarts
+        # (governor doctrine).
+        import os
+        self._sensor_spent_path = os.path.join(
+            getattr(cfg, "data_dir", "data"), "sensor-fetch-spent.json")
+        self._sensor_day: int | None = None
+        self._sensor_count = 0
+        self._sensor_persisted = 0.0
 
     # ------------------------------------------------------------ membership
 
@@ -114,6 +125,53 @@ class Tracker:
             )
             pass                                   # polling will catch it
 
+    # ------------------------------------------------ sensor fetch budget
+
+    def _sensor_allowance(self, now: float | None = None) -> float:
+        """Fetches spendable so far today: hourly pro-rata through the UTC
+        day with a one-hour headstart (the governors' shared ration shape),
+        so bursts shed instead of the tail hours going dark."""
+        per_day = int(getattr(self.cfg.tracker, "sensor_tx_per_day", 0) or 0)
+        g = time.gmtime(time.time() if now is None else now)
+        utc_s = g.tm_hour * 3600 + g.tm_min * 60 + g.tm_sec
+        return per_day * min(1.0, (utc_s + 3600) / 86400.0)
+
+    def _sensor_fetch_ok(self, wallet: str, now: float | None = None) -> bool:
+        """Charge one tx fetch to the sensor budget; False = over ration.
+
+        Unknown wallets default to priority 0 (copy tier) — the cap must
+        fail OPEN for anything that can move money."""
+        per_day = int(getattr(self.cfg.tracker, "sensor_tx_per_day", 0) or 0)
+        if per_day <= 0 or self.priorities.get(wallet, 0) < 50:
+            return True
+        import json
+        import os
+        t = time.time() if now is None else now
+        day = time.gmtime(t).tm_yday
+        if day != self._sensor_day:
+            self._sensor_day = day
+            self._sensor_count = 0
+            try:                       # restart carry: never refund the day
+                with open(self._sensor_spent_path, encoding="utf-8") as fh:
+                    row = json.load(fh)
+                if int(row.get("day", -1)) == day:
+                    self._sensor_count = int(row.get("calls", 0) or 0)
+            except (OSError, ValueError, KeyError):
+                pass
+        if self._sensor_count >= self._sensor_allowance(now):
+            return False
+        self._sensor_count += 1
+        if t - self._sensor_persisted >= 30:
+            self._sensor_persisted = t
+            try:
+                tmp = self._sensor_spent_path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump({"day": day, "calls": self._sensor_count}, fh)
+                os.replace(tmp, self._sensor_spent_path)
+            except OSError:
+                pass
+        return True
+
     async def _emit(self, ev: WalletEvent):
         self.feed.append(ev)
         del self.feed[:-FEED_MAX]
@@ -125,6 +183,18 @@ class Tracker:
     async def process_sig(self, wallet: str, sig: str) -> list[WalletEvent]:
         """Fetch one tx, parse the wallet's swaps, emit events past the dust bar."""
         if self._mark_seen(sig):
+            return []
+        if not self._sensor_fetch_ok(wallet):
+            # watch-only tier over its ration: the signal is dropped, not
+            # deferred — sig stays marked seen so the poll sweep doesn't
+            # spend the same fetch later (that IS the saving)
+            self.audit.write(
+                "ingest", "drop",
+                wallet=wallet,
+                decision="drop",
+                reason="sensor-fetch-cap",
+                evidence={"sig": sig, "count": self._sensor_count},
+            )
             return []
         tx = await self.rpc.transaction(sig)
         if tx is None:                             # confirmed-commitment lag
