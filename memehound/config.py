@@ -111,6 +111,14 @@ DEFAULTS = {
                                     # legacy; deploy sets 3000)
         "sensor_tx_per_day": 0,     # watch-only (priority>=50) tx-fetch cap
                                     # (0 = uncapped legacy; deploy sets 6000)
+        "sensor_ladder": [],        # overflow rungs for sensor-tier fetches
+                                    # once sensor_tx_per_day is spent:
+                                    # [{name, rpc_url, tx_per_day}] — each
+                                    # rung is its own restart-proof day
+                                    # governor ([] = off legacy: drop)
+        "sensor_wallet_tx_per_day": 0,  # per-wallet daily fetch cap inside
+                                    # the sensor tier (0 = off; deploy sets
+                                    # ~400 — top-20 bots are 57% of demand)
         "max_tx_per_poll": 6,
         "min_sol_amount": 0.1,
     },

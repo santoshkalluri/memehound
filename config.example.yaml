@@ -88,6 +88,14 @@ tracker:
                            # live positions keep tick subs; day spend survives restarts
   sensor_tx_per_day: 6000  # tx-fetch cap for watch-only wallets (priority >= 50);
                            # copy tiers are never capped; hourly pro-rata ration
+  sensor_wallet_tx_per_day: 0  # per-wallet daily fetch cap inside the sensor tier
+                           # so bot wallets can't drink the whole budget (0 = off)
+  # sensor_ladder:         # overflow rungs once sensor_tx_per_day is spent: each
+  #                        # rung is its own restart-proof day governor; ladder
+  #                        # spent => drop (legacy). Roster/copy never ride these.
+  #   - name: spare1
+  #     rpc_url: https://solana-mainnet.g.alchemy.com/v2/YOUR-KEY
+  #     tx_per_day: 10000
   max_tx_per_poll: 6
   min_sol_amount: 0.1      # ignore trades smaller than this (dust/noise)
 

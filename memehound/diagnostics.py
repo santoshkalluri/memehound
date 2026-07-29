@@ -281,6 +281,30 @@ def passive_snapshot(cfg, app, radar_meta: dict | None, *,
                 "WARN" if js.get("errors") else "UNKNOWN",
                 f"no sample yet ({js.get('errors', 0)} errors)"))
 
+    # sensor overflow ladder: per-rung day spend, benched rungs called out
+    ladder = getattr(getattr(app, "tracker", None), "ladder", None)
+    if ladder is not None and getattr(ladder, "enabled", False):
+        import json as _j
+        parts, spent_all, cap_all = [], 0, 0
+        for rung in ladder.rungs:
+            spent = rung.count
+            try:
+                with open(rung.spent_path, encoding="utf-8") as fh:
+                    row = _j.load(fh)
+                if int(row.get("day", -1)) == time.gmtime().tm_yday:
+                    spent = max(spent, int(row.get("calls", 0) or 0))
+            except (OSError, ValueError, KeyError):
+                pass
+            benched = time.time() < rung._down_until
+            spent_all += spent
+            cap_all += rung.per_day
+            parts.append(f"{rung.name} {spent:,}/{rung.per_day:,}"
+                         + (" BENCHED" if benched else ""))
+        rows.append(DiagnosticRow(
+            "providers", "sensor ladder",
+            "WARN" if (cap_all and spent_all >= cap_all) else "OK",
+            " · ".join(parts)))
+
     # solanatracker monthly budget: visible cap, not a silent drop
     stb = getattr(app, "st_budget", None)
     stcfg = _section(cfg, "solanatracker")

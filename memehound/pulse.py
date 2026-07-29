@@ -287,6 +287,19 @@ def _governors(data_dir: str, cfg) -> Panel:
         # (no sensor-fetch row: those calls are a subset of the http meter —
         # listing them here would double-count the credit estimate)
     ]
+    # sensor overflow ladder: one governor row per rung. Only the "san"
+    # helius rung burns paid-pool-class credits; alchemy CU / QN credits
+    # are their own pools, so those rows stay out of the credit estimate.
+    helius_ladder = set()
+    for row in getattr(cfg.tracker, "sensor_ladder", None) or []:
+        if not isinstance(row, dict) or not row.get("rpc_url"):
+            continue
+        label = str(row.get("name") or "rung")
+        fname = f"sensor-ladder-{label}-spent.json"
+        caps.append((("l·" + label)[:7], fname, "calls",
+                     float(row.get("tx_per_day", 0) or 1)))
+        if "helius" in str(row.get("rpc_url")):
+            helius_ladder.add(fname)
     worst = 0.0
     for name, fname, key, cap in caps:
         spent = float(_json(os.path.join(data_dir, fname), {}).get(key) or 0)
@@ -297,6 +310,8 @@ def _governors(data_dir: str, cfg) -> Panel:
                      Text(f"{spent:.0f}/{cap:.0f}{unit}", style="dim"))
     est = 0.0
     for name, fname, key, cap in caps:
+        if fname.startswith("sensor-ladder-") and fname not in helius_ladder:
+            continue                    # non-helius rung: separate pool
         spent = float(_json(os.path.join(data_dir, fname), {}).get(key) or 0)
         est += spent * (20 if key == "mb" else 1)
     rows.add_row(Text("credits", style="bold"), Text(""),

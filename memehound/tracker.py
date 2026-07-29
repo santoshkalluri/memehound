@@ -64,6 +64,19 @@ class Tracker:
         self._sensor_day: int | None = None
         self._sensor_count = 0
         self._sensor_persisted = 0.0
+        # overflow ladder (tracker.sensor_ladder, [] = off): once the paid
+        # ration is spent, sensor-tier fetches ride idle free keys instead
+        # of dropping; every rung is its own restart-proof day governor
+        from .sensorladder import SensorLadder
+        self.ladder = SensorLadder(cfg)
+        # per-wallet fairness (tracker.sensor_wallet_tx_per_day, 0 = off):
+        # the top-20 bot wallets are 57% of sensor demand — one daily map
+        # caps any single wallet so the gluttons can't drink the ladder
+        self._wallet_spent_path = os.path.join(
+            getattr(cfg, "data_dir", "data"), "sensor-wallet-spent.json")
+        self._wallet_day: int | None = None
+        self._wallet_counts: dict[str, int] = {}
+        self._wallet_persisted = 0.0
 
     # ------------------------------------------------------------ membership
 
@@ -172,6 +185,45 @@ class Tracker:
                 pass
         return True
 
+    def _sensor_wallet_ok(self, wallet: str, now: float | None = None) -> bool:
+        """Per-wallet fairness inside the sensor tier: charge one fetch
+        attempt to the wallet's daily count; False = this wallet is over
+        tracker.sensor_wallet_tx_per_day. Copy tiers and unknown wallets
+        fail OPEN, same as the tier cap. One map, pruned at day roll."""
+        per_day = int(getattr(self.cfg.tracker,
+                              "sensor_wallet_tx_per_day", 0) or 0)
+        if per_day <= 0 or self.priorities.get(wallet, 0) < 50:
+            return True
+        import json
+        import os
+        t = time.time() if now is None else now
+        day = time.gmtime(t).tm_yday
+        if day != self._wallet_day:
+            self._wallet_day = day
+            self._wallet_counts = {}
+            try:                   # restart carry: never refund the day
+                with open(self._wallet_spent_path, encoding="utf-8") as fh:
+                    row = json.load(fh)
+                if int(row.get("day", -1)) == day:
+                    self._wallet_counts = {
+                        str(w): int(n) for w, n in
+                        (row.get("wallets") or {}).items()}
+            except (OSError, ValueError, KeyError):
+                pass
+        if self._wallet_counts.get(wallet, 0) >= per_day:
+            return False
+        self._wallet_counts[wallet] = self._wallet_counts.get(wallet, 0) + 1
+        if t - self._wallet_persisted >= 30:
+            self._wallet_persisted = t
+            try:
+                tmp = self._wallet_spent_path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump({"day": day, "wallets": self._wallet_counts}, fh)
+                os.replace(tmp, self._wallet_spent_path)
+            except OSError:
+                pass
+        return True
+
     async def _emit(self, ev: WalletEvent):
         self.feed.append(ev)
         del self.feed[:-FEED_MAX]
@@ -184,22 +236,44 @@ class Tracker:
         """Fetch one tx, parse the wallet's swaps, emit events past the dust bar."""
         if self._mark_seen(sig):
             return []
-        if not self._sensor_fetch_ok(wallet):
-            # watch-only tier over its ration: the signal is dropped, not
-            # deferred — sig stays marked seen so the poll sweep doesn't
-            # spend the same fetch later (that IS the saving)
+        if not self._sensor_wallet_ok(wallet):
+            # sensor-tier glutton over its personal ration: dropped before
+            # any budget (paid or ladder) is spent on it
             self.audit.write(
                 "ingest", "drop",
                 wallet=wallet,
                 decision="drop",
-                reason="sensor-fetch-cap",
-                evidence={"sig": sig, "count": self._sensor_count},
+                reason="sensor-wallet-cap",
+                evidence={"sig": sig,
+                          "count": self._wallet_counts.get(wallet, 0)},
             )
             return []
-        tx = await self.rpc.transaction(sig)
+        rpc, rung = self.rpc, None
+        if not self._sensor_fetch_ok(wallet):
+            # watch-only tier over the paid ration: overflow rides the
+            # free-key ladder; only when THAT is spent too does the
+            # legacy drop happen — sig stays marked seen so the poll
+            # sweep doesn't spend the same fetch later (that IS the
+            # saving)
+            rung = self.ladder.pick()
+            if rung is None:
+                self.audit.write(
+                    "ingest", "drop",
+                    wallet=wallet,
+                    decision="drop",
+                    reason="sensor-fetch-cap",
+                    evidence={"sig": sig, "count": self._sensor_count,
+                              "ladder": ("spent" if self.ladder.enabled
+                                         else "off")},
+                )
+                return []
+            rpc = rung.rpc
+        tx = await rpc.transaction(sig)
         if tx is None:                             # confirmed-commitment lag
             await asyncio.sleep(1.2)
-            tx = await self.rpc.transaction(sig)
+            tx = await rpc.transaction(sig)
+        if rung is not None:
+            rung.note_result(tx is not None)       # dead keys get benched
         if tx is None:
             # transient fetch failure: release the claim so polling retries,
             # otherwise the event is lost forever
