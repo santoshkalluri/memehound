@@ -34,7 +34,7 @@ def test_states_follow_each_sources_own_cadence(tmp_path, monkeypatch):
     assert by["launch"]["state"] == "down"      # no 🚀 lines at all
     assert worst_state(list(by.values())) == "down"
     snap = snapshot(d, now)
-    assert snap["worst"] == "down" and len(snap["sources"]) == 10
+    assert snap["worst"] == "down" and len(snap["sources"]) == 11
 
 
 def test_launch_tape_reads_rocket_lines(tmp_path):
@@ -93,3 +93,17 @@ def test_sources_panel_renders(tmp_path):
     out = console.export_text()
     assert "SOURCES" in out and "daemon" in out and "v2-brdg" in out
     assert "—" in out                            # missing files show no age
+
+
+def test_x_cdp_collector_has_a_pulse_row():
+    """The gmgn-x-cdp collector crash-looped 91 restarts with nobody told:
+    its output jsonl is the heartbeat (pulse doctrine — mtime, no
+    systemctl), so it must be in the roster. Cadence is lax enough for
+    Cloudflare's ~2-min 429 blocks not to read as trouble."""
+    by = {n: (o, w) for n, _, o, w in feedhealth._FILE_SOURCES}
+    assert "x-cdp" in by
+    ok_s, warn_s = by["x-cdp"]
+    assert ok_s >= 300 and warn_s > ok_s
+    path = next(p for n, p, _, _ in feedhealth._FILE_SOURCES
+                if n == "x-cdp")
+    assert os.path.isabs(path) and path.endswith("gmgn_x_collect_prod.jsonl")
