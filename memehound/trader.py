@@ -306,11 +306,14 @@ class Trader:
         self._symbol_words: dict[str, list] = {}
         self.conviction = ConvictionEngine(cfg)
         self.v2gate = BlockedGate(cfg)      # seam #1, off unless v2.blocked_gate
-        self.recent_buys: dict[str, dict[str, float]] = {}   # mint -> wallet -> ts
+        # mint -> wallet -> (ts, sol): the buy's SOL rides in the tuple so
+        # crowd-in sizing can read the window's tracked-SOL sum without a
+        # parallel structure (per wallet the LATEST in-window buy is kept)
+        self.recent_buys: dict[str, dict[str, tuple[float, float]]] = {}
         # sensor (watch-only) buys in the same quorum window — they can
         # COMPLETE a convergence pair alongside a roster leader, but never
-        # trigger a solo copy (copy.sensor_quorum). mint -> wallet -> ts
-        self.sensor_buys: dict[str, dict[str, float]] = {}
+        # trigger a solo copy (copy.sensor_quorum). mint -> wallet -> (ts, sol)
+        self.sensor_buys: dict[str, dict[str, tuple[float, float]]] = {}
         # throttle the sensor-only-quorum shadow mark to once per mint/window
         self._sensor_only_marked: dict[str, float] = {}
         # wide-window convergence bookkeeping (measurement only, feature-flag
@@ -998,12 +1001,15 @@ class Trader:
         return budget * min(1.0, (hours + 1.0) / 24.0)
 
     def _size_sol(self, tok: Token, convergence: bool, sol_price: float,
-                  leader: str = "") -> float:
+                  leader: str = "", conv_mult: float = 1.0) -> float:
         c = self.cfg.copy
         budget = self._day_budget_allowance()
         sol = c.base_sol * (0.5 + tok.score / 100.0)
         if convergence:
             sol *= c.convergence_boost
+            # crowd-in half / width-3 boost (on_wallet_event) — applied
+            # HERE so the vol/pool/ceiling/budget caps below still bind
+            sol *= conv_mult
         sol *= self.lane_size_mult(convergence, leader)
         if sol_price and tok.vol_m5:
             vol_cap = (tok.vol_m5 * c.max_pct_of_m5_vol / 100.0) / sol_price
@@ -1255,17 +1261,17 @@ class Trader:
         cutoff = now - window
         dest = (self.recent_buys if copy_allowed
                 else self.sensor_buys).setdefault(ev.mint, {})
-        dest[ev.wallet] = ev.ts or now
+        dest[ev.wallet] = (ev.ts or now, float(ev.sol_amount or 0.0))
         self._conviction_note_buy(ev.mint, ev.wallet, ev.ts or now,
                                   copy_allowed)
-        roster = {w: t for w, t in self.recent_buys.get(ev.mint, {}).items()
-                  if t >= cutoff}
+        roster = {w: rec for w, rec in self.recent_buys.get(ev.mint, {}).items()
+                  if rec[0] >= cutoff}
         if roster:
             self.recent_buys[ev.mint] = roster
         elif ev.mint in self.recent_buys:
             del self.recent_buys[ev.mint]
-        sensors = {w: t for w, t in self.sensor_buys.get(ev.mint, {}).items()
-                   if t >= cutoff}
+        sensors = {w: rec for w, rec in self.sensor_buys.get(ev.mint, {}).items()
+                   if rec[0] >= cutoff}
         if sensors:
             self.sensor_buys[ev.mint] = sensors
         elif ev.mint in self.sensor_buys:
@@ -1428,6 +1434,19 @@ class Trader:
             # applied to sizing below
             hold_boost = (float(getattr(c, "hold_share_boost", 1.0))
                           if holders_n >= 3 and share >= 0.5 else 1.0)
+            # crowd-in sizing (backtest 2026-07-28, 190 post-fix entries):
+            # (a) the tracked-SOL already piled into this window says how
+            # LATE we are — >= crowd_in_sol_half SOL earned $0.35/pos vs
+            # lane avg $3.24, so that cell rides at half stake (0 = off);
+            # (b) an independent quorum EXACTLY 3 wide was the best cell
+            # ($5.54/pos) — width3_boost sizes it up, and deliberately
+            # never scales wider (4+ measured worse). Both apply inside
+            # _size_sol so every cap still binds after them.
+            crowd_sol = sum(rec[1] for rec in buys.values())
+            half_at = float(getattr(c, "crowd_in_sol_half", 0.0) or 0.0)
+            crowd_mult = 0.5 if half_at > 0 and crowd_sol >= half_at else 1.0
+            width3_mult = (float(getattr(c, "width3_boost", 1.0) or 1.0)
+                           if independent == 3 else 1.0)
         elif independent_wide >= 2:
             # ≥2 independent clusters inside the wide window but NOT the
             # normal one: shadow-score it, change nothing about the entry
@@ -1559,7 +1578,10 @@ class Trader:
         self.shadow.mark("copy-taken", tok)   # same phantom basis as skips
 
         sol = round(self._size_sol(tok, convergence, sol_price,
-                                   leader=leader_wallet) * size_mult
+                                   leader=leader_wallet,
+                                   conv_mult=(crowd_mult * width3_mult
+                                              if convergence else 1.0))
+                    * size_mult
                     * (hold_boost if convergence else 1.0), 4)
         if sol < 0.01:
             self.audit.write("copy", "skip", wallet=ev.wallet, mint=ev.mint,
@@ -1571,6 +1593,23 @@ class Trader:
                   else f"conviction:{leader_wallet[:6]}" if conviction_used
                   else f"copy:{leader_wallet[:6]}")
         ok = await self.open(tok, sol, reason, leader_wallet, sol_price)
+        if ok and convergence:
+            # stamp the crowd-in sizing inputs on the position (size_mult
+            # precedent) so the briefs can grade the change cell by cell
+            pos = self.positions.get(ev.mint)
+            if pos is not None:
+                pos.evidence["crowd_in_mult"] = crowd_mult
+                pos.evidence["width3_mult"] = width3_mult
+                pos.evidence["crowd_sol_window"] = round(crowd_sol, 2)
+                pos.evidence["quorum_width"] = independent
+            if crowd_mult != 1.0 or width3_mult != 1.0:
+                self.audit.write(
+                    "copy", "size", wallet=leader_wallet, mint=ev.mint,
+                    decision="size", reason="convergence-crowd-sizing",
+                    evidence={"crowd_in_mult": crowd_mult,
+                              "width3_mult": width3_mult,
+                              "crowd_sol_window": round(crowd_sol, 2),
+                              "width": independent})
         if ok and conviction_used:
             self.conviction_last[ev.mint] = now
             self.conviction_count += 1
@@ -2764,13 +2803,15 @@ class Trader:
         # GC the convergence windows so multi-day runs don't accrete mints
         cutoff = now - self.cfg.copy.convergence_window_min * 60
         for m in list(self.recent_buys):
-            live = {w: t for w, t in self.recent_buys[m].items() if t >= cutoff}
+            live = {w: rec for w, rec in self.recent_buys[m].items()
+                    if rec[0] >= cutoff}
             if live:
                 self.recent_buys[m] = live
             else:
                 del self.recent_buys[m]
         for m in list(self.sensor_buys):
-            live = {w: t for w, t in self.sensor_buys[m].items() if t >= cutoff}
+            live = {w: rec for w, rec in self.sensor_buys[m].items()
+                    if rec[0] >= cutoff}
             if live:
                 self.sensor_buys[m] = live
             else:

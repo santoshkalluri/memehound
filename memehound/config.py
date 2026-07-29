@@ -232,6 +232,15 @@ DEFAULTS = {
         "max_sol_per_trade_convergence": 0.0,  # lane-aware per-trade cap for
                                           # convergence; 0 = global cap
         "max_sol_per_trade_stier": 0.0,   # ...and S-diamond copy; 0 = global
+        # crowd-in sizing (backtest 2026-07-28, 190 post-fix entries):
+        "crowd_in_sol_half": 0.0,   # >= this much tracked SOL already in the
+                                    # convergence window halves the stake —
+                                    # crowd already in, we're last in line
+                                    # ($0.35/pos vs lane $3.24). 0 = off/legacy
+        "width3_boost": 1.0,        # independent quorum EXACTLY 3 wide at
+                                    # entry sizes up ($5.54/pos best cell);
+                                    # never scales wider — 4+ measured worse.
+                                    # 1.0 = legacy (deploy 1.5)
         # RE-LOOK lane (2026-07-15, the 4th trigger — "FAFO on paper"): the
         # bot sees a runner early and refuses it for good reasons, then never
         # re-looks after it proves itself (febu/HOPIUM/HBULL/csdncijsnd/

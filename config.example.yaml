@@ -181,6 +181,13 @@ copy:
                                # back to ~1.5x by the 0.25 global cap)
   max_sol_per_trade_stier: 0.0 # per-trade ceiling for S-diamond copy (0 =
                                # global; deploy ~0.40)
+  crowd_in_sol_half: 0.0   # crowd-in sizing: >= this much tracked SOL already
+                           # in the convergence window -> HALF stake (crowd
+                           # already in, we're last in line — that cell earned
+                           # $0.35/pos vs lane $3.24). 0 = off; deploy ~10.0
+  width3_boost: 1.0        # independent quorum EXACTLY 3 wide at entry sizes
+                           # up (best cell $5.54/pos); never scales wider —
+                           # width 4+ measured worse. 1.0 = off; deploy ~1.5
   sensor_quorum: false     # let a sensor (watch-only) wallet COMPLETE a
                            # convergence pair with a roster leader; never a
                            # solo copy. Entry flagged sensor_assisted.
