@@ -264,6 +264,34 @@ def _second_chance(cfg, liq_min: float = 15000.0,
     return lines
 
 
+def grading_line(cfg, now: float | None = None) -> str:
+    """One line of grading throughput: the roster fills only as fast as the
+    grader runs, so the daily brief shows the pipe (graded/passed last 24h)
+    next to the seats it feeds (roster/sensors) — all from files that
+    already exist, no new measurements."""
+    now = now or time.time()
+    data_dir = cfg.data_dir
+
+    def _read(name):
+        try:
+            with open(os.path.join(data_dir, name), encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
+
+    graded = _read("graded.json")
+    day = [r for r in graded.values()
+           if now - float(r.get("graded_at") or 0) <= 86400]
+    passed = sum(1 for r in day if r.get("passed"))
+    scfg = getattr(cfg, "scout", object())
+    roster_cap = int(getattr(scfg, "max_wallets", 0) or 0)
+    sensor_cap = int(getattr(scfg, "max_sensors", 0) or 0)
+    return (f"**Grading**: {len(day)} graded / {passed} passed last 24h · "
+            f"roster {len(_read('tracked.json'))}/{roster_cap} · "
+            f"sensors {len(_read('sensors.json'))}/{sensor_cap} · "
+            f"graded pool {len(graded)}")
+
+
 def render_brief(cfg, today: str | None = None) -> str:
     today = today or date.today().isoformat()
     data_dir = cfg.data_dir
@@ -280,6 +308,7 @@ def render_brief(cfg, today: str | None = None) -> str:
     earn_life, earn_day = total(earning)
     exp_life, exp_day = total(experiment)
     lines = [f"# memehound brief — {today}", ""]
+    lines += [grading_line(cfg), ""]
     lines += [f"**Earning lanes** (proven-wallet entries): "
               f"today ${earn_day:+.2f}, lifetime ${earn_life:+.2f}", ""]
     lines += _lane_table(lanes, earning, status)

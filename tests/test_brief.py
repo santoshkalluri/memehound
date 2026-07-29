@@ -200,3 +200,34 @@ def test_leader_watch_absent_without_enough_closes(tmp_path):
     ])
     _write_roster(tmp_path, {})
     assert brief._leader_watch(_cfg(tmp_path)) == []      # nobody hit 5 closes
+
+
+def test_grading_line_counts_last_24h_and_seats(tmp_path):
+    now = time.time()
+    with open(tmp_path / "graded.json", "w", encoding="utf-8") as f:
+        json.dump({
+            "W1": {"graded_at": now - 3600, "passed": True},
+            "W2": {"graded_at": now - 7200, "passed": False},
+            "W3": {"graded_at": now - 3 * 86400, "passed": True},  # too old
+        }, f)
+    with open(tmp_path / "tracked.json", "w", encoding="utf-8") as f:
+        json.dump({"W1": {}}, f)
+    with open(tmp_path / "sensors.json", "w", encoding="utf-8") as f:
+        json.dump({"S1": {}, "S2": {}}, f)
+    cfg = _cfg(tmp_path)
+    line = brief.grading_line(cfg, now=now)
+    assert "2 graded / 1 passed last 24h" in line
+    assert f"roster 1/{cfg.scout.max_wallets}" in line
+    assert f"sensors 2/{cfg.scout.max_sensors}" in line
+    assert "graded pool 3" in line
+
+
+def test_grading_line_survives_missing_files(tmp_path):
+    line = brief.grading_line(_cfg(tmp_path))
+    assert "0 graded / 0 passed" in line
+
+
+def test_render_brief_includes_grading_line(tmp_path):
+    _write_ledger(tmp_path, [])
+    text = brief.render_brief(_cfg(tmp_path))
+    assert "**Grading**:" in text
