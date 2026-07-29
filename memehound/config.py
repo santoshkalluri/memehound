@@ -188,6 +188,12 @@ DEFAULTS = {
         "paper_budget_ration": "none", # "hourly" = accrue the paper budget
                                        # through the local day (no burning
                                        # it all by breakfast); deploy hourly
+        "paper_ration_borrow_h": 0,    # hourly ration may borrow this many
+                                       # hours of budget ahead (same daily
+                                       # total, smoother morning — the lane
+                                       # rode the accrual line pinned 00:00-
+                                       # 12:00 on 07-28). 0 = legacy;
+                                       # deploy 2
         # pile-in override (the Jimothy fix): accumulated team evidence may
         # punch through OPS gates (slot caps, cooldown, sensor-only). Safety,
         # rug, breaker, slip and chase gates are never overridden. Measured

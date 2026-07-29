@@ -150,6 +150,10 @@ copy:
   daily_sol_budget: 1.5    # live-trading daily cap
   paper_daily_sol_budget: 75.0  # simulator cap; keep paper hunting for evidence
   paper_budget_ration: "hourly"  # spread the paper budget over the whole day
+  paper_ration_borrow_h: 0 # hourly ration may borrow this many hours of the
+                           # day budget ahead — same daily total, smoother
+                           # morning when flow peaks before the accrual does.
+                           # 0 = legacy headstart only; deploy ~2
   conviction_override: true    # pile-in: team evidence punches through ops gates
   conviction_min_wallets: 4    # distinct proven buyers in the window
   conviction_min_roster: 2     # roster-grade among them (sensors never lead)

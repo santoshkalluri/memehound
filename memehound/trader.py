@@ -988,6 +988,13 @@ class Trader:
         the whole budget burned out by ~06:00 and the bot spectated for
         the remaining 18 hours. Live mode and ration "none" keep the
         flat cap.
+
+        paper_ration_borrow_h (2026-07-28): the lane rode the accrual
+        line PINNED from 00:00 to 12:00 local (slack 0.1-1.2 SOL for 13
+        straight hours, 165 size-too-small skips, morning stakes ~half
+        the evening's) while the day closed at only 58/75 SOL — flow
+        peaks before the budget does. Borrowing N hours ahead smooths
+        spend INSIDE the same daily total instead of raising it.
         """
         c = self.cfg.copy
         if self.executor is not None:
@@ -998,7 +1005,8 @@ class Trader:
             return budget
         lt = time.localtime()          # _rollover() keys on the LOCAL day
         hours = lt.tm_hour + lt.tm_min / 60.0
-        return budget * min(1.0, (hours + 1.0) / 24.0)
+        borrow = float(getattr(c, "paper_ration_borrow_h", 0.0) or 0.0)
+        return budget * min(1.0, (hours + 1.0 + borrow) / 24.0)
 
     def _size_sol(self, tok: Token, convergence: bool, sol_price: float,
                   leader: str = "", conv_mult: float = 1.0) -> float:
