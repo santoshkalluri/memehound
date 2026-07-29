@@ -1126,11 +1126,12 @@ def test_build_renders_trade_and_intel_pages():
     diag = diag_console.export_text()
 
     assert "page 1/6 trade" in trade
-    assert "day pnl $-3.25" in trade
+    assert "made today -$3.25" in trade      # MONEY strip, the one day number
+    assert "day pnl" not in trade            # was the same variable twice
     assert "total pnl $-65.00" in trade
-    assert "unrl pnl $-15.00" in trade
+    assert "unrl pnl" not in trade           # strip up/down is the open move
     assert "open net $-15.00" not in trade
-    assert "invested 1.23 SOL" in trade
+    assert "invested" not in trade           # turnover read as money lost
     assert "overall $-65.00" not in trade
     assert "where we are" not in trade
     assert "signals:" not in trade
@@ -1561,10 +1562,11 @@ def test_header_keeps_money_metrics_visible_before_sensor_tail():
         roster={}, page="trade"))
     out = console.export_text()
 
-    assert "day pnl $-14.65" in out
+    assert "made today -$14.65" in out       # MONEY strip owns the day number
+    assert "day pnl" not in out
     assert "total pnl $-58.85" in out
-    assert "unrl pnl $+1.13" in out
-    assert "invested 19.03 SOL" in out
+    assert "unrl pnl" not in out
+    assert "invested" not in out
 
 
 def test_positions_panel_does_not_mix_closed_rows_with_open_positions():
@@ -1949,7 +1951,7 @@ def test_dashboard_labels_total_open_net_unrealized_and_banked_pnl():
     out = console.export_text()
 
     assert "total pnl $+2.50" in out
-    assert "unrl pnl $+1.00" in out
+    assert "unrl pnl" not in out             # strip up/down covers the open move
     assert "open net $+2.50" not in out
     assert "banked $+1.50" in out
     assert "net$" in out

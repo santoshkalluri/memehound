@@ -8,8 +8,7 @@ from memehound import ui
 def _header_text(width: int, **over) -> str:
     kwargs = dict(mode=None, daemon=True, ws_live=None, pushes=0, sol=81.0,
                   scan_n=44, scan_age=3.0, n_radar=43, n_wallets=36,
-                  breaker=None, day_pnl_usd=25.33, total_pnl_usd=-64.02,
-                  unrealized_pnl_usd=-0.21, overall_spent_sol=21.36,
+                  breaker=None, total_pnl_usd=-64.02,
                   regime=(0.33, 12), db={"proven": 103, "promising": 216,
                                          "graded": 2545},
                   page="trade", compact=False, width=width)
@@ -20,16 +19,25 @@ def _header_text(width: int, **over) -> str:
 
 
 def test_header_money_never_falls_off_the_right_edge():
-    # 145 cols: clock + sensors (+ unrl if needed) drop so invested survives
-    out = _header_text(145)
-    assert "invested 21.36 SOL" in out
+    # 100 cols: clock + sensors drop so total pnl survives
+    out = _header_text(100)
     assert "total pnl $-64.02" in out
     assert "sensors" not in out
     # plenty of room: everything renders
     out = _header_text(220)
-    assert "invested 21.36 SOL" in out
+    assert "total pnl $-64.02" in out
     assert "sensors 103✓ 216≈ of 2545" in out
-    assert "unrl pnl $-0.21" in out
+
+
+def test_header_carries_only_the_lifetime_money_number():
+    # one concept = one number on screen (operator 2026-07-28): day pnl was
+    # the strip's 'made today' twice, unrl was the strip's up/down minus
+    # bags, invested was recycled lifetime turnover read as money committed
+    out = _header_text(220)
+    assert "day pnl" not in out
+    assert "unrl pnl" not in out
+    assert "invested" not in out
+    assert "total pnl $-64.02" in out
 
 
 def test_memehound_tape_panel_compact_keeps_verbs_and_pnl():

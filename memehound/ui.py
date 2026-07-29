@@ -2009,11 +2009,19 @@ def money_strip(*, in_play_usd: float, open_pnl_usd: float, day_usd: float,
 
 
 def header_bar(*, mode, daemon, ws_live, pushes, sol, scan_n, scan_age,
-               n_radar, n_wallets, breaker, day_pnl_usd, total_pnl_usd,
-               overall_spent_sol, regime, unrealized_pnl_usd=0.0,
+               n_radar, n_wallets, breaker, total_pnl_usd, regime,
                db=None, page=None, compact: bool = False,
                width: int | None = None, money: Text | None = None) -> Panel:
-    def assemble(show_clock: bool, show_db: bool, show_unrl: bool) -> Text:
+    """Status bar. 'total pnl' (lifetime realized + open marks) is the ONLY
+    money number up here — everything else the operator needs is in the
+    MONEY strip on the same panel (in play / up-down / made today), and one
+    concept gets one number on screen. Removed 2026-07-28 (operator: "why
+    do we have 'day pnl' AND 'made today'?"): 'day pnl' was literally the
+    same variable as the strip's 'made today'; 'unrl pnl' was the strip's
+    up/down minus micro-bags (two similar-but-unequal numbers); 'invested'
+    was lifetime recycled turnover, misread as money committed — the same
+    trap that killed the strip's 'spent today' (a0226db)."""
+    def assemble(show_clock: bool, show_db: bool) -> Text:
         h = Text()
         h.append(" memehound ", style="bold white on dark_green")
         if mode:
@@ -2044,18 +2052,9 @@ def header_bar(*, mode, daemon, ws_live, pushes, sol, scan_n, scan_age,
         else:
             h.append(f" | r{n_radar} | c{n_wallets}", style="white")
         if not compact:
-            h.append(" | day pnl ", style="white")
-            h.append(f"${day_pnl_usd:+.2f}",
-                     style="bold green" if day_pnl_usd >= 0 else "bold red")
             h.append(" | total pnl ", style="white")
             h.append(f"${total_pnl_usd:+.2f}",
                      style="bold green" if total_pnl_usd >= 0 else "bold red")
-            if show_unrl:
-                h.append(" | unrl pnl ", style="white")
-                h.append(f"${unrealized_pnl_usd:+.2f}",
-                         style="green" if unrealized_pnl_usd >= 0 else "red")
-            h.append(" | invested ", style="white")
-            h.append(f"{overall_spent_sol:.2f} SOL", style="bold cyan")
         if db and not compact and show_db:
             h.append(f"  | sensors {db.get('proven', 0)}✓ "
                      f"{db.get('promising', 0)}≈ "
@@ -2065,11 +2064,10 @@ def header_bar(*, mode, daemon, ws_live, pushes, sol, scan_n, scan_age,
         return h
 
     # money numbers must never fall off the right edge: drop the least
-    # important segments (clock, then sensors, then unrl) until the bar fits
-    h = assemble(True, True, True)
+    # important segments (clock, then sensors) until the bar fits
+    h = assemble(True, True)
     if width:
-        for flags in ((False, True, True), (False, False, True),
-                      (False, False, False)):
+        for flags in ((False, True), (False, False)):
             if h.cell_len <= width - 2:
                 break
             h = assemble(*flags)
@@ -2195,7 +2193,6 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
     open_pnl = s.get("open_total_usd", unrealized_pnl)
     total_pnl = s.get("total_pnl_usd", realized_pnl + unrealized_pnl)
     day_pnl = s.get("day_realized_usd", 0.0)
-    overall_spent_sol = s.get("overall_spent_sol", 0.0)
     # MONEY strip inputs — all from state already in RAM, nothing re-parsed.
     # "in play" = cost basis of the open book; micro-bags have no basis left
     # (free remainders) so they ride the up/down number at mark instead.
@@ -2293,9 +2290,7 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
     root["hdr"].update(header_bar(
         mode=mode, daemon=daemon, ws_live=ws_live, pushes=pushes, sol=sol,
         scan_n=scan_n, scan_age=scan_age, n_radar=len(tokens),
-        n_wallets=n_wallets, breaker=breaker, day_pnl_usd=day_pnl,
-        total_pnl_usd=total_pnl, unrealized_pnl_usd=unrealized_pnl,
-        overall_spent_sol=overall_spent_sol,
+        n_wallets=n_wallets, breaker=breaker, total_pnl_usd=total_pnl,
         regime=regime, db=db, page=page, compact=not wide,
         width=console.width, money=money))
     if page not in ("flow", "intel", "ledger"):
@@ -2401,8 +2396,11 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
                             scroll=position_scroll,
                             token_registry=token_registry,
                             slow_roster=slow_roster or {}),
+            # no unrl figure here: the MONEY strip's 'up/down right now' on
+            # the same screen already carries the open-book move (incl.
+            # micro-bags) — two similar-but-unequal numbers confuse (2026-07-28)
             title=f"[bold]POSITIONS[/] [bright_black]open {s['open']} · "
-                  f"closed {s['closed']} · unrl pnl ${unrealized_pnl:+.2f} · "
+                  f"closed {s['closed']} · "
                   f"banked ${open_banked:+.2f}[/]",
             title_align="left", box=box.ROUNDED, border_style="bright_black"))
         if lanes is not None and trade_lanes_width(console.width):
