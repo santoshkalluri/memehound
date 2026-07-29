@@ -252,11 +252,20 @@ async def dex_boosted_mints() -> dict[str, int]:
             and r.get("tokenAddress")}
 
 
+def _pair_depth_key(p: dict) -> tuple[float, float]:
+    """Canonical-pair selection key: deepest liquidity wins; h24 volume
+    breaks the tie when liquidity is absent (curve-phase and dbc dust
+    pools all read zero reserve — a $73 dust pool must never represent
+    a mint whose real pool is trading)."""
+    return (_f((p.get("liquidity") or {}).get("usd")),
+            _f((p.get("volume") or {}).get("h24")))
+
+
 def _best_pair(pairs: list[dict]) -> dict | None:
     sol_pairs = [p for p in pairs if p.get("chainId") == "solana"]
     if not sol_pairs:
         return None
-    return max(sol_pairs, key=lambda p: _f((p.get("liquidity") or {}).get("usd")))
+    return max(sol_pairs, key=_pair_depth_key)
 
 
 def _pair_labels(p: dict) -> set[str]:
@@ -308,18 +317,19 @@ def pair_to_fields(p: dict) -> dict:
 async def dex_token_pairs(mints: list[str]) -> dict[str, dict]:
     """mint -> best (deepest) pair fields, batched 20 mints per request."""
     out: dict[str, dict] = {}
+    best: dict[str, tuple[float, float]] = {}
     batches = [mints[i:i + 20] for i in range(0, len(mints), 20)]
     urls = [f"{DEX}/latest/dex/tokens/{','.join(batch)}"
             for batch in batches if batch]
     for res in await asyncio.gather(*(HTTP.get_json(url) for url in urls)):
         for p in (res or {}).get("pairs") or []:
             mint = (p.get("baseToken") or {}).get("address")
-            if not mint:
+            if not mint or p.get("chainId") != "solana":
                 continue
-            cur = out.get(mint)
-            liq = _f((p.get("liquidity") or {}).get("usd"))
-            if p.get("chainId") == "solana" and (cur is None or liq > cur["liquidity_usd"]):
+            key = _pair_depth_key(p)
+            if mint not in out or key > best[mint]:
                 out[mint] = pair_to_fields(p)
+                best[mint] = key
     return out
 
 
@@ -348,7 +358,7 @@ async def gecko_pools(kind: str = "new_pools") -> dict[str, dict]:
         vol = a.get("volume_usd") or {}
         chg = a.get("price_change_percentage") or {}
         name = (a.get("name") or "?").split(" / ")[0].strip()
-        out[mint] = {
+        row = {
             "symbol": name, "name": name,
             "price_usd": _f(a.get("base_token_price_usd")),
             "liquidity_usd": _f(a.get("reserve_in_usd")),
@@ -366,6 +376,12 @@ async def gecko_pools(kind: str = "new_pools") -> dict[str, dict]:
             "pair_address": (a.get("address") or ""),
             "dex": "gecko",
         }
+        # a mint can list several pools on one page (real + dbc dust);
+        # keep the deepest — never let a dust pool represent the mint
+        cur = out.get(mint)
+        if (cur is None or (row["liquidity_usd"], row["vol_h24"])
+                > (cur["liquidity_usd"], cur["vol_h24"])):
+            out[mint] = row
     return out
 
 

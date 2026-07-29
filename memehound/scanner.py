@@ -34,6 +34,14 @@ PAIR_MARKET_FIELDS = frozenset({
 })
 PAIR_SWITCH_MAX_PRICE_RATIO = 20.0
 PAIR_SWITCH_MAX_CAP_RATIO = 20.0
+# dust-pair pricing (gary, 2026-07-29): a $73 meteoradbc dust pool was first-
+# seen via gecko new_pools and became the "trusted" pair; the real pumpswap
+# pool ran to $182k fdv, but every switch attempt failed the 20x plausibility
+# ratios BECAUSE the dust pool's frozen birth print made the real market look
+# like the fantasy. A pair this much deeper than the incumbent IS the market —
+# the ratio veto only means something when the incumbent is a credible pool.
+# 50x keeps the fantasy-parasite veto intact (observed clone: 7.6x deeper).
+PAIR_DEEP_FLIP_LIQ_RATIO = 50.0
 
 
 def shakeout_state(prices: list) -> str:
@@ -196,10 +204,15 @@ def merge_pair_fields(tok: Token, fields: dict,
     new_pair = fields.get("pair_address") or ""
     if (protect_downgrade and tok.pair_address and new_pair
             and new_pair != tok.pair_address):
-        if (fields.get("liquidity_usd", 0.0)
-                < max(tok.liquidity_usd, 1.0) * 0.5):
+        new_liq = fields.get("liquidity_usd") or 0.0
+        incumbent_liq = max(tok.liquidity_usd, 1.0)
+        if new_liq < incumbent_liq * 0.5:
             return False
-        if _implausible_pair_switch(tok, fields):
+        # a vastly deeper pool is the real market by definition — the
+        # price/cap plausibility veto below is only meaningful between
+        # pools of comparable depth (dust-pair pricing, gary 2026-07-29)
+        deep_flip = new_liq >= incumbent_liq * PAIR_DEEP_FLIP_LIQ_RATIO
+        if not deep_flip and _implausible_pair_switch(tok, fields):
             return False
     same = bool(new_pair) and new_pair == tok.pair_address
     prev_dex = tok.dex
