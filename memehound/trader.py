@@ -326,6 +326,13 @@ class Trader:
         self.last_route_check: dict[str, float] = {}         # mint -> ts (route stop)
         self.route_strikes: dict[str, int] = {}              # mint -> consecutive thin quotes
         self.recently_closed: dict[str, float] = {}
+        # post-rug re-buy ban: mint -> [close_ts, exit_reason]. A rug-class
+        # exit (RUG_EXIT_REASONS) bans re-buying the mint for
+        # exits.rug_reentry_ban_h hours across EVERY lane — including the
+        # pile-in override, which bypasses the 1h cooldown above (GE
+        # 2026-07-28: liquidity-rug exit re-bought by convergence 6 min
+        # later, -$18.96). Persisted: a restart must not lift a safety ban.
+        self.rug_banned: dict[str, list] = {}
         # ticker-level relaunch guard: fresh-green LOSSES block the SYMBOL,
         # not just the mint — relaunch waves mint a fresh address every time
         self.fresh_symbol_block: dict[str, float] = {}
@@ -534,6 +541,13 @@ class Trader:
             ts = float(getattr(p, "closed", 0.0) or 0.0)
             if now - ts < REENTRY_COOLDOWN_S:
                 self.recently_closed[p.mint] = ts
+        # post-rug re-buy bans survive restarts (safety state is governor
+        # state); expired entries prune on load
+        self.rug_banned = {m: list(v) for m, v in
+                           (st.get("rug_banned") or {}).items()
+                           if len(v or []) == 2}
+        self.rug_banned = {m: v for m, v in self.rug_banned.items()
+                           if self.rug_ban_left_s(m) > 0}
 
     def save(self):
         """Atomic: write tmp + rename, so a crash mid-write can never leave a
@@ -565,7 +579,9 @@ class Trader:
                                   if ts > time.time() - 86400},
               "micro_bags": self.micro_bags,
               "bag_realized_total": self.bag_realized_total,
-              "accum_count": self.accum_count}
+              "accum_count": self.accum_count,
+              "rug_banned": {m: v for m, v in self.rug_banned.items()
+                             if self.rug_ban_left_s(m) > 0}}
         path = os.path.join(self.data_dir, STATE)
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -1793,6 +1809,17 @@ class Trader:
         return len(recent) >= int(getattr(self.cfg.exits,
                                           "fade_churn_max_losses", 3))
 
+    def rug_ban_left_s(self, mint: str) -> float:
+        """Seconds left on the post-rug re-buy ban (0 = none). The clock
+        starts at the rug-class CLOSE itself, never at discovery time."""
+        h = float(getattr(self.cfg.exits, "rug_reentry_ban_h", 0) or 0)
+        if h <= 0:
+            return 0.0
+        rec = self.rug_banned.get(mint)
+        if not rec:
+            return 0.0
+        return max(0.0, float(rec[0]) + h * 3600 - time.time())
+
     @staticmethod
     def _blowoff_reading(tok: Token | None, now: float) -> bool:
         """Winner-study blow-off tells (2026-07-11): a frenzy print while in
@@ -1980,6 +2007,26 @@ class Trader:
         merged) — callers audit their `enter` on the RESULT, so a gate
         refusal in here can no longer print phantom enter rows."""
         self._rollover()
+        # post-rug re-buy ban — FIRST, above every override: a mint that
+        # exited via a rug-class reason may not be re-bought by ANY lane
+        # for exits.rug_reentry_ban_h hours, including the pile-in override
+        # (which bypasses the 1h cooldown — that bypass is exactly how GE
+        # was re-bought 6 min after its liquidity-rug exit for -$18.96).
+        ban_left = self.rug_ban_left_s(tok.mint)
+        if ban_left > 0:
+            ban = self.rug_banned.get(tok.mint) or [0.0, "?"]
+            self._log_once(("rug-ban", tok.mint),
+                           f"⛔ rug-ban {trade_label(tok.symbol, tok.mint)}: "
+                           f"{ban[1]} exit — no re-buy for "
+                           f"{ban_left / 60:.0f}m more")
+            self.audit.write("trade", "entry_blocked_rug_ban",
+                             mint=tok.mint, decision="skip",
+                             reason="rug-ban",
+                             evidence={"entry_reason": reason,
+                                       "exit_reason": ban[1],
+                                       "remaining_min": round(ban_left / 60,
+                                                              1)})
+            return False
         c = self.cfg.copy
         # golden signals get a reserved seat: if convergence arrives and the
         # lot is full, bump the weakest drifting experiment before the cap
@@ -2264,6 +2311,13 @@ class Trader:
         pos.realized_usd += realized
         pos.qty -= sell_qty
         self.day_realized_usd += realized
+        if why in RUG_EXIT_REASONS:
+            # arm the post-rug re-buy ban; the clock starts at THIS close
+            self.rug_banned[mint] = [time.time(), why]
+            if len(self.rug_banned) > 100:
+                oldest = min(self.rug_banned,
+                             key=lambda m: self.rug_banned[m][0])
+                del self.rug_banned[oldest]
         if fraction >= 1.0 or pos.qty < 1e-12:
             pos.closed = time.time()
             pos.exit_price = fill

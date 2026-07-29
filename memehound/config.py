@@ -386,6 +386,14 @@ DEFAULTS = {
         "fade_churn_max_losses": 3,     # N losing fades on one mint in 24h ->
                                         # experiment lanes stop entering it
                                         # for 24h (proven-wallet lanes exempt)
+        # post-rug re-buy ban: a mint that exited via a RUG-CLASS reason
+        # (trader.RUG_EXIT_REASONS) may not be re-bought by ANY lane —
+        # including the pile-in override — for this many hours after the
+        # close. GE 2026-07-28: liquidity-rug exit, convergence re-bought
+        # 6 min later, -$18.96. Ledger backtest 07-01..07-29: 7 re-entries
+        # within 2h of a rug-class close, net -$8.27 (24h window: 10 for
+        # -$17.64). 0 = off/legacy (deploy 2.0).
+        "rug_reentry_ban_h": 0,
         "momentum_fade_grace_min": 3,  # no momentum-fade before this hold age:
                                        # the entry haircut makes pnl<0 at t=0,
                                        # so a sell-heavy tape closed positions

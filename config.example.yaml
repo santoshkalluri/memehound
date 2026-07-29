@@ -293,6 +293,11 @@ exits:
   fade_churn_max_losses: 3 # N losing fades on one mint in 24h -> experiment
                            # lanes stop entering it for 24h (proven-wallet
                            # lanes exempt)
+  rug_reentry_ban_h: 2.0   # no re-buy for 2h after a rug-class exit, ANY lane
+                           # incl. the pile-in override (GE 2026-07-28: rug
+                           # exit re-bought 6 min later, -$19; ledger backtest
+                           # 07-01..07-29: 7 re-entries within 2h of a rug-
+                           # class close, net -$8.27). 0 = off/legacy.
   momentum_fade_grace_min: 3  # no fade before this hold age — the entry
                            # haircut makes pnl<0 at t=0 (1s churn guard)
   conviction: true         # graduated exits from smart flow/tape/liquidity/thesis
