@@ -301,3 +301,62 @@ def test_radar_count_only_snapshot_never_claims_watch_split():
     assert ui.radar_smart_cell(tok, roster).plain == "smart 2"
     assert "🧠2" in ui.radar_smart_badge(tok, roster)
     assert "👀" not in ui.radar_smart_badge(tok, roster)
+
+
+# ------------------------------------------- page 6 coin-panel geometry
+
+def test_fit_exit_chain_never_chops_tags_and_keeps_count():
+    chain = "tp¼+trim+tp½+convic+trail+bag"
+    # plenty of room: verbatim
+    assert ui.fit_exit_chain(chain, 6, 40) == "tp¼+trim+tp½+convic+trail+bag ×6"
+    # tight: whole tags only, '…' marks the drop, ×n survives
+    assert ui.fit_exit_chain(chain, 6, 20) == "tp¼+trim+tp½… ×6"
+    # single close: no ×1 noise
+    assert ui.fit_exit_chain("leader", 1, 20) == "leader"
+    # pathological: even one tag overflows — hard-crop but keep '…' + count
+    out = ui.fit_exit_chain("leader", 9, 8)
+    assert out.endswith("… ×9") and len(out) <= 8
+    # a chain must never end mid-tag without a marker
+    for room in range(8, 41):
+        fitted = ui.fit_exit_chain(chain, 6, room)
+        body = fitted[:-3] if fitted.endswith(" ×6") else fitted
+        body = body.rstrip("…")
+        for tag in body.split("+"):
+            assert tag in ("tp¼", "trim", "tp½", "convic", "trail",
+                           "bag") or body.index(tag) + len(tag) == len(body)
+
+
+def test_page6_money_sits_next_to_token_and_chains_fit(cfg):
+    now = time.time()
+    _write_ledger(cfg.data_dir, [
+        {"kind": "open", "mint": "M1", "reason": "copy:AB", "t": now - 990},
+        *[{"kind": "close", "mint": "M1", "symbol": "KVRO", "pnl_usd": 3.0,
+           "fraction": 0.1, "t": now - 900 + i, "price": 2.0,
+           "entry_price": 1.0, "reason": r}
+          for i, r in enumerate(("take-profit-25", "trim", "take-profit-50",
+                                 "conviction-add", "trailing-stop",
+                                 "micro-bag-trail", "blow-off-bank"))],
+    ])
+    trader = Trader(cfg, cfg.data_dir)
+    for width in (170, 120):
+        console = Console(record=True, width=width, height=40)
+        console.print(ui.build(
+            console, mode=None, daemon=True, ws_live=None, pushes=0,
+            sol=80.0, scan_n=1, scan_s=1.0, scan_age=1.0, tokens=[],
+            trader=trader, prices={}, feed=[], n_wallets=0, breaker="",
+            attach_mode=True, page="ledger",
+            ledger_closes=trader.recent_close_rows()))
+        out = console.export_text()
+
+        # tight columns: the money header sits close to the token column,
+        # not floated across an expand=True gulf
+        header = next(line for line in out.splitlines() if "made" in line)
+        assert header.index("made") < 30
+        # the exit chain ends with the repeat count, never a chopped tag
+        row = next(line for line in out.splitlines() if "KVRO" in line)
+        assert "×7" in row
+        half = width // 2 if width >= ui.WIDE_AT else width
+        coin = ui.pnl_coin_rows(trader.recent_close_rows())[0]
+        chain = ui.fit_exit_chain(coin["exits"], coin["n"],
+                                  max(8, half - 52))
+        assert chain in row

@@ -1846,17 +1846,60 @@ def _fold_episode(rows: list[dict]) -> dict:
             "exits": "+".join(exits), "n": len(rows)}
 
 
+def fit_exit_chain(exits: str, n: int, max_cells: int) -> str:
+    """Exit chain that fits in max_cells WITHOUT chopping a tag mid-word.
+
+    Whole tags only, joined with '+'; tags that don't fit are dropped and
+    '…' marks the omission; the ×n repeat count always survives —
+    'tp¼+trim+blowoff+lea' garbage becomes 'tp¼+trim…×3'."""
+    tail = f" ×{n}" if n > 1 else ""
+    tags = [tag for tag in str(exits or "").split("+") if tag]
+    if not tags:
+        return tail.strip()
+    kept: list[str] = []
+    dropped = False
+    for i, tag in enumerate(tags):
+        cand = "+".join(kept + [tag])
+        marker = "…" if i < len(tags) - 1 else ""
+        if cell_len(cand + marker + tail) <= max_cells:
+            kept.append(tag)
+        else:
+            dropped = True
+            break
+    if not kept:      # even the first tag alone overflows — hard-crop ONE
+        room = max(1, max_cells - cell_len("…" + tail))
+        return set_cell_size(tags[0], room) + "…" + tail
+    return "+".join(kept) + ("…" if dropped else "") + tail
+
+
+# page-6 half-panel geometry. _SPLIT_OVERHEAD = layout-slot cells that are
+# NOT the flex column's content: fixed columns+gutters (44), outer Panel
+# border+padding (4), and Rich's expand rounding (4) — MEASURED, not
+# derived: a marker row renders exactly slot-52 cells at 60/85/120/170
+_SPLIT_COLS = (("when", "left", 5), ("token", "left", 13),
+               ("money", "right", 10), ("%", "right", 6))
+_SPLIT_OVERHEAD = 52
+
+
 def pnl_split_panel(closes, win_side: bool, max_rows: int = 20,
-                    scroll: int = 0) -> Table:
+                    scroll: int = 0, width: int = 80) -> Table:
     """Page-6 half: one row per COIN trade, biggest result first.
-    One shared scroll offset moves both halves together."""
+    One shared scroll offset moves both halves together.
+
+    Tight fixed columns; ONLY 'how it ended' flexes (ratio=1) — with
+    expand=True spreading slack over every fixed column the money drifted
+    a gulf away from the coin name (operator: unreadable). `width` is the
+    layout slot this half sits in; the exit chain is fitted to the space
+    the flex column actually gets, whole tags only."""
     t = Table(box=box.SIMPLE_HEAD, expand=True, pad_edge=False,
-              padding=(0, 0), header_style="bold bright_black")
-    cols = (("when", "left", 6), ("token", "left", 11),
-            ("made" if win_side else "lost", "right", 9),
-            ("%", "right", 7), ("how it ended", "left", 20))
-    for name, j, w in cols:
-        t.add_column(name, justify=j, no_wrap=True, width=w, overflow="crop")
+              padding=(0, 1), header_style="bold bright_black")
+    for name, j, w in _SPLIT_COLS:
+        label = ("made" if win_side else "lost") if name == "money" else name
+        t.add_column(label, justify=j, no_wrap=True, width=w,
+                     overflow="crop")
+    how_w = max(8, int(width) - _SPLIT_OVERHEAD)
+    t.add_column("how it ended" if how_w >= 12 else "how",
+                 justify="left", no_wrap=True, overflow="crop", ratio=1)
     coins = [c for c in pnl_coin_rows(closes)
              if (c["pnl"] > 0) == win_side and c["pnl"] != 0]
     coins.sort(key=lambda c: -abs(c["pnl"]))          # biggest money first
@@ -1869,12 +1912,12 @@ def pnl_split_panel(closes, win_side: bool, max_rows: int = 20,
                  else f"{age_s/86400:.0f}d")
         style = "green" if win_side else "red"
         pct = f"{c['pct']:+.0f}%" if c["pct"] is not None else "·"
-        how = c["exits"] + (f" ×{c['n']}" if c["n"] > 1 else "")
         t.add_row(Text(stamp, style="bright_black"),
-                  Text(c["symbol"][:11], style="bold"),
+                  Text(ellipsize_cells(c["symbol"], 13), style="bold"),
                   Text(f"${c['pnl']:+.2f}", style=style),
                   Text(pct, style=style),
-                  Text(how[:20], style="bright_black"))
+                  Text(fit_exit_chain(c["exits"], c["n"], how_w),
+                       style="bright_black"))
     if not window:
         t.add_row("", Text("no trades", style="dim"), "", "",
                   Text("no closed trades yet", style="dim"))
@@ -2498,16 +2541,17 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
         except Exception:
             head = ""
         window_net = wsum + lsum
+        half_w = console.width // 2 if wide else console.width
         body["wins"].update(Panel(
             pnl_split_panel(closes, True, max_rows=max(8, feed_rows),
-                            scroll=scroll),
+                            scroll=scroll, width=half_w),
             title=f"[bold green]WINNING COINS[/] [bright_black]{wn} coins · "
                   f"+${wsum:.2f} · biggest first{scroll_tag}[/]",
             subtitle=head, subtitle_align="right",
             title_align="left", box=box.ROUNDED, border_style="green"))
         body["losses"].update(Panel(
             pnl_split_panel(closes, False, max_rows=max(8, feed_rows),
-                            scroll=scroll),
+                            scroll=scroll, width=half_w),
             title=f"[bold red]LOSING COINS[/] [bright_black]{ln_} coins · "
                   f"-${abs(lsum):.2f} · biggest first{scroll_tag}[/]",
             subtitle=f"[bright_black]shown period net "
