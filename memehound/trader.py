@@ -125,11 +125,16 @@ class Shadow:
         except OSError:
             pass                    # evidence write never blocks trading
 
-    def mark(self, kind: str, tok: Token, extra: dict | None = None):
+    def mark(self, kind: str, tok: Token,
+             extra: dict | None = None) -> dict | None:
+        """Returns the appended mark, or None (dedupe / no price). Callers
+        must use the return value — `len(self.marks)` is NOT a success
+        signal, because a full window evicts one row per append and the
+        length never grows (the kolbook lost every attribution to that)."""
         now = time.time()
         for m in self.marks:
             if m["mint"] == tok.mint and m["kind"] == kind and now - m["t0"] < 6 * 3600:
-                return
+                return None
         if tok.price_usd:
             # full feature snapshot rides along: this is the training data the
             # learned scorer fits on — recorded from day one
@@ -163,29 +168,34 @@ class Shadow:
             # model exists) so every mark pairs prediction with reality —
             # the model-vs-scorer comparison reads straight off the ledger
             f["mlp"] = learnscore.probability(f, self.learn_path)
-            self.marks.append({"mint": tok.mint, "symbol": tok.symbol,
-                               "kind": kind, "t0": now, "p0": tok.price_usd,
-                               "p15": None, "p60": None, "p240": None,
-                               "f": f})
+            m = {"mint": tok.mint, "symbol": tok.symbol,
+                 "kind": kind, "t0": now, "p0": tok.price_usd,
+                 "p15": None, "p60": None, "p240": None,
+                 "f": f}
+            self.marks.append(m)
             self._evict_if_full()
+            return m
+        return None
 
     def mark_price(self, kind: str, mint: str, symbol: str, price: float,
-                   extra: dict | None = None):
+                   extra: dict | None = None) -> dict | None:
         """Bare mark for post-exit paths (no Token in hand): p0 is the given
         price, so p15/p60/p240 vs p0 read directly as 'what happened after
-        we sold'. Same dedupe and eviction as mark()."""
+        we sold'. Same dedupe, eviction and return contract as mark()."""
         if not price:
-            return
+            return None
         now = time.time()
         for m in self.marks:
             if (m["mint"] == mint and m["kind"] == kind
                     and now - m["t0"] < 6 * 3600):
-                return
-        self.marks.append({"mint": mint, "symbol": symbol, "kind": kind,
-                           "t0": now, "p0": price,
-                           "p15": None, "p60": None, "p240": None,
-                           "f": dict(extra or {})})
+                return None
+        m = {"mint": mint, "symbol": symbol, "kind": kind,
+             "t0": now, "p0": price,
+             "p15": None, "p60": None, "p240": None,
+             "f": dict(extra or {})}
+        self.marks.append(m)
         self._evict_if_full()
+        return m
 
     def _evict_if_full(self):
         if len(self.marks) > SHADOW_MAX:

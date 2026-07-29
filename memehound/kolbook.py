@@ -166,10 +166,13 @@ class KolBook:
                                 known=tok is not None, audit=audit)
                 continue                # unpriced: never invent a price
             self._seen[key] = now
-            before = len(shadow.marks)
-            shadow.mark("kol-call", tok)
-            if len(shadow.marks) > before:
-                shadow.marks[-1]["f"]["kol"] = handle
+            # mark() returns the appended mark (None on dedupe/no-price).
+            # Never infer success from len(shadow.marks): a full window
+            # evicts one row per append, so the length stays flat — that
+            # inference silently dropped every attribution for weeks.
+            m = shadow.mark("kol-call", tok)
+            if m is not None:
+                m["f"]["kol"] = handle
                 marked += 1
                 self.calls_marked += 1
                 if audit is not None:

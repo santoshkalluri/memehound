@@ -128,6 +128,32 @@ def test_kolbook_marks_fresh_calls_and_dedups(tmp_path):
     assert book2.poll({}, Shadow(), now=now) == 0
 
 
+def test_kolbook_attributes_at_full_shadow_window(tmp_path):
+    """At SHADOW_MAX the window evicts one mark per append, so len(marks)
+    never grows — the old `len > before` guard silently skipped handle
+    attribution, calls_marked, and the audit row for EVERY call once the
+    window filled (live: calls_marked 0 vs calls_seen 821). The mark's
+    return value is the truth, not the list length."""
+    from memehound.trader import SHADOW_MAX
+
+    now = time.time()
+    db = str(tmp_path / "events.db")
+    _events_db(db, [(now - 5, "alphakol", M)])
+    book = KolBook(db, str(tmp_path))
+    book._cursor_t = now - 100
+    tok = Token(mint=M, symbol="X", price_usd=1.0)
+    sh = Shadow()
+    for i in range(SHADOW_MAX):            # permanently-full window (live
+        sh.marks.append({"mint": f"f{i}", "symbol": "s", "kind": "launch",
+                         "t0": now - 7 * 3600, "p0": 1.0, "p15": 1.0,
+                         "p60": 1.0, "p240": 1.0, "f": {}})
+    marked = book.poll({M: tok}, sh, now=now)
+    assert marked == 1
+    assert book.calls_marked == 1
+    kol_marks = [m for m in sh.marks if m["kind"] == "kol-call"]
+    assert kol_marks and kol_marks[-1]["f"]["kol"] == "alphakol"
+
+
 def test_kolbook_ranks_free_pass_and_fade(tmp_path):
     book = KolBook(str(tmp_path / "none.db"), str(tmp_path))
     sh = Shadow()
