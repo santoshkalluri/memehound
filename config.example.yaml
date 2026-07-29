@@ -99,15 +99,18 @@ grade:
   tx_batch_size: 5         # jsonParsed getTransaction responses are huge
 
 scout:                     # smart-wallet auto-discovery
-  winners_to_sample: 4     # already-pumped tokens to pull profit-takers from
+  winners_to_sample: 6     # already-pumped tokens to pull profit-takers from
   winner_min_chg_pct: 80   # "winner" = +80% h24 (or +40% h1), with…
   winner_min_liq_usd: 15000  # …enough liquidity that the sells are real
   txs_per_winner: 15       # recent txs to read per winner hunting sellers
   birdeye_every_min: 90    # birdeye nomination cadence (~2 calls/run; mind monthly CUs)
-  gmgn_every_min: 45       # GMGN smart/KOL wallet nomination cadence
+  gmgn_every_min: 15       # GMGN smart/KOL wallet nomination cadence
   pairs_to_sample: 4       # hot pairs to pull recent traders from (padding)
   traders_per_pair: 20
   grade_per_run: 24        # wallets to grade per scout run (parallel, helius-speed)
+  wide_per_run: 28         # overflow candidates ride the alchemy grader key;
+                           # grade_per_run+wide_per_run is also the candidate-
+                           # sourcing cap (counted before the known-wallet filter)
   swaps_per_wallet: 20     # history depth when grading a wallet
   min_closed_trades: 4     # grading thresholds to earn "smart" status:
   min_win_rate: 0.55       #   ≥55% winning round-trips
@@ -115,7 +118,7 @@ scout:                     # smart-wallet auto-discovery
   max_wallets: 80          # roster cap (net_sol-ranked); bigger roster = more
                            # convergence pairs (quorum math ~quadratic)
   max_sensors: 20          # watch-only near-misses; no copy entries
-  auto_every_min: 20       # rerun the scout inside `watch` this often (0 = off)
+  auto_every_min: 15       # rerun the scout inside `watch` this often (0 = off)
   slow_min_hold_min: 180   # slow candidate: median closed hold >= 3h...
   slow_min_bags: 2         # ...OR this many live moonbags (kept >=25%, 2h+)
   slow_max_wallets: 8      # slow roster cap (data/slow-tracked.json)
