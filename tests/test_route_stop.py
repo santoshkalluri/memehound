@@ -184,6 +184,31 @@ def test_dust_is_not_worth_a_quote(cfg, monkeypatch):
     assert tok.mint in t.positions
 
 
+def test_route_check_survives_concurrent_close(cfg, monkeypatch):
+    """tick, sweep and scan all run the exit ladder concurrently; a
+    position can be fully closed (qty -> 0, popped from the book) while
+    _route_retention awaits the Jupiter quote. Live: ZeroDivisionError at
+    the realizable division, 4 hits across all three paths — the check
+    must divide by its entry snapshot and never act on a vanished
+    position."""
+    t = Trader(arm(cfg), cfg.data_dir)
+    tok = tok_()
+    pos = opened(t, tok)
+    real = FakeJup(0.40)                    # past the hard floor: would exit
+
+    async def closing_quote(in_mint, out_mint, amount_raw, slippage_bps=250):
+        res = await real(in_mint, out_mint, amount_raw, slippage_bps)
+        pos.qty = 0.0                       # concurrent close mid-await
+        t.positions.pop(tok.mint, None)
+        return res
+
+    monkeypatch.setattr(trader_mod.S, "jup_quote", closing_quote)
+    run(t._exit_ladder(tok.mint, pos, tok, pos.entry_price, 80.0,
+                       time.time()))       # must not raise
+    assert not [r for r in close_rows(t) if r.get("reason") == "route-stop"]
+    assert tok.mint not in t.route_strikes
+
+
 def test_route_stop_is_rug_class(cfg):
     """A collapsed route means the coin is dying: no micro-bag remainder may
     be kept, and it may close an operator-HELD position."""

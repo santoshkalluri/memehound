@@ -2546,9 +2546,13 @@ class Trader:
         ("quoted", pct)  — Jupiter answered; pct 0 means no route at all
         ("unknown", 0.0) — Jupiter unreachable: never judge on an outage
         """
-        if price <= 0 or sol_price <= 0 or pos.qty <= 0:
+        # snapshot the stack: tick, sweep and scan all run the exit ladder,
+        # so a concurrent close can zero pos.qty while we await the quote
+        # (live: ZeroDivisionError at the realizable division, 3 paths)
+        qty = pos.qty
+        if price <= 0 or sol_price <= 0 or qty <= 0:
             return "unknown", 0.0
-        raw = int(pos.qty * 10 ** pos.decimals)
+        raw = int(qty * 10 ** pos.decimals)
         if raw <= 0:
             return "unknown", 0.0
         quote = await S.jup_quote(pos.mint, SOL_MINT, raw,
@@ -2562,7 +2566,7 @@ class Trader:
             if not (control or {}).get("outAmount"):
                 return "unknown", 0.0
             return "quoted", 0.0
-        realizable = out_sol * sol_price / pos.qty
+        realizable = out_sol * sol_price / qty
         return "quoted", 100.0 * realizable / price
 
     async def _route_stop_check(self, mint: str, pos: Position, price: float,
@@ -2587,6 +2591,9 @@ class Trader:
             return False
         self.last_route_check[mint] = now
         status, retention = await self._route_retention(pos, price, sol_price)
+        if self.positions.get(mint) is not pos or pos.qty <= 0:
+            return False        # closed while we awaited the quote —
+                                # nothing left to stop, log or strike
         if status == "unknown":
             self.audit.write("trade", "route_check_deferred", mint=mint,
                              decision="wait", reason="feed-outage")
