@@ -664,12 +664,21 @@ def test_radar_table_spaces_smart_buyer_badge():
                 smart_buyers={"W1", "W2", "W3"})
     console = Console(record=True, width=160)
 
+    # no width hint: squeezed-wide keeps the compact badge on the token
     console.print(ui.radar_table([tok], wide=True, max_rows=1))
     out = console.export_text()
 
-    assert "BRAIN 🧠 3" in out
+    assert "BRAIN 🧠3" in out
     assert "gmgn flow" not in out
     assert "SM2" not in out
+
+    # true wide (>= SMART_COL_AT): words column, no glyph at all
+    console = Console(record=True, width=160)
+    console.print(ui.radar_table([tok], wide=True, max_rows=1, width=160))
+    out = console.export_text()
+
+    assert "smart 3" in out
+    assert "🧠" not in out
 
 
 def test_radar_table_keeps_smart_badge_count_for_long_token_name():
@@ -683,7 +692,7 @@ def test_radar_table_keeps_smart_badge_count_for_long_token_name():
     console.print(ui.radar_table([tok], wide=False, max_rows=1))
     out = console.export_text()
 
-    assert "🧠 1" in out
+    assert "🧠1" in out
     assert "🧠…" not in out
 
 
@@ -1889,7 +1898,9 @@ def test_position_via_resolves_copy_prefix_to_wallet_nickname():
     assert ui.position_via("copy:7cVyqN", roster) == ui.wallet_nickname(wallet)
 
 
-def test_positions_panel_links_via_to_roster_wallet_nickname():
+def test_positions_panel_via_shows_lane_and_short_wallet():
+    # the via reads lane + shortened leader wallet ('copy 7cVy…ZQBh'),
+    # not a nickname the operator can't map back to an address
     wallet = "7cVyqNK6fEq6EGAw1UoyKLy8ni84BanEKkdfj5FvZQBh"
 
     class Trader:
@@ -1908,8 +1919,7 @@ def test_positions_panel_links_via_to_roster_wallet_nickname():
         roster={wallet: {"label": "scout:A 80% wr, +4.2 SOL, 9 trades"}}))
     out = console.export_text()
 
-    assert ui.wallet_nickname(wallet) in out
-    assert "7cVyqN" not in out
+    assert "copy 7cVy…ZQBh" in out
 
 
 def test_dashboard_labels_total_open_net_unrealized_and_banked_pnl():

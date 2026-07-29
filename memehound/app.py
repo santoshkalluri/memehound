@@ -120,6 +120,11 @@ def dump_radar(path: str, ranked: list[Token], scans: int, scan_s: float,
         row["gmgn_signal_types"] = sorted(t.gmgn_signal_types)
         row["sources"] = sorted(t.sources)
         row["smart"] = len(t.smart_buyers)
+        # the actual wallet addresses, not just the count — the top viewer
+        # splits the badge into copyable (🧠 roster) vs watch-only (👀), and
+        # a bare count made that split impossible: every tracked buyer
+        # rendered as watch-only in `top` (the operator's "brain" complaint)
+        row["smart_wallets"] = sorted(str(w) for w in t.smart_buyers)
         rows.append(row)
     try:
         tmp = path + ".tmp"
@@ -141,12 +146,16 @@ def load_radar(path: str) -> tuple[list[Token], dict]:
     toks = []
     for row in blob.get("rows", []):
         smart = row.pop("smart", 0)
+        smart_wallets = row.pop("smart_wallets", None)
         srcs = row.pop("sources", [])
         sigs = row.pop("gmgn_signal_types", [])
         tok = Token(**{k: v for k, v in row.items() if k in RADAR_KEYS})
         tok.sources = set(srcs)
         tok.gmgn_signal_types = set(sigs)
-        tok.smart_buyers = set(range(smart))   # only the count is displayed
+        # real addresses when the daemon published them (needed for the
+        # 🧠-vs-👀 roster split); count-only placeholder for old snapshots
+        tok.smart_buyers = (set(smart_wallets) if smart_wallets is not None
+                            else set(range(smart)))
         toks.append(tok)
     return toks, blob
 
@@ -2895,7 +2904,7 @@ async def cmd_scan(app: App):
         app.make_passive()
     await app.scan_cycle()
     console.print(ui.radar_table(app.ranked, wide=console.width >= ui.WIDE_AT,
-                                 max_rows=15))
+                                 max_rows=15, width=console.width))
     console.print(f"[dim]{len(app.scanner.tokens)} tokens tracked · "
                   f"scan {app.scanner.last_scan_s:.1f}s · "
                   f"api errors {HTTP.errors or 'none'}[/]")
@@ -3227,7 +3236,7 @@ async def cmd_check(app: App, mint: str):
         app.make_passive()
     tok = await app.scanner.deep_check(mint)
     console.print(ui.radar_table([tok], wide=console.width >= ui.WIDE_AT,
-                                 max_rows=1))
+                                 max_rows=1, width=console.width))
     lines = [
         f"mint       {tok.mint}",
         f"name       {tok.name}  ·  dex {tok.dex}  ·  pair {tok.pair_address[:12]}…",

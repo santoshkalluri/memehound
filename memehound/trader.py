@@ -365,6 +365,7 @@ class Trader:
         self._budget_refusals: dict[str, float] = {}  # mint -> last audit ts
         self._ledger_totals_cache: dict[str, tuple] = {}  # per-file P&L sums
         self._ledger_rows_cache: dict[str, tuple] = {}    # per-file trade rows
+        self._day_lane_cache: tuple | None = None         # (stamp, lanes)
         self._log_once_at: dict[tuple, float] = {}        # feed line dedupe
         self.micro_bags: dict[str, dict] = {}   # trailed remainders (paper)
         # lifetime realized P&L from closed micro-bags: bags leave the
@@ -722,6 +723,47 @@ class Trader:
             self._ledger_rows_cache[path] = (key, rows)
             out.extend(rows)
         return out
+
+    def day_lane_pnl(self) -> dict[str, dict]:
+        """Today's realized P&L per entry lane: {lane: {pnl_usd, closes}}.
+
+        Attribution mirrors brief.lane_split: a close row carries no entry
+        lane, so it joins the latest prior OPEN on its mint (pop-before-parse
+        so a junk-pnl full close still retires its open). Rides the
+        mtime-keyed _ledger_trade_rows cache and memoizes the walk on the
+        file stamps + day — the top viewer asks every frame, and unchanged
+        ledgers must cost neither a re-parse nor a re-walk (the 47%-CPU
+        doctrine)."""
+        rows = self._ledger_trade_rows()
+        stamp = (str(date.today()),
+                 tuple(sorted((p, hit[0]) for p, hit in
+                              self._ledger_rows_cache.items())))
+        if self._day_lane_cache and self._day_lane_cache[0] == stamp:
+            return self._day_lane_cache[1]
+        day_start = time.mktime(date.today().timetuple())
+        live: dict[str, str] = {}          # mint -> opening reason
+        lanes: dict[str, dict] = {}
+        for row in rows:
+            kind = row.get("kind")
+            if kind == "open":
+                live[row.get("mint")] = str(row.get("reason") or "")
+            elif kind == "close":
+                reason = live.get(row.get("mint"), "")
+                if float(row.get("fraction") or 1.0) >= 1.0:
+                    live.pop(row.get("mint"), None)
+                try:
+                    pnl = float(row.get("pnl_usd"))
+                    ts = float(row.get("t") or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if ts < day_start:
+                    continue
+                lane = (reason or "unknown").split(":", 1)[0]
+                s = lanes.setdefault(lane, {"pnl_usd": 0.0, "closes": 0})
+                s["pnl_usd"] += pnl
+                s["closes"] += 1
+        self._day_lane_cache = (stamp, lanes)
+        return lanes
 
     def recent_close_rows(self, limit: int = 500) -> list[dict]:
         rows = [

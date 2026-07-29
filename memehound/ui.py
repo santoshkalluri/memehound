@@ -617,6 +617,59 @@ def position_via(reason: str, roster: dict | None = None) -> str:
     return reason[:10]
 
 
+# lane renames only — everything else shows under its own name; the page-6
+# money strip additionally folds unfamiliar lanes into "other"
+LANE_WORDS = {"conviction": "pile-in", "launch-smart": "launch"}
+
+
+def position_lane(reason: str) -> str:
+    """The entry lane in the operator's words — 'copy', 'pile-in', …"""
+    lane = str(reason or "").split(":", 1)[0] or "?"
+    return LANE_WORDS.get(lane, lane)
+
+
+def shorten_wallet(addr: str) -> str:
+    addr = str(addr or "")
+    return addr if len(addr) <= 9 else addr[:4] + "…" + addr[-4:]
+
+
+def position_leader_text(pos, roster: dict | None = None,
+                         slow_roster: dict | None = None,
+                         tight: bool = False) -> Text:
+    """Lane word + shortened leader wallet: 'copy 7cVy…ZQBh'.
+
+    The lane always renders in FULL (the old 10-cell crop printed
+    'fresh-gree' / 'explor' garbage); the wallet is the position's own
+    recorded leader when present, else the roster match for the reason's
+    short code, else the short code itself. Non-leader lanes show just
+    the lane word."""
+    reason = str(getattr(pos, "reason", "") or "")
+    lane = position_lane(reason)
+    out = Text(lane, style="cyan")
+    wallet = str(getattr(pos, "leader", "") or "")
+    if not wallet:
+        source = position_source_wallet(reason)
+        if source == "explore":     # ':explore' is the probe tag, no wallet
+            source = ""
+        wallet = (roster_wallet_for_source(source, roster)
+                  or roster_wallet_for_source(source, slow_roster)
+                  or source)
+    if not wallet:
+        if reason.endswith(":explore"):
+            out.append(" probe", style="bright_black")
+        return out
+    out.append(" ")
+    if len(wallet) > 12:            # a full address — short form, linked
+        short = (wallet[:4] + "…" + wallet[-3:] if tight
+                 else shorten_wallet(wallet))
+        out.append(short,
+                   style=Style(color="cyan", bold=True,
+                               link=f"https://gmgn.ai/sol/address/{wallet}"))
+    else:
+        out.append(wallet[:6], style="bold cyan")
+    return out
+
+
 def position_via_text(reason: str, roster: dict | None = None) -> Text:
     source = position_source_wallet(reason)
     wallet = roster_wallet_for_source(source, roster)
@@ -940,12 +993,75 @@ def trade_position_max_rows(width: int, height: int) -> int:
 
 # ----------------------------------------------------------------- panels
 
+def radar_smart_cell(tok, roster=None) -> Text:
+    """Plain words for the tracked-wallet split — 'copy 2 watch 1'.
+
+    copy = COPYABLE roster wallets bought this (we follow them);
+    watch = watch-only sensor/other tracked wallets. Words, not glyphs:
+    the 👁 glyph is ambiguous-width in many terminals and shredded the
+    column (the operator's unreadable-brain complaint)."""
+    smart_count = len(tok.smart_buyers)
+    if not smart_count:
+        return Text("", style="dim")
+    rset = set(roster or ())
+    # a pre-fix radar.json carries count-only placeholders (ints) — the
+    # split is UNKNOWN then, and claiming 'watch' for a roster wallet lies
+    known = all(isinstance(w, str) for w in tok.smart_buyers)
+    copy_n = (sum(1 for w in tok.smart_buyers if w in rset)
+              if rset and known else 0)
+    watch_n = smart_count - copy_n
+    if not rset or not known:
+        return Text(f"smart {smart_count}", style="magenta")
+    out = Text()
+    if copy_n:
+        out.append(f"copy {copy_n}", style="bold magenta")
+    if watch_n:
+        if copy_n:
+            out.append(" ")
+        out.append(f"watch {watch_n}", style="cyan")
+    return out
+
+
+def radar_smart_badge(tok, roster=None) -> str:
+    """Compact tracked-wallet badge for tight tables — '🧠2 👀1'.
+
+    🧠 = copyable roster wallets, 👀 = watch-only. 👀 (U+1F440) replaces
+    the old 👁 (U+1F441): 👁 is East-Asian-Width Neutral so terminals
+    disagree on its cell width and the row misaligns/crops; 👀 is
+    unambiguously wide."""
+    smart_count = len(tok.smart_buyers)
+    if not smart_count:
+        return ""
+    rset = set(roster or ())
+    known = all(isinstance(w, str) for w in tok.smart_buyers)
+    copy_n = (sum(1 for w in tok.smart_buyers if w in rset)
+              if rset and known else 0)
+    watch_n = smart_count - copy_n
+    if not rset or not known:
+        return f" 🧠{smart_count}"   # no roster / count-only: no split claim
+    parts = []
+    if copy_n:
+        parts.append(f"🧠{copy_n}")
+    if watch_n:
+        parts.append(f"👀{watch_n}")
+    return " " + " ".join(parts)
+
+
+# a dedicated words column ('copy 2 watch 1') needs ~16 extra cells; below
+# this width the wide table is already squeezed (fixed cols sum past the
+# terminal) and the compact 🧠/👀 badge rides the token cell instead
+SMART_COL_AT = 150
+
+
 def radar_table(tokens, wide: bool, max_rows: int = 12,
-                roster=None) -> Table:
+                roster=None, width: int = 0) -> Table:
     t = Table(box=box.SIMPLE_HEAD, expand=True, pad_edge=False,
               padding=(0, 1), header_style="bold bright_black")
     token_width = 15 if wide else 13
+    smart_col = wide and width >= SMART_COL_AT
     cols = [("", 2), ("token", token_width)]
+    if smart_col:
+        cols.append(("smart", 14))
     if wide:
         cols.append(("spark", 8))
     cols.extend([("scr", 5),
@@ -969,25 +1085,11 @@ def radar_table(tokens, wide: bool, max_rows: int = 12,
         name = tok.symbol if any(ch.isalnum() for ch in tok.symbol) \
             else tok.mint[:6] + "…"
         smart_count = len(tok.smart_buyers)
-        # split the brain badge by tier so the eye can tell a COPYABLE roster
-        # wallet (🧠) from a watch-only sensor/other tracked wallet (👁):
-        # 🧠 = we follow it, 👁 = we only watch it. e.g. "🧠2 👁1".
-        rset = set(roster or ())
-        copy_n = sum(1 for w in tok.smart_buyers if w in rset) if rset else 0
-        watch_n = smart_count - copy_n
         compact_gmgn = gmgn_cell(tok, compact=True) if not wide else Text()
         include_compact = not smart_count or compact_gmgn.plain != "·"
-        if not smart_count:
-            smart_badge = ""
-        elif not rset:
-            smart_badge = f" 🧠 {smart_count}"          # no roster to split by
-        else:
-            parts = []
-            if copy_n:
-                parts.append(f"🧠 {copy_n}")
-            if watch_n:
-                parts.append(f"👁 {watch_n}")
-            smart_badge = " " + "  ".join(parts)
+        # with a dedicated words column the token cell carries no badge;
+        # squeezed-wide and narrow keep the compact 🧠/👀 suffix
+        smart_badge = "" if smart_col else radar_smart_badge(tok, roster)
         suffix_width = cell_len(smart_badge)
         if include_compact:
             suffix_width += cell_len(compact_gmgn.plain)
@@ -1001,6 +1103,8 @@ def radar_table(tokens, wide: bool, max_rows: int = 12,
         if not wide and include_compact:
             sym.append_text(compact_gmgn)
         row = [verdict_cell(tok), sym]
+        if smart_col:
+            row.append(radar_smart_cell(tok, roster))
         if wide:
             row.append(trend_cell(tok))
         row.extend([score_cell(tok.score),
@@ -1100,12 +1204,19 @@ def positions_panel(trader, prices: dict, now: float | None = None,
                     max_rows: int | None = None,
                     scroll: int = 0,
                     token_registry: dict | None = None,
-                    slow_roster: dict | None = None) -> Group:
+                    slow_roster: dict | None = None,
+                    width: int | None = None) -> Group:
     t = Table(box=box.SIMPLE_HEAD, expand=True, pad_edge=False,
               padding=(0, 0), header_style="bold bright_black")
-    # +4 cells over the old 14: room for the leader badge (' S💎' = 4 cells)
-    # without the money columns giving anything up — via crops, they don't
-    via_width = 18 if roster else 6
+    # via wants lane word + shortened wallet + tier badge
+    # ('convergence 7cVy…ZQBh S💎' = 25); when the caller tells us the
+    # panel width, via takes only what's left AFTER the money columns
+    # (73 cells) — the leader display flexes, the numbers never crop
+    if width is not None:
+        via_width = max(11, min(25, int(width) - 4 - 73))
+    else:
+        via_width = 25 if (roster or slow_roster) else 6
+    tight_via = via_width < 25
     cols = (("token", "left", 10), ("via", "left", via_width),
             ("conv", "left", 8), ("mcap", "right", 7),
             ("SOL", "right", 5),
@@ -1151,7 +1262,7 @@ def positions_panel(trader, prices: dict, now: float | None = None,
             symbol = f"✋{symbol}"        # operator HOLD: bot exits stand down
         remaining = position_remaining_fraction(pos)
         left_label = f"{remaining:.0%}" if remaining < 0.999 else ""
-        via = position_via_text(pos.reason, roster)
+        via = position_leader_text(pos, roster, slow_roster, tight=tight_via)
         badge = position_badge(pos, roster, slow_roster)
         if badge:
             via.append(f" {badge}", style="bold bright_black")
@@ -1780,6 +1891,43 @@ def pnl_split_totals(closes) -> tuple[int, float, int, float]:
             len(losses), sum(c["pnl"] for c in losses))
 
 
+# the lane names the operator knows; anything outside folds into "other"
+STRIP_LANES = {"convergence", "copy", "pile-in", "re-look", "fresh-green",
+               "slow-copy", "accum", "launch"}
+
+
+def lane_money_strip(day_lanes: dict | None) -> Text:
+    """Page-6 answer to 'WHAT is making/losing money': one line, today's
+    realized P&L per entry lane, plain words, biggest money first —
+    `convergence +$310 ×12 · copy +$45 ×30 · re-look −$12 ×4`."""
+    merged: dict[str, dict] = {}
+    for lane, s in (day_lanes or {}).items():
+        word = LANE_WORDS.get(lane, lane)
+        if word not in STRIP_LANES:
+            word = "other"
+        m = merged.setdefault(word, {"pnl_usd": 0.0, "closes": 0})
+        m["pnl_usd"] += float(s.get("pnl_usd") or 0.0)
+        m["closes"] += int(s.get("closes") or 0)
+    txt = Text(no_wrap=True, overflow="ellipsis")
+    txt.append(" TODAY BY LANE  ", style="bold")
+    if not merged:
+        txt.append("no closes yet today", style="bright_black")
+        return txt
+    # biggest money first, either direction — a narrow terminal may crop
+    # the tail, and what it crops must be the small movers, never a big loss
+    for i, (word, s) in enumerate(sorted(merged.items(),
+                                         key=lambda kv: (-abs(kv[1]["pnl_usd"]),
+                                                         -kv[1]["pnl_usd"]))):
+        if i:
+            txt.append(" · ", style="bright_black")
+        pnl = s["pnl_usd"]
+        txt.append(f"{word} ", style="bold white")
+        txt.append(f"{'+' if pnl >= 0 else '−'}${abs(pnl):.2f}",
+                   style="bold green" if pnl >= 0 else "bold red")
+        txt.append(f" ×{s['closes']}", style="bright_black")
+    return txt
+
+
 _STAGE_STYLE = {"graduated": "magenta", "qualified": "green",
                 "vetoed": "yellow", "curve": "bright_black"}
 
@@ -2241,8 +2389,11 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
             feed_rows = max(5, height - 7)
             lower_rows = feed_rows
         elif page == "ledger":
-            body.split_row(Layout(name="wins"), Layout(name="losses"))
-            feed_rows = max(5, height - 7)
+            body.split_column(Layout(name="lane_strip", size=1),
+                              Layout(name="coins"))
+            body["coins"].split_row(Layout(name="wins"),
+                                    Layout(name="losses"))
+            feed_rows = max(5, height - 8)
             lower_rows = feed_rows
         else:
             rows = [Layout(name="radar", size=radar_rows + 4),
@@ -2272,8 +2423,9 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
             lower_rows = feed_rows
         elif page == "ledger":
             # narrow terminals stack the two halves instead of side-by-side
-            body.split_column(Layout(name="wins"), Layout(name="losses"))
-            feed_rows = max(3, (height - 10) // 2)
+            body.split_column(Layout(name="lane_strip", size=1),
+                              Layout(name="wins"), Layout(name="losses"))
+            feed_rows = max(3, (height - 11) // 2)
             lower_rows = feed_rows
         else:
             rows = [Layout(name="radar", ratio=3)]
@@ -2301,7 +2453,8 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
                        "5m / 30m / 1h[/]")
         body["radar"].update(Panel(
             diagnostics_summary_panel(diagnostics, wide) if page == "diag"
-            else radar_table(tokens, wide, radar_rows, roster=roster),
+            else radar_table(tokens, wide, radar_rows, roster=roster,
+                             width=console.width),
             title=radar_title,
             title_align="left", box=box.ROUNDED, border_style="bright_black"))
     if page == "intel":
@@ -2329,6 +2482,11 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
         # number only — "made today" already sits in the MONEY strip directly
         # above, and repeating it here read as clutter.
         closes = ledger_closes or []
+        # WHAT is making the money: per-lane strip above the coin panels.
+        # day_lane_pnl memoizes on ledger mtimes — free on unchanged files.
+        day_lanes = getattr(trader, "day_lane_pnl", None)
+        body["lane_strip"].update(
+            lane_money_strip(day_lanes() if callable(day_lanes) else None))
         wn, wsum, ln_, lsum = pnl_split_totals(closes)
         scroll = max(0, int(trades_scroll or 0))
         scroll_tag = f" · ↑{scroll}" if scroll else ""
@@ -2388,6 +2546,9 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
             title=wallet_title,
             title_align="left", box=box.ROUNDED, border_style="bright_black"))
     elif page == "trade":
+        pos_w = console.width
+        if wide and lanes is not None and trade_lanes_width(console.width):
+            pos_w -= LANES_W
         body["pos"].update(Panel(
             positions_panel(trader, prices, roster=roster or {},
                             selected_mint=selected_position_mint,
@@ -2395,7 +2556,8 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
                                 console.width, console.height),
                             scroll=position_scroll,
                             token_registry=token_registry,
-                            slow_roster=slow_roster or {}),
+                            slow_roster=slow_roster or {},
+                            width=pos_w),
             # no unrl figure here: the MONEY strip's 'up/down right now' on
             # the same screen already carries the open-book move (incl.
             # micro-bags) — two similar-but-unequal numbers confuse (2026-07-28)
