@@ -183,6 +183,14 @@ copy:
   max_pct_of_m5_vol: 2.0   # position ≤2% of 5-min volume so the exit is real
   convergence_window_min: 30  # ≥2 smart wallets buying within this = strongest signal
   convergence_boost: 1.5
+  # refusal-only convergence entry gates (2026-07-29, 0 = off):
+  convergence_red_candle_m5: -20.0  # skip entries printing a <= -20% m5 candle —
+                           # the retrace-dip class cost ~$90/48h (KOSPI m5 -23 /
+                           # Ciel -33 / UNDERDOG -21 on 07-29 alone, every one
+                           # stopped within minutes)
+  convergence_min_age_min: 3.0  # no entries on coins < 3 min old — minihard
+                           # 07-29 entered 35 SECONDS after launch, -$31 in 46s;
+                           # RETCATE (07-27 winner, ~4 min birth age) still passes
   convergence_size_mult: 1.0   # concentration sizing: multiply the convergence
                                # stake (raise to ~3.0 once the lane proves out —
                                # measured 36 pos, 3.6:1 win/loss, worst -$7.28;

@@ -1495,6 +1495,48 @@ class Trader:
             self.shadow.mark("convergence", tok)
             if self.shadow.marks:
                 self.shadow.marks[-1]["f"]["hold_share"] = round(share, 2)
+            # ---- refusal-only entry gates (2026-07-29; knob 0 = off) ----
+            # The mark above stays: the signal keeps being scored so the
+            # gates' counterfactual is measurable against the audit skips.
+            # RED-CANDLE: the team piling into a coin mid-dump is the
+            # retrace-dip class (~$90/48h: KOSPI m5 -23 / Ciel -33 /
+            # UNDERDOG -21, all 07-29, all stopped within minutes).
+            red_bar = float(getattr(c, "convergence_red_candle_m5", 0.0)
+                            or 0.0)
+            if red_bar < 0 and tok.chg_m5 <= red_bar:
+                self.log(f"🕯 red candle on {tok.symbol}: m5 "
+                         f"{tok.chg_m5:+.0f}% <= {red_bar:.0f}% — "
+                         f"convergence entry refused")
+                self.audit.write(
+                    "copy", "skip", wallet=ev.wallet, mint=ev.mint,
+                    symbol=tok.symbol, decision="skip", reason="red-candle",
+                    evidence={"m5": round(tok.chg_m5, 2),
+                              "h1": round(tok.chg_h1, 2),
+                              "fdv": round(tok.fdv, 2),
+                              "red_candle_m5": red_bar,
+                              "token": token_snapshot(tok)})
+                return
+            # NEWBORN: no convergence entries on coins younger than the knob
+            # (minihard 07-29: entered 35s after launch, -$31 in 46s). Birth
+            # age governs — RETCATE (07-27, +$42.57) was 3.98 min from birth
+            # but only 2.28 min from graduation; the graduation-aware reading
+            # is used only when birth was never observed. Existing tok age
+            # fields only; unknown age never refuses (refusal needs evidence).
+            min_age = float(getattr(c, "convergence_min_age_min", 0.0) or 0.0)
+            if min_age > 0:
+                age = (tok.age_min if tok.age_min is not None
+                       else tok.trade_age_min)
+                if age is not None and age < min_age:
+                    self.log(f"🐣 {tok.symbol} is {age:.1f} min old "
+                             f"(< {min_age:g}) — convergence entry refused")
+                    self.audit.write(
+                        "copy", "skip", wallet=ev.wallet, mint=ev.mint,
+                        symbol=tok.symbol, decision="skip",
+                        reason="too-young",
+                        evidence={"age_min": round(age, 2),
+                                  "min_age_min": min_age,
+                                  "token": token_snapshot(tok)})
+                    return
             # buyers STILL net-holding = the strongest version of the
             # signal (audit 2026-07-24: moon10 15% -> 21% on same coins);
             # applied to sizing below

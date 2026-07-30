@@ -238,6 +238,20 @@ DEFAULTS = {
         "max_pct_of_pool": 0.0,
         "convergence_window_min": 30,
         "convergence_boost": 1.5,
+        # refusal-only convergence entry gates (2026-07-29). Both 0 = off =
+        # byte-for-byte legacy; armed in config.yaml. No sizing, no sells,
+        # no other lane reads these.
+        "convergence_red_candle_m5": 0.0,  # skip the entry when tok.chg_m5 <=
+                                    # this (negative) bar — the retrace-dip
+                                    # class cost ~$90/48h; KOSPI -23 / Ciel
+                                    # -33 / UNDERDOG -21 all 07-29, all
+                                    # stopped within minutes (deploy -20.0)
+        "convergence_min_age_min": 0.0,  # coin must be at least this many
+                                    # minutes old (birth age; graduation age
+                                    # only when birth unknown) — minihard
+                                    # 07-29 entered 35s after launch, -$31
+                                    # in 46s (deploy 3.0; RETCATE at ~4 min
+                                    # birth age still passes)
         "convergence_size_mult": 1.0,     # concentration sizing (deploy 3.0)
         "stier_diamond_size_mult": 1.0,   # S-tier diamond-led copy (deploy 1.5)
         "sensor_quorum": False,           # let a sensor (watch-only) wallet
