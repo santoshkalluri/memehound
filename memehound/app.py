@@ -2145,6 +2145,15 @@ class App:
             # radar look after the watch window; X-wave nominations (2+
             # handles on an unknown mint) enter discovery the same way
             self.scanner.launch_recheck = launchlane.recheck_due
+
+            # newborn-gate birth clock: the lane's live create records are
+            # the only EXACT birth stamps — pair sources reset pair age to
+            # the new pool at graduation (Cowsem 07-30, refused at "0.62
+            # min" while 130 min from birth)
+            def _launch_birth(mint, _lane=launchlane):
+                launch = _lane.launches.get(mint)
+                return launch.t0 if launch else None
+            self.trader.launch_birth = _launch_birth
             self.scanner.x_wave = self.kolbook.wave_mints
             # x-wave correlates with our own records before nominating:
             # rug-lineage coins shilled on X are refused at the door

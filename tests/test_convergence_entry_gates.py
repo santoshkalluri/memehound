@@ -6,11 +6,17 @@ evidence, all 07-29, all stopped within minutes (~$90/48h retrace-dip class):
 KOSPI 16:54 m5 -23.38, Ciel 14:15 m5 -32.66, UNDERDOG 14:51 m5 -20.78.
 
 NEWBORN (copy.convergence_min_age_min, 0 = off/legacy, deploy 3.0):
-convergence entries need coin age >= the knob, read from the existing tok age
-fields (birth age; graduation-aware trade_age_min only when birth is unknown
-— RETCATE's recorded shape pins this: birth 3.98 min PASSES a 3.0 bar while
-its graduation age 2.28 min would have refused the +$42.57 winner).
-minihard 07-29 16:45 entered at 0.59 min (35s), -$30.98 in 46s — refused.
+convergence entries need BIRTH age >= the knob. tok.age_min alone is the
+wrong clock: pair sources reset pair_created_ms to the NEW pool at
+graduation, which read Cowsem (07-30, 130 min from birth) as "0.62 min old"
+and refused graduated $1.5M-fdv majors as newborns; UNAWARE, skipped at a
+false 1.34 min, did ~13x after. Birth evidence ranks: launch-lane live
+create record > foreign create-stream first_seen ("birth:<venue>" source) >
+a pair stamp that predates graduation (RETCATE: birth 3.98 min PASSES the
+3.0 bar though its graduation age was 2.28) > the ungraduated curve stamp
+(minihard 07-29 16:45: entered at 0.59 min (35s), -$30.98 in 46s — refused).
+Floors — time-since-graduation, a bare pool stamp — and unknowns NEVER
+refuse: a graduated coin with unknown birth is by definition not a newborn.
 
 Both gates are refusal-only: no sizing, no sells, no other lane touched.
 Skips are measurable: audit copy/skip rows carry {m5, h1, fdv} / {age_min}
@@ -153,14 +159,17 @@ def test_red_candle_audit_evidence(cfg):
 # ---- gate 2: newborn -------------------------------------------------------
 
 def test_newborn_refuses_minihard_shape(cfg):
-    """minihard 07-29 16:45: age 0.59 min (35s), never graduated — refused."""
+    """minihard 07-29 16:45: age 0.59 min (35s), on the pump curve, never
+    graduated — the curve pair stamp IS the birth, refused."""
     arm(cfg, red=0)
-    t = make_trader(cfg, make_tok(m5=131.0, h1=131.0, age_min=0.59))
+    t = make_trader(cfg, make_tok(m5=131.0, h1=131.0, age_min=0.59,
+                                  dex="pumpfun"))
     converge(t)
     assert "CONV" not in t.positions
     row = skips(t, "too-young")[0]
     assert row["evidence"]["age_min"] < 1.0
     assert row["evidence"]["min_age_min"] == 3.0
+    assert row["evidence"]["age_src"] == "birth-stamp"
 
 
 def test_newborn_passes_retcate_shape(cfg):
@@ -191,14 +200,116 @@ def test_newborn_unknown_age_passes(cfg):
     assert not skips(t, "too-young")
 
 
-def test_newborn_graduation_age_covers_unknown_birth(cfg):
-    """Birth unknown but the curve->pool flip was watched 1 min ago: the
-    existing graduation-aware field is the only age we have — refuse."""
+def test_newborn_passes_cowsem_shape(cfg):
+    """Cowsem 07-30 08:35: born ~130 min before the signal, but its pair
+    stamp was reset to a fresh pool — the old clock refused it as "0.62 min
+    old". Graduation watched 128.11 min ago floors the birth age well past
+    the bar — PASS."""
+    arm(cfg, red=0)
+    t = make_trader(cfg, make_tok(age_min=0.62, graduated_min_ago=128.11,
+                                  fdv=28_955.0, dex="pumpswap"))
+    converge(t)
+    assert "CONV" in t.positions
+    assert not skips(t, "too-young")
+
+
+def test_newborn_graduated_unknown_birth_passes(cfg):
+    """UNAWARE 07-30 06:52 (did ~13x after the false skip): freshly
+    graduated, pair stamp == pool stamp == 1.34 min, birth unknown. A
+    graduated coin with unknown birth is by definition NOT a newborn
+    (graduation takes time) — the floor never refuses."""
+    arm(cfg, red=0)
+    t = make_trader(cfg, make_tok(age_min=1.34, graduated_min_ago=1.34,
+                                  dex="pumpswap"))
+    converge(t)
+    assert "CONV" in t.positions
+    assert not skips(t, "too-young")
+
+
+def test_newborn_graduated_no_stamp_passes(cfg):
+    """The old gate's inverse doctrine, flipped: flip watched 1 min ago with
+    NO pair stamp at all was refused on graduation age — birth is unknown
+    and unknown never refuses."""
     arm(cfg, red=0)
     t = make_trader(cfg, make_tok(graduated_min_ago=1.0))
     converge(t)
+    assert "CONV" in t.positions
+    assert not skips(t, "too-young")
+
+
+def test_newborn_pool_stamp_alone_never_refuses(cfg):
+    """TITS/FOMICS/ANSEM 07-29/30: $1.5M-fdv majors first seen on a
+    minutes-old pool (no curve dex, no observed graduation). The pool stamp
+    is a floor, not a birth — PASS."""
+    arm(cfg, red=0)
+    t = make_trader(cfg, make_tok(age_min=0.72, dex="meteora_damm_v2",
+                                  fdv=1_474_218.83))
+    converge(t)
+    assert "CONV" in t.positions
+    assert not skips(t, "too-young")
+
+
+def test_newborn_launch_record_refuses_without_stamp(cfg):
+    """The launch lane's live create record is the strongest clock: a mint
+    it saw born 35s ago is refused even before any pair source stamps it."""
+    arm(cfg, red=0)
+    t = make_trader(cfg, make_tok())          # no pair stamp, no graduation
+    t.launch_birth = lambda m: time.time() - 35
+    converge(t)
     assert "CONV" not in t.positions
-    assert len(skips(t, "too-young")) == 1
+    row = skips(t, "too-young")[0]
+    assert row["evidence"]["age_src"] == "launch"
+    assert row["evidence"]["age_min"] < 1.0
+
+
+def test_newborn_launch_record_petri_shape(cfg):
+    """PETRI 07-30 08:33: birth 9.1 min before entry, but the post-
+    graduation pool stamp read 0.51 min. The launch record outranks the
+    reset stamp — PASS."""
+    arm(cfg, red=0)
+    t = make_trader(cfg, make_tok(age_min=0.51, graduated_min_ago=0.51,
+                                  dex="pumpswap"))
+    t.launch_birth = lambda m: time.time() - 9.1 * 60
+    converge(t)
+    assert "CONV" in t.positions
+    assert not skips(t, "too-young")
+
+
+def test_newborn_launch_record_error_never_refuses(cfg):
+    """A broken birth hook is an unknown, not a refusal."""
+    arm(cfg, red=0)
+
+    def boom(_m):
+        raise RuntimeError("lane gone")
+
+    t = make_trader(cfg, make_tok())
+    t.launch_birth = boom
+    converge(t)
+    assert "CONV" in t.positions
+    assert not skips(t, "too-young")
+
+
+def test_newborn_foreign_birth_stream_refuses(cfg):
+    """A 'birth:<venue>' source means the foreign-launchpad create stream
+    named the mint at birth — first_seen IS the birth. CURVE_DEXES doesn't
+    know ray_launchpad, so this is the only exact clock for that class."""
+    arm(cfg, red=0)
+    t = make_trader(cfg, make_tok(age_min=0.55, dex="ray_launchpad",
+                                  sources={"birth:ray_launchpad"}))
+    converge(t)                               # first_seen defaults to now
+    assert "CONV" not in t.positions
+    row = skips(t, "too-young")[0]
+    assert row["evidence"]["age_src"] == "birth-stream"
+
+
+def test_newborn_foreign_birth_old_passes(cfg):
+    arm(cfg, red=0)
+    t = make_trader(cfg, make_tok(age_min=0.55, dex="ray_launchpad",
+                                  sources={"birth:bonk"},
+                                  first_seen=time.time() - 10 * 60))
+    converge(t)
+    assert "CONV" in t.positions
+    assert not skips(t, "too-young")
 
 
 # ---- knobs 0 = byte-for-byte legacy ---------------------------------------

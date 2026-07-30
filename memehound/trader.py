@@ -361,6 +361,9 @@ class Trader:
                                     # recommended fee recorded on every fill
         self.token_intel = None     # async callable(tok): slow-path token
                                     # evidence on opens (SolanaTracker)
+        self.launch_birth = None    # callable mint -> create-time epoch from
+                                    # the launch lane's LIVE watch map (app
+                                    # wires it) — the newborn gate's clock
         self.day_reserved_sol = 0.0               # budget held by in-flight buys
         self._budget_refusals: dict[str, float] = {}  # mint -> last audit ts
         self._ledger_totals_cache: dict[str, tuple] = {}  # per-file P&L sums
@@ -1516,24 +1519,28 @@ class Trader:
                               "red_candle_m5": red_bar,
                               "token": token_snapshot(tok)})
                 return
-            # NEWBORN: no convergence entries on coins younger than the knob
-            # (minihard 07-29: entered 35s after launch, -$31 in 46s). Birth
-            # age governs — RETCATE (07-27, +$42.57) was 3.98 min from birth
-            # but only 2.28 min from graduation; the graduation-aware reading
-            # is used only when birth was never observed. Existing tok age
-            # fields only; unknown age never refuses (refusal needs evidence).
+            # NEWBORN: no convergence entries on coins BORN younger than the
+            # knob (minihard 07-29: entered 35s after launch, -$31 in 46s).
+            # tok.age_min alone was the wrong clock: pair sources reset
+            # pair_created_ms to the NEW pool at graduation, which read
+            # Cowsem (07-30, 130 min from birth) as "0.62 min old" and
+            # refused graduated $1.5M-fdv majors as newborns — UNAWARE,
+            # skipped at a false 1.34 min, did ~13x after. _birth_age_min
+            # ranks the birth evidence; floors and unknowns never refuse
+            # (refusal needs evidence — existing doctrine).
             min_age = float(getattr(c, "convergence_min_age_min", 0.0) or 0.0)
             if min_age > 0:
-                age = (tok.age_min if tok.age_min is not None
-                       else tok.trade_age_min)
-                if age is not None and age < min_age:
-                    self.log(f"🐣 {tok.symbol} is {age:.1f} min old "
-                             f"(< {min_age:g}) — convergence entry refused")
+                age, exact, age_src = self._birth_age_min(tok)
+                if exact and age is not None and age < min_age:
+                    self.log(f"🐣 {tok.symbol} is {age:.1f} min from birth "
+                             f"(< {min_age:g}, {age_src}) — convergence "
+                             f"entry refused")
                     self.audit.write(
                         "copy", "skip", wallet=ev.wallet, mint=ev.mint,
                         symbol=tok.symbol, decision="skip",
                         reason="too-young",
                         evidence={"age_min": round(age, 2),
+                                  "age_src": age_src,
                                   "min_age_min": min_age,
                                   "token": token_snapshot(tok)})
                     return
@@ -1918,6 +1925,56 @@ class Trader:
         return ((tok.vol_m5 or 0) >= BLOWOFF_VOL5
                 or tok.buy_ratio_m5 >= BLOWOFF_BR
                 or (tok.trend or 0) >= BLOWOFF_TREND)
+
+    def _birth_age_min(self, tok: Token) -> tuple[float | None, bool, str]:
+        """(minutes since token BIRTH, may-refuse?, evidence source).
+
+        tok.age_min reads pair_created_ms, which merge_pair_fields overwrites
+        with the NEW pool's stamp at graduation — after that it is POOL age,
+        not birth age (Cowsem 07-30: 130 min from birth, read as "0.62 min
+        old"; $1.5M-fdv majors first seen on a fresh pool read the same way).
+        Birth evidence, in priority — existing records only, no new API calls:
+          1. "launch": the launch lane's live create record (t0) — we saw the
+             mint born (pump.fun creates, lane keeps ~15 min = exactly the
+             newborn window);
+          2. "birth-stream": a "birth:<venue>" source means the foreign-
+             launchpad create stream named the mint at birth, so first_seen
+             IS the birth (CURVE_DEXES doesn't know those venues);
+          3. "birth-stamp": graduation observed and the pair stamp still
+             predates it — the curve stamp survived the pool merge and is
+             the birth (RETCATE 3.98 min); a stamp at/after graduation is
+             the reset pool pair, leaving "grad-floor": birth predates
+             graduation by an unknown margin, so it can only PASS a coin
+             (Cowsem's 128.11 min floor), never refuse one;
+          4. "birth-stamp": ungraduated curve coin — the curve pair IS the
+             launch, its stamp is the birth (minihard 0.59 min);
+          5. "pool-floor": non-curve with no observed graduation — first
+             seen already graduated (birth unknown) or a direct pool
+             listing; indistinguishable, so the stamp is a floor only.
+        launches.jsonl is deliberately NOT read here: its `t` is OUTCOME
+        time (birth + watch window), a floor at best — and floors cannot
+        change a decision that only refuses on exact evidence."""
+        now = time.time()
+        if self.launch_birth is not None:
+            try:
+                birth = self.launch_birth(tok.mint)
+            except Exception:
+                birth = None
+            if birth:
+                return max(0.0, (now - birth) / 60), True, "launch"
+        if any(str(s).startswith("birth:") for s in tok.sources):
+            return max(0.0, (now - tok.first_seen) / 60), True, "birth-stream"
+        if tok.graduated_at:
+            floor = max(0.0, (now - tok.graduated_at) / 60)
+            # 1s tolerance: the reset pool stamp sits AT graduated_at (merge
+            # copies the pool's created stamp), so only a stamp meaningfully
+            # older than the flip is curve-life evidence
+            if tok.age_min is not None and tok.age_min > floor + 1 / 60:
+                return tok.age_min, True, "birth-stamp"
+            return floor, False, "grad-floor"
+        if tok.on_curve:
+            return tok.age_min, True, "birth-stamp"
+        return tok.age_min, False, "pool-floor"
 
     def _fade_exempt(self, pos: Position) -> bool:
         """Golden entries (convergence, incl. sensor-assisted which books
