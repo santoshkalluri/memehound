@@ -130,10 +130,14 @@ def test_dead_rung_benched_after_three_misses(cfg):
     a, b = lad.rungs
     for _ in range(3):
         a.note_result(False)          # qn-style: errors the Rpc breaker
-    assert lad.pick(utc(12)).name == "b"      # never sees (-32003)
+    # the bench window is REAL-clock (note_result uses time.time()); picking
+    # at a fabricated noon made this assertion time-of-day dependent — before
+    # 12:00 UTC the fake "now" landed past the bench expiry and rung "a"
+    # leaked back in. Assert bench state at the same clock it was set with.
+    assert lad.pick(time.time()).name == "b"  # never sees (-32003)
     a._down_until = 0.0               # bench expires -> probation again
     a.note_result(True)
-    assert lad.pick(utc(12)).name == "a"
+    assert lad.pick(time.time()).name == "a"
 
 
 # --------------------------------------------------------------- routing
