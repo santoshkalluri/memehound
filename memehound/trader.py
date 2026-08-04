@@ -14,7 +14,9 @@ from datetime import date
 
 from .audit import NullAudit, token_snapshot
 from . import learnscore
+from . import moonerscore
 from . import sources as S
+from .launch import launch_taint
 from .conviction import LIQ_RUG_RATIO, ConvictionEngine
 from .ghost import BLOWOFF_BR, BLOWOFF_TREND, BLOWOFF_VOL5, FEAT_FRESH_S
 from .models import (Position, SOL_MINT, Token, USDC_MINT, WalletEvent,
@@ -69,6 +71,17 @@ RUG_EXIT_REASONS = frozenset({"rug-risk", "liquidity-rug", "warden-rug",
 PARTIAL_REMAINDER_MIN_FRAC = 0.005
 
 
+def relook_arm_for(mint: str) -> str:
+    """Re-look exit A/B (relook-buy-vs-exit study 2026-08-04): deterministic
+    50/50 arm by mint content — stable across restarts and replays (no RNG,
+    no clock). Arm "b" gets the wide-stop + time-box exit contract; the
+    study's fault split showed the book -20/-35% stop killed 94% of the
+    lane's runner money on revival-class shakeouts."""
+    import hashlib
+    return "b" if int(hashlib.sha256(mint.encode()).hexdigest(), 16) & 1 \
+        else "a"
+
+
 def trade_label(symbol: str, mint: str) -> str:
     sym = symbol or (mint[:8] if mint else "?")
     return f"{sym}@{mint[:8]}" if mint else sym
@@ -114,6 +127,10 @@ class Shadow:
     def __init__(self, persist_path: str | None = None):
         self.marks: list[dict] = []
         self.persist_path = persist_path
+        # optional Token -> dict provider (Trader.coin_stamps): composite
+        # record-only stamps merged into every mark's features. Fail-open —
+        # a stamper error must never cost the mark itself.
+        self.stamper = None
         # offline learned scorer (scripts/train-scorer.py output) lives next
         # to the evidence file; learnscore's cache makes a missing model cost
         # one failed os.stat per mark — no model is ever in the hot path
@@ -173,6 +190,11 @@ class Shadow:
                  "trend": tok.trend}
             if extra:
                 f.update(extra)     # caller-specific evidence rides along
+            if self.stamper is not None:
+                try:
+                    f.update(self.stamper(tok) or {})
+                except Exception:
+                    pass            # stamps never cost the mark
             # the offline model's prediction rides along too (None until a
             # model exists) so every mark pairs prediction with reality —
             # the model-vs-scorer comparison reads straight off the ledger
@@ -318,6 +340,32 @@ class Trader:
         self.devintel = DevIntel(data_dir)       # app seeds + wires launches
         self.x_first = None                      # experiment 5: app wires
                                                  # KolBook.x_first_state
+        from .x_heat import XHeat                # x_heat evidence field:
+        self.xheat = XHeat()                     # mention-velocity top-marker
+                                                 # sample (app seeds, kolbook
+                                                 # feeds; record-only)
+        from .proregistry import ProRegistry     # named unfair-player lists
+        self.proreg = ProRegistry(data_dir)      # (record-only pro stamp)
+        self.launches = None                     # app wires launchlane
+                                                 # .launches.get for the
+                                                 # taint/pro stamps
+        # every shadow mark of every kind carries the composite stamps
+        # (mooner_score / whale_flow / launch_taint / pro_buyers_30m) —
+        # one injection point instead of touching each mark call site
+        self.shadow.stamper = self.coin_stamps
+        if getattr(cfg.exits, "relook_ab", False):
+            # re-look exit A/B clock: starts the first time the daemon runs
+            # with the flag on (verdict = start + 7d, brief experiments line)
+            p = os.path.join(data_dir, "relook-ab-started.json")
+            if not os.path.exists(p):
+                try:
+                    os.makedirs(data_dir, exist_ok=True)
+                    with open(p, "w", encoding="utf-8") as fh:
+                        json.dump({"experiment": "relook-ab",
+                                   "started_at": time.time(),
+                                   "verdict_days": 7}, fh)
+                except OSError:
+                    pass                         # clock is telemetry, never fatal
         self._symbol_words: dict[str, list] = {}
         self.conviction = ConvictionEngine(cfg)
         self.v2gate = BlockedGate(cfg)      # seam #1, off unless v2.blocked_gate
@@ -1173,6 +1221,54 @@ class Trader:
         holding = sum(1 for b, n in rows if n > 0.1 * b)
         return holding / len(rows), len(rows)
 
+    def coin_stamps(self, tok) -> dict:
+        """The composite record-only stamps (2026-08-04 studies): mooner
+        score + whale flow + launch taint + pro-buyer counts, computed from
+        what is knowable right now. Rides on every shadow mark (via
+        Shadow.stamper) and every entry's evidence card. Nothing reads any
+        of these for decisions; unknowns stamp nothing. Fail-open per part."""
+        out: dict = {}
+        launch = None
+        if self.launches is not None:
+            try:
+                launch = self.launches(tok.mint)
+            except Exception:
+                launch = None
+        try:
+            taint = launch_taint(launch)
+            if taint is not None:
+                out["launch_taint"] = taint
+        except Exception:
+            pass
+        try:
+            if launch is not None and getattr(launch, "buyers", None):
+                early = [w for w, b in launch.buyers.items()
+                         if (b.get("t") or 1e9) <= 1800]
+                pro = self.proreg.counts(early)
+                if pro:
+                    out["pro_buyers_30m"] = pro
+        except Exception:
+            pass
+        try:
+            wf = self.insiderflow.whale_flow(tok.mint)
+            if wf is not None:
+                out["whale_flow"] = wf
+        except Exception:
+            pass
+        try:
+            share, holders_n = self.hold_share(tok.mint)
+            out["mooner"] = moonerscore.compute(
+                tok, hold_share=share, holders_n=holders_n,
+                dev=self.devintel.state(tok.mint),
+                ag=self.ag.attention(tok.mint),
+                x_first_state=(self.x_first(tok.mint)
+                               if self.x_first is not None else None),
+                x_first_wired=self.x_first is not None,
+                x_heat=self.xheat.snapshot(tok.mint))
+        except Exception:
+            pass
+        return out
+
     def _note_budget_refusal(self, tok: Token, reason: str) -> None:
         """Audit an entry the daily budget refused — one row per mint per
         hour so a hot signal retrying every scan can't flood the trail."""
@@ -1653,12 +1749,16 @@ class Trader:
             # on fresh data — record-only, sizing/gates untouched
             ag = self.ag.attention(ev.mint)
             dev = self.devintel.state(ev.mint)   # exp 4 join key
+            xh = self.xheat.snapshot(ev.mint)    # x_heat top-marker sample
             self.shadow.mark("convergence", tok, extra={
                 "ag_called": ag.get("called"),
                 "ag_min_ago": ag.get("first_call_min_ago"),
                 "ag_calls": ag.get("calls", 0),
                 "dev_exited_early": dev.get("exited_early"),
-                "dev_still_holding": dev.get("still_holding")})
+                "dev_still_holding": dev.get("still_holding"),
+                "x_mentions_1h": xh.get("mentions_1h"),
+                "x_authors_1h": xh.get("authors_1h"),
+                "x_heat": xh.get("x_heat")})
             if self.shadow.marks:
                 self.shadow.marks[-1]["f"]["hold_share"] = round(share, 2)
             # ---- refusal-only entry gates (2026-07-29; knob 0 = off) ----
@@ -2541,7 +2641,17 @@ class Trader:
             "dev": self.devintel.state(tok.mint),
             "x_first": (self.x_first(tok.mint)
                         if self.x_first is not None else None),
+            # x_heat (record-only, no clock): mention velocity by CA —
+            # >=10/hr is the study's proven top-marker; the stamp grows
+            # that n=12 sample toward a possible exit-evidence leg
+            "x_heat": self.xheat.snapshot(tok.mint) or None,
         }
+        # composite record-only stamps (mooner score / whale flow / launch
+        # taint / pro buyers) — same provider the shadow marks ride
+        evidence.update(self.coin_stamps(tok))
+        arm = (relook_arm_for(tok.mint)
+               if (str(reason).startswith(("re-look", "second-look"))
+                   and getattr(self.cfg.exits, "relook_ab", False)) else "")
         pos = Position(mint=tok.mint, symbol=tok.symbol, entry_price=entry,
                        qty=qty, sol_in=sol, usd_in=usd_in, opened=time.time(),
                        reason=reason, leader=leader, peak_price=entry,
@@ -2550,7 +2660,7 @@ class Trader:
                        entry_confluence=tok.confluence, entry_confl=tok.confl,
                        size_mult=self.lane_size_mult(
                            reason == "convergence", leader),
-                       evidence=evidence)
+                       evidence=evidence, relook_arm=arm)
         self.positions[tok.mint] = pos
         # third-strike counter: every BOOKED open counts, whatever the lane
         # (re-look and accum re-entries are half the tell — CATE's 20 opens
@@ -2588,7 +2698,8 @@ class Trader:
                  f"{sol:.3f} SOL @ ${entry:.8f} ({reason})")
         await self._journal_trade("open", mint=tok.mint, symbol=tok.symbol,
                                   sol=sol, price=entry, qty=qty, reason=reason,
-                                  mode=mode, fill_src=(fill or {}).get("src"))
+                                  mode=mode, fill_src=(fill or {}).get("src"),
+                                  **({"relook_arm": arm} if arm else {}))
         self.save()
         return True
 
@@ -2803,7 +2914,11 @@ class Trader:
             price=fill, pnl_usd=round(realized, 2), reason=why,
             entry_price=pos.entry_price,      # page-6 % column
             mode=mode, close_id=close_id,
-            risk_flags=getattr(pos, "risk_flags", []) or [])
+            risk_flags=getattr(pos, "risk_flags", []) or [],
+            # re-look exit A/B: the arm on every close row so the ledger
+            # splits into control-vs-contract without position archaeology
+            **({"relook_arm": pos.relook_arm}
+               if getattr(pos, "relook_arm", "") else {}))
         self.save()
         self._intent_done(close_id)
         return True
@@ -2866,6 +2981,18 @@ class Trader:
                             float(getattr(e, "blowoff_trail_pct", 25)))
         max_hold_min = (float(getattr(e, "slow_max_hold_h", 72)) * 60
                         if is_slow else e.max_hold_min)
+        # revival-lane exit A/B arm B (re-look study + per-lane stop audit,
+        # 2026-08-04): revival coins (re-look AND second-look) shake out
+        # violently before running — the book stop killed 94% of re-look's
+        # runner money; the audit grid puts the sweet spot at -40 (-50 gives
+        # back ~$68 riding mid-collapses). Arm B: wide stop + hard time-box;
+        # ONLY these two change (profit rungs, trail, break-even, conviction,
+        # fade, and every rug reflex keep full authority in both arms).
+        stop_pct = e.stop_loss_pct
+        arm_b = getattr(pos, "relook_arm", "") == "b"
+        if arm_b:
+            stop_pct = -abs(float(getattr(e, "relook_b_stop_pct", 40)))
+            max_hold_min = float(getattr(e, "relook_b_maxhold_h", 4)) * 60
         if not pos.be_armed and pnl >= self.cfg.copy.breakeven_at_pct:
             pos.be_armed = True
             self.log(f"🛡 {pos.symbol} +{pnl:.0f}% — stop moved to break-even")
@@ -2929,7 +3056,7 @@ class Trader:
                           "token": token_snapshot(tok)},
             )
             await self.close(mint, price, "rug-risk", sol_price)
-        elif pnl <= e.stop_loss_pct:
+        elif pnl <= stop_pct:
             await self.close(mint, price, "stop-loss", sol_price)
         elif (v is not None and v.action == "rug-exit") or (
                 # the pool-drain reflex is a SAFETY exit — it must fire even
@@ -2995,7 +3122,10 @@ class Trader:
                     self.positions[mint].conv_trim = True
                     self.save()
         elif held_min >= max_hold_min:
-            if self._leader_keep_active(pos):
+            # arm B's time-box is HARD: closes at the box regardless of
+            # leader-keep (the study's +4h counterfactual assumed no
+            # patience overrides; the arm must test the contract as specced)
+            if not arm_b and self._leader_keep_active(pos):
                 # borrowed patience: a 💎 leader still holds, so the CLOCK
                 # stands down (every judgment exit above already ran). Log +
                 # audit the suppressed exit once; then keep silently.
@@ -3678,7 +3808,8 @@ class Trader:
         INTO an alert state for a HELD coin, append one rate-limited alert
         line the discord pusher tails. Returns the new state."""
         prev = self.insiderflow.state(mint)
-        state, detail = self.insiderflow.update(mint, snapshot, symbol)
+        state, detail = self.insiderflow.update(mint, snapshot, symbol,
+                                                held=held)
         pos = self.positions.get(mint)      # reflect live flow on the card
         if pos is not None and isinstance(getattr(pos, "evidence", None), dict):
             pos.evidence["insider_flow"] = state
@@ -3787,8 +3918,11 @@ class Trader:
         # shadow-mark every eligible signal (even when we can't spend) so a
         # regime gate can be armed from this lane's own evidence later
         from .insiderflow import VETO_STATES
+        ab_on = getattr(self.cfg.exits, "relook_ab", False)
+        arm = relook_arm_for(tok.mint) if ab_on else ""
         self.shadow.mark("re-look", tok,
-                         extra={"branch": branch, "flow": flow})
+                         extra={"branch": branch, "flow": flow,
+                                **({"relook_arm": arm} if arm else {})})
         if flow in VETO_STATES:
             self.audit.write("strategy", "re-look", mint=tok.mint,
                              decision="reject", reason=f"insider-flow:{flow}",
@@ -3841,6 +3975,8 @@ class Trader:
         if ok:
             self.relook_count += 1
             self.relook_last[tok.mint] = now
+            # (exit-A/B arm is stamped inside open() at Position creation —
+            # deterministic by mint, so shadow mark and position agree)
             self.save()       # counter to disk NOW — a deploy restart
                               # must not refund the daily re-look cap
             self.log(f"🔎 re-look ({branch}) {tok.symbol}: memory-book "

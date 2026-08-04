@@ -56,6 +56,9 @@ class KolBook:
         self.blocked = None       # app wires v2gate.reason (rug lineage)
         self.waves_blocked = 0
         self.on_call = None       # app wires MoonerFlag.note_handle
+        self.on_mention = None    # app wires XHeat.note — the x_heat
+                                  # evidence field rides this book's parse
+                                  # (one reader of the gmgn_x rows)
         # x-first (experiment 5, record-only, verdict = start + 7d): ONE
         # fresh call on a mint no tracked wallet has printed and the radar
         # doesn't hold yet forces ONE full look — CATE's X layer led every
@@ -220,6 +223,11 @@ class KolBook:
             if not handle or not BASE58_RE.match(mint):
                 continue                # EVM addresses etc: not our chain
             self.calls_seen += 1
+            if self.on_mention is not None:
+                try:                    # x_heat window: every CA row counts
+                    self.on_mention(mint, handle.lower(), float(t))
+                except Exception:
+                    pass                # a stamp never breaks the book
             if now - float(t) > FRESH_CALL_S:
                 continue                # stale tweet: t0 would be a lie
             if self.on_call is not None:

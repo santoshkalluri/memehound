@@ -1287,6 +1287,9 @@ class App:
         self.moonerflag = MoonerFlag(cfg, self.log, self.audit,
                                      shadow=self.trader.shadow)
         self.kolbook.on_call = self.moonerflag.note_handle
+        # x_heat evidence field (record-only, no experiment clock): the
+        # book's parse feeds the mention window; a dark feed stamps nothing
+        self.kolbook.on_mention = self.trader.xheat.note
         # tiny sells of mints we HOLD must never be dust-filtered
         self.tracker.hold_check = lambda mint: mint in self.trader.positions
         # priority-fee calibration (fees.priority_estimate): the recommended
@@ -2120,6 +2123,9 @@ class App:
         # experiment 4 (record-only, verdict = start+7d): dev stamp pair —
         # same bounded-seed pattern over the same adapter file
         self.trader.devintel.seed()
+        # x_heat evidence field: last hour of gmgn_x rows so a restart
+        # never zeroes the rolling mention window
+        self.trader.xheat.seed(self.audit.db_path)
 
         launchlane = programfeed = None
         if self.cfg.launch.enabled and self.trader.executor is None:
@@ -2144,6 +2150,8 @@ class App:
             self.trader.launch_birth = _launch_birth
             # exp 4: the launch tape outranks TG sheets as the dev source
             self.trader.devintel.launches = launchlane.launches.get
+            # launch-taint + pro-buyer stamps read the same live records
+            self.trader.launches = launchlane.launches.get
             self.scanner.x_wave = self.kolbook.wave_mints
             # exp 5 x-first (record-only, verdict = start+7d): one fresh
             # KOL call + zero tracked-wallet prints + unknown to the radar

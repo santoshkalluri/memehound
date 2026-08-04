@@ -385,6 +385,20 @@ def launch_intel(l: Launch) -> dict:
             "progress": round(min(1.0, l.sol_raised / 85.0), 3)}
 
 
+def launch_taint(l: "Launch") -> dict | None:
+    """Record-only birth-mechanics stamp (unfair-players study 2026-08-04):
+    same-tx bundling / first-block sniping at BIRTH marks the 5-6x-worse
+    cohort (bundle 1-2: 1.3% vs 7.7% up1.5, n=1,564). Known zeros are real
+    zeros (a clean launch IS the base rate); no observed tape = None,
+    unknown never stamps."""
+    if l is None or not l.trades_seen:
+        return None
+    intel = launch_intel(l)
+    return {"bundled": intel["bundle_wallets"],
+            "snipers": intel["snipers"],
+            "sniper_held_pct": intel["sniper_held_pct"]}
+
+
 def intel_veto(intel: dict) -> str | None:
     """Only the documented-fatal patterns veto (everything is recorded):
     trench.bot: 3+ same-slot wallets is never chance; DeFade: >=15% supply

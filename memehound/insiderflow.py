@@ -30,6 +30,7 @@ owns cadence and the alert/veto wiring.
 """
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import time
@@ -42,6 +43,21 @@ SHELL_DROP = 0.40          # a single holder shedding ≥40% of their balance...
 SHELL_MATCH = 0.15         # ...and a fresh wallet appears with ≈ that (±15%)
 HISTORY = 8                # snapshots kept per mint
 PRUNE_S = 48 * 3600        # forget a mint not refreshed in 48h
+
+# --- whale-holdings counter (2026-08-04, unfair-players study) ------------
+# A top-table holder sitting on >=1% of supply is a whale seat. Direction,
+# not prints, is the upside signal (net-buying whales 10.6% vs net-selling
+# 4.8% up1.5) — the counter records what the study could not study because
+# no holdings HISTORY ever existed (insider-flow kept 1 live mint, 0 rows).
+WHALE_MIN_BALANCE = 0.01 * 1_000_000_000.0   # pump-era supply is 1e9 flat
+HISTORY_FILE = "holder-flow.jsonl"
+HISTORY_MIN_GAP_S = 600     # unchanged state re-logs at most 1/10min/mint
+
+
+def whales_in(snapshot: dict) -> int:
+    """Seats in the top-N table above the whale bar."""
+    return sum(1 for v in (snapshot or {}).values()
+               if float(v or 0) >= WHALE_MIN_BALANCE)
 
 STATES = ("accumulating", "holding", "distributing",
           "shell-exit", "shell-exit-selling")
@@ -109,8 +125,16 @@ class InsiderFlow:
     def __init__(self, path: str | None = None):
         self.path = path
         # mint -> {"snaps": [ {addr:bal}, ... ], "state": str,
-        #          "detail": dict, "t": last_update_epoch, "symbol": str}
+        #          "detail": dict, "t": last_update_epoch, "symbol": str,
+        #          "whales": int}
         self.mints: dict[str, dict] = {}
+        # durable observation history — the record the July "self-healed"
+        # tracker never kept (the study's blocker). Lives beside the state
+        # file; rolled to holder-flow-YYYYMM.jsonl.gz on month change.
+        self.history_path = (os.path.join(os.path.dirname(path), HISTORY_FILE)
+                             if path else None)
+        self._hist_last: dict[str, tuple[float, str, int]] = {}
+        self._hist_month: str | None = None
         self._load()
 
     # -- persistence -------------------------------------------------------
@@ -146,7 +170,8 @@ class InsiderFlow:
 
     # -- ingestion ---------------------------------------------------------
     def update(self, mint: str, snapshot: dict, symbol: str = "",
-               now: float | None = None) -> tuple[str, dict]:
+               now: float | None = None, held: bool = False
+               ) -> tuple[str, dict]:
         """Feed a fresh top-N holder snapshot ({address: balance}). Returns
         (new_state, detail). A None/empty snapshot is ignored (keeps prior
         state) — a failed read is no evidence, never a state change."""
@@ -167,9 +192,65 @@ class InsiderFlow:
             rec["snaps"] = rec["snaps"][-HISTORY:]
         rec["state"], rec["detail"] = state, detail
         rec["t"] = now
+        rec["whales"] = whales_in(snapshot)
         if symbol:
             rec["symbol"] = symbol
+        self._record_history(mint, state, rec["whales"], symbol, held, now)
         return state, detail
+
+    def whale_flow(self, mint: str) -> dict | None:
+        """{"whales_in": N, "net": state} for a mint we have observed —
+        None (no stamp) for a mint the tracker has never seen."""
+        rec = self.mints.get(mint)
+        if rec is None or "whales" not in rec:
+            return None
+        return {"whales_in": rec["whales"],
+                "net": rec.get("state", "holding")}
+
+    def _record_history(self, mint: str, state: str, whales: int,
+                        symbol: str, held: bool, now: float):
+        """Durable observation log: every state/whale change lands, an
+        unchanged reading at most once per HISTORY_MIN_GAP_S per mint.
+        Never raises — history never blocks the warden's safety pass."""
+        if not self.history_path:
+            return
+        last = self._hist_last.get(mint)
+        if last and last[1] == state and last[2] == whales \
+                and now - last[0] < HISTORY_MIN_GAP_S:
+            return
+        self._hist_last[mint] = (now, state, whales)
+        try:
+            self._roll_history(now)
+            with open(self.history_path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"t": round(now, 1), "mint": mint,
+                                     "symbol": symbol, "state": state,
+                                     "whales": whales,
+                                     "held": bool(held)}) + "\n")
+        except OSError:
+            pass
+
+    def _roll_history(self, now: float):
+        """Month boundary: gzip the finished month next to the live file."""
+        month = time.strftime("%Y%m", time.gmtime(now))
+        if self._hist_month is None:
+            # adopt the month of the existing file's last write, if any
+            try:
+                self._hist_month = time.strftime(
+                    "%Y%m", time.gmtime(os.path.getmtime(self.history_path)))
+            except OSError:
+                self._hist_month = month
+        if month == self._hist_month:
+            return
+        prev = self._hist_month
+        self._hist_month = month
+        if not os.path.exists(self.history_path):
+            return
+        rolled = self.history_path.replace(
+            ".jsonl", f"-{prev}.jsonl.gz")
+        with open(self.history_path, "rb") as src, \
+                gzip.open(rolled, "ab") as dst:
+            dst.write(src.read())
+        os.truncate(self.history_path, 0)
 
     def transitioned_to_alert(self, mint: str, prev_state: str,
                               new_state: str) -> bool:
