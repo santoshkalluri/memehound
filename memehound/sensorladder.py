@@ -1,5 +1,9 @@
 """Overflow ladder: sensor-tier getTransaction reads on idle free keys.
 
+STANDBY since 2026-07-31: the sensor cap revert (6k -> 100k on the paid
+key) means overflow normally never reaches this ladder — it activates
+again only if sensor demand outruns tracker.sensor_tx_per_day.
+
 The watch-only tier (priority >= 50) demands ~70-110k tx fetches/day but
 the paid key's ration (tracker.sensor_tx_per_day) serves 6k — after
 ~15:00 the feed starved (5,000/hr -> ~400/hr measured 2026-07-29:

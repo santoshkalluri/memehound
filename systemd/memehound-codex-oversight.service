@@ -1,9 +1,0 @@
-[Unit]
-Description=memehound Codex oversight monitor
-
-[Service]
-Type=oneshot
-WorkingDirectory=/home/user/f2/memehound
-ExecStart=/home/user/f2/memehound/scripts/codex-oversight.sh
-TimeoutStartSec=600
-

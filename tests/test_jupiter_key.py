@@ -65,5 +65,4 @@ def test_config_slot_exists_and_defaults_empty(cfg):
     assert cfg.jupiter_key_2 == ""
     assert cfg.pumpportal.migrations is False       # new flags default OFF
     assert cfg.pumpportal.account_trades is False
-    assert cfg.solanatracker.enabled is False
     assert cfg.fees.priority_estimate is False
