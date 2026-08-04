@@ -35,6 +35,11 @@ TRACKED_FILE = "tracked.json"
 GRADED_FILE = "graded.json"
 SENSORS_FILE = "sensors.json"
 SLOW_FILE = "slow-tracked.json"
+# append-only wallet-verdict history: graded.json keeps only the 5,000
+# freshest verdicts, so cap eviction used to destroy grading history
+# (the Dune provenance study needed backup archaeology). Every grade and
+# revalidation appends here; nothing ever deletes it. ~1-2 MB/day.
+GRADED_HISTORY_FILE = "graded-history.jsonl"
 GRADE_PARALLEL = 4
 MIN_TAKE_SOL = 0.05          # smaller sells are dust/bot noise, not profit-taking
 MIN_WINNER_TAPE = 35         # wash-traded "winners" only yield the operator's wallets
@@ -377,6 +382,7 @@ class Store:
         self.graded_path = os.path.join(data_dir, GRADED_FILE)
         self.sensors_path = os.path.join(data_dir, SENSORS_FILE)
         self.slow_path = os.path.join(data_dir, SLOW_FILE)
+        self.history_path = os.path.join(data_dir, GRADED_HISTORY_FILE)
         self.wallets: dict[str, dict] = self._read(self.path)
         self.graded: dict[str, dict] = self._read(self.graded_path)
         self.sensors: dict[str, dict] = self._read(self.sensors_path)
@@ -470,6 +476,18 @@ class Store:
         self.graded[g.wallet] = {"at": time.time(), "passed": passed,
                                  "via": via, "first_via": first_via,
                                  "near": near, **g.as_dict()}
+        self.history({"ev": "grade", **self.graded[g.wallet]})
+
+    def history(self, entry: dict) -> None:
+        """Append one verdict event to the permanent history. Never raises —
+        the live grading path must not depend on this file being writable."""
+        try:
+            with open(self.history_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(
+                    {"t": time.time(), **entry},
+                    separators=(",", ":"), default=str) + "\n")
+        except (OSError, ValueError, TypeError):
+            pass
 
     def add(self, g: WalletGrade, max_wallets: int, via: str = ""):
         self.sensors.pop(g.wallet, None)
@@ -551,6 +569,8 @@ async def revalidate(cfg, rpc: Rpc, store: Store,
         row["size_class"] = wallet_class(events)
         action = apply_revalidation(row, g, scfg)
         out.append((w, action, row["label"]))
+        store.history({"ev": "revalidate", "action": action,
+                       **g.as_dict()})
         audit.write(
             "scout", "revalidate",
             wallet=w,
