@@ -708,6 +708,12 @@ def wire_sources(cfg) -> None:
     S.GMGN_RATE_PER_S = float(getattr(g, "rate_per_s", 4.0))
     S.GMGN_BURST = float(getattr(g, "burst", 8.0))
     S.GMGN_MIN_CALL_INTERVAL_S = float(getattr(g, "min_call_interval_s", 0.35))
+    # This process is the MINER: it yields at the lower fleet ceiling so the
+    # bot's safety lookups always have headroom (gmgn_budget.should_refuse).
+    from . import gmgn_budget
+    gmgn_budget.configure(getattr(g, "day_weight_ceiling", 0),
+                          getattr(g, "miner_weight_ceiling", 0),
+                          role="miner")
 
 
 def main(argv=None) -> int:

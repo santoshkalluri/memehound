@@ -15,7 +15,7 @@ import time
 from contextlib import suppress
 from datetime import datetime
 
-from . import gmgn_meter
+from . import gmgn_budget, gmgn_cache, gmgn_meter, jupiter_meter
 from .http import HTTP
 from .models import QUOTE_MINTS, SOL_MINT
 
@@ -453,6 +453,13 @@ async def _gmgn_json(args: list[str], timeout: float = 25.0):
                 gmgn_meter.record(args, "skipped_backoff", weight,
                                   may_flush=False)
                 return None
+            if gmgn_budget.should_refuse():
+                # fleet-wide daily ceiling (bot + walletminer combined).
+                # Miner hits its lower ceiling first; the bot only refuses at
+                # the day ceiling, where safety falls back to gmgn_cache.
+                gmgn_meter.record(args, "skipped_budget", weight,
+                                  may_flush=False)
+                return None
             await _gmgn_wait_for_budget(weight)
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -527,6 +534,7 @@ def _merge_gmgn(out: dict[str, dict], mint: str, fields: dict,
                 source: str) -> None:
     if not mint or mint == SOL_MINT:
         return
+    gmgn_cache.note(mint, fields.get("gmgn_rug_ratio"))
     cur = out.setdefault(mint, {})
     cur.setdefault("_sources", set()).add(source)
     for k, v in fields.items():
@@ -1033,8 +1041,10 @@ async def gmgn_token_deep(mint: str, gcfg) -> dict:
     sec = await _gmgn_json(["token", "security", "--chain", "sol",
                             "--address", mint], timeout=20.0)
     if isinstance(sec, dict):
-        _update_present(fields, _apply_security_fields(
-            sec.get("data") if isinstance(sec.get("data"), dict) else sec))
+        sec_fields = _apply_security_fields(
+            sec.get("data") if isinstance(sec.get("data"), dict) else sec)
+        gmgn_cache.note(mint, sec_fields.get("gmgn_rug_ratio"))
+        _update_present(fields, sec_fields)
     pool = await _gmgn_json(["token", "pool", "--chain", "sol",
                              "--address", mint], timeout=20.0)
     if isinstance(pool, dict):
@@ -1170,6 +1180,7 @@ async def jup_prices(mints: list[str]) -> dict[str, float]:
         batch = missing[i:i + 50]
         res = await HTTP.get_json(_jup(f"/price/v3?ids={','.join(batch)}"),
                                   **_jup_kw())
+        jupiter_meter.record("price", "ok" if res is not None else "failed")
         seen = set()
         for mint, row in (res or {}).items():
             if isinstance(row, dict):
@@ -1206,10 +1217,12 @@ async def sol_price() -> float:
 
 async def jup_quote(in_mint: str, out_mint: str, amount_raw: int,
                     slippage_bps: int = 250) -> dict | None:
-    return await HTTP.get_json(
+    res = await HTTP.get_json(
         _jup(f"/swap/v1/quote?inputMint={in_mint}&outputMint={out_mint}"
              f"&amount={amount_raw}&slippageBps={slippage_bps}"),
         **_jup_kw())
+    jupiter_meter.record("quote", "ok" if res is not None else "failed")
+    return res
 
 
 async def roundtrip_pct(mint: str, probe_sol: float = 0.05) -> float | None:

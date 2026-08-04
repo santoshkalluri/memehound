@@ -14,6 +14,7 @@ import asyncio
 import base64
 import os
 
+from . import jupiter_meter
 from . import sources as S
 from .models import SOL_MINT, Position, Token
 from .rpc import Rpc
@@ -69,6 +70,7 @@ class LiveExecutor:
             "prioritizationFeeLamports": "auto",
         }
         res = await HTTP.post_json(f"{JUP}/swap/v1/swap", body)
+        jupiter_meter.record("swap", "ok" if res is not None else "failed")
         raw = (res or {}).get("swapTransaction")
         if not raw:
             return False, f"swap build failed: {res!r}"

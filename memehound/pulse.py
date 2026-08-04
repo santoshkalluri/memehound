@@ -316,6 +316,20 @@ def _governors(data_dir: str, cfg) -> Panel:
         est += spent * (20 if key == "mb" else 1)
     rows.add_row(Text("credits", style="bold"), Text(""),
                  Text(f"≈{est:,.0f}", style="cyan"))
+    # Jupiter: record-only meter, no cap — outside `worst` and the credit
+    # estimate (its pool is separate). The middle cell shows the split so a
+    # route-stop quote creep is visible at a glance.
+    jup = _json(os.path.join(data_dir, "jupiter-spent.json"), {})
+    if jup.get("calls"):
+        jp = jup.get("purposes") or {}
+
+        def _jn(key: str) -> int:
+            return int((jp.get(key) or {}).get("calls") or 0)
+
+        rows.add_row(Text("jup", style="bold"),
+                     Text(f"price {_jn('price'):,} · quote {_jn('quote'):,}"
+                          f" · swap {_jn('swap'):,}", style="dim"),
+                     Text(f"{int(jup.get('calls') or 0):,}", style="dim"))
     style = "red" if worst >= 1 else "yellow" if worst > 0.7 else "green"
     return Panel(rows, box=box.ROUNDED, title="[bold]GOVERNORS[/] [bright_black]UTC day[/]",
                  title_align="left", border_style=style)

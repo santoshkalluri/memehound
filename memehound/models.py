@@ -108,6 +108,10 @@ class Token:
     gmgn_signal_types: set = field(default_factory=set)
     gmgn_last_signal_at: float = 0.0
     gmgn_rug_ratio: float | None = None
+    # "" = live fetch; "cache" = gmgn_cache served it during a GMGN outage
+    # (gmgn_rug_age_h then says how old the cached verdict is)
+    gmgn_rug_src: str = ""
+    gmgn_rug_age_h: float | None = None
     gmgn_top10_holder_rate: float | None = None
     gmgn_bundler_rate: float | None = None
     gmgn_insider_rate: float | None = None

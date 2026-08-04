@@ -22,7 +22,8 @@ extended with the breakdown a flat total cannot give:
      "skipped_backoff": 17, # suppressed before launch; NOT counted in `calls`
      "updated": "2026-08-02T11:04:19Z"}
 
-Invariant: ``calls == sum(outcomes.values())``. ``skipped_backoff`` is kept
+Invariant: ``calls == sum(outcomes.values())``. ``skipped_backoff`` and
+``skipped_budget`` (a call gmgn_budget's fleet ceiling refused) are kept
 outside that sum because a suppressed call is not a call.
 
 ``day`` is the UTC day-of-year; every counter resets when it changes, and the
@@ -81,7 +82,7 @@ def command_key(args) -> str:
 def _blank(day: int) -> dict:
     return {"day": day, "calls": 0, "weight": 0,
             "outcomes": {k: 0 for k in OUTCOMES}, "cmds": {},
-            "skipped_backoff": 0}
+            "skipped_backoff": 0, "skipped_budget": 0}
 
 
 def _load(day: int) -> dict:
@@ -106,6 +107,7 @@ def _load(day: int) -> dict:
                 continue        # re-validated: never trust the file's keys
             st["cmds"][k] = {"calls": max(0, int(v.get("calls") or 0)),
                              "weight": max(0, int(v.get("weight") or 0))}
+        st["skipped_budget"] = max(0, int(prev.get("skipped_budget") or 0))
     except Exception:
         return _blank(day)
     return st
@@ -116,6 +118,7 @@ def _write(st: dict) -> None:
             "outcomes": dict(st["outcomes"]),
             "cmds": {k: dict(v) for k, v in st["cmds"].items()},
             "skipped_backoff": st["skipped_backoff"],
+            "skipped_budget": st.get("skipped_budget", 0),
             "updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     tmp = STATE_PATH + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
@@ -143,8 +146,8 @@ def _record(args, outcome: str, weight, may_flush: bool) -> None:
     st = _state
     if st is None or st.get("day") != day:
         st = _state = _load(day)
-    if outcome == "skipped_backoff":
-        st["skipped_backoff"] += 1
+    if outcome in ("skipped_backoff", "skipped_budget"):
+        st[outcome] = st.get(outcome, 0) + 1
     else:
         if outcome not in OUTCOMES:
             outcome = "failed"
@@ -189,7 +192,8 @@ def snapshot() -> dict:
         return {"day": st["day"], "calls": st["calls"], "weight": st["weight"],
                 "outcomes": dict(st["outcomes"]),
                 "cmds": {k: dict(v) for k, v in st["cmds"].items()},
-                "skipped_backoff": st["skipped_backoff"]}
+                "skipped_backoff": st["skipped_backoff"],
+                "skipped_budget": st.get("skipped_budget", 0)}
     except Exception:
         return _blank(time.gmtime().tm_yday)
 

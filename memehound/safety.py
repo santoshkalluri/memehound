@@ -10,9 +10,47 @@ import asyncio
 import os
 import time
 
-from . import marketstructure, sources as S, tape
+from . import gmgn_cache, marketstructure, sources as S, tape
 from .models import Token
 from .rpc import Rpc
+
+
+def _rug_cache_fallback(tok, cfg, may_fetch_gmgn: bool, gmgn) -> None:
+    """GMGN outage insurance (gmgn_cache): when no LIVE rug_ratio arrived for
+    a token the deep fetch was allowed to cover, a fresh refusal-grade cached
+    verdict — this mint's own, or its creator's worst — still refuses.
+
+    Cache can only ever REFUSE: lookup_bad serves nothing below the red bar,
+    nothing stale, so a coin without a dirty cached creator stays exactly as
+    UNKNOWN as today. The stamp (gmgn_rug_src/gmgn_rug_age_h) rides into the
+    evidence sheet so a cache refusal is never mistaken for a live reading.
+    """
+    if tok.gmgn_rug_ratio is not None:      # live (or a prior cache fill)
+        return
+    if not may_fetch_gmgn:                  # deep fetch not attempted here
+        return
+    if not getattr(getattr(cfg, "gmgn", object()), "enabled", False):
+        return                              # feed off: keep legacy behavior
+    hit = gmgn_cache.lookup_bad(tok.mint)
+    if hit is not None:
+        ratio, age_h = hit
+        tok.gmgn_rug_ratio = ratio
+        tok.gmgn_rug_src = "cache"
+        tok.gmgn_rug_age_h = round(age_h, 1)
+        return
+    # AG drain history (paid feed, harvested by agbook): the independent
+    # second source of the SAME creator-rug idea, gap-fill only — it can
+    # never overwrite a live or gmgn-cached verdict (both returned above),
+    # and it refuses on its own conservative bar inside lookup_bad_ag.
+    # The src stamp keeps every such refusal diagnosable on the evidence
+    # sheet, never mistakable for a GMGN reading.
+    ag = gmgn_cache.lookup_bad_ag(tok.mint)
+    if ag is None:
+        return
+    frac, n_launches, age_h = ag
+    tok.gmgn_rug_ratio = frac
+    tok.gmgn_rug_src = f"cache-ag-drain:n{n_launches}"
+    tok.gmgn_rug_age_h = round(age_h, 1)
 
 RUG_TTL = 600
 TRIP_TTL = 300
@@ -126,6 +164,12 @@ class Enricher:
                 elif (value or isinstance(value, bool)
                       or key in ("chg_m5", "chg_h1", "chg_h24")):
                     setattr(tok, key, value)
+            if (gmgn or {}).get("gmgn_rug_ratio") is not None:
+                # a live number arrived (possibly over an earlier cache fill):
+                # live always wins and clears the cache stamp
+                tok.gmgn_rug_src = ""
+                tok.gmgn_rug_age_h = None
+            _rug_cache_fallback(tok, self.cfg, may_fetch_gmgn, gmgn)
 
             at, pct = self._top10.get(tok.mint, (0.0, None))
             hrpc = self.holder_rpc or self.rpc
