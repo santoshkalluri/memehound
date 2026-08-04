@@ -1,8 +1,8 @@
 [Unit]
-Description=weekly Dune wallet pull (Mon 05:10 — after the 04:20 backup, before the morning brief)
+Description=Dune wallet pull, twice weekly (Mon+Fri 05:10 — owner asked ~4-day cadence 2026-08-04; after the 04:20 backup, before the morning brief)
 
 [Timer]
-OnCalendar=Mon *-*-* 05:10:00
+OnCalendar=Mon,Fri *-*-* 05:10:00
 Persistent=true
 
 [Install]
