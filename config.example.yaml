@@ -20,7 +20,10 @@ audit:
   # db_retention_gmgn_max_rows: 1500000
   # db_retention_gmgn_x_max_rows: 500000  # x-firehose stage cap
   # db_retention_launch_max_rows: 500000
-  # db_retention_archive_keep_days: 90    # prune gzip archives after N days
+  # db_retention_archive_keep_days: 0     # prune gzip archives after N days
+  #                                       # (0 = keep forever; deployed 0 since
+  #                                       # 2026-08-04 — archives are the only
+  #                                       # copy of evicted rows)
   db_enabled: true         # mirror structured events into SQLite for indexed review
   db_file: memehound.db
   # per-(mint,stage) full evidence at most once/hour; unchanged repeats are
@@ -76,7 +79,10 @@ honeypot:
 
 tracker:
   websocket: true          # realtime push feed (falls back to polling if it drops)
-  ws_max_subs: 720          # priority window for the wallet WSS (watch tail clips here)
+  ws_max_subs: 720          # priority window for the wallet WSS (watch tail clips
+                            # here). Deployed 1800 (capacity-1k, 2026-08-04): no
+                            # Helius per-connection sub ceiling documented; bytes
+                            # are the real constraint (~50MB/100 subs/day).
   watch_tier_max: 600       # stream this many extra profitable graded wallets (watch-only)
   watch_tier_active_days: 7 # >0: seats prefer wallets with a walked event this
                             # recent (0 = legacy lifetime-net_sol ranking)
@@ -135,7 +141,9 @@ scout:                     # smart-wallet auto-discovery
   min_closed_trades: 4     # grading thresholds to earn "smart" status:
   min_win_rate: 0.55       #   ≥55% winning round-trips
   min_net_sol: 0.5         #   ≥0.5 SOL realized profit in sampled window
-  max_wallets: 80          # roster cap (net_sol-ranked); bigger roster = more
+  max_wallets: 80          # roster cap (net_sol-ranked); deployed 1000 since
+                           # 2026-08-04 — the grader is the only door, the cap is
+                           # pre-funded headroom; bigger roster = more
                            # convergence pairs (quorum math ~quadratic)
   max_sensors: 20          # watch-only near-misses; no copy entries
   auto_every_min: 15       # rerun the scout inside `watch` this often (0 = off)
@@ -321,6 +329,16 @@ exits:
   trail_pct: 30            # trailing stop distance from peak
   stop_loss_pct: -20   # was -35: coins that touch -20% recover 2/28; the 15-point ride was pure loss (~$230/wk)
   max_hold_min: 360
+  # revival-lane exit A/B (relook-buy-vs-exit study + per-lane stop audit,
+  # 2026-08-04): re-look picks coins 2nd-best in the book but the standard
+  # stop kills them on revival shakeouts; second-look is the same family.
+  # Arm B (50/50 by mint hash, both lanes): wide stop + hard time-box; only
+  # those two rules differ — profit rungs, trail and rug reflexes identical
+  # in both arms. relook_ab false = off/legacy.
+  relook_ab: true
+  relook_b_stop_pct: 40    # arm-B stop distance (audit optimum; -50 rides
+                           # mid-collapses ~$68 worse)
+  relook_b_maxhold_h: 4    # arm-B hard time-box in hours
   slow_max_hold_h: 72      # slow-copy positions ride a day-scale clock...
   slow_trail_pct: 45       # ...and a wider trail (leader exit is the thesis)
   momentum_fade_exit: true # exit if sells overwhelm buys while underwater

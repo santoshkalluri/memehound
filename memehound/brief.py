@@ -403,7 +403,8 @@ def experiments_line(cfg, now: float | None = None) -> str:
             f"refined first-finder {_verdict(_refined_start())} · "
             f"ag-stamps {_verdict(_clock_start('ag-stamps-started.json'))} · "
             f"dev-stamps {_verdict(_clock_start('dev-stamps-started.json'))}"
-            f" · x-first {_verdict(_clock_start('x-first-started.json'))}")
+            f" · x-first {_verdict(_clock_start('x-first-started.json'))}"
+            f" · relook-ab {_verdict(_clock_start('relook-ab-started.json'))}")
 
 
 def grading_line(cfg, now: float | None = None) -> str:
@@ -452,6 +453,10 @@ def render_brief(cfg, today: str | None = None) -> str:
     lines = [f"# memehound brief — {today}", ""]
     lines += [grading_line(cfg), ""]
     lines += [experiments_line(cfg), ""]
+    from . import moonernet
+    _mn = moonernet.brief_lines(cfg)
+    if _mn:
+        lines += _mn + [""]
     lines += [f"**Earning lanes** (proven-wallet entries): "
               f"today ${earn_day:+.2f}, lifetime ${earn_life:+.2f}", ""]
     lines += _lane_table(lanes, earning, status)
