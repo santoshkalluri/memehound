@@ -421,6 +421,9 @@ class Position:
     hold: bool = False           # operator HOLD: judgment exits stand down;
                                  # only rug reflexes / reaper / manual sells
                                  # may close (h key, run.py hold <mint>)
+    relook_arm: str = ""         # re-look exit A/B (2026-08-04): "a"=control
+                                 # exits, "b"=wide-stop+time-box contract;
+                                 # "" = not a re-look entry / A/B off
     closed: float = 0.0
     exit_price: float = 0.0
     exit_reason: str = ""

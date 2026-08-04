@@ -428,6 +428,20 @@ DEFAULTS = {
         "trail_pct": 30,
         "stop_loss_pct": -35,
         "max_hold_min": 360,
+        # revival-lane exit A/B (relook-buy-vs-exit study + per-lane stop
+        # audit, 2026-08-04): re-look is the book's 2nd-best coin-picker
+        # (52% up>=20%) executed at 28% wr because the book stop fires on
+        # revival-class shakeouts — 94% of its runner money died at the
+        # stop; second-look is the same family (n=16, -40 flips it green).
+        # Arm B (deterministic 50/50 by mint, BOTH lanes): wide stop + hard
+        # time-box; profit rungs/trail/rug reflexes unchanged in both arms.
+        # False = off/legacy (deploy true, 7d clock).
+        "relook_ab": False,
+        "relook_b_stop_pct": 40,     # arm-B stop distance (% below entry):
+                                     # audit grid optimum — -40 = +$247/era
+                                     # on re-look; -50 gives back ~$68
+        "relook_b_maxhold_h": 4,     # arm-B hard time-box (the +4h
+                                     # counterfactual: +$719 vs actual -$116)
         # slow-copy overrides: a day-scale thesis dies by leader exit, rug
         # reflex, stop or wide trail — never by the 6h scalper clock
         "slow_max_hold_h": 72,
