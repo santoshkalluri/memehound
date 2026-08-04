@@ -1,0 +1,15 @@
+[Unit]
+Description=memehound weekly Dune wallet pull + grade (couldbebasic Top Traders Query)
+# One-shot: free cached result when fresh, at most ONE paid execution per run,
+# then grades the dated archive under via=dune-YYYYMMDD (first_via preserved).
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/user/f2/memehound
+ExecStart=/home/user/f2/memehound/.venv/bin/python -m memehound.dune_wallets --grade
+TimeoutStartSec=3600
+Nice=10
+
+[Install]
+WantedBy=default.target

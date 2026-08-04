@@ -39,9 +39,11 @@ EAR_UNGRADED_CAP = 400             # …this long; newest-first, capped
 STREAM_ROSTERS = ("tracked.json", "sensors.json", "slow-tracked.json")
 # config.yaml tracker.watch_tier_max. Duplicated rather than imported: v2 is
 # deliberately stdlib-only and reads no v1 config. projectmap/verify_page.py
-# asserts this against the live config, so drift fails the guard.
+# asserts this against the live config, so drift fails the guard. Since
+# 2026-08-04 these constants are FALLBACK-only: v1 exports its actual picks
+# to data/watch-tier.json and compute_streamed prefers that file.
 WATCH_TIER_MAX = 500
-WATCH_TIER_MIN_CLOSED = 3          # app.py:1350
+WATCH_TIER_MIN_CLOSED = 3          # app.py watch-tier quality bar
 
 
 def read_roster_file(data_dir: str, name: str) -> set:
@@ -71,10 +73,20 @@ def compute_streamed(data_dir: str, graded: dict | None = None) -> set:
     to wallets with a positive `net_sol` and at least WATCH_TIER_MIN_CLOSED
     closed trades (priority 80).
 
-    Raises if graded.json cannot be read. Every caller MUST treat that as
-    "nothing is known to be streamed" and fall back to its safest behaviour;
-    a silently empty set here is how Cielo seats get spent on wallets we
-    already stream, and how a Cielo-only wallet could get deleted.
+    v1 exports its ACTUAL watch-tier picks to data/watch-tier.json at every
+    daemon start (2026-08-04, activity-aware selection). When that file is
+    readable it IS the truth and wins outright — the net_sol mirror below
+    cannot reproduce activity ranking and survives only as the fallback for
+    a missing/corrupt export (same safe direction as before: wallets look
+    un-streamed, which only ever protects them from seat loss — while a
+    fabricated "streamed" reading is impossible because the file is written
+    atomically by the one process that owns the subscriptions).
+
+    With no export file, raises if graded.json cannot be read. Every caller
+    MUST treat that as "nothing is known to be streamed" and fall back to its
+    safest behaviour; a silently empty set here is how Cielo seats get spent
+    on wallets we already stream, and how a Cielo-only wallet could get
+    deleted.
 
     Used by `Bridge._recompute_streamed` (which tier gets a Cielo seat) and by
     `memehound.cielo_sync.read_streamed` (which copy-roster wallets may be
@@ -82,12 +94,19 @@ def compute_streamed(data_dir: str, graded: dict | None = None) -> set:
     is streamed and so does not deserve a seat, the sync has to be allowed to
     take that seat back.
     """
-    if graded is None:
-        with open(os.path.join(data_dir, "graded.json"), encoding="utf-8") as fh:
-            graded = json.load(fh)
     already = set()
     for name in STREAM_ROSTERS:
         already |= read_roster_file(data_dir, name)
+    try:
+        with open(os.path.join(data_dir, "watch-tier.json"),
+                  encoding="utf-8") as fh:
+            watch = {str(w) for w in json.load(fh)["watch"]}
+        return already | watch
+    except Exception:
+        pass
+    if graded is None:
+        with open(os.path.join(data_dir, "graded.json"), encoding="utf-8") as fh:
+            graded = json.load(fh)
     ranked = sorted(
         ((w, float(g.get("net_sol") or 0.0)) for w, g in graded.items()
          if w not in already and float(g.get("net_sol") or 0.0) > 0

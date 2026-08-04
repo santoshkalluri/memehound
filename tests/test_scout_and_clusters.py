@@ -441,3 +441,34 @@ def test_scout_loop_empty_tick_never_skips_revalidation():
     pre_loop = block.split("while not stop", 1)[0]
     assert "winners_to_sample" in pre_loop, \
         "zero winners_to_sample no longer warned about before the loop"
+
+
+def test_adopt_import_passers_accepts_dune_batch_vias(cfg, tmp_path):
+    """Weekly Dune pulls grade with dated provenance tags (dune-YYYYMMDD).
+    They are batch-graded imports and must adopt through the same door —
+    prefix-matched, so next week's tag works without a code change. The
+    A-tier bar still holds, and a regrade that flips `via` must not orphan
+    the wallet while `first_via` keeps the dune tag."""
+    from memehound.scout import Store, adopt_import_passers
+
+    store = Store(str(tmp_path))
+    store.graded = {
+        "DUNEACE": {"passed": True, "via": "dune-20260804",
+                    "closed_trades": 10, "wins": 8, "net_sol": 28.6,
+                    "swaps_seen": 40},
+        "DUNEWEAK": {"passed": True, "via": "dune-20260804",
+                     "closed_trades": 5, "wins": 3, "net_sol": 0.9,
+                     "swaps_seen": 20},          # below A bar: stays out
+        "DUNEREGRADED": {"passed": True, "via": "auto",
+                         "first_via": "dune-20260728",
+                         "closed_trades": 8, "wins": 6, "net_sol": 5.0,
+                         "swaps_seen": 30},      # regrade flipped via
+        "SCOUTFIND": {"passed": True, "via": "winner",
+                      "closed_trades": 6, "wins": 4, "net_sol": 9.0},
+    }
+    n = adopt_import_passers(store, cfg.scout)
+    assert n == 2
+    assert "DUNEACE" in store.wallets
+    assert "DUNEREGRADED" in store.wallets
+    assert "DUNEWEAK" not in store.wallets
+    assert "SCOUTFIND" not in store.wallets

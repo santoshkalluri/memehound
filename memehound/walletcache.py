@@ -104,6 +104,18 @@ class WalletCache:
             "where wallet = ?", (wallet,)).fetchone()
         return (str(row[0]), float(row[1]), float(row[2])) if row else None
 
+    def newest_ts_map(self) -> dict[str, float]:
+        """wallet -> newest on-chain event ts seen at its last walk.
+
+        Activity truth for the watch-tier selection (bounded by grading
+        cadence — the live WSS never writes here). Any failure returns {}
+        so startup degrades to the legacy ranking instead of crashing."""
+        try:
+            return {str(w): float(ts) for w, ts in self.con.execute(
+                "select wallet, newest_ts from wallet_cursors")}
+        except Exception:
+            return {}
+
     def set_cursor(self, wallet: str, newest_sig: str, newest_ts: float,
                    floor_ts: float) -> None:
         """floor_ts only ever deepens (a shallower later walk must not

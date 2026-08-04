@@ -90,6 +90,86 @@ def pick_winners(tokens: dict[str, Token], scfg) -> list[Token]:
     return ws[: scfg.winners_to_sample]
 
 
+def select_watch_tier(graded: dict, already: set, n: int, *,
+                      active_map: dict | None = None, now: float | None = None,
+                      active_days: float = 0.0, trial_days: float = 7.0,
+                      max_churn: int = 0,
+                      incumbents: list[str] | None = None) -> list:
+    """Pick the watch-tier seats: profitable graded wallets worth live ears.
+
+    Legacy rule (active_days<=0 or no activity data): top-n by lifetime
+    net_sol. That rule filled 70% of seats with wallets that had stopped
+    trading once the mining/import waves flooded graded.json with
+    historically-great-but-retired wallets (measured 2026-08-04) — the live
+    ear ended up pointed at legends instead of workers.
+
+    Activity rule (active_days>0): wallets PROVEN active (newest walked
+    event within active_days) rank first, then fair-trial newcomers (graded
+    within trial_days but no walk history yet — a fresh import must get
+    seated and observed before the activity test can judge it); dormant
+    legends only fill leftover seats. Within each band, net_sol still ranks.
+    A stale walk is NOT proof of dormancy — but with the active pool alone
+    measured at 2-5x the seat count, unknowns waiting in the leftover band
+    until their next re-grade is the honest cheap ordering.
+
+    Sticky incumbency (max_churn>0, needs the previous seat list): a seated
+    wallet that still qualifies for the live band keeps its seat; at most
+    max_churn better-ranked newcomers may displace the weakest incumbents
+    per selection. Seats freed by wallets that went dormant or lost their
+    grade never count against the churn budget — that turnover is the cure,
+    not the thrash.
+    """
+    now = time.time() if now is None else now
+
+    def _quality(kv):
+        w, g = kv
+        return (w not in already
+                and float(g.get("net_sol") or 0) > 0
+                and int(g.get("closed_trades") or 0) >= 3)
+
+    pool = [kv for kv in graded.items() if _quality(kv)]
+    key = lambda kv: float(kv[1].get("net_sol") or 0)   # noqa: E731
+    if active_days <= 0 or active_map is None:
+        return sorted(pool, key=key, reverse=True)[:n]
+
+    horizon = now - active_days * 86400.0
+    trial_floor = now - trial_days * 86400.0
+
+    def _live(kv):
+        w, g = kv
+        ts = active_map.get(w)
+        if ts is not None and float(ts) >= horizon:
+            return True                               # proven active
+        return ts is None and float(g.get("at") or 0) >= trial_floor
+
+    live = sorted((kv for kv in pool if _live(kv)), key=key, reverse=True)
+    rest = sorted((kv for kv in pool if not _live(kv)), key=key, reverse=True)
+    ranked = live + rest
+    if not incumbents or max_churn <= 0:
+        return ranked[:n]
+
+    rank = {kv[0]: i for i, kv in enumerate(ranked)}
+    by_w = dict(ranked)
+    live_set = {kv[0] for kv in live}
+    # incumbents keep a seat only while they still make the live band
+    kept = sorted((w for w in dict.fromkeys(incumbents)
+                   if w in by_w and w in live_set), key=rank.__getitem__)[:n]
+    seated = list(kept)
+    newcomers = [w for w, _ in ranked if w not in set(seated)]
+    vacancies = max(0, n - len(seated))
+    seated += newcomers[:vacancies]                    # free fills, not churn
+    challengers = newcomers[vacancies:]
+    swaps = 0
+    while challengers and kept and swaps < max_churn:
+        cand, worst = challengers[0], kept[-1]
+        if rank[cand] >= rank[worst]:
+            break
+        kept.pop(); seated.remove(worst)
+        seated.append(cand); challengers.pop(0)
+        swaps += 1
+    return [(w, by_w[w]) for w in sorted(seated, key=rank.__getitem__)][:n]
+
+
 async def discover_sellers(rpc: Rpc, winners: list[Token],
                            txs_per_winner: int = 15,
                            progress=None) -> list[str]:
@@ -381,8 +461,14 @@ class Store:
 
     def record(self, g: WalletGrade, passed: bool, via: str = "",
                near: bool = False):
+        # first_via survives every regrade: `via` is the latest channel to
+        # look, first_via is where the wallet actually came from — regrades
+        # used to overwrite it and made source hit-rate studies unanswerable
+        prev = self.graded.get(g.wallet) or {}
+        first_via = prev.get("first_via") or prev.get("via") or via
         self.graded[g.wallet] = {"at": time.time(), "passed": passed,
-                                 "via": via, "near": near, **g.as_dict()}
+                                 "via": via, "first_via": first_via,
+                                 "near": near, **g.as_dict()}
 
     def add(self, g: WalletGrade, max_wallets: int, via: str = ""):
         self.sensors.pop(g.wallet, None)
@@ -675,6 +761,19 @@ IMPORT_VIAS = ("import", "tg-ear")
                                         # chain grader already judged)
 
 
+def _is_import_via(row: dict) -> bool:
+    """Batch-graded channels also include the weekly Dune pulls, whose
+    provenance tags are dated (`dune-YYYYMMDD`) — prefix-match so every
+    future batch qualifies without enumeration. `first_via` is checked
+    too: a later regrade flips `via` to the newest channel to look, but
+    the wallet still came from the batch drop and keeps its claim."""
+    for v in (row.get("via"), row.get("first_via")):
+        if v in IMPORT_VIAS or (isinstance(v, str)
+                                and v.startswith("dune-")):
+            return True
+    return False
+
+
 def ear_candidates(path: str, store: Store, regrade_after_h: float,
                    cap: int) -> list[str]:
     """Never-judged wallets from the bridge's ear-ungraded export.
@@ -815,7 +914,7 @@ def adopt_import_passers(store: Store, scfg, say=None, audit=None,
     audit = audit or NullAudit()
     adopted = 0
     for w, row in list(getattr(store, "graded", {}).items()):
-        if (not row.get("passed") or row.get("via") not in IMPORT_VIAS
+        if (not row.get("passed") or not _is_import_via(row)
                 or w in store.wallets):
             continue
         closed = int(row.get("closed_trades") or 0)

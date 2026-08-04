@@ -1,0 +1,9 @@
+[Unit]
+Description=weekly Dune wallet pull (Mon 05:10 — after the 04:20 backup, before the morning brief)
+
+[Timer]
+OnCalendar=Mon *-*-* 05:10:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
