@@ -1,0 +1,11 @@
+[Unit]
+Description=Run memehound shadow wallet grader snapshot daily
+
+[Timer]
+OnCalendar=*-*-* 02:05:00
+Persistent=true
+RandomizedDelaySec=10m
+Unit=memehound-wallet-grader-shadow.service
+
+[Install]
+WantedBy=timers.target

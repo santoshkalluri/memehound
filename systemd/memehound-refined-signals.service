@@ -1,0 +1,10 @@
+[Unit]
+Description=memehound refined signal layer rebuild (shadow artifact only)
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/user/f2/memehound
+ExecStart=/home/user/f2/memehound/.venv/bin/python -m v2.refined --data data --state data/v2 --out refined-signals.jsonl --db memehound.db --run-log refined-signals-runs.jsonl
+TimeoutStartSec=30min
+StandardOutput=journal
+StandardError=journal

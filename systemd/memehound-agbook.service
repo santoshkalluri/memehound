@@ -1,0 +1,18 @@
+[Unit]
+Description=memehound AG (Alpha Gardeners) alert grader sidecar
+After=default.target memehound-gmgn-telegram.service
+Wants=memehound-gmgn-telegram.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/user/f2/memehound
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/user/f2/memehound/.venv/bin/python -m memehound.agbook --loop --interval 60
+Restart=always
+RestartSec=15
+Nice=5
+StandardOutput=append:/home/user/f2/memehound/data/agbook.log
+StandardError=append:/home/user/f2/memehound/data/agbook.log
+
+[Install]
+WantedBy=default.target

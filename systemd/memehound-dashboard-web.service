@@ -1,0 +1,8 @@
+[Unit]
+Description=memehound owner dashboard local web server (port 8790)
+[Service]
+ExecStart=/home/user/f2/memehound/.venv/bin/python /home/user/f2/memehound/scripts/dashboard-server.py
+Restart=always
+RestartSec=10
+[Install]
+WantedBy=default.target

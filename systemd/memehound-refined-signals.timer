@@ -1,0 +1,11 @@
+[Unit]
+Description=Run memehound refined signal layer rebuild daily
+
+[Timer]
+OnCalendar=*-*-* 02:35:00
+Persistent=true
+RandomizedDelaySec=10m
+Unit=memehound-refined-signals.service
+
+[Install]
+WantedBy=timers.target
