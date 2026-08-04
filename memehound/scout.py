@@ -21,6 +21,7 @@ import time
 
 from . import sources as S
 from . import insider
+from . import revalpool
 from .audit import NullAudit, wallet_grade_snapshot
 from .forensics import funding_source
 from .models import (Token, WalletEvent, WalletGrade, hands_for_row,
@@ -525,16 +526,25 @@ async def revalidate(cfg, rpc: Rpc, store: Store,
     say = progress or (lambda *_: None)
     audit = audit or NullAudit()
     now = time.time()
+    pool = revalpool.for_cfg(cfg)
+    eff_h = (pool.effective_reval_h(scfg.revalidate_after_h,
+                                    len(store.wallets))
+             if pool else float(scfg.revalidate_after_h))
+    if pool and eff_h > float(scfg.revalidate_after_h):
+        say(f"⏲ reval interval stretched {scfg.revalidate_after_h}h→"
+            f"{eff_h:.0f}h — {len(store.wallets)} wallets must fit the "
+            f"month-paced key rations")
     due = [w for w, row in store.wallets.items()
            if now - row.get("revalidated_at", row.get("graded_at", 0))
-           > scfg.revalidate_after_h * 3600]
+           > eff_h * 3600]
     out: list[tuple[str, str, str]] = []
     cache = walletcache.for_cfg(cfg)
     for w in due:
         depth = scfg.swaps_per_wallet * 2
         # same 30-day ruler as grading — revalidating a tracked wallet on a
         # 3-day window would demote every patient trader we just admitted
-        events = await wallet_history(rpc, w, depth, max_tx=depth + 10,
+        grpc = (pool.pick() if pool else None) or rpc
+        events = await wallet_history(grpc, w, depth, max_tx=depth + 10,
                                       max_age_s=30 * 86400, cache=cache)
         g = grade(events, w)
         row = store.wallets[w]

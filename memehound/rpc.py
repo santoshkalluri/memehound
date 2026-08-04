@@ -97,6 +97,19 @@ class Rpc:
         except OSError:
             pass
 
+    def day_budget_left(self) -> int | None:
+        """Remaining billed calls in today's ration (None = unbudgeted).
+        Read-only peek for pool schedulers; rolls the day lazily the same
+        way _budgeted_url does."""
+        if not self.day_call_budget:
+            return None
+        import time
+        d = time.gmtime().tm_yday
+        if d != self._day:
+            self._day = d
+            self._day_calls = self._load_calls(d)
+        return max(0, self.day_call_budget - self._day_calls)
+
     def _budgeted_url(self, n: int = 1) -> str:
         """Count n billed calls against today's budget; return the URL they
         ride (primary, or the ladder once the budget is spent)."""

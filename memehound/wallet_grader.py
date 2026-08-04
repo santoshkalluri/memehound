@@ -635,6 +635,17 @@ def load_spare_helius_url(keyring_path: str | os.PathLike, key_name: str | None 
         key = entry.get("key")
         if not key:
             continue
+        # record the claim (claim-race gap, 08-03 audit): another tool
+        # scanning the keyring must see this key is taken
+        if entry.get("assigned_to") in (None, ""):
+            entry["assigned_to"] = "wallet-grader-shadow"
+            try:
+                tmp = str(keyring_path) + ".tmp"
+                with open(tmp, "w") as fh:
+                    json.dump(data, fh, indent=2)
+                os.replace(tmp, keyring_path)
+            except OSError:
+                pass                      # label is hygiene, never a blocker
         return f"https://mainnet.helius-rpc.com/?api-key={key}"
     raise ValueError("no unassigned Helius key found in keyring")
 

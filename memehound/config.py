@@ -151,6 +151,10 @@ DEFAULTS = {
         "cache_enabled": True,      # wallet event cache: never fetch immutable
         "cache_file": "wallet-events.db",   # chain history twice
         "rpc_url": "",              # optional separate RPC for offline imports
+        "spare_keys": 0,            # revalidation police: spare Helius keys to
+                                    # claim from the keyring (0=off; month-paced
+                                    # rations, see revalpool.py)
+        "spare_key_monthly_credits": 1_000_000,  # free-tier Helius pool per key
         "wallet_timeout_s": 75,     # one slow wallet cannot stall the batch
         "wallet_retry_timeout_s": 180,  # one bounded longer retry for slow wallets
         "timeout_retries": 1,

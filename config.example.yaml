@@ -76,8 +76,8 @@ honeypot:
 
 tracker:
   websocket: true          # realtime push feed (falls back to polling if it drops)
-  ws_max_subs: 600          # helius free tier handles this comfortably
-  watch_tier_max: 500       # stream this many extra profitable graded wallets (watch-only)
+  ws_max_subs: 720          # priority window for the wallet WSS (watch tail clips here)
+  watch_tier_max: 600       # stream this many extra profitable graded wallets (watch-only)
   watch_tier_active_days: 7 # >0: seats prefer wallets with a walked event this
                             # recent (0 = legacy lifetime-net_sol ranking)
   watch_tier_trial_days: 7  # freshly graded wallets with no walk history yet
@@ -111,6 +111,12 @@ grade:
   wallet_retry_timeout_s: 180  # one bounded longer retry before giving up
   timeout_retries: 1
   tx_batch_size: 5         # jsonParsed getTransaction responses are huge
+  spare_keys: 0            # revalidation police: claim this many spare Helius
+                           # keys from data/rpc-keyring.json (labeled
+                           # assigned_to: reval-pool), each HARD-rationed to
+                           # monthly_credits/31 minus 20% headroom so a month
+                           # of re-checks can never burn a key in a day
+  spare_key_monthly_credits: 1000000  # free-tier Helius pool per spare key
 
 scout:                     # smart-wallet auto-discovery
   winners_to_sample: 6     # already-pumped tokens to pull profit-takers from
