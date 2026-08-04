@@ -353,12 +353,29 @@ async def run_plan(
         await client.disconnect()
 
 
-def _add_runtime_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--env", default=DEFAULT_ENV)
-    parser.add_argument("--session", default=DEFAULT_SESSION)
-    parser.add_argument("--bot", default=DEFAULT_BOT)
-    parser.add_argument("--wait-seconds", type=float, default=2.0)
-    parser.add_argument("--limit", type=int, default=8)
+def _add_runtime_args(
+    parser: argparse.ArgumentParser,
+    *,
+    suppress_defaults: bool = False,
+) -> None:
+    """Declare the runtime flags on `parser`.
+
+    `suppress_defaults=True` is required for the subcommand parent parser.
+    argparse parses a subcommand into a FRESH namespace and then copies every
+    key onto the parent namespace (`_SubParsersAction.__call__`), so a parent
+    parser that re-declares these flags with real defaults silently overwrites
+    whatever the user passed BEFORE the subcommand. SUPPRESS leaves the key out
+    of the subnamespace unless it was actually given, so the pre-subcommand
+    value survives.
+    """
+    def default(value: Any) -> Any:
+        return argparse.SUPPRESS if suppress_defaults else value
+
+    parser.add_argument("--env", default=default(DEFAULT_ENV))
+    parser.add_argument("--session", default=default(DEFAULT_SESSION))
+    parser.add_argument("--bot", default=default(DEFAULT_BOT))
+    parser.add_argument("--wait-seconds", type=float, default=default(2.0))
+    parser.add_argument("--limit", type=int, default=default(8))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -367,7 +384,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_runtime_args(parser)
     runtime_parent = argparse.ArgumentParser(add_help=False)
-    _add_runtime_args(runtime_parent)
+    _add_runtime_args(runtime_parent, suppress_defaults=True)
 
     subparsers = parser.add_subparsers(dest="action", required=True)
     subparsers.add_parser(

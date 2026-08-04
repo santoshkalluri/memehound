@@ -67,4 +67,3 @@ def test_config_slot_exists_and_defaults_empty(cfg):
     assert cfg.pumpportal.account_trades is False
     assert cfg.solanatracker.enabled is False
     assert cfg.fees.priority_estimate is False
-    assert cfg.jito.tip_floor is False

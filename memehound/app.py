@@ -1289,16 +1289,6 @@ class App:
             from .fees import PriorityFees
             self.trader.fees = PriorityFees(
                 self.rpc, ttl_s=float(getattr(fcfg, "cache_s", 30)))
-        # SolanaTracker slow-path intel (solanatracker.enabled + key):
-        # monthly budget guard is shared by the leaderboard loop and the
-        # first-buyers evidence hook
-        from . import solanatracker as st_mod
-        self.st_budget = st_mod.budget_for(cfg, say=self.log)
-        self._st_intel_at: dict[str, float] = {}
-        self.jitotips = None            # JitoTipFloor, armed inside watch()
-        stcfg = getattr(cfg, "solanatracker", object())
-        if st_mod.enabled(cfg) and bool(getattr(stcfg, "first_buyers", True)):
-            self.trader.token_intel = self._st_token_intel
         self.loglines: deque[str] = deque(maxlen=30)
         self.launchlane = None          # set in watch() when the lane runs
         # page-2 growth board: mint -> today's-move tracker, persisted so a
@@ -1431,56 +1421,6 @@ class App:
         self.moonerflag.force_disabled = True   # viewer never pings/refires
         self.log("👓 daemon owns the book — running read-only")
 
-    async def _st_token_intel(self, tok: Token):
-        """SolanaTracker first-buyer evidence for a coin entering the copy
-        path — audit + token fields only, NOT a gate (research 2026-07-11:
-        first-buyer graphs are the insider proxy nothing else provides).
-        One lookup per mint per TTL; the monthly budget guard caps it."""
-        from . import solanatracker as st_mod
-        stcfg = getattr(self.cfg, "solanatracker", object())
-        ttl = max(0.25, float(getattr(stcfg, "first_buyers_ttl_h", 24))) * 3600
-        now = time.time()
-        if now - self._st_intel_at.get(tok.mint, 0.0) < ttl:
-            return
-        self._st_intel_at[tok.mint] = now
-        if len(self._st_intel_at) > 500:      # bounded, oldest out
-            for m, _ in sorted(self._st_intel_at.items(),
-                               key=lambda kv: kv[1])[:100]:
-                self._st_intel_at.pop(m, None)
-        try:
-            summary = await st_mod.first_buyers(self.cfg, self.st_budget,
-                                                tok.mint)
-        except Exception:
-            summary = None
-        if not summary:
-            keys = getattr(st_mod, "last_unparsed_keys", None)
-            if keys and not getattr(self, "_st_shape_warned", False):
-                self._st_shape_warned = True
-                self.log(f"🧾 st first-buyers payload shape unrecognized — "
-                         f"row keys: {keys} (evidence stays unknown, "
-                         f"never fiction)")
-                self.audit.write("api", "st-first-buyers", decision="skip",
-                                 reason="unparsed-shape",
-                                 evidence={"keys": keys})
-            return
-        tok.st_first_buyers = int(summary["first_buyers"])
-        tok.st_first_buyers_holding = int(summary["holding"])
-        tok.st_first_buyers_sold_pct = float(summary["sold_pct"])
-        # the check completes AFTER the position was stamped — backfill the
-        # evidence card so "buyers-in" is knowledge, not ·unknown (persisted
-        # by the trader's next save; no extra API call, this one already ran)
-        pos = self.trader.positions.get(tok.mint)
-        if pos is not None and isinstance(getattr(pos, "evidence", None),
-                                          dict):
-            pos.evidence.update(fb_total=tok.st_first_buyers,
-                                fb_holding=tok.st_first_buyers_holding,
-                                fb_sold_pct=tok.st_first_buyers_sold_pct)
-        self.audit.write("token", "st-first-buyers", mint=tok.mint,
-                         decision="evidence", reason="copy-path-open",
-                         evidence=summary)
-        self.log(f"🧾 {tok.symbol}: {summary['first_buyers']} first buyers, "
-                 f"{summary['sold_pct']:.0f}% fully out (ST evidence, "
-                 f"not a gate)")
 
     async def resolve_token(self, mint: str) -> Token | None:
         tok = self.scanner.tokens.get(mint)
@@ -2158,6 +2098,10 @@ class App:
             # x-wave correlates with our own records before nominating:
             # rug-lineage coins shilled on X are refused at the door
             self.kolbook.blocked = self.trader.v2gate.reason
+            # AG curated alerts -> radar eyes (Tier 1, user-approved
+            # 2026-07-31): nomination only, every gate still judges
+            from .agbook import AgNominator
+            self.scanner.ag_nominate = AgNominator().mints
             # v2 seam #3 (shadow): ears tee into a spine journal when
             # v2.spine_shadow is on; tee() is the plain callback when off
             self.spineshadow = SpineShadow(self.cfg, self.log)
@@ -2379,80 +2323,6 @@ class App:
                                  f"({len(self.store.graded)} wallets graded all-time)")
                 except Exception as e:
                     self.log(f"scout error: {e!r}")
-
-        async def solanatracker_loop():
-            """Nightly SolanaTracker leaderboard pull → grader CANDIDATES on
-            the import channel (via=st-leader): the chain grader stays the
-            judge, adopt_import_passers handles adoption. A state file keeps
-            the nightly clock across restarts, and the shared monthly budget
-            guard caps the whole channel (free tier: 2.5k calls/mo per
-            the dashboard — first-buyers keeps 5/day back for this)."""
-            from . import solanatracker as st_mod
-            stcfg = getattr(self.cfg, "solanatracker", object())
-            if not (st_mod.enabled(self.cfg)
-                    and bool(getattr(stcfg, "leaderboard", True))):
-                return
-            every = max(1.0, float(
-                getattr(stcfg, "leaderboard_every_h", 24))) * 3600
-            state_path = os.path.join(self.cfg.data_dir,
-                                      "solanatracker-leaderboard.json")
-
-            def last_pull() -> float:
-                try:
-                    with open(state_path, encoding="utf-8") as fh:
-                        return float(json.load(fh)["at"])
-                except (OSError, ValueError, KeyError):
-                    return 0.0
-
-            grade_url = getattr(getattr(self.cfg, "grade", object()),
-                                "rpc_url", "") or ""
-            grade_rpc = Rpc(grade_url) if grade_url else self.rpc
-            while not stop.is_set():
-                if time.time() - last_pull() >= every:
-                    try:
-                        cap = int(getattr(stcfg,
-                                          "leaderboard_grade_per_pull", 20))
-                        wallets = await st_mod.leaderboard_wallets(
-                            self.cfg, self.st_budget,
-                            limit=int(getattr(stcfg,
-                                              "leaderboard_limit", 100)))
-                        fresh = [w for w in wallets
-                                 if w not in self.store.wallets
-                                 and not self.store.graded_recently(
-                                     w, self.cfg.scout.regrade_after_h)]
-                        for w in fresh[:cap]:
-                            self.audit.write(
-                                "scout", "nomination", wallet=w,
-                                decision="grade", reason="st-leaderboard",
-                                evidence={"via": "st-leader"})
-                        try:
-                            tmp = state_path + ".tmp"
-                            with open(tmp, "w", encoding="utf-8") as fh:
-                                json.dump({"at": time.time()}, fh)
-                            os.replace(tmp, state_path)
-                        except OSError:
-                            pass
-                        if fresh:
-                            self.log(f"🏆 solanatracker leaderboard: grading "
-                                     f"{min(cap, len(fresh))} of "
-                                     f"{len(wallets)} nominated wallet(s) — "
-                                     f"chain grader decides")
-                            stats = await grade_wallets(
-                                self, fresh[:cap], rpc=grade_rpc,
-                                via="st-leader", progress=self.log)
-                            self.log(f"🏆 st-leader graded "
-                                     f"{stats['graded']}: {stats['passed']} "
-                                     f"passed the bar")
-                        elif wallets:
-                            self.log("🏆 solanatracker leaderboard: no new "
-                                     "candidates (all known)")
-                    except Exception as e:
-                        self.log(f"solanatracker leaderboard error: {e!r}")
-                try:
-                    await asyncio.wait_for(stop.wait(), timeout=600)
-                    return
-                except asyncio.TimeoutError:
-                    pass
 
         async def ear_grader_loop():
             """Ear arrivals (GMGN TG / Cielo → v2 Wallet Book) flow into the
@@ -2757,20 +2627,9 @@ class App:
         tasks = [asyncio.create_task(scan_loop()),
                  asyncio.create_task(self.tracker.run(stop)),
                  asyncio.create_task(scout_loop()),
-                 asyncio.create_task(solanatracker_loop()),
                  asyncio.create_task(ear_grader_loop()),
                  asyncio.create_task(tick_loop()),
                  asyncio.create_task(ui_command_loop())]
-        # jito tip-floor poller (jito.tip_floor): free landed-tip percentiles
-        # journaled for the day live fills start bidding real tips
-        jcfg = getattr(self.cfg, "jito", object())
-        if bool(getattr(jcfg, "tip_floor", False)):
-            from .jito import JitoTipFloor
-            self.jitotips = JitoTipFloor(
-                self.cfg.data_dir, self.log,
-                poll_s=float(getattr(jcfg, "poll_s", 300)),
-                file_max_mb=float(getattr(jcfg, "file_max_mb", 5)))
-            tasks.append(asyncio.create_task(self.jitotips.run(stop)))
         # position warden (warden.enabled + alchemy.warden_url): re-verifies
         # authorities/t22/top10 on HELD coins — entry safety is a snapshot.
         # The "has positions" gate lives inside its loop (budget guard), so
@@ -3297,9 +3156,9 @@ async def grade_wallets(app, wallets: list[str], *, rpc=None, progress=None,
     """Grade wallet imports defensively: bounded, resumable, grade-only.
 
     `via` tags the graded.json rows with the nomination channel ("import"
-    for wallet files, "st-leader" for the SolanaTracker leaderboard) —
-    provenance for later hit-rate analysis; both ride the same
-    adopt_import_passers adoption path."""
+    for wallet files, "tg-ear" for the TG/Cielo ears, etc.) — provenance
+    for later hit-rate analysis; all ride the same adopt_import_passers
+    adoption path."""
     rpc = rpc or app.rpc
     scfg = app.cfg.scout
     gcfg = getattr(app.cfg, "grade", object())

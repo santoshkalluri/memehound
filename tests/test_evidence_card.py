@@ -28,9 +28,6 @@ def killer_tok():
     t.tape_organic = 30.0
     t.smart_buyers = {"w1"}                 # quorum 1/2
     t.first_seen_price = 0.2                # entry 1.0 -> 5x above first sight
-    t.st_first_buyers = 100
-    t.st_first_buyers_holding = 0
-    t.st_first_buyers_sold_pct = 100.0
     return t
 
 
@@ -50,7 +47,6 @@ def test_open_stamps_evidence_blob(cfg):
     assert ev["quorum"] == 1
     assert ev["organic"] == 30.0
     assert ev["first_seen_px"] == 0.2
-    assert ev["fb_total"] == 100 and ev["fb_holding"] == 0
 
 
 def test_evidence_survives_restart(cfg):
@@ -60,7 +56,7 @@ def test_evidence_survives_restart(cfg):
     t.save()
     t2 = Trader(cfg, cfg.data_dir)
     ev = t2.positions["MINT1"].evidence
-    assert ev["phase"] == "distribution" and ev["fb_holding"] == 0
+    assert ev["phase"] == "distribution" and ev["quorum"] == 1
 
 
 def test_old_positions_without_blob_still_load():

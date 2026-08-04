@@ -360,7 +360,8 @@ class Trader:
         self.fees = None            # PriorityFees (fees.priority_estimate):
                                     # recommended fee recorded on every fill
         self.token_intel = None     # async callable(tok): slow-path token
-                                    # evidence on opens (SolanaTracker)
+                                    # evidence on opens (unwired; SolanaTracker
+                                    # removed 2026-07-31, generic hook kept)
         self.launch_birth = None    # callable mint -> create-time epoch from
                                     # the launch lane's LIVE watch map (app
                                     # wires it) — the newborn gate's clock
@@ -2306,8 +2307,7 @@ class Trader:
         if not qty or not entry:
             return False
         # evidence-card blob: what was KNOWN at this moment, persisted so the
-        # card never has to reconstruct history. st-first-buyers lands ~1s
-        # later (fire-and-forget below) — the app backfills those fields.
+        # card never has to reconstruct history.
         proven = (set(tok.smart_buyers or ())
                   | set((tok.inflow_proven or {}).keys()))
         age_at = tok.trade_age_min
@@ -2318,9 +2318,6 @@ class Trader:
             "quorum": len(proven),
             "first_seen_px": tok.first_seen_price,
             "age_min": round(age_at, 1) if age_at is not None else None,
-            "fb_total": tok.st_first_buyers,
-            "fb_holding": tok.st_first_buyers_holding,
-            "fb_sold_pct": tok.st_first_buyers_sold_pct,
             "insider_flow": self.insiderflow.state(tok.mint),
         }
         pos = Position(mint=tok.mint, symbol=tok.symbol, entry_price=entry,

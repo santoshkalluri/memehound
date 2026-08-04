@@ -15,6 +15,7 @@ import time
 from contextlib import suppress
 from datetime import datetime
 
+from . import gmgn_meter
 from .http import HTTP
 from .models import QUOTE_MINTS, SOL_MINT
 
@@ -28,7 +29,6 @@ JUPITER_KEY = ""    # portal key slot 1 — set from config at app startup
 JUPITER_KEY_2 = ""  # portal key slot 2 — two free keys round-robin so the
                     # pair carries ~2 rps (1 rps each; the alchemy-fleet
                     # shard pattern). Empty slots = keyless lite tier.
-PUMP = "https://frontend-api.pump.fun"
 
 _jup_key_n = 0      # round-robin cursor across the configured key slots
 
@@ -445,11 +445,15 @@ async def _gmgn_json(args: list[str], timeout: float = 25.0):
     env = os.environ.copy()
     if GMGN_KEY:
         env["GMGN_API_KEY"] = GMGN_KEY
+    weight = _gmgn_weight(args)
     try:
         async with _gmgn_cli_sem:
             if _gmgn_backoff_active():
+                # may_flush=False: no disk write while _gmgn_cli_sem is held.
+                gmgn_meter.record(args, "skipped_backoff", weight,
+                                  may_flush=False)
                 return None
-            await _gmgn_wait_for_budget(_gmgn_weight(args))
+            await _gmgn_wait_for_budget(weight)
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
@@ -457,12 +461,24 @@ async def _gmgn_json(args: list[str], timeout: float = 25.0):
                 env=env,
             )
             out, err = await _communicate_or_kill(proc, timeout)
-    except (OSError, asyncio.TimeoutError):
+    except asyncio.TimeoutError:
+        gmgn_meter.record(args, "timeout", weight)
+        return None
+    except OSError:
+        gmgn_meter.record(args, "error", weight)
         return None
     if proc.returncode != 0:
         msg = (err + b"\n" + out).decode("utf-8", "replace")
+        was = _gmgn_backoff_until
         _gmgn_note_rate_limit(msg)
+        # The only 429 signal this code actually has: _gmgn_note_rate_limit
+        # pushed the backoff out. Everything else is an undifferentiated
+        # non-zero exit — do not invent finer categories than that.
+        gmgn_meter.record(
+            args, "rate_limited" if _gmgn_backoff_until > was else "failed",
+            weight)
         return None
+    gmgn_meter.record(args, "ok", weight)
     return _json_from_stdout(out.decode("utf-8", "replace"))
 
 
@@ -1104,17 +1120,6 @@ async def birdeye_top_traders(mint: str, limit: int = 10) -> list[str]:
     items = ((res or {}).get("data") or {}).get("items") or []
     return [it["owner"] for it in items
             if isinstance(it, dict) and it.get("owner")]
-
-
-# ------------------------------------------------------------------- Pump.fun
-
-async def pump_recent() -> list[str]:
-    """Fresh pump.fun launches. Cloudflare often blocks datacenter IPs; bonus only."""
-    res = await HTTP.get_json(
-        f"{PUMP}/coins?limit=30&sort=created_timestamp&order=DESC", tries=1)
-    if not isinstance(res, list):
-        return []
-    return [c.get("mint") for c in res if isinstance(c, dict) and c.get("mint")]
 
 
 # ------------------------------------------------------------------- RugCheck

@@ -30,11 +30,9 @@ PUBLIC_PATH_HOSTS = {
     "api.rugcheck.xyz",
     "lite-api.jup.ag",
     "api.jup.ag",                  # keyed tier: the key rides a header,
-    "data.solanatracker.io",       # never the path/query on these hosts
-    "bundles.jito.wtf",
+                                   # never the path/query on these hosts
     "api.mainnet-beta.solana.com",
     "mainnet.helius-rpc.com",
-    "frontend-api.pump.fun",
     "public-api.birdeye.so",
 }
 

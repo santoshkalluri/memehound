@@ -103,22 +103,6 @@ def test_hold_share_subtracts_sells(cfg):
     assert n == 3 and abs(share - 2 / 3) < 1e-9
 
 
-def test_first_buyers_degenerate_parse_reports_unknown():
-    from memehound import solanatracker as st
-
-    rows = [{"wallet": f"W{i}", "mystery_field": 5} for i in range(10)]
-    assert st.summarize_first_buyers(rows) is None      # fiction refused
-    assert st.last_unparsed_keys is not None
-
-    real = [{"wallet": "A", "holding": 50.0, "bought": 100.0,
-             "realized": 12.0},
-            {"wallet": "B", "holding": 0.0, "bought": 100.0,
-             "realized": -3.0}]
-    out = st.summarize_first_buyers(real)
-    assert out["first_buyers"] == 2 and out["holding"] == 1
-    assert out["sold_pct"] == 50.0
-
-
 def test_mooner_flag_accum_trigger(cfg):
     import os
 

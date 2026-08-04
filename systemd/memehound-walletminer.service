@@ -1,0 +1,25 @@
+[Unit]
+Description=memehound wallet miner — GMGN winner collection (step 2, COLLECTION ONLY)
+Documentation=file:///home/user/f2/memehound/projectmap/research-queue/step2-spec.md
+After=default.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/user/f2/memehound
+Environment=PYTHONUNBUFFERED=1
+# Its OWN call meter. gmgn_meter loads the day's totals once per process and
+# then rewrites the whole file (gmgn_meter.py:114-123), so sharing
+# data/gmgn-spent.json with the bot would make the two processes clobber each
+# other's counts and silently corrupt the bot's number.
+Environment=MEMEHOUND_GMGN_METER_PATH=/home/user/f2/memehound/data/gmgn-walletminer-spent.json
+ExecStart=/home/user/f2/memehound/.venv/bin/python -m memehound.walletminer --loop
+Restart=always
+RestartSec=30
+# Lowest priority of anything in this project: it is research collection and
+# must never compete with the bot for CPU.
+Nice=10
+StandardOutput=append:/home/user/f2/memehound/data/walletminer.log
+StandardError=append:/home/user/f2/memehound/data/walletminer.log
+
+[Install]
+WantedBy=default.target

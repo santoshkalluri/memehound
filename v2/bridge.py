@@ -31,6 +31,71 @@ TICK_EVERY_S = 300.0
 EAR_UNGRADED_FRESH_S = 48 * 3600   # an ear wallet stays a grading candidate…
 EAR_UNGRADED_CAP = 400             # …this long; newest-first, capped
 
+# v1's own Helius subscriptions, mirrored so the Cielo tier can avoid them
+# (Cielo is a separate free tracker; a seat spent on a wallet we already
+# stream buys no coverage). Mirrors app.py:1319-1354 — copy roster
+# (tracked.json, priority 0), sensors (sensors.json, 50), slow roster
+# (slow-tracked.json, 10) and the watch tier (80).
+STREAM_ROSTERS = ("tracked.json", "sensors.json", "slow-tracked.json")
+# config.yaml tracker.watch_tier_max. Duplicated rather than imported: v2 is
+# deliberately stdlib-only and reads no v1 config. projectmap/verify_page.py
+# asserts this against the live config, so drift fails the guard.
+WATCH_TIER_MAX = 500
+WATCH_TIER_MIN_CLOSED = 3          # app.py:1350
+
+
+def read_roster_file(data_dir: str, name: str) -> set:
+    """A v1 roster file as a set: a {wallet: state} map or a bare list.
+
+    An unreadable file yields the EMPTY set rather than raising. For the
+    streamed set that is the safe direction: a roster we cannot read makes
+    its wallets look un-streamed, which only ever protects them.
+    """
+    try:
+        with open(os.path.join(data_dir, name), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return set()
+    if isinstance(data, dict):
+        return {str(w) for w in data}
+    return {str(w.get("wallet") if isinstance(w, dict) else w)
+            for w in data or ()}
+
+
+def compute_streamed(data_dir: str, graded: dict | None = None) -> set:
+    """v1's own Helius subscription set — the ONE implementation of the rule.
+
+    Mirrors app.py:1319-1354: the copy roster (tracked.json, priority 0), the
+    sensors (sensors.json, 50), the slow roster (slow-tracked.json, 10) and
+    the watch tier — the top WATCH_TIER_MAX of graded.json by `net_sol`, kept
+    to wallets with a positive `net_sol` and at least WATCH_TIER_MIN_CLOSED
+    closed trades (priority 80).
+
+    Raises if graded.json cannot be read. Every caller MUST treat that as
+    "nothing is known to be streamed" and fall back to its safest behaviour;
+    a silently empty set here is how Cielo seats get spent on wallets we
+    already stream, and how a Cielo-only wallet could get deleted.
+
+    Used by `Bridge._recompute_streamed` (which tier gets a Cielo seat) and by
+    `memehound.cielo_sync.read_streamed` (which copy-roster wallets may be
+    freed from a Cielo seat). They MUST agree: if the allocator says a wallet
+    is streamed and so does not deserve a seat, the sync has to be allowed to
+    take that seat back.
+    """
+    if graded is None:
+        with open(os.path.join(data_dir, "graded.json"), encoding="utf-8") as fh:
+            graded = json.load(fh)
+    already = set()
+    for name in STREAM_ROSTERS:
+        already |= read_roster_file(data_dir, name)
+    ranked = sorted(
+        ((w, float(g.get("net_sol") or 0.0)) for w, g in graded.items()
+         if w not in already and float(g.get("net_sol") or 0.0) > 0
+         and int(g.get("closed_trades") or 0) >= WATCH_TIER_MIN_CLOSED),
+        key=lambda kv: kv[1], reverse=True)
+    return already | {w for w, _ in ranked[:WATCH_TIER_MAX]}
+
+
 # forensics doctrine (mirrors memehound/forensics.py `blocked`):
 CREATOR_RUGS_BLOCK = 1
 CREATOR_DEATHS_BLOCK = 3
@@ -301,6 +366,12 @@ class Bridge:
         self._last_book_snapshot = time.time()  # relative to process start
         self._last_tick = 0.0
         self._dirty = 0
+        # Wallets v1 already streams itself. Filled by seed_wallets(), which
+        # the first tick calls before the first snapshot — but a bare set()
+        # here would silently hand Cielo wallets we already stream if that
+        # order ever changed, so it is computed up front instead.
+        self._streamed: set[str] = set()
+        self._recompute_streamed()
 
     # -- wallet sightings from any ear (TG wallet-track, Cielo, ...) -----------
     def _on_wallet(self, ev: Event) -> None:
@@ -340,11 +411,30 @@ class Bridge:
         self.seed_wallets()
         return True
 
+    # -- what v1 already streams (so Cielo does not pay for it twice) -----------
+    def _read_roster(self, name: str) -> set:
+        """A {wallet: state} map or a bare list of wallets, as a set."""
+        return read_roster_file(self.data_dir, name)
+
+    def _recompute_streamed(self, graded: dict | None = None) -> set:
+        """Reproduce v1's own Helius subscription set (app.py:1319-1354).
+
+        A read failure KEEPS the previous set rather than shrinking it: an
+        empty set silently means "nothing is streamed", which would refill
+        Cielo with the very wallets this exists to keep out.
+        """
+        try:
+            self._streamed = compute_streamed(self.data_dir, graded)
+        except Exception:
+            pass
+        return self._streamed
+
     # -- seed the Wallet Book from v1's earned corpus ----------------------------
     def seed_wallets(self) -> dict:
         """Import graded.json/tracked.json/sensors.json (read-only) so lanes,
         grades and transport tiers exist before external wallet feeds arrive."""
         counts = {"graded": 0, "tracked": 0, "sensors": 0}
+        graded: dict | None = None
         path = os.path.join(self.data_dir, "graded.json")
         if os.path.exists(path):
             with open(path, encoding="utf-8") as fh:
@@ -369,6 +459,9 @@ class Bridge:
                     for w in json.load(fh):
                         self.wallets.see(w)
                         counts[name] += 1
+        # graded.json is already parsed above; reuse it rather than re-reading
+        # 2.5MB of JSON on the 60s export cadence.
+        self._recompute_streamed(graded)
         return counts
 
     # -- creator/funder rug lineage -> token-level blocks (the EVA fix) --------
@@ -469,7 +562,7 @@ class Bridge:
     def snapshot_light(self) -> None:
         """The small derived exports v1 actually reads (seams #1/#2) — cheap
         enough for the 60s cadence; the multi-hundred-MB book is not."""
-        assigned = self.wallets.allocate_transport()
+        assigned = self.wallets.allocate_transport(streamed=self._streamed)
         for path, obj in ((self.lineage_path, self.lineage),
                           (self.blocked_path, self.blocked_map()),
                           (os.path.join(self.state_dir, "hot.json"),

@@ -166,3 +166,7 @@ def test_finalize_writes_outcome_row(cfg):
     rows = [json.loads(ln) for ln in open(path)]
     assert rows[-1]["mint"] == "M" and rows[-1]["outcome"] == "graduated"
     assert rows[-1]["wave"] == 4.0 and rows[-1]["qualified"] is False
+    # 2026-07-31 fix: t0 is the real creation time (Launch.t0), distinct
+    # from t (outcome/finalize time) — both must be present and t0 < t.
+    assert rows[-1]["t0"] == round(l.t0, 3)
+    assert rows[-1]["t0"] < rows[-1]["t"]

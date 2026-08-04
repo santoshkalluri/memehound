@@ -17,7 +17,7 @@ dev = ["pytest>=7"]
 telegram = ["telethon>=1.36"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "v2/tests"]
 
 [tool.setuptools]
 packages = ["memehound"]

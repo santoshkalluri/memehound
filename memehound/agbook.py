@@ -1,0 +1,527 @@
+"""AG (Alpha Gardeners) alert grader — standalone sidecar, zero app touches.
+
+Tails data/ag-alerts.jsonl (the external collector's append-only capture of
+AG's Telegram channels), treats the FIRST capture of each source_key as the
+call, and grades every call at +15m/+60m/+240m the same way Shadow grades
+lanes — so AG feeds end up on the same scoreboard as the gmgn channels.
+
+Design rules (architecture audit 2026-07-31):
+- first capture wins: edit re-captures NEVER create a new call, but a
+  re-capture whose mcap CHANGED is kept as a free later price point
+  (AG live-updates its cards — the feed grades itself where it can);
+- all AG stats used for bucketing (win%, score) come from the first
+  capture only — an edit can add win% after the price already moved;
+- join by mint only, never symbol (clone farms: 191 births share "choo");
+- our-bot context is stamped at finalize time via ONE indexed read-only
+  query per mint (idx_events_mint_t, 0.2 ms) — the mark outlives the
+  ~20-day events retention, so the join is frozen while it's still hot;
+- no-pair / feed-down is None, never 0 — unknown-never-dead;
+- own price budget (DexScreener batch, ~2 rps) — the app's price-fill
+  cap (40 mints/scan) is the bot's, not ours, and must not be starved.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sqlite3
+import time
+from collections import Counter, defaultdict
+from pathlib import Path
+
+import httpx
+
+ROOT = Path(__file__).resolve().parents[1]
+DATA = ROOT / "data"
+ALERTS = DATA / "ag-alerts.jsonl"
+MARKS = DATA / "ag-marks.jsonl"
+BOOK = DATA / "ag-book.json"
+STATE = DATA / "agbook-state.json"
+EVENTS_DB = DATA / "memehound.db"
+LEDGER = DATA / "ledger.jsonl"
+
+CHECKPOINTS = {"p15": 900, "p60": 3600, "p240": 14400}
+FINAL_GRACE_S = 1800          # keep retrying p240 this long past due
+FREEBIE_WINDOW = (0.75, 1.5)  # edit re-capture usable for a checkpoint if
+                              # its age/offset ratio falls in this band
+SEEN_TTL_S = 48 * 3600        # dedupe memory for collector restarts
+DEX_BATCH = 30
+DEX_RPS = 2.0
+DB_TIMEOUT_S = 5.0            # house floor for reading live sqlite (WAL)
+STALE_CALL_S = 900            # capture lagging its message stamp by more
+                              # than this is history, not a live call
+
+B58 = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
+
+# alert types that are CALLS worth grading. Sells, birth firehose cards and
+# pool listings are context, not calls.
+GRADE_TYPES = {
+    "god_mode_sm_fomo", "sm_buy", "fomo", "moon_finder", "bullish_bonding",
+    "convinced_swap", "smart_money_buying_swap", "kyc_freshy_buy",
+    "two_unq_freshies", "three_unq_freshies", "four_unq_freshies",
+    "five_unq_freshies", "first_swap", "low_cap", "launchpads",
+    "smart_tracker", "freshy_buy", "bonded",
+}
+
+
+def classify(row: dict) -> str | None:
+    """Normalize the collector's alert_type into a gradable kind.
+
+    The god-mode tier group mirrors every single-SM buy under the same
+    trailing #god_mode_sm tag as the real 3-wallet ping; only #SM_FOMO_BUY
+    in the card body marks the ping (collector fix pending — split here
+    so the 52%-win flagship never grades as single-buy soup).
+    """
+    at = row.get("alert_type") or ""
+    raw = row.get("raw") or ""
+    if "#SM_FOMO_BUY" in raw:
+        return "god_mode_sm_fomo"
+    if at == "god_mode_sm":
+        return "sm_buy"
+    if at in GRADE_TYPES:
+        return at
+    return None
+
+
+# alert kinds strong enough to put a coin in front of radar (Tier 1 "eyes",
+# user-approved 2026-07-31): every existing gate still judges the coin — this
+# only guarantees AG's curated picks get EXAMINED. The single-SM-buy /
+# generic-freshy noise tiers and the birth firehose stay out.
+NOMINATE_KINDS = {
+    "god_mode_sm_fomo", "fomo", "moon_finder", "bullish_bonding",
+    "convinced_swap", "smart_money_buying_swap", "kyc_freshy_buy",
+    "two_unq_freshies", "three_unq_freshies", "four_unq_freshies",
+    "five_unq_freshies", "first_swap", "low_cap", "launchpads",
+    "smart_tracker",
+}
+NOMINATE_COOLDOWN_S = 1800
+NOMINATE_MAX_PER_SCAN = 30
+
+
+class Tail:
+    """Restart-proof jsonl tailer: byte offset + inode, truncation-aware."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.offset = 0
+        self.inode = None
+
+    def read(self):
+        try:
+            st = os.stat(self.path)
+        except FileNotFoundError:
+            return
+        if self.inode is not None and (st.st_ino != self.inode
+                                       or st.st_size < self.offset):
+            self.offset = 0  # rotated or truncated: start over
+        self.inode = st.st_ino
+        with open(self.path, "r", encoding="utf-8", errors="replace") as f:
+            f.seek(self.offset)
+            for line in f:
+                if not line.endswith("\n"):
+                    break  # partial write; re-read next pass
+                self.offset += len(line.encode("utf-8", "replace"))
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    yield json.loads(line)
+                except ValueError:
+                    continue
+
+
+class AgNominator:
+    """Feeds AG's curated picks into radar discovery (scanner.ag_nominate).
+
+    Starts at the file's END on first arm — the backlog is history, not a
+    nomination; only alerts that arrive while the bot runs count. Fail-safe:
+    any problem returns [] and the scan proceeds untouched.
+    """
+
+    def __init__(self, path: Path | None = None):
+        self.tail = Tail(path or ALERTS)
+        self._armed = False
+        self._last: dict[str, float] = {}   # mint -> last nomination t
+
+    def mints(self) -> list[str]:
+        try:
+            if not self._armed:
+                # skip everything already on disk
+                try:
+                    st = os.stat(self.tail.path)
+                    self.tail.offset = st.st_size
+                    self.tail.inode = st.st_ino
+                except FileNotFoundError:
+                    pass
+                self._armed = True
+                return []
+            now = time.time()
+            out: list[str] = []
+            for row in self.tail.read():
+                mint = row.get("mint") or ""
+                if not B58.match(mint):
+                    continue
+                kind = classify(row)
+                if kind not in NOMINATE_KINDS:
+                    continue
+                if now - self._last.get(mint, 0.0) < NOMINATE_COOLDOWN_S:
+                    continue
+                self._last[mint] = now
+                out.append(mint)
+                if len(out) >= NOMINATE_MAX_PER_SCAN:
+                    break
+            if len(self._last) > 5000:
+                cutoff = now - NOMINATE_COOLDOWN_S
+                self._last = {m: t for m, t in self._last.items()
+                              if t > cutoff}
+            return out
+        except Exception:
+            return []
+
+
+class Prices:
+    """DexScreener batch mcap reads on our own polite budget."""
+
+    def __init__(self):
+        self._next_at = 0.0
+        self.failures = 0
+
+    def fetch(self, mints: list[str]) -> dict[str, float]:
+        out: dict[str, float] = {}
+        client = httpx.Client(timeout=12.0,
+                              headers={"User-Agent": "memehound-agbook/0.1"})
+        try:
+            for i in range(0, len(mints), DEX_BATCH):
+                batch = mints[i:i + DEX_BATCH]
+                wait = self._next_at - time.monotonic()
+                if wait > 0:
+                    time.sleep(wait)
+                self._next_at = time.monotonic() + 1.0 / DEX_RPS
+                try:
+                    r = client.get("https://api.dexscreener.com/tokens/v1/"
+                                   "solana/" + ",".join(batch))
+                    if r.status_code != 200:
+                        # a feed outage must not masquerade as "no pair"
+                        self.failures += 1
+                        print(f"agbook: dexscreener {r.status_code} "
+                              f"({len(batch)} mints)", flush=True)
+                        continue
+                    for p in r.json() or []:
+                        m = (p.get("baseToken") or {}).get("address")
+                        mc = p.get("marketCap") or p.get("fdv")
+                        if m and mc and (m not in out or mc > out[m]):
+                            out[m] = float(mc)
+                except httpx.HTTPError as e:
+                    self.failures += 1
+                    print(f"agbook: dexscreener error {e!r}", flush=True)
+                    continue
+        finally:
+            client.close()
+        return out
+
+
+class AgBook:
+    def __init__(self, prices: Prices | None = None,
+                 events_db: Path = EVENTS_DB, ledger: Path = LEDGER):
+        self.prices = prices or Prices()
+        self.events_db = events_db
+        self.tail = Tail(ALERTS)
+        self.ledger_tail = Tail(ledger)
+        self.seen: dict[str, float] = {}    # source_key -> first-capture t
+        self.calls: dict[str, dict] = {}    # source_key -> pending call
+        self.mintless: dict[str, dict] = {}  # fresh calls awaiting a mint
+        self.trades: dict[str, list] = defaultdict(list)  # mint -> (t, kind)
+        self.marks_written = 0
+
+    # ---- state
+
+    def load(self):
+        try:
+            s = json.loads(STATE.read_text())
+        except (OSError, ValueError):
+            return
+        self.tail.offset = s.get("offset", 0)
+        self.tail.inode = s.get("inode")
+        self.ledger_tail.offset = s.get("ledger_offset", 0)
+        self.ledger_tail.inode = s.get("ledger_inode")
+        self.seen = {k: float(v) for k, v in s.get("seen", {}).items()}
+        self.calls = s.get("calls", {})
+        self.mintless = s.get("mintless", {})
+
+    def save(self):
+        now = time.time()
+        cutoff = now - SEEN_TTL_S
+        self.seen = {k: t for k, t in self.seen.items() if t > cutoff}
+        # a mint that hasn't arrived within 2h isn't coming
+        self.mintless = {k: c for k, c in self.mintless.items()
+                         if now - c["t0"] < 7200}
+        tmp = STATE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps({
+            "offset": self.tail.offset, "inode": self.tail.inode,
+            "ledger_offset": self.ledger_tail.offset,
+            "ledger_inode": self.ledger_tail.inode,
+            "seen": self.seen, "calls": self.calls,
+            "mintless": self.mintless,
+        }))
+        tmp.replace(STATE)
+
+    # ---- ingest
+
+    def ingest(self, row: dict, now: float | None = None):
+        key = row.get("source_key")
+        mint = row.get("mint") or ""
+        t = float(row.get("t") or 0)
+        if not key or not t:
+            return
+        if key in self.seen:
+            call = self.calls.get(key)
+            mc = row.get("mcap")
+            if call and mc and mc != call.get("last_mcap"):
+                # a real edit (stats changed) = free later price point
+                call["last_mcap"] = mc
+                call.setdefault("freebies", []).append(
+                    [round(t - call["t0"], 1), float(mc)])
+            elif (call is None and key in self.mintless
+                  and B58.match(mint)):
+                # the collector's enrichment pass finally brought the mint
+                # (~20 min after the call) — marry it to the held first
+                # capture. t0 and all bucketing stats stay first-capture
+                # (audit 07-31: the old stale guard silently dropped 18%
+                # of calls this way and biased the exam sample)
+                held = self.mintless.pop(key)
+                held["mint"] = mint
+                self.calls[key] = held
+            return
+        self.seen[key] = t
+        kind = classify(row)
+        if kind is None:
+            return
+        # backfilled history: capture lags the message stamp — a "call" we
+        # first heard about long after it fired can't be entered, only
+        # counted wrong. Skip it (kolbook FRESH_CALL_S doctrine).
+        ma = row.get("message_at")
+        if ma:
+            try:
+                import datetime as _dt
+                msg_t = _dt.datetime.fromisoformat(ma).timestamp()
+                if t - msg_t > STALE_CALL_S:
+                    return
+            except ValueError:
+                pass
+        call = {
+            "kind": kind, "mint": mint, "t0": t,
+            "symbol": row.get("symbol"),
+            "mcap0": float(row["mcap"]) if row.get("mcap") else None,
+            "last_mcap": row.get("mcap"),
+            "ag_score": row.get("ag_score"),
+            "win_pct": row.get("win_prediction_pct"),
+            "kyc": row.get("kyc_count"), "uniq": row.get("uniq_count"),
+            "channel": row.get("channel"),
+            "freebies": [], "cks": {},
+        }
+        if B58.match(mint):
+            self.calls[key] = call
+        else:
+            # fresh call, no mint yet — hold it for the enrichment pass
+            self.mintless[key] = call
+
+    # ---- grading sweep
+
+    def _freebie_for(self, call: dict, offset: int) -> float | None:
+        best = None
+        for dt, mc in call.get("freebies", []):
+            if offset * FREEBIE_WINDOW[0] <= dt <= offset * FREEBIE_WINDOW[1]:
+                if best is None or abs(dt - offset) < abs(best[0] - offset):
+                    best = (dt, mc)
+        return best[1] if best else None
+
+    def sweep(self, now: float | None = None):
+        now = now or time.time()
+        for row in self.tail.read():
+            self.ingest(row, now)
+        self._read_ledger()
+        need: dict[str, list] = defaultdict(list)  # mint -> (key, ck)
+        for key, call in self.calls.items():
+            for ck, offset in CHECKPOINTS.items():
+                if ck in call["cks"]:
+                    continue
+                due = call["t0"] + offset
+                if now < due:
+                    continue
+                free = self._freebie_for(call, offset)
+                # a live fetch is only an honest reading of THIS checkpoint
+                # while we're close to it — a 6h-old call must not get
+                # today's price stamped as its "15 minutes later"
+                late_cap = min(FINAL_GRACE_S, offset)
+                if free is not None:
+                    call["cks"][ck] = free
+                elif now - due <= late_cap:
+                    need[call["mint"]].append((key, ck))
+                else:
+                    call["cks"][ck] = None  # window missed; unknown, not 0
+        if need:
+            got = self.prices.fetch(sorted(need))
+            for mint, wants in need.items():
+                mc = got.get(mint)
+                if mc is None:
+                    continue  # no pair yet; retry until the window closes
+                for key, ck in wants:
+                    self.calls[key]["cks"][ck] = mc
+        done = [k for k, c in self.calls.items()
+                if all(ck in c["cks"] for ck in CHECKPOINTS)]
+        for key in done:
+            self._finalize(key)
+        if done:
+            self.report()
+        self.save()
+
+    # ---- our-bot context
+
+    def _read_ledger(self):
+        for row in self.ledger_tail.read():
+            m = row.get("mint")
+            if m and row.get("kind") in ("open", "close"):
+                self.trades[m].append((float(row.get("t") or 0),
+                                       row["kind"]))
+
+    def _bot_context(self, mint: str, t0: float) -> dict:
+        ctx = {"first_seen_t": None, "seen_before": False,
+               "last_refusal": None}
+        try:
+            con = sqlite3.connect(f"file:{self.events_db}?mode=ro",
+                                  uri=True, timeout=DB_TIMEOUT_S)
+            r = con.execute(
+                "select min(t) from events where mint=?", (mint,)).fetchone()
+            if r and r[0]:
+                ctx["first_seen_t"] = r[0]
+                ctx["seen_before"] = r[0] <= t0
+            r = con.execute(
+                "select reason from events where mint=? and t<=? and "
+                "decision in ('reject','skip') order by t desc limit 1",
+                (mint, t0)).fetchone()
+            if r:
+                ctx["last_refusal"] = r[0]
+            con.close()
+        except sqlite3.Error:
+            pass
+        tr = self.trades.get(mint, [])
+        ctx["traded_before"] = any(t <= t0 for t, k in tr if k == "open")
+        ctx["traded_after"] = any(t > t0 for t, k in tr if k == "open")
+        return ctx
+
+    # ---- marks
+
+    def _finalize(self, key: str):
+        call = self.calls.pop(key)
+        mc0 = call["mcap0"]
+        mark = {
+            "kind": f"ag:{call['kind']}", "mint": call["mint"],
+            "symbol": call["symbol"], "t0": call["t0"],
+            "source_key": key, "channel": call["channel"],
+            "mcap0": mc0, "ag_score": call["ag_score"],
+            "win_pct": call["win_pct"], "kyc": call["kyc"],
+            "uniq": call["uniq"],
+            "freebie_points": len(call.get("freebies", [])),
+        }
+        for ck in CHECKPOINTS:
+            mc = call["cks"].get(ck)
+            mark[ck] = mc
+            mark[f"x{ck[1:]}"] = (round(mc / mc0, 4)
+                                  if mc and mc0 else None)
+        mark.update(self._bot_context(call["mint"], call["t0"]))
+        if mark["first_seen_t"]:
+            mark["our_lead_min"] = round(
+                (call["t0"] - mark["first_seen_t"]) / 60, 1)
+        with open(MARKS, "a", encoding="utf-8") as f:
+            f.write(json.dumps(mark, ensure_ascii=False) + "\n")
+        self.marks_written += 1
+
+    # ---- report card
+
+    @staticmethod
+    def _bucket(wp) -> str:
+        if wp is None:
+            return "wp:none"
+        return "wp:<20" if wp < 20 else "wp:20-50" if wp < 50 else "wp:50+"
+
+    def report(self) -> dict:
+        marks = []
+        try:
+            with open(MARKS, encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        marks.append(json.loads(line))
+                    except ValueError:
+                        continue
+        except OSError:
+            pass
+        book: dict = {"generated_at": time.time(), "n_marks": len(marks),
+                      "kinds": {}, "win_buckets": {}}
+
+        def agg(rows):
+            xs60 = sorted(m["x60"] for m in rows if m.get("x60"))
+            xs240 = sorted(m["x240"] for m in rows if m.get("x240"))
+            xs15 = [m["x15"] for m in rows if m.get("x15")]
+            n = len(rows)
+            return {
+                "n": n,
+                "graded60": len(xs60),
+                "graded240": len(xs240),
+                "med_x60": xs60[len(xs60) // 2] if xs60 else None,
+                "med_x240": xs240[len(xs240) // 2] if xs240 else None,
+                "win1.5_x60": round(sum(x >= 1.5 for x in xs60)
+                                    / len(xs60), 3) if xs60 else None,
+                "win2_x240": round(sum(x >= 2.0 for x in xs240)
+                                   / len(xs240), 3) if xs240 else None,
+                "red_x15": round(sum(x < 0.9 for x in xs15)
+                                 / len(xs15), 3) if xs15 else None,
+                # the owner's "KOL pump" pattern: alert marks a local top,
+                # coin dips, then recovers — red at 15m but green by 4h.
+                # High share = the feed is a buy-the-dip signal, not a
+                # buy-the-alert signal.
+                "dip_recover": (lambda both: round(sum(
+                    m["x15"] < 0.9 < 1.2 < m["x240"] for m in both)
+                    / len(both), 3) if both else None)(
+                    [m for m in rows if m.get("x15") and m.get("x240")]),
+                "seen_before": round(sum(bool(m.get("seen_before"))
+                                         for m in rows) / n, 3) if n else None,
+                "traded": round(sum(bool(m.get("traded_before")
+                                         or m.get("traded_after"))
+                                    for m in rows) / n, 3) if n else None,
+            }
+
+        by_kind = defaultdict(list)
+        by_wp = defaultdict(list)
+        for m in marks:
+            by_kind[m["kind"]].append(m)
+            by_wp[self._bucket(m.get("win_pct"))].append(m)
+        for k, rows in sorted(by_kind.items()):
+            book["kinds"][k] = agg(rows)
+        for k, rows in sorted(by_wp.items()):
+            book["win_buckets"][k] = agg(rows)
+        tmp = BOOK.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(book, indent=2, ensure_ascii=False))
+        tmp.replace(BOOK)
+        return book
+
+
+def main():
+    ap = argparse.ArgumentParser(description="AG alert grader (sidecar)")
+    ap.add_argument("--loop", action="store_true")
+    ap.add_argument("--interval", type=float, default=60.0)
+    args = ap.parse_args()
+    book = AgBook()
+    book.load()
+    while True:
+        book.sweep()
+        n_pend = len(book.calls)
+        print(f"agbook: {n_pend} pending, {book.marks_written} marks written",
+              flush=True)
+        if not args.loop:
+            break
+        time.sleep(args.interval)
+
+
+if __name__ == "__main__":
+    main()

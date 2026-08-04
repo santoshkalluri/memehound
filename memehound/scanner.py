@@ -254,6 +254,7 @@ class Scanner:
         self.v2hot = HotFeed(cfg)          # seam #2, off unless v2.book_radar
         self.launch_recheck = None         # app wires LaunchLane.recheck_due
         self.x_wave = None                 # app wires KolBook.wave_mints
+        self.ag_nominate = None            # app wires AgNominator.mints
         self.foreign_births = None         # app wires feed.drain_foreign
         self.enricher = safety.Enricher(rpc, cfg)
         self.tokens: dict[str, Token] = {}
@@ -363,6 +364,14 @@ class Scanner:
             try:
                 for m in self.x_wave():
                     add(m, "x-wave")
+            except Exception:
+                pass
+        # AG curated alerts (Tier 1 "eyes"): the pick enters discovery and
+        # every existing gate judges it — nomination is not permission
+        if self.ag_nominate is not None:
+            try:
+                for m in self.ag_nominate():
+                    add(m, "ag-alert")
             except Exception:
                 pass
         # foreign-launchpad births (bonk/moonshot/... ride PumpPortal's

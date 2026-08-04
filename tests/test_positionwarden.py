@@ -138,67 +138,6 @@ def test_small_drift_and_rpc_miss_do_nothing(cfg):
     assert "MINT1" in t2.positions and w2.baselines == {}
 
 
-# -- solscan holder-count second source (solscan.py) -----------------------------
-
-def solscan_cfg(cfg, drain=30.0, every=0.0):
-    cfg._d["solscan_key"] = "k1"
-    cfg._d["solscan"]["enabled"] = True
-    cfg._d["solscan"]["holders_every_s"] = every
-    cfg._d["solscan"]["holder_drain_pct"] = drain
-    return cfg
-
-
-def fake_holders(monkeypatch, counts):
-    seq, calls = list(counts), []
-
-    async def fake(_cfg, _budget, mint):
-        calls.append(mint)
-        return seq.pop(0) if len(seq) > 1 else seq[0]
-    monkeypatch.setattr("memehound.solscan.holder_count", fake)
-    return calls
-
-
-def test_holder_drain_marks_position(cfg, monkeypatch):
-    audit = RecordingAudit()
-    fake_holders(monkeypatch, [1000, 650])       # -35% < the 30% drain line
-    w, t = make_warden(solscan_cfg(warden_cfg(cfg)),
-                       FakeRpc([good_info()], [30.0]), audit)
-    run(w.check_once())                          # first pass: baseline 1000
-    assert t.positions["MINT1"].risk_flags == []
-    run(w.check_once())
-    assert "warden-holder-drain" in t.positions["MINT1"].risk_flags
-    row = [r for r in audit.rows if r["action"] == "warden_mark"][-1]
-    assert row["reason"] == "warden-holder-drain"
-    assert row["evidence"]["holders"] == 650
-    assert row["evidence"]["baseline_holders"] == 1000
-
-
-def test_stable_holders_never_mark(cfg, monkeypatch):
-    fake_holders(monkeypatch, [1000, 900])       # -10% > the 30% line
-    w, t = make_warden(solscan_cfg(warden_cfg(cfg)),
-                       FakeRpc([good_info()], [30.0]))
-    run(w.check_once())
-    run(w.check_once())
-    assert t.positions["MINT1"].risk_flags == []
-
-
-def test_holder_probe_paces_per_mint(cfg, monkeypatch):
-    calls = fake_holders(monkeypatch, [1000])
-    w, t = make_warden(solscan_cfg(warden_cfg(cfg), every=3600),
-                       FakeRpc([good_info()], [30.0]))
-    run(w.check_once())
-    run(w.check_once())                          # inside the pacing window
-    assert calls == ["MINT1"]                    # probed exactly once
-
-
-def test_defaults_leave_the_holder_lane_dark(cfg, monkeypatch):
-    calls = fake_holders(monkeypatch, [1000])
-    w, t = make_warden(warden_cfg(cfg), FakeRpc([good_info()], [30.0]))
-    assert not w.holders_on and w.solscan_budget is None
-    run(w.check_once())
-    assert calls == []                           # no key, no flag, no spend
-
-
 # -- gating + budget guard ------------------------------------------------------
 
 def test_disabled_or_unconfigured_never_runs(cfg):

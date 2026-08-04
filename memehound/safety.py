@@ -7,6 +7,7 @@ source overlap, smart-money inflow). A token needs BOTH to go green.
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 
 from . import marketstructure, sources as S, tape
@@ -39,8 +40,21 @@ class Enricher:
         # holder-concentration reads ride a dedicated free key when one is
         # configured: getTokenLargestAccounts starves on busy/public RPCs,
         # and a starved read now scores as UNSAFE under fail-closed rules
-        grader_url = getattr(getattr(cfg, "alchemy", None), "grader_url", "")
-        self.holder_rpc = Rpc(grader_url) if grader_url else None
+        acfg = getattr(cfg, "alchemy", None)
+        grader_url = getattr(acfg, "grader_url", "")
+        # 2026-07-31: metered for VISIBILITY (Alchemy bills CU, not calls;
+        # getTokenLargestAccounts is CU-heavy and was previously uncounted
+        # entirely). Budget is generous by design — see config.yaml alchemy:
+        # comment — so it should never actually bind and push holder reads
+        # onto the public RPC mid-scan.
+        self.holder_rpc = Rpc(
+            grader_url,
+            day_call_budget=int(getattr(
+                acfg, "grader_holder_day_call_budget", 0) or 0),
+            persist_path=os.path.join(
+                getattr(cfg, "data_dir", "data"),
+                "alchemy-grader-holder-spent.json"),
+        ) if grader_url else None
         self._mint: dict[str, dict] = {}          # immutable once fetched
         self._rug: dict[str, tuple[float, dict | None]] = {}
         self._trip: dict[str, tuple[float, float | None]] = {}

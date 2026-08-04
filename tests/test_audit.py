@@ -166,7 +166,6 @@ def test_scanner_audits_discovered_candidates(cfg, monkeypatch):
     monkeypatch.setattr("memehound.scanner.S.dex_profile_mints", profiles)
     monkeypatch.setattr("memehound.scanner.S.dex_boosted_mints", boosts)
     monkeypatch.setattr("memehound.scanner.S.gecko_pools", pools)
-    monkeypatch.setattr("memehound.scanner.S.pump_recent", pump)
     monkeypatch.setattr("memehound.scanner.S.dex_token_pairs", pairs)
     monkeypatch.setattr("memehound.safety.Enricher.enrich", enrich)
 
@@ -212,7 +211,6 @@ def test_scanner_audits_retained_candidates_each_scan(cfg, monkeypatch):
     monkeypatch.setattr("memehound.scanner.S.dex_profile_mints", profiles)
     monkeypatch.setattr("memehound.scanner.S.dex_boosted_mints", boosts)
     monkeypatch.setattr("memehound.scanner.S.gecko_pools", pools)
-    monkeypatch.setattr("memehound.scanner.S.pump_recent", pump)
     monkeypatch.setattr("memehound.scanner.S.dex_token_pairs", pairs)
     monkeypatch.setattr("memehound.safety.Enricher.enrich", enrich)
 
@@ -239,7 +237,6 @@ def test_scanner_rejects_stale_retained_market_data(cfg, monkeypatch):
     monkeypatch.setattr("memehound.scanner.S.dex_profile_mints", empty_list)
     monkeypatch.setattr("memehound.scanner.S.dex_boosted_mints", empty_dict)
     monkeypatch.setattr("memehound.scanner.S.gecko_pools", empty_dict)
-    monkeypatch.setattr("memehound.scanner.S.pump_recent", empty_list)
     monkeypatch.setattr("memehound.scanner.S.dex_token_pairs", empty_dict)
     monkeypatch.setattr("memehound.scanner.S.gmgn_market_tokens", empty_dict)
     monkeypatch.setattr("memehound.safety.Enricher.enrich", enrich)

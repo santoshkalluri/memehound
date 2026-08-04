@@ -16,9 +16,13 @@ its record for the three insider tells, all from data we already hold:
                  an informative EYE (keep as a sensor) but a terrible leader —
                  we can never fill where it filled.
 
-Verdicts: "clean" (roster-eligible), "sniper-profile" (sensor only, never
-roster), "insider-ring" / "insider-lineage" (rejected). Unknown is never
-guilty — a check that can't resolve enough creators simply abstains.
+Verdicts: "clean" (roster-eligible), "sniper-profile" / "insider-ring" /
+"insider-lineage" (all sensor only, never roster). An insider buying isn't
+predicting a pump, it's causing one — that's a signal worth keeping as a
+watch-only sensor, not a leader, and not discarded (2026-07-31: ring/lineage
+demoted from hard reject to sensor-only, same lane sniper-profile already
+uses). Unknown is never guilty — a check that can't resolve enough creators
+simply abstains.
 """
 from __future__ import annotations
 
@@ -37,7 +41,13 @@ _READ_CAP = 600
 # version is treated as stale and re-screened, so a rule fix (e.g. the
 # thin-coverage guard) re-evaluates the roster instead of trusting a
 # verdict computed under the old rule.
-SCREEN_VERSION = 2
+# v3 (2026-07-31): sniper check now requires a REAL creation timestamp
+# (t0) and skips mints whose only clock is the legacy `t` (outcome-time)
+# fallback — see load_launch_index()/_unpack_info(). The bug this fixes
+# meant sniper-profile could never fire at all (0 stamps across 9.15M
+# rows), so no previously-stored verdict changes meaning; the bump is
+# purely to follow the stated convention for a verdict-logic change.
+SCREEN_VERSION = 3
 
 # A ring verdict needs the creators of enough of the wallet's WINS to be
 # resolvable — else we're judging concentration on a thin slice. FLiYfD2z
@@ -54,11 +64,17 @@ _RANK = {"clean": 0, "inconclusive": 0, "sniper-profile": 1,
 
 
 def is_reject(verdict: str) -> bool:
-    return verdict in ("insider-ring", "insider-lineage")
+    # 2026-07-31: insider-ring / insider-lineage no longer hard-reject — an
+    # insider buying is information (it's causing the pump, not predicting
+    # it), so both route to sensor-only instead, same lane sniper-profile
+    # already uses. Nothing is a hard reject at this screen any more; the
+    # function is kept (rather than deleted) so call sites read unchanged
+    # and any future genuinely-unrecoverable verdict has an obvious home.
+    return False
 
 
 def is_sensor_only(verdict: str) -> bool:
-    return verdict == "sniper-profile"
+    return verdict in ("sniper-profile", "insider-ring", "insider-lineage")
 
 
 # ---------------------------------------------------------------- launch index
@@ -67,7 +83,20 @@ _index_cache: dict = {"key": None, "map": {}}
 
 
 def load_launch_index(data_dir: str) -> dict:
-    """mint -> (creator, funder, created_ts), memoized by file identity.
+    """mint -> (creator, funder, created_ts, ts_is_real), memoized by file
+    identity.
+
+    created_ts prefers `t0` (the launch's real creation time — Launch.t0,
+    see launch.py:142/569/686) and falls back to the legacy `t` field for
+    rows written before 2026-07-31, which have no `t0`. `t` is OUTCOME time
+    (when the row was written, i.e. rugged/faded/graduated) — NOT creation
+    time; a wallet's first buy on a mint routinely predates its `t` (2026-07-31
+    bug: 83.6% of first-buy events in wallet-events.db precede their mint's
+    `t`). ts_is_real is False whenever created_ts came from that fallback, so
+    a caller needing a genuine creation clock (e.g. sniper latency) can skip
+    the mint instead of computing a garbage number from an outcome timestamp.
+    Old rows are therefore not latency-measurable — they can still resolve
+    creator/funder for lineage/ring, which never touch the timestamp.
 
     launches.jsonl is append-only and large; the map is rebuilt only when the
     file's (size, mtime) changes, so repeated screens in a scout run are free.
@@ -92,13 +121,30 @@ def load_launch_index(data_dir: str) -> dict:
                     continue
                 mint = r.get("mint")
                 if mint:
+                    t0 = r.get("t0")
+                    if t0 is not None:
+                        created_ts, ts_is_real = float(t0), True
+                    else:
+                        created_ts, ts_is_real = float(r.get("t") or 0.0), False
                     out[mint] = (r.get("creator"), r.get("funder"),
-                                 float(r.get("t") or 0.0))
+                                 created_ts, ts_is_real)
     except OSError:
         return _index_cache["map"]
     _index_cache["key"] = key
     _index_cache["map"] = out
     return out
+
+
+def _unpack_info(info: tuple) -> tuple:
+    """Normalize an index entry to (creator, funder, created_ts, ts_is_real).
+
+    load_launch_index() returns 4-wide tuples; callers that build an index
+    directly (tests, ad-hoc callers) commonly pass 3-wide (creator, funder,
+    created_ts) — treated as a real timestamp for backward compatibility."""
+    if len(info) >= 4:
+        return info[0], info[1], info[2], info[3]
+    creator, funder, created_ts = info
+    return creator, funder, created_ts, True
 
 
 # ---------------------------------------------------------------- screen core
@@ -143,7 +189,7 @@ def screen_events(events: list[WalletEvent], index: dict, creator_book,
         info = index.get(mint)
         if not info:
             continue
-        creator, funder, _ = info
+        creator, funder, _, _ = _unpack_info(info)
         if creator:
             win_creators.add(creator)
         if funder:
@@ -181,13 +227,18 @@ def screen_events(events: list[WalletEvent], index: dict, creator_book,
             return "insider-ring", detail
 
     # ---- check 3: sniper speed profile (informative, not copyable)
+    # Needs a REAL creation timestamp — a mint whose only clock is the
+    # `t` fallback (pre-2026-07-31 rows, no t0) is skipped rather than
+    # scored: computing a "latency" against an outcome timestamp is not a
+    # wrong number, it's a meaningless one, and a wrong verdict is worse
+    # than an abstained one (see load_launch_index docstring).
     lat: list[float] = []
     for mint, d in per.items():
         info = index.get(mint)
         if not info or d["first_buy"] is None:
             continue
-        created = info[2]
-        if not created:
+        _, _, created, ts_is_real = _unpack_info(info)
+        if not created or not ts_is_real:
             continue
         gap = d["first_buy"] - created
         if gap >= 0:

@@ -7,10 +7,6 @@ position on the dedicated alchemy warden key: at 6 positions max that is
 ~17M CU/mo, comfortably inside one free key, and it never competes with the
 Helius hot path (the warden Rpc's only fallback is the public node).
 
-When Solscan is armed (solscan.enabled + key, solscan.py) each position
-also gets a paced total-holder-count read — the second-source rug tell the
-top10 RPC read cannot see. Holder drain is a moderate MARK, never a close.
-
 The same cycle also sweeps the ghost's diamond-bag vault mints
 (ghost.diamond_bag, vault.py): the rug reflex is one of only two doors out
 of the vault, and it reuses these exact checks on the same key — a handful
@@ -24,7 +20,6 @@ from __future__ import annotations
 import asyncio
 import time
 
-from . import solscan
 from . import sources as S
 from .audit import NullAudit
 from .rpc import Rpc
@@ -53,21 +48,6 @@ class PositionWarden:
         self.baselines: dict[str, float | None] = {}  # mint -> first-pass top10 (RAM only)
         self._calls = 0            # rough per-day call meter, logged at rollover
         self._calls_day: int | None = None
-        # Solscan holder-count second source (solscan.warden_holders): the
-        # RPC top10 read cannot see the TOTAL holder count collapsing —
-        # evidence + a moderate mark, never an exit gate.
-        self.cfg = cfg
-        sscfg = getattr(cfg, "solscan", object())
-        self.holders_on = (solscan.enabled(cfg)
-                           and bool(getattr(sscfg, "warden_holders", True)))
-        self.holders_every_s = max(
-            0.0, float(getattr(sscfg, "holders_every_s", 600)))
-        self.holder_drain_pct = float(
-            getattr(sscfg, "holder_drain_pct", 30.0))
-        self.solscan_budget = (solscan.budget_for(cfg, say=log)
-                               if self.holders_on else None)
-        self.holder_baselines: dict[str, int] = {}  # mint -> first-seen count
-        self._holder_at: dict[str, float] = {}      # mint -> last probe ts
 
     @property
     def should_run(self) -> bool:
@@ -91,12 +71,9 @@ class PositionWarden:
         mints = list(self.trader.positions)
         # closed positions stop being re-baselined on a later re-entry
         # (an empty book clears every baseline and spends nothing below)
-        stale_keys = (set(self.baselines) | set(self.holder_baselines)
-                      | set(self._holder_at)) - set(mints)
+        stale_keys = set(self.baselines) - set(mints)
         for stale in stale_keys:
             self.baselines.pop(stale, None)
-            self.holder_baselines.pop(stale, None)
-            self._holder_at.pop(stale, None)
         for mint in mints:
             if mint in self.trader.positions:         # may close mid-pass
                 await self._check_mint(mint)
@@ -151,19 +128,6 @@ class PositionWarden:
                           "top10_pct": (round(top10, 2)
                                         if top10 is not None else None)})
 
-    async def _holder_probe(self, mint: str) -> int | None:
-        """Solscan total-holder count, paced per mint (holders_every_s):
-        six positions stay under ~1k calls/day, far inside the monthly
-        budget guard. A miss/spent budget is no evidence, no action."""
-        if not self.holders_on:
-            return None
-        now = time.time()
-        if now - self._holder_at.get(mint, 0.0) < self.holders_every_s:
-            return None
-        self._holder_at[mint] = now
-        return await solscan.holder_count(self.cfg, self.solscan_budget,
-                                          mint)
-
     async def _check_mint(self, mint: str):
         pos = self.trader.positions.get(mint)
         info = await self.rpc.mint_info(mint)
@@ -195,11 +159,6 @@ class PositionWarden:
                     "top10_pct": round(top10, 2) if top10 is not None else None,
                     "baseline_top10": (round(baseline, 2)
                                        if baseline is not None else None)}
-        holders = await self._holder_probe(mint)
-        if holders is not None:
-            evidence["holders"] = holders
-            evidence["baseline_holders"] = self.holder_baselines.setdefault(
-                mint, holders)
         if severe:
             self.log(f"🚨 warden: {pos.symbol} {'+'.join(severe)} — "
                      f"closing at market")
@@ -223,17 +182,6 @@ class PositionWarden:
                          f"→{top10:.0f}% — marked warden-concentration")
                 self.audit.write("trade", "warden_mark", decision="mark",
                                  reason="warden-concentration", mint=mint,
-                                 symbol=pos.symbol, evidence=evidence)
-        hbase = self.holder_baselines.get(mint)
-        if (holders is not None and hbase
-                and holders <= hbase * (1.0 - self.holder_drain_pct / 100.0)):
-            # MODERATE: holders are leaving in bulk — a rug tell the top10
-            # read can't see; mark for conviction/exit logic, never exit here
-            if self.trader._mark_position_risk(pos, ["warden-holder-drain"]):
-                self.log(f"⚠ warden: {pos.symbol} holders {hbase}→{holders}"
-                         f" — marked warden-holder-drain")
-                self.audit.write("trade", "warden_mark", decision="mark",
-                                 reason="warden-holder-drain", mint=mint,
                                  symbol=pos.symbol, evidence=evidence)
 
     def _roll_day(self):

@@ -3136,11 +3136,19 @@ def test_page6_pnl_split_panels_and_scroll(cfg):
     text = con.export_text()
     assert "W0" in text and "L0" not in text          # winners only
     assert "+100%" in text                            # % from entry_price
+    # LATEST first, not biggest: W0 is newest but smallest ($1), W2 is
+    # oldest but biggest ($3) — the newest coin must sit on top
+    assert text.index("W0") < text.index("W1") < text.index("W2")
 
     con2 = Console(record=True, width=70)
     con2.print(ui.pnl_split_panel(closes, True, max_rows=1, scroll=1))
     t2 = con2.export_text()
-    assert "W1" in t2 and "W0" not in t2              # scroll skips biggest
+    assert "W1" in t2 and "W0" not in t2              # scroll skips latest
+
+    lcon = Console(record=True, width=70)
+    lcon.print(ui.pnl_split_panel(closes, False, max_rows=10))
+    lt = lcon.export_text()
+    assert lt.index("L0") < lt.index("L1")            # losers latest-first too
 
 
 def test_page6_folds_partial_closes_into_one_coin_row(cfg):

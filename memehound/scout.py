@@ -276,7 +276,7 @@ def label_for(g: WalletGrade, via: str = "") -> str:
     tier = wallet_tier(g.net_sol, g.win_rate)
     tag = {"winner": "💰", "birdeye": "🐦", "launchwin": "🎓",
            "position": "🐳", "gmgn-smartmoney": "🧠",
-           "gmgn-kol": "📣", "st-leader": "🏆"}.get(via, "")
+           "gmgn-kol": "📣"}.get(via, "")
     hands = {"diamond": "💎", "paper": "🧻"}.get(g.hands, "")
     return (f"scout:{tier}{tag}{hands} {g.win_rate:.0%} wr, "
             f"{g.net_sol:+.1f} SOL, {g.closed_trades} trades"
@@ -460,7 +460,7 @@ async def revalidate(cfg, rpc: Rpc, store: Store,
             wallet=w,
             decision=action,
             reason=row.get("via", ""),
-            evidence=wallet_grade_snapshot(g),
+            evidence=wallet_grade_snapshot(g, events),
         )
         say(f"revalidate {w[:6]}…: {g.closed_trades}cl {g.win_rate:.0%} "
             f"{g.net_sol:+.2f} SOL → {action}")
@@ -491,10 +491,21 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
     # wide grader (alchemy key 4, approved 2026-07-11): overflow candidates
     # ride a free key, so grading throughput stops being capped by the hos
     # credit pool - same channels, same bar, just more of the funnel graded
-    _wide_url = getattr(getattr(cfg, "alchemy", None), "grader_url", "") or ""
+    _alch = getattr(cfg, "alchemy", None)
+    _wide_url = getattr(_alch, "grader_url", "") or ""
     wide_n = int(getattr(scfg, "wide_per_run", 0) or 0) if _wide_url else 0
     budget = scfg.grade_per_run + wide_n
-    wide_rpc = Rpc(_wide_url) if wide_n else None
+    # 2026-07-31: metered for VISIBILITY — this rode grader_url uncounted
+    # before (day_call_budget defaulted to 0). Alchemy bills CU, not calls;
+    # budget is deliberately generous (see config.yaml alchemy: comment) so
+    # it never binds and pushes wide-grading traffic onto the public RPC.
+    wide_rpc = Rpc(
+        _wide_url,
+        day_call_budget=int(getattr(
+            _alch, "grader_wide_day_call_budget", 0) or 0),
+        persist_path=os.path.join(getattr(cfg, "data_dir", "data"),
+                                  "alchemy-grader-wide-spent.json"),
+    ) if wide_n else None
     if winners:
         say(f"hunting profit-takers on {len(winners)} recent winner(s): "
             + ", ".join(t.symbol for t in winners))
@@ -639,7 +650,7 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
             decision=decision,
             reason=reason,
             evidence={"via": via.get(w, ""),
-                      **wallet_grade_snapshot(g)},
+                      **wallet_grade_snapshot(g, events)},
         )
         done += 1
         say(f"[{done}/{len(cands)}] {w[:6]}… ({via.get(w, '?')}) "
@@ -657,10 +668,9 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
     return grades
 
 
-IMPORT_VIAS = ("import", "st-leader", "tg-ear")
+IMPORT_VIAS = ("import", "tg-ear")
                                         # batch-graded nomination channels:
-                                        # wallet files, the SolanaTracker
-                                        # leaderboard and the TG/Cielo ears
+                                        # wallet files and the TG/Cielo ears
                                         # ride the same adoption path (the
                                         # chain grader already judged)
 

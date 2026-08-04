@@ -1883,7 +1883,8 @@ _SPLIT_OVERHEAD = 52
 
 def pnl_split_panel(closes, win_side: bool, max_rows: int = 20,
                     scroll: int = 0, width: int = 80) -> Table:
-    """Page-6 half: one row per COIN trade, biggest result first.
+    """Page-6 half: one row per COIN trade, LATEST close first — the
+    operator opens page 6 to see today's coins, not all-time whales.
     One shared scroll offset moves both halves together.
 
     Tight fixed columns; ONLY 'how it ended' flexes (ratio=1) — with
@@ -1902,7 +1903,7 @@ def pnl_split_panel(closes, win_side: bool, max_rows: int = 20,
                  justify="left", no_wrap=True, overflow="crop", ratio=1)
     coins = [c for c in pnl_coin_rows(closes)
              if (c["pnl"] > 0) == win_side and c["pnl"] != 0]
-    coins.sort(key=lambda c: -abs(c["pnl"]))          # biggest money first
+    coins.sort(key=lambda c: -(c["t"] or 0))          # latest close first
     window = coins[scroll:scroll + max(1, max_rows)]
     now = time.time()
     for c in window:
@@ -2521,7 +2522,7 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
         body["pipeline"].update(gb_panel)
     if page == "ledger":
         # page 6 (key 's'): profits left, losses right, ONE ROW PER COIN,
-        # biggest money first, shared scroll. The panel carries the ALL-TIME
+        # latest close first, shared scroll. The panel carries the ALL-TIME
         # number only — "made today" already sits in the MONEY strip directly
         # above, and repeating it here read as clutter.
         closes = ledger_closes or []
@@ -2546,14 +2547,14 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
             pnl_split_panel(closes, True, max_rows=max(8, feed_rows),
                             scroll=scroll, width=half_w),
             title=f"[bold green]WINNING COINS[/] [bright_black]{wn} coins · "
-                  f"+${wsum:.2f} · biggest first{scroll_tag}[/]",
+                  f"+${wsum:.2f} · latest first{scroll_tag}[/]",
             subtitle=head, subtitle_align="right",
             title_align="left", box=box.ROUNDED, border_style="green"))
         body["losses"].update(Panel(
             pnl_split_panel(closes, False, max_rows=max(8, feed_rows),
                             scroll=scroll, width=half_w),
             title=f"[bold red]LOSING COINS[/] [bright_black]{ln_} coins · "
-                  f"-${abs(lsum):.2f} · biggest first{scroll_tag}[/]",
+                  f"-${abs(lsum):.2f} · latest first{scroll_tag}[/]",
             subtitle=f"[bright_black]shown period net "
                      f"{window_net:+.2f}[/]",
             subtitle_align="right",

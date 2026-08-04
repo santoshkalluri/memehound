@@ -198,6 +198,10 @@ def token_snapshot(tok) -> dict:
         "roundtrip_pct": tok.roundtrip_pct,
         "rug_score": tok.rug_score,
         "tape_organic": tok.tape_organic,
+        # which transport produced the tape this row was scored on:
+        # "stream" | "gecko" | None. None is MEANINGFUL — no tape was
+        # fetched at all — so it is never coerced to a placeholder.
+        "tape_src": getattr(tok, "tape_src", None),
         "phase": tok.phase,
         "confluence": tok.confluence,
         "confl": tok.confl,
@@ -307,7 +311,37 @@ def score_reasons(tok, cfg) -> list[str]:
     return reasons or ["score-ok"]
 
 
-def wallet_grade_snapshot(g) -> dict:
+def sample_window(events, now: float | None = None) -> tuple:
+    """(span_h, oldest_h) of a graded wallet sample — read-only, no mutation.
+
+    A grade records WHAT it saw (swaps_seen, closed_trades) but never the
+    TIME SPAN it saw it over, so an A-tier badge earned from two days of
+    scalping is indistinguishable from one earned over thirty days of
+    patient trading. wallet_history() stops at whichever of max_swaps /
+    max_tx / max_age_s comes first, so that window varies per wallet.
+
+    span_h   — oldest→newest event, 0.0 when fewer than 2 usable events
+    oldest_h — age of the oldest event at grade time, None when none usable
+
+    Both are None when no events list was supplied (e.g. import adoptions,
+    which are graded from a stored row and never walked the chain).
+    Events with a non-positive ts are dropped: blockTime falls back to 0
+    and an epoch-0 timestamp would read as a ~490,000h window.
+    """
+    if events is None:
+        return None, None
+    stamps = [t for t in (getattr(e, "ts", 0.0) or 0.0 for e in events)
+              if t > 0]
+    if not stamps:
+        return 0.0, None
+    now = time.time() if now is None else now
+    oldest = min(stamps)
+    span_h = (max(stamps) - oldest) / 3600.0 if len(stamps) > 1 else 0.0
+    return round(span_h, 3), round((now - oldest) / 3600.0, 3)
+
+
+def wallet_grade_snapshot(g, events=None) -> dict:
+    span_h, oldest_h = sample_window(events)
     return {
         "closed_trades": g.closed_trades,
         "wins": g.wins,
@@ -317,4 +351,7 @@ def wallet_grade_snapshot(g) -> dict:
         "median_hold_min": round(g.median_hold_min, 2),
         "open_positions": g.open_positions,
         "swaps_seen": g.swaps_seen,
+        # the window the grade was computed over (see sample_window)
+        "sample_span_h": span_h,
+        "sample_oldest_h": oldest_h,
     }

@@ -85,7 +85,6 @@ def test_scanner_merges_gmgn_nomination_and_audits(cfg, monkeypatch):
     monkeypatch.setattr("memehound.scanner.S.dex_profile_mints", empty_list)
     monkeypatch.setattr("memehound.scanner.S.dex_boosted_mints", empty_dict)
     monkeypatch.setattr("memehound.scanner.S.gecko_pools", empty_dict)
-    monkeypatch.setattr("memehound.scanner.S.pump_recent", empty_list)
     monkeypatch.setattr("memehound.scanner.S.dex_token_pairs", empty_dict)
     monkeypatch.setattr("memehound.scanner.S.gmgn_market_tokens", gmgn)
     monkeypatch.setattr("memehound.safety.Enricher.enrich", enrich)
@@ -495,7 +494,6 @@ def test_scanner_keeps_dex_market_cap_after_gmgn_deep(cfg, monkeypatch):
     monkeypatch.setattr("memehound.scanner.S.dex_profile_mints", empty_list)
     monkeypatch.setattr("memehound.scanner.S.dex_boosted_mints", empty_dict)
     monkeypatch.setattr("memehound.scanner.S.gecko_pools", empty_dict)
-    monkeypatch.setattr("memehound.scanner.S.pump_recent", empty_list)
     monkeypatch.setattr("memehound.scanner.S.dex_token_pairs", dex_pairs)
     monkeypatch.setattr("memehound.scanner.S.gmgn_market_tokens",
                         gmgn_market)
@@ -553,7 +551,6 @@ def test_scanner_caps_gmgn_deep_checks_per_scan(cfg, monkeypatch):
     monkeypatch.setattr("memehound.scanner.S.dex_profile_mints", empty_list)
     monkeypatch.setattr("memehound.scanner.S.dex_boosted_mints", empty_dict)
     monkeypatch.setattr("memehound.scanner.S.gecko_pools", empty_dict)
-    monkeypatch.setattr("memehound.scanner.S.pump_recent", empty_list)
     monkeypatch.setattr("memehound.scanner.S.dex_token_pairs", empty_dict)
     monkeypatch.setattr("memehound.scanner.S.gmgn_market_tokens", gmgn)
     monkeypatch.setattr("memehound.safety.Enricher.enrich", enrich)

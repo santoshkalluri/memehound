@@ -93,6 +93,75 @@ def test_allocation_priorities_and_caps():
     assert book.get("INS")["transport"] == GMGN_TG  # insiders never take copy bandwidth
 
 
+def _graded_watcher(book, w, net_sol, closed=5, win_rate=0.5, idle_d=30.0):
+    """A wallet with a real track record that is NOT a copy candidate:
+    graded but failed, so it never enters the active-copy lane."""
+    book.see(w, now=T0)
+    book.note_trade(w, now=T0 - idle_d * 86400)
+    book.note_grade(w, passed=False, net_sol=net_sol, win_rate=win_rate,
+                    closed=closed, now=T0)
+
+
+def test_cielo_never_takes_a_wallet_we_already_stream():
+    """The Cielo tier is a SEPARATE 50-slot tracker: a seat spent on a wallet
+    v1 already streams itself buys no coverage. MEASURED 2026-08-02: 47 of the
+    50 were already on Helius because copy overflow filled the tier."""
+    book = WalletBook()
+    for i in range(60):                      # 60 graded copyable wallets
+        w = f"C{i}"
+        book.see(w, now=T0)
+        book.note_trade(w, now=T0)
+        book.note_grade(w, passed=True, net_sol=float(60 - i), win_rate=0.6,
+                        closed=5, now=T0)
+    for i in range(80):                      # 80 watch-lane wallets
+        _graded_watcher(book, f"W{i}", net_sol=float(80 - i))
+
+    streamed = {f"W{i}" for i in range(10)}  # v1 already streams these ten
+    assigned = book.allocate_transport(
+        capacity={OWN_WS: 45, CIELO: 50, GMGN_TG: 2000},
+        now=T0 + 3600, streamed=streamed)
+
+    cielo = set(assigned[CIELO])
+    assert len(cielo) == 50
+    assert not cielo & streamed              # never duplicate our own feed
+    assert not any(w.startswith("C") for w in cielo)   # never copy candidates
+    assert cielo == {f"W{i}" for i in range(10, 60)}   # best unstreamed, in order
+    # the zero-overlap invariant across all three exported lists
+    assert not cielo & set(assigned[OWN_WS])
+    assert not cielo & set(assigned[GMGN_TG])
+    assert not set(assigned[OWN_WS]) & set(assigned[GMGN_TG])
+    # copy overflow rides the broad tier, NOT Cielo
+    assert book.get("C59")["transport"] == GMGN_TG
+
+
+def test_cielo_seats_are_sticky_so_the_hourly_sync_does_not_thrash():
+    """Selection by rank alone churned 28-45 of the 50 PER DAY on real
+    snapshots while the wallets themselves stayed eligible. The sync in front
+    of this list can only remove 5 wallets an hour, so an incumbent keeps its
+    seat until it actually falls out of the pool."""
+    book = WalletBook()
+    for i in range(60):
+        _graded_watcher(book, f"W{i}", net_sol=float(60 - i))
+    cap = {OWN_WS: 45, CIELO: 50, GMGN_TG: 2000}
+
+    first = set(book.allocate_transport(capacity=cap, now=T0 + 3600)[CIELO])
+    assert first == {f"W{i}" for i in range(50)}
+
+    # every incumbent is now out-ranked by a newly graded wallet
+    for i in range(60, 110):
+        _graded_watcher(book, f"N{i}", net_sol=1000.0 + i)
+    second = set(book.allocate_transport(capacity=cap, now=T0 + 7200)[CIELO])
+    assert second == first, "incumbents must not be displaced by ranking alone"
+
+    # but a wallet that leaves the pool DOES free its seat, and the best
+    # waiting candidate takes it — one seat moved, not fifty
+    book.get("W0")["grade"]["net_sol"] = -1.0
+    third = set(book.allocate_transport(capacity=cap, now=T0 + 10800)[CIELO])
+    assert "W0" not in third
+    assert len(third ^ second) == 2          # exactly one out, one in
+    assert third - second == {"N109"}        # highest-edge waiting candidate
+
+
 def test_snapshot_roundtrip(tmp_path):
     path = str(tmp_path / "walletbook.jsonl")
     book = WalletBook()

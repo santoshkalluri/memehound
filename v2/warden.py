@@ -395,7 +395,12 @@ def main() -> None:
                                     "status"])
     ap.add_argument("wallet", nargs="?")
     ap.add_argument("--state", default="data/v2")
-    ap.add_argument("--provider", default="cielo", choices=["cielo", "gmgn_tg"])
+    # NOT defaulted. Cielo has been owned by memehound-cielo-sync.timer since
+    # 2026-08-02; the warden's Cielo commands are commented out of its unit, but
+    # a default of "cielo" meant any argument-less invocation -- a person, a
+    # script, an agent -- silently resurrected the second writer. Two managers
+    # with different rules overwrite each other's choices. Say which one.
+    ap.add_argument("--provider", required=True, choices=["cielo", "gmgn_tg"])
     ap.add_argument("--repo", default=".")
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--bootstrap", action="store_true")

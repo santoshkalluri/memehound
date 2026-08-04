@@ -42,6 +42,19 @@ DEFAULTS = {
         "mirror_url": "",    # key 2: parallel wallet+pool WS lane
         "batch_url": "",     # key 3: sweeps/experiments (scripts read this)
         "grader_url": "",    # key 4: holder reads + grading fallback
+        # 2026-07-31: neither rider on grader_url was counted at all before
+        # this (day_call_budget defaulted to 0 = no metering). Alchemy bills
+        # CU, not calls, and getTokenLargestAccounts (holder reads) is far
+        # heavier per call than the one CU figure this repo has on record
+        # (getTransaction = 40 CU, config.yaml sensor_ladder) — so these are
+        # CALL-count budgets, a visibility floor, not a CU-accurate cap.
+        # Sized generously so normal operation never binds; if either spend
+        # file (data/alchemy-grader-holder-spent.json,
+        # data/alchemy-grader-wide-spent.json) approaches its budget, that's
+        # the signal to go measure real CU on the Alchemy dashboard, not a
+        # sign the ceiling should be raised blindly.
+        "grader_holder_day_call_budget": 50_000,   # Enricher.holder_rpc
+        "grader_wide_day_call_budget": 100_000,    # scout wide_rpc grading
         "warden_url": "",    # position warden: held-coin safety re-checks
                              # (~17M CU/mo at 6 positions — fits a free key)
     },
@@ -556,33 +569,11 @@ DEFAULTS = {
         "first_buyers": True,       # first-buyer evidence on copy-path opens
         "first_buyers_ttl_h": 24,   # one lookup per mint per day
     },
-    "solscan_key": "",              # Solscan Pro API v2 keys. Re-verified
-    "solscan_key_2": "",            # 2026-07-11: there is NO usable free
-                                    # tier — keyed data access starts at the
-                                    # Lite plan ($49/mo, 20M CU); see
-                                    # solscan.py for the probe evidence
-    "solscan": {
-        "enabled": False,           # needs a PAID plan (SKIP per budget
-                                    # doctrine); slow path only if ever armed
-        "monthly_call_budget": 90000,  # guard sized for a paid Lite key
-                                    # (20M CU ≈ 200k req/mo); moot while off
-        "warden_holders": True,     # holder-count second source on OPEN
-                                    # positions (evidence + mark, no gate)
-        "holders_every_s": 600,     # per-mint pacing: 6 positions ~ 864
-                                    # calls/day, far under the guard
-        "holder_drain_pct": 30.0,   # mark warden-holder-drain when holders
-                                    # drop this far below the first pass
-    },
     "fees": {
         "priority_estimate": False, # record Helius getPriorityFeeEstimate
                                     # (recommended) on each paper fill —
                                     # 1 credit/call, 30s cache
         "cache_s": 30,
-    },
-    "jito": {
-        "tip_floor": False,         # poll the free Jito tip-floor endpoint,
-        "poll_s": 300,              # journal percentiles to data/jito-tips.jsonl
-        "file_max_mb": 5,
     },
     "jupiter_key": "",              # free portal key (https://portal.jup.ag):
                                     # 1 rps vs keyless 0.5 — jup_* calls send
@@ -666,8 +657,6 @@ def load(path: str = "config.yaml") -> Section:
         cfg["gmgn_key"] = os.environ["GMGN_API_KEY"]
     if os.environ.get("MEMEHOUND_SOLANATRACKER_KEY"):
         cfg["solanatracker_key"] = os.environ["MEMEHOUND_SOLANATRACKER_KEY"]
-    if os.environ.get("MEMEHOUND_SOLSCAN_KEY"):
-        cfg["solscan_key"] = os.environ["MEMEHOUND_SOLSCAN_KEY"]
     if os.environ.get("MEMEHOUND_JUPITER_KEY"):
         cfg["jupiter_key"] = os.environ["MEMEHOUND_JUPITER_KEY"]
     if os.environ.get("MEMEHOUND_JUPITER_KEY_2"):

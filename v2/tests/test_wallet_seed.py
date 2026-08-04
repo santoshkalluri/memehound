@@ -28,28 +28,58 @@ def grade_row(w, passed, net, wins, closed, at=T0):
 
 def test_seed_builds_lanes_and_exports_transport_lists(tmp_path):
     graded = {}
-    for i in range(60):   # 60 passers -> 45 own_ws, 15 overflow to cielo
+    for i in range(60):   # 60 passers -> 45 own_ws, 15 overflow to the broad tier
         graded[f"P{i}"] = grade_row(f"P{i}", True, 60.0 - i, 6, 10)
-    for i in range(60):   # graded near-misses overflow cielo into gmgn tier
-        graded[f"N{i}"] = grade_row(f"N{i}", False, 0.2, 2, 4)
+    # Enough graded near-misses to overflow v1's own 500-wallet watch tier.
+    # Only the ones BELOW that cut are candidates for a Cielo seat — the rest
+    # arrive on our own Helius socket already.
+    for i in range(600):
+        graded[f"N{i}"] = grade_row(f"N{i}", False, 6.0 - i * 0.01, 2, 4)
     data, bridge = make(tmp_path, graded)
 
     counts = bridge.seed_wallets()
-    assert counts["graded"] == 120
+    assert counts["graded"] == 660
     bridge.snapshot()
 
     state = tmp_path / "state"
     transports = json.load(open(state / "transports.json"))
     assert len(transports["own_ws"]) == 45
     assert "P0" in transports["own_ws"]           # best edge -> fast lane
-    cielo = open(state / "cielo-wallets.txt").read().split()
-    assert len(cielo) <= 50 and "P45" in cielo    # passer overflow -> cielo
     gmgn = open(state / "gmgn-track-wallets.txt").read().split()
     assert len(gmgn) <= 2000 and len(gmgn) > 0
+    assert "P45" in gmgn                          # copy overflow -> broad tier
+
+    # Cielo buys COVERAGE: 50 wallets we do not already stream ourselves, and
+    # never a copy candidate. Before 2026-08-02 the overflow above landed here
+    # instead and 47 of the 50 were already on Helius.
+    cielo = open(state / "cielo-wallets.txt").read().split()
+    assert len(cielo) == 50
+    assert not set(cielo) & bridge._streamed
+    assert not any(w.startswith("P") for w in cielo)
 
     # a wallet appears in exactly one tier
     all_assigned = transports["own_ws"] + transports["cielo"] + transports["gmgn_tg"]
     assert len(all_assigned) == len(set(all_assigned))
+
+
+def test_streamed_set_mirrors_v1s_own_subscriptions(tmp_path):
+    """The copy roster, the sensors and the slow roster are all on our own
+    socket, so none of them may take a Cielo seat (app.py:1319-1354)."""
+    graded = {f"N{i}": grade_row(f"N{i}", False, 6.0 - i * 0.01, 2, 4)
+              for i in range(600)}
+    data, bridge = make(tmp_path, graded)
+    (data / "tracked.json").write_text(json.dumps({"ROSTER1": {}}))
+    (data / "sensors.json").write_text(json.dumps({"SENSOR1": {}}))
+    (data / "slow-tracked.json").write_text(json.dumps({"SLOW1": {}}))
+
+    streamed = bridge._recompute_streamed()
+    assert {"ROSTER1", "SENSOR1", "SLOW1"} <= streamed
+    assert len(streamed) == 503                   # 3 rosters + the 500 watch tier
+
+    # a read failure must KEEP the old set, never shrink it to "nothing is
+    # streamed" — that would refill Cielo with our own feed
+    (data / "graded.json").write_text("{ this is not json")
+    assert bridge._recompute_streamed() == streamed
 
 
 def test_seed_survives_restart_and_reseed_is_idempotent(tmp_path):

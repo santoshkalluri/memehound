@@ -101,7 +101,6 @@ def test_scan_records_and_prunes_anchors_with_the_registry(cfg, monkeypatch):
     monkeypatch.setattr("memehound.scanner.S.dex_profile_mints", profiles)
     monkeypatch.setattr("memehound.scanner.S.dex_boosted_mints", boosts)
     monkeypatch.setattr("memehound.scanner.S.gecko_pools", pools)
-    monkeypatch.setattr("memehound.scanner.S.pump_recent", pump)
     monkeypatch.setattr("memehound.scanner.S.dex_token_pairs", pairs)
     monkeypatch.setattr("memehound.safety.Enricher.enrich", enrich)
 

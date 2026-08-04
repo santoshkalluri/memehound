@@ -736,12 +736,21 @@ class LaunchLane:
         """Every finalized launch writes one row to data/launches.jsonl —
         the full feature set WITH its outcome. Shadow marks only snapshot
         the ~1% that qualify; this is the training corpus for the learned
-        scorer, and it was being thrown away 29k times a day."""
+        scorer, and it was being thrown away 29k times a day.
+
+        `t` is OUTCOME time (when this row was written, i.e. when the
+        launch resolved rugged/faded/graduated) — NOT creation time, despite
+        insider.py having read it as `created_ts` for years (2026-07-31 bug:
+        83.6% of first-buy events precede their mint's `t`). `t0` is the
+        real creation time (Launch.t0: time.time() on the PumpPortal create
+        path, on-chain blockTime on the RPC-fallback path — see :569/:686).
+        Rows written before this change (2026-07-31) have no `t0`."""
         import json
         import os
         try:
             intel = launch_intel(launch)
-            row = {"t": round(time.time()), "mint": launch.mint,
+            row = {"t": round(time.time()), "t0": round(launch.t0, 3),
+                   "mint": launch.mint,
                    "sym": launch.symbol, "creator": launch.creator,
                    "funder": launch.funder, "outcome": outcome,
                    "mayhem": int(launch.mayhem), "wave": launch.name_wave,
