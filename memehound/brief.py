@@ -331,6 +331,32 @@ def _bags_line(cfg) -> list[str]:
                 f"third-strike {strikes} held (${ts_real:+.2f})"]
 
 
+def _graveyard_line(cfg) -> list[str]:
+    """Live write-offs leave real tokens stranded in the wallet BY DESIGN
+    (owner 2026-08-04: free dead-cat lottery, never auto-retried) — the
+    brief keeps the corpse pile visible so a revived one gets claimed.
+    Absent file = paper mode / no write-offs = no line."""
+    path = os.path.join(cfg.data_dir, "token-graveyard.jsonl")
+    rows = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    r = json.loads(line)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(r, dict):
+                    rows.append(r)
+    except OSError:
+        return []
+    if not rows:
+        return []
+    booked = sum(float(r.get("booked_usd") or 0.0) for r in rows)
+    return [f"**Graveyard**: {len(rows)} written-off coin(s), tokens still "
+            f"in the wallet (booked ${booked:+.2f}) · last: "
+            f"{rows[-1].get('symbol') or rows[-1].get('mint', '?')[:8]}"]
+
+
 def experiments_line(cfg, now: float | None = None) -> str:
     """One line: the running experiments and their verdict dates, derived
     from each system's own artifacts (never hardcoded): verdict = the
@@ -435,6 +461,7 @@ def render_brief(cfg, today: str | None = None) -> str:
     lines += _leader_watch(cfg)
     lines += _second_chance(cfg)
     lines += _bags_line(cfg)
+    lines += _graveyard_line(cfg)
 
     autopsy_path = os.path.join(data_dir, "v2", f"autopsy-{today}.json")
     try:

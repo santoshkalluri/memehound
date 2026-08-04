@@ -63,6 +63,11 @@ HOLD_EXEMPT_REASONS = {"rug-risk", "liquidity-rug", "warden-rug",
 RUG_EXIT_REASONS = frozenset({"rug-risk", "liquidity-rug", "warden-rug",
                               "dead-token", "dev-sold", "route-stop"})
 
+# LIVE full-close partial fills: a remainder below this share of the
+# pre-sell stack is dust rounding and closes as before; above it, the
+# tokens are real money and the position stays alive to govern them
+PARTIAL_REMAINDER_MIN_FRAC = 0.005
+
 
 def trade_label(symbol: str, mint: str) -> str:
     sym = symbol or (mint[:8] if mint else "?")
@@ -580,6 +585,8 @@ class Trader:
                            if len(v or []) == 2}
         self.rug_banned = {m: v for m, v in self.rug_banned.items()
                            if self.rug_ban_left_s(m) > 0}
+        # heal any close that crashed between its ledger row and save()
+        self._reconcile_close_intents()
 
     def save(self):
         """Atomic: write tmp + rename, so a crash mid-write can never leave a
@@ -855,6 +862,129 @@ class Trader:
         with open(path, "a", encoding="utf-8") as f:
             f.write(json.dumps(row) + "\n")
         self.audit.write("trade", kind, decision=kind, **fields)
+
+    # ------------------------------------------- close-intent crash journal
+
+    def _intent_path(self) -> str:
+        return os.path.join(self.data_dir, "close-intents.jsonl")
+
+    def _intent_open(self, close_id: str, mint: str):
+        """Durable marker BEFORE the ledger append (go-live gate #3): a
+        crash between the ledger row and save() leaves this unresolved, and
+        startup reconciles the close exactly-once instead of letting the
+        stale position book a second time."""
+        if not self.persist:
+            return
+        try:
+            with open(self._intent_path(), "a", encoding="utf-8") as f:
+                f.write(json.dumps({"id": close_id, "mint": mint,
+                                    "t": round(time.time(), 1)}) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+        except OSError:
+            pass                  # bookkeeping must never block a close
+
+    def _intent_done(self, close_id: str):
+        if not self.persist:
+            return
+        try:
+            with open(self._intent_path(), "a", encoding="utf-8") as f:
+                f.write(json.dumps({"id": close_id, "done": True}) + "\n")
+        except OSError:
+            pass
+
+    def _reconcile_close_intents(self):
+        """Startup healer for the append→save crash window. For every
+        unresolved intent: the close row in the ledger + the position still
+        in loaded state = the crash hit between the two writes — apply the
+        row to state (once). No row = the close never booked, position is
+        legitimately open. No position = save() made it, only the done
+        marker was lost. Either way the file compacts to empty."""
+        try:
+            with open(self._intent_path(), encoding="utf-8") as f:
+                lines = list(f)
+        except OSError:
+            return
+        opened: dict[str, dict] = {}
+        done: set[str] = set()
+        for line in lines:
+            try:
+                row = json.loads(line)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(row, dict):
+                continue
+            if row.get("done"):
+                done.add(row.get("id"))
+            elif row.get("id"):
+                opened[str(row["id"])] = row
+        unresolved = {i: r for i, r in opened.items() if i not in done}
+        healed = 0
+        if unresolved:
+            rows_by_id: dict[str, dict] = {}
+            for lp in self._ledger_paths()[-2:]:   # live file + last rotation
+                for row in self._iter_rows_of(lp):
+                    cid = row.get("close_id")
+                    if cid in unresolved and row.get("kind") == "close":
+                        rows_by_id[str(cid)] = row
+            for cid, intent in unresolved.items():
+                row = rows_by_id.get(cid)
+                mint = intent.get("mint")
+                pos = self.positions.get(mint)
+                if row is None or pos is None:
+                    continue
+                pnl = float(row.get("pnl_usd") or 0.0)
+                frac = float(row.get("fraction") or 1.0)
+                fill = float(row.get("price") or 0.0)
+                pos.realized_usd += pnl
+                if frac >= 1.0:
+                    pos.qty = 0.0
+                    pos.closed = float(row.get("t") or time.time())
+                    pos.exit_price = fill
+                    pos.exit_reason = row.get("reason") or "reconciled"
+                    self.closed.append(self.positions.pop(mint))
+                    self.recently_closed[mint] = pos.closed
+                else:
+                    pos.qty *= max(0.0, 1.0 - frac)
+                row_day = time.strftime(
+                    "%Y-%m-%d", time.localtime(float(row.get("t") or 0)))
+                if row_day == str(date.today()):
+                    self.day_realized_usd += pnl
+                healed += 1
+                self.log(f"🩹 reconciled crashed close "
+                         f"{row.get('symbol')} ({cid}): booked once, "
+                         f"not twice")
+                self.audit.write("trade", "close_reconciled", mint=mint,
+                                 decision="healed",
+                                 reason=row.get("reason") or "",
+                                 evidence={"close_id": cid, "pnl_usd": pnl,
+                                           "fraction": frac})
+        if self.persist and (opened or done):
+            try:                       # compact: everything above is handled
+                with open(self._intent_path(), "w", encoding="utf-8") as f:
+                    f.write("")
+            except OSError:
+                pass
+        if healed:
+            self.save()
+
+    def _graveyard_append(self, mint: str, symbol: str, qty: float,
+                          booked_usd: float, why: str):
+        """A live write-off left real tokens in the wallet (owner's call
+        2026-08-04: keep them as a free dead-cat lottery, never auto-retry).
+        The graveyard makes every corpse findable if it revives."""
+        if not self.persist:
+            return
+        try:
+            with open(os.path.join(self.data_dir, "token-graveyard.jsonl"),
+                      "a", encoding="utf-8") as f:
+                f.write(json.dumps({
+                    "t": round(time.time(), 1), "mint": mint,
+                    "symbol": symbol, "qty_stranded": qty,
+                    "booked_usd": round(booked_usd, 2), "reason": why,
+                }) + "\n")
+        except OSError:
+            pass
 
     # ------------------------------------------------------------ breakers
 
@@ -2501,6 +2631,8 @@ class Trader:
                          f"recorded — booking at entry")
                 price = pos.entry_price
         fill_info = None
+        written_off = False
+        pre_qty = pos.qty          # stack before this close touches anything
         if self.executor is not None:
             ok, detail, fill_info = await self.executor.sell(pos, fraction)
             if not ok and not force:
@@ -2508,6 +2640,10 @@ class Trader:
                 self.journal("live_sell_failed", mint=mint, error=str(detail))
                 return False
             if not ok and force:      # dead token: book the loss, stop pretending
+                # (owner 2026-08-04: the write-off STAYS — stranded tokens are
+                # a free dead-cat lottery, never auto-retried — but every
+                # corpse goes in the graveyard so a revival is claimable)
+                written_off = True
                 self.log(f"💀 {pos.symbol} unsellable — written off")
         haircut = self.cfg.copy.sim_haircut_pct / 100.0
         if fill_info is not None:
@@ -2570,6 +2706,13 @@ class Trader:
         pos.realized_usd += realized
         pos.qty -= sell_qty
         self.day_realized_usd += realized
+        # LIVE partial fill on a full close: the chain sold LESS than the
+        # stack. The remainder is real tokens and must stay a governed
+        # position (stops/trails/reaper) — never orphaned in the wallet.
+        # Paper can't hit this branch (fill_info is None → sell_qty is exact).
+        live_partial = (fill_info is not None and fraction >= 1.0
+                        and pos.qty > max(pre_qty * PARTIAL_REMAINDER_MIN_FRAC,
+                                          1e-12))
         if why in RUG_EXIT_REASONS:
             # arm the post-rug re-buy ban; the clock starts at THIS close
             self.rug_banned[mint] = [time.time(), why]
@@ -2577,7 +2720,7 @@ class Trader:
                 oldest = min(self.rug_banned,
                              key=lambda m: self.rug_banned[m][0])
                 del self.rug_banned[oldest]
-        if fraction >= 1.0 or pos.qty < 1e-12:
+        if (fraction >= 1.0 or pos.qty < 1e-12) and not live_partial:
             pos.closed = time.time()
             pos.exit_price = fill
             pos.exit_reason = why
@@ -2627,6 +2770,16 @@ class Trader:
             if len(self.recently_closed) > 100:
                 oldest = min(self.recently_closed, key=self.recently_closed.get)
                 del self.recently_closed[oldest]
+        if live_partial:
+            # position lives on with the unfilled remainder; the ledger row
+            # below records the fraction that ACTUALLY filled
+            self.log(f"⚠ {pos.symbol} live sell PARTIAL: {sell_qty:.6g} of "
+                     f"{pre_qty:.6g} filled — remainder stays governed")
+            self.journal("live_partial_fill", mint=mint, symbol=pos.symbol,
+                         requested_qty=pre_qty, filled_qty=sell_qty,
+                         remainder_qty=pos.qty, reason=why)
+        if written_off and sell_qty > 0:
+            self._graveyard_append(mint, pos.symbol, sell_qty, realized, why)
         mode = "LIVE" if self.executor else "PAPER"
         pct = (fill / pos.entry_price - 1) * 100 if pos.entry_price else 0
         sell_part = f"{fraction:.0%}"
@@ -2635,12 +2788,24 @@ class Trader:
         self.log(f"🟥 {mode} SELL {trade_label(pos.symbol, mint)} "
                  f"{sell_part} @ ${fill:.8f} "
                  f"({pct:+.0f}%, {why}) pnl ${realized:+.2f}")
+        # honest fraction: live rows record what the chain filled; the paper
+        # value passes through untouched (bit-identical paper ledger rows)
+        filled_frac = fraction
+        if fill_info is not None and pre_qty > 0:
+            filled_frac = round(sell_qty / pre_qty, 4)
+        # close-intent journal (go-live gate #3): durable intent BEFORE the
+        # ledger append, resolved AFTER save() — a crash in between leaves
+        # an unresolved intent that startup reconciles exactly-once
+        close_id = f"{mint[:8]}-{int(time.time() * 1000)}"
+        self._intent_open(close_id, mint)
         await self._journal_trade(
-            "close", mint=mint, symbol=pos.symbol, fraction=fraction,
+            "close", mint=mint, symbol=pos.symbol, fraction=filled_frac,
             price=fill, pnl_usd=round(realized, 2), reason=why,
             entry_price=pos.entry_price,      # page-6 % column
-            mode=mode, risk_flags=getattr(pos, "risk_flags", []) or [])
+            mode=mode, close_id=close_id,
+            risk_flags=getattr(pos, "risk_flags", []) or [])
         self.save()
+        self._intent_done(close_id)
         return True
 
     def _wave_verdict(self, symbol: str, now: float) -> str | None:
