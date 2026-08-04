@@ -11,7 +11,7 @@ import json
 import os
 
 import memehound.audit as audit_mod
-from memehound.audit import AuditTrail
+from memehound.audit import EVIDENCE_KEEP_ON_SLIM, AuditTrail
 
 FAT = {"symbol": "WIF", "score": 42.0, "liquidity_usd": 12345.0,
        "gmgn_rank": 3, "confluence": "a+b"}
@@ -52,8 +52,15 @@ def test_repeat_within_window_is_slim(cfg, monkeypatch):
                 reason="gmgn", evidence=dict(FAT))
     out = rows(cfg)
     slim = out[-1]
-    assert slim["evidence"] == {"evidence_ref": "hourly"}
+    # slim = the marker plus the rescued valuation, NOT the bare marker: a row
+    # with no price makes every historical question unanswerable (MEASURED
+    # 2026-08-03: 9 of 30,000 recent rows carried one). The bulky sheet is
+    # still dropped -- that is what dedupe is for.
+    assert slim["evidence"]["evidence_ref"] == "hourly"
     assert "score" not in slim["evidence"]
+    for name in EVIDENCE_KEEP_ON_SLIM:
+        if name in FAT:
+            assert slim["evidence"][name] == FAT[name]
     # forensic identity survives on the slim row
     assert slim["stage"] == "gmgn" and slim["action"] == "nomination"
     assert slim["mint"] == "M1"
@@ -75,7 +82,8 @@ def test_full_again_after_window(cfg, monkeypatch):
     freeze(monkeypatch, 1000.0 + 3646)
     trail.write("gmgn", "nomination", mint="M1", decision="nominate",
                 reason="gmgn", evidence=dict(FAT))
-    assert rows(cfg)[-1]["evidence"] == {"evidence_ref": "hourly"}
+    assert rows(cfg)[-1]["evidence"]["evidence_ref"] == "hourly"
+    assert "score" not in rows(cfg)[-1]["evidence"]
 
 
 def test_decision_or_reason_change_gets_full_immediately(cfg, monkeypatch):
@@ -97,7 +105,8 @@ def test_decision_or_reason_change_gets_full_immediately(cfg, monkeypatch):
     # unchanged repeat after the flip -> slim again
     trail.write("radar", "candidate", mint="M1", decision="green",
                 reason="score-green", evidence=dict(FAT))
-    assert rows(cfg)[-1]["evidence"] == {"evidence_ref": "hourly"}
+    assert rows(cfg)[-1]["evidence"]["evidence_ref"] == "hourly"
+    assert "score" not in rows(cfg)[-1]["evidence"]
 
 
 def test_knob_zero_is_legacy_full_every_time(cfg, monkeypatch):
@@ -145,4 +154,5 @@ def test_stages_are_independent_and_slim_reaches_db(cfg, monkeypatch):
         "select payload_json from events where stage='gmgn' order by id")]
     con.close()
     assert payloads[0]["evidence"]["score"] == 42.0          # first: full
-    assert payloads[-1]["evidence"] == {"evidence_ref": "hourly"}  # repeat: slim
+    assert payloads[-1]["evidence"]["evidence_ref"] == "hourly"   # repeat: slim
+    assert "score" not in payloads[-1]["evidence"]

@@ -13,3 +13,6 @@ graphify-out/
 .frostrail-*/
 projectmap/model.json
 projectmap/memehound-map.html
+
+# runtime-written by flowserver drift checks
+projectmap/.drift-registry.json

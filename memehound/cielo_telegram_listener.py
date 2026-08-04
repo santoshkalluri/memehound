@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
+from .cielo_mint import resolve_mint
 from .cielo_telegram_bot import (
     ADDRESS_RE,
     DEFAULT_BOT,
@@ -146,6 +147,7 @@ def build_cielo_alert_row(
     observed_at: str | datetime | None = None,
     bot: str = DEFAULT_BOT,
     channel_title: str = DEFAULT_CHANNEL_TITLE,
+    db_path: str | Path | None = None,
 ) -> dict[str, Any] | None:
     if bool(getattr(message, "out", False)):
         return None
@@ -170,7 +172,31 @@ def build_cielo_alert_row(
         "source_key": source_key,
         "coalesce_key": source_key,
     })
+    if db_path and not row.get("mint"):
+        # Cielo never sends the mint (MEASURED: 0 of 3,441 alerts). Recover it
+        # from our own log by ticker + market cap + time -- see cielo_mint.
+        # `mint_source`/`mint_reason` stay on the row so a miss is diagnosable
+        # and a recovered mint is never mistaken for one Cielo supplied.
+        mint, reason = resolve_mint(
+            db_path, row.get("symbol"), row.get("market_cap_usd"),
+            _epoch_or_none(row.get("observed_at")))
+        row["mint_reason"] = reason
+        if mint:
+            row["mint"] = mint
+            row["mint_source"] = "resolved:symbol+mcap"
     return row
+
+
+def _epoch_or_none(value) -> float | None:
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str) and value.strip():
+        try:
+            return datetime.fromisoformat(
+                value.strip().replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return None
+    return None
 
 
 def write_heartbeat(path: str | Path) -> None:
@@ -326,6 +352,7 @@ async def _run_live(args: argparse.Namespace) -> int:
                 observed_at=datetime.now(timezone.utc),
                 bot=args.bot,
                 channel_title=args.channel_title,
+                db_path=args.mint_db,
             )
             if row is None:
                 return
@@ -380,6 +407,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--list-limit", type=int, default=12)
     parser.add_argument("--label-refresh-seconds", type=float, default=1800.0)
     parser.add_argument("--listen-seconds", type=float, default=0.0)
+    parser.add_argument("--mint-db", default="data/memehound.db",
+                        help="audit DB used to recover the mint Cielo omits "
+                             "(ticker + market cap + time); '' disables")
     parser.add_argument("--heartbeat",
                         default="data/cielo-listener-heartbeat.json")
     return parser

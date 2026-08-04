@@ -43,6 +43,12 @@ def _clean(value):
 def _db_retention_config(acfg, data_dir: str) -> dict:
     return retention_config(acfg, data_dir)
 
+# Valuation fields rescued onto a deduped ("slim") row. Deliberately short:
+# price, market cap and the liquidity needed to tell a real quote from a stale
+# or fabricated one. Everything else can be re-derived or lived without.
+EVIDENCE_KEEP_ON_SLIM = ("fdv", "market_cap_usd", "liquidity_usd")
+
+
 class AuditTrail:
     # dedupe map bound: ~20k live (mint, stage) pairs; oldest evicted first.
     # RAM-only on purpose — a restart just costs one extra full row per mint.
@@ -107,7 +113,22 @@ class AuditTrail:
             # keep the symbol readable on slim rows (it normally rides the sheet)
             if fields.get("symbol") is None and evidence.get("symbol") is not None:
                 fields["symbol"] = evidence["symbol"]
-            fields["evidence"] = {"evidence_ref": "hourly"}
+            # ...and the valuation, for the same reason the symbol is kept.
+            # MEASURED 2026-08-03: of 30,000 recent rows carrying a mint and a
+            # symbol, NINE had a price. Everything historical then becomes
+            # unanswerable -- "what was this worth when we rejected it", "which
+            # source saw it cheapest", matching an external alert's market cap
+            # back to a mint. The 30-day coin-screen audit had to be rebuilt
+            # from gzipped archives (20% of which are corrupt) to work around
+            # this. Three numbers on a repeat row is a rounding error against
+            # the ~2.6KB sheet the dedupe exists to suppress; losing them is
+            # not. Transitions still carry the full sheet.
+            slim = {"evidence_ref": "hourly"}
+            for name in EVIDENCE_KEEP_ON_SLIM:
+                value = evidence.get(name)
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    slim[name] = value
+            fields["evidence"] = slim
             return
         seen[key] = (now, sig)
         seen.move_to_end(key)
@@ -226,6 +247,10 @@ def token_snapshot(tok) -> dict:
         "gmgn_last_buy_at": tok.gmgn_last_buy_at,
         "gmgn_signal_types": sorted(tok.gmgn_signal_types),
         "gmgn_rug_ratio": tok.gmgn_rug_ratio,
+        # only present on cache-served verdicts (GMGN outage insurance):
+        # a refusal from memory must be distinguishable from a live reading
+        **({"rug_src": tok.gmgn_rug_src, "rug_age_h": tok.gmgn_rug_age_h}
+           if getattr(tok, "gmgn_rug_src", "") else {}),
         "gmgn_top10_holder_rate": tok.gmgn_top10_holder_rate,
         "gmgn_bundler_rate": tok.gmgn_bundler_rate,
         "gmgn_insider_rate": tok.gmgn_insider_rate,
