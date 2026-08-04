@@ -313,6 +313,10 @@ def test_refined_layer_is_not_wired_into_live_bot():
     allowed = {
         pathlib.Path("v2/refined.py"),
         pathlib.Path("v2/tests/test_refined.py"),
+        # the shadow job's own schedule — repo mirrors installed units since
+        # 2026-08-03; a standalone nightly timer is not bot wiring
+        pathlib.Path("systemd/memehound-refined-signals.service"),
+        pathlib.Path("systemd/memehound-refined-signals.timer"),
     }
     hits = []
     for search_root in search_roots:
