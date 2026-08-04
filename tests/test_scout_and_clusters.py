@@ -424,3 +424,20 @@ def test_adopt_import_passers_a_tier_only(cfg, tmp_path):
     assert "GOODWALLET" in store.wallets
     assert "WEAKPASSER" not in store.wallets
     assert "SCOUTFIND" not in store.wallets
+
+
+def test_scout_loop_empty_tick_never_skips_revalidation():
+    """2026-08-02 trap: winners_to_sample 0 (or a starved feed) made the
+    empty-tick guard skip the WHOLE sweep, freezing roster revalidation and
+    demotions too. The skip must sit AFTER the revalidate() call, and the
+    zero-knob must be called out loudly before the loop starts."""
+    from pathlib import Path
+
+    src = (Path(__file__).parent.parent / "memehound" / "app.py").read_text()
+    block = src.split("async def scout_loop", 1)[1]
+    assert block.index("revalidate(") < \
+        block.index("if not hot and not winners"), \
+        "empty-tick skip runs before revalidate() — the 08-02 trap is back"
+    pre_loop = block.split("while not stop", 1)[0]
+    assert "winners_to_sample" in pre_loop, \
+        "zero winners_to_sample no longer warned about before the loop"

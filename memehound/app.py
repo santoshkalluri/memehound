@@ -2241,6 +2241,10 @@ class App:
             every = float(self.cfg.scout.auto_every_min or 0) * 60
             if every <= 0:
                 return
+            if int(self.cfg.scout.winners_to_sample or 0) <= 0:
+                self.log("⚠ scout.winners_to_sample is 0 — winner mining OFF, "
+                         "wallet discovery will starve (2026-08-02 incident); "
+                         "raise it unless deliberate")
             while not stop.is_set():
                 try:
                     await asyncio.wait_for(stop.wait(), timeout=every)
@@ -2254,8 +2258,6 @@ class App:
                 hot = [t.pair_address for t in
                        (seasoned or [t for t in self.ranked if t.pair_address])
                        ][: self.cfg.scout.pairs_to_sample]
-                if not hot and not winners:
-                    continue
                 try:
                     for w, action, label in await scout_mod.revalidate(
                             self.cfg, self.rpc, self.store,
@@ -2270,6 +2272,11 @@ class App:
                             self.log(f"✅ revalidated {w[:6]}… ({label})")
                 except Exception as e:
                     self.log(f"revalidate error: {e!r}")
+                if not hot and not winners:
+                    # an empty tick must only skip DISCOVERY — roster
+                    # revalidation above already ran (the old order skipped
+                    # both, so a starved feed also froze demotions)
+                    continue
                 try:
                     before = set(self.store.wallets)
                     before_sensors = set(self.store.sensors)
