@@ -51,6 +51,10 @@ DEX_RPS = 2.0
 DB_TIMEOUT_S = 5.0            # house floor for reading live sqlite (WAL)
 STALE_CALL_S = 900            # capture lagging its message stamp by more
                               # than this is history, not a live call
+SANITY_X_CAP = 50.0           # >50x inside our 4h window is near-always a
+                              # dust/frozen-pair print, not a market — the
+                              # mark keeps its numbers but carries
+                              # px_suspect so no aggregate counts it
 
 B58 = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
 
@@ -187,8 +191,30 @@ class Prices:
         self._next_at = 0.0
         self.failures = 0
 
+    @staticmethod
+    def absorb(pairs: list[dict], out: dict[str, float],
+               depth: dict[str, tuple]) -> None:
+        """Deepest pool is canonical (main-bot doctrine, 04ac3ae): a $73
+        dust pair must never out-vote the real market just because its
+        frozen print implies a bigger cap. h24 volume breaks the tie when
+        liquidity reads zero (curve/dbc dust all read zero reserve)."""
+        for p in pairs:
+            m = (p.get("baseToken") or {}).get("address")
+            mc = p.get("marketCap") or p.get("fdv")
+            if not (m and mc):
+                continue
+            try:
+                key = (float((p.get("liquidity") or {}).get("usd") or 0.0),
+                       float((p.get("volume") or {}).get("h24") or 0.0))
+            except (TypeError, ValueError):
+                key = (0.0, 0.0)
+            if m not in out or key > depth.get(m, (-1.0, -1.0)):
+                out[m] = float(mc)
+                depth[m] = key
+
     def fetch(self, mints: list[str]) -> dict[str, float]:
         out: dict[str, float] = {}
+        depth: dict[str, tuple] = {}
         client = httpx.Client(timeout=12.0,
                               headers={"User-Agent": "memehound-agbook/0.1"})
         try:
@@ -207,11 +233,7 @@ class Prices:
                         print(f"agbook: dexscreener {r.status_code} "
                               f"({len(batch)} mints)", flush=True)
                         continue
-                    for p in r.json() or []:
-                        m = (p.get("baseToken") or {}).get("address")
-                        mc = p.get("marketCap") or p.get("fdv")
-                        if m and mc and (m not in out or mc > out[m]):
-                            out[m] = float(mc)
+                    self.absorb(r.json() or [], out, depth)
                 except httpx.HTTPError as e:
                     self.failures += 1
                     print(f"agbook: dexscreener error {e!r}", flush=True)
@@ -223,7 +245,8 @@ class Prices:
 
 class AgBook:
     def __init__(self, prices: Prices | None = None,
-                 events_db: Path = EVENTS_DB, ledger: Path = LEDGER):
+                 events_db: Path = EVENTS_DB, ledger: Path = LEDGER,
+                 harvester=None):
         self.prices = prices or Prices()
         self.events_db = events_db
         self.tail = Tail(ALERTS)
@@ -233,6 +256,16 @@ class AgBook:
         self.mintless: dict[str, dict] = {}  # fresh calls awaiting a mint
         self.trades: dict[str, list] = defaultdict(list)  # mint -> (t, kind)
         self.marks_written = 0
+        if harvester is None:
+            # the field harvest rides the same tail as grading: EVERY
+            # arriving row (incl. the non-graded new_mints/freshy_sell
+            # majority) gets its curated fields kept — see ag_harvest
+            try:
+                from . import ag_harvest
+                harvester = ag_harvest.Harvester()
+            except Exception:
+                harvester = None
+        self.harvester = harvester
 
     # ---- state
 
@@ -339,7 +372,11 @@ class AgBook:
     def sweep(self, now: float | None = None):
         now = now or time.time()
         for row in self.tail.read():
+            if self.harvester is not None:
+                self.harvester.absorb(row)   # fail-open inside
             self.ingest(row, now)
+        if self.harvester is not None:
+            self.harvester.flush(force=False)
         self._read_ledger()
         need: dict[str, list] = defaultdict(list)  # mint -> (key, ck)
         for key, call in self.calls.items():
@@ -429,6 +466,11 @@ class AgBook:
             mark[ck] = mc
             mark[f"x{ck[1:]}"] = (round(mc / mc0, 4)
                                   if mc and mc0 else None)
+        if any((mark.get(f"x{ck[1:]}") or 0) > SANITY_X_CAP
+               for ck in CHECKPOINTS):
+            # flagged, never dropped: a real 50x stays visible for review,
+            # but no aggregate may count it until a human clears it
+            mark["px_suspect"] = True
         mark.update(self._bot_context(call["mint"], call["t0"]))
         if mark["first_seen_t"]:
             mark["our_lead_min"] = round(
@@ -460,12 +502,17 @@ class AgBook:
                       "kinds": {}, "win_buckets": {}}
 
         def agg(rows):
-            xs60 = sorted(m["x60"] for m in rows if m.get("x60"))
-            xs240 = sorted(m["x240"] for m in rows if m.get("x240"))
-            xs15 = [m["x15"] for m in rows if m.get("x15")]
+            # price stats come from clean marks only — px_suspect rows are
+            # dust-pair prints (or unreviewed real moonshots); counting
+            # them once flipped a −11.5% scalp readout to +82%
+            clean = [m for m in rows if not m.get("px_suspect")]
+            xs60 = sorted(m["x60"] for m in clean if m.get("x60"))
+            xs240 = sorted(m["x240"] for m in clean if m.get("x240"))
+            xs15 = [m["x15"] for m in clean if m.get("x15")]
             n = len(rows)
             return {
                 "n": n,
+                "suspect": n - len(clean),
                 "graded60": len(xs60),
                 "graded240": len(xs240),
                 "med_x60": xs60[len(xs60) // 2] if xs60 else None,
@@ -483,7 +530,7 @@ class AgBook:
                 "dip_recover": (lambda both: round(sum(
                     m["x15"] < 0.9 < 1.2 < m["x240"] for m in both)
                     / len(both), 3) if both else None)(
-                    [m for m in rows if m.get("x15") and m.get("x240")]),
+                    [m for m in clean if m.get("x15") and m.get("x240")]),
                 "seen_before": round(sum(bool(m.get("seen_before"))
                                          for m in rows) / n, 3) if n else None,
                 "traded": round(sum(bool(m.get("traded_before")
@@ -506,11 +553,62 @@ class AgBook:
         return book
 
 
+def repair_marks() -> tuple[int, int]:
+    """One-shot annotation of historical corrupt-print marks.
+
+    Fetched checkpoints stored a single float — no per-pair breakdown
+    survives, and freebie-vs-fetch provenance was never stamped — so a
+    poisoned reading cannot be re-derived. The honest repair is to stamp
+    px_suspect on every mark implying >SANITY_X_CAP inside the 4h window
+    so no aggregate counts it, never to guess a better number.
+    Returns (flagged, total). Atomic rewrite; run with the sidecar stopped.
+    """
+    rows: list[str] = []
+    flagged = total = 0
+    try:
+        with open(MARKS, encoding="utf-8") as f:
+            for line in f:
+                line = line.rstrip("\n")
+                if not line:
+                    continue
+                total += 1
+                try:
+                    m = json.loads(line)
+                except ValueError:
+                    rows.append(line)   # keep unparseable lines untouched
+                    continue
+                if (not m.get("px_suspect")
+                        and any((m.get(f"x{ck[1:]}") or 0) > SANITY_X_CAP
+                                for ck in CHECKPOINTS)):
+                    m["px_suspect"] = True
+                    flagged += 1
+                    rows.append(json.dumps(m, ensure_ascii=False))
+                else:
+                    rows.append(line)
+    except OSError:
+        return (0, 0)
+    tmp = MARKS.with_suffix(".jsonl.tmp")
+    tmp.write_text("\n".join(rows) + ("\n" if rows else ""),
+                   encoding="utf-8")
+    tmp.replace(MARKS)
+    return (flagged, total)
+
+
 def main():
     ap = argparse.ArgumentParser(description="AG alert grader (sidecar)")
     ap.add_argument("--loop", action="store_true")
     ap.add_argument("--interval", type=float, default=60.0)
+    ap.add_argument("--repair", action="store_true",
+                    help="one-shot: stamp px_suspect on historical "
+                         "corrupt-print marks, regenerate the book, exit")
     args = ap.parse_args()
+    if args.repair:
+        flagged, total = repair_marks()
+        book = AgBook()
+        book.report()
+        print(f"agbook: repair flagged {flagged}/{total} marks, "
+              f"book regenerated", flush=True)
+        return
     book = AgBook()
     book.load()
     while True:

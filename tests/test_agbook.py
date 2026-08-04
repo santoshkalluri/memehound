@@ -216,3 +216,67 @@ def test_win_bucketing():
     assert AgBook._bucket(5) == "wp:<20"
     assert AgBook._bucket(30) == "wp:20-50"
     assert AgBook._bucket(70) == "wp:50+"
+
+
+def test_prices_deepest_pool_wins_over_dust_print():
+    """A $73 frozen dust pair implying $100M must never out-vote the real
+    deep pool (main-bot dust-pair doctrine, 04ac3ae). h24 volume breaks
+    zero-liquidity ties."""
+    from memehound.agbook import Prices
+
+    out, depth = {}, {}
+    Prices.absorb([
+        {"baseToken": {"address": MINT}, "marketCap": 100_000_000,
+         "liquidity": {"usd": 73}, "volume": {"h24": 0}},
+        {"baseToken": {"address": MINT}, "marketCap": 50_000,
+         "liquidity": {"usd": 40_000}, "volume": {"h24": 9_000}},
+    ], out, depth)
+    assert out[MINT] == 50_000
+    # zero-liq tie: volume decides
+    m2 = "2" * 40
+    Prices.absorb([
+        {"baseToken": {"address": m2}, "fdv": 9_999_999,
+         "liquidity": {"usd": 0}, "volume": {"h24": 1}},
+        {"baseToken": {"address": m2}, "fdv": 30_000,
+         "liquidity": {"usd": 0}, "volume": {"h24": 5_000}},
+    ], out, depth)
+    assert out[m2] == 30_000
+
+
+def test_finalize_flags_impossible_print_as_suspect(book):
+    """>50x inside the 4h window = px_suspect, flagged never dropped."""
+    book.ingest(row(key="k1", t=1000.0, mcap=10_000.0))
+    book.prices.table = {MINT: 10_000_000.0}   # 1000x "print"
+    book.sweep(now=1000.0 + 14400 + 10)
+    mark = json.loads(
+        (agbook.MARKS).read_text().strip().splitlines()[-1])
+    assert mark["px_suspect"] is True
+    assert mark["x240"] == 1000.0              # numbers kept for review
+    # a sane 2x never gets the flag
+    book.ingest(row(key="k2", t=2000.0, mint="3" * 40, mcap=10_000.0))
+    book.prices.table = {"3" * 40: 20_000.0}
+    book.sweep(now=2000.0 + 14400 + 10)
+    mark2 = json.loads(
+        (agbook.MARKS).read_text().strip().splitlines()[-1])
+    assert "px_suspect" not in mark2
+
+
+def test_repair_pass_flags_history_and_book_excludes_suspects(book):
+    """One-shot repair stamps px_suspect on historical corrupt prints;
+    the regenerated book counts them but excludes them from price stats."""
+    poisoned = {"kind": "ag:bonded", "mint": MINT, "t0": 1.0,
+                "x15": 400.0, "x60": 2578.0, "x240": 500.0,
+                "mcap0": 36_000}
+    clean = {"kind": "ag:bonded", "mint": "4" * 40, "t0": 2.0,
+             "x15": 1.1, "x60": 1.6, "x240": 2.1, "mcap0": 50_000}
+    with open(agbook.MARKS, "w", encoding="utf-8") as f:
+        f.write(json.dumps(poisoned) + "\n" + json.dumps(clean) + "\n")
+    flagged, total = agbook.repair_marks()
+    assert (flagged, total) == (1, 2)
+    # idempotent: second run flags nothing new
+    assert agbook.repair_marks() == (0, 2)
+    b = book.report()
+    kind = b["kinds"]["ag:bonded"]
+    assert kind["n"] == 2 and kind["suspect"] == 1
+    assert kind["med_x60"] == 1.6              # suspect excluded from stats
+    assert kind["win1.5_x60"] == 1.0
