@@ -211,16 +211,23 @@ def _lane_table(lanes: dict[str, dict], names: list[str],
     return out
 
 
+SECOND_CHANCE_MATURE_S = 14 * 86400
+
+
 def _second_chance(cfg, liq_min: float = 15000.0,
                    age_min_m: float = 30.0) -> list[str]:
-    """Daily scoreboard for the WIFARG question: inside the safety-rejected
-    copy cohort (already shadow-marked as copy-skipped), how does the
-    deep-liquidity + settled-age subset perform? Measured 2026-07-15:
-    the filter cut the halving rate 59%->21% at ~same winner rate — this
-    section watches whether that holds before any gate is loosened."""
+    """Daily scoreboard for the WIFARG question. The 08-03 adversarial
+    study exposed that this section had measured slip/chase skips while
+    LABELED "safety-rejected" (the reject path wrote no marks from 07-02
+    to 08-04). Truly safety-rejected marks exist from 08-04; this section
+    switches to them once that cohort is >=14 days old, and until then
+    says plainly which cohort it is reading. Hard-leg refusals
+    (honeypot/roundtrip/authorities) never count — mechanical scams are
+    not second-chance material."""
     path = os.path.join(cfg.data_dir, "shadow-scored.jsonl")
-    day_cut = time.time() - 86400
-    cohort, day = [], []
+    now = time.time()
+    day_cut = now - 86400
+    skips, rejected = [], []
     try:
         with open(path, encoding="utf-8") as fh:
             for line in fh:
@@ -228,20 +235,31 @@ def _second_chance(cfg, liq_min: float = 15000.0,
                     m = json.loads(line)
                 except ValueError:
                     continue
-                if m.get("kind") != "copy-skipped":
+                kind = m.get("kind")
+                if kind not in ("copy-skipped", "safety-rejected"):
                     continue
                 f = m.get("f") or {}
                 if not (m.get("p0") and m.get("p240") is not None):
                     continue
                 if (f.get("liq") or 0) < liq_min or (f.get("age") or 0) < age_min_m:
                     continue
-                cohort.append(m)
-                if m.get("t0", 0) >= day_cut:
-                    day.append(m)
+                if kind == "copy-skipped":
+                    skips.append(m)
+                elif not f.get("hard"):
+                    rejected.append(m)
     except OSError:
         return []
+    mature = (rejected
+              and now - min(m.get("t0", now) for m in rejected)
+              >= SECOND_CHANCE_MATURE_S)
+    cohort = rejected if mature else skips
+    header = ("## Second chance (safety-rejected, liq>=15k, age>=30m)"
+              if mature else
+              "## Second chance (slip/chase skips — NOT safety-rejected; "
+              f"honest cohort maturing, {len(rejected)} marks so far)")
+    lines = _second_chance_scorer(cfg)
     if not cohort:
-        return []
+        return lines
 
     def stats(ms):
         outs = sorted(m["p240"] / m["p0"] for m in ms)
@@ -251,17 +269,115 @@ def _second_chance(cfg, liq_min: float = 15000.0,
         return len(outs), med, win, rug
 
     n, med, win, rug = stats(cohort)
-    lines = ["", "## Second chance (safety-rejected, liq>=15k, age>=30m)", "",
-             f"- lifetime: {n} would-be entries | median 4h {med:.2f}x | "
-             f">=1.5x: {win} ({win / n * 100:.0f}%) | halved: {rug} "
-             f"({rug / n * 100:.0f}%)"]
+    body = ["", header, "",
+            f"- lifetime: {n} would-be entries | median 4h {med:.2f}x | "
+            f">=1.5x: {win} ({win / n * 100:.0f}%) | halved: {rug} "
+            f"({rug / n * 100:.0f}%)"]
+    day = [m for m in cohort if m.get("t0", 0) >= day_cut]
     if day:
         dn, dmed, dwin, drug = stats(day)
-        lines.append(f"- last 24h: {dn} | median {dmed:.2f}x | >=1.5x {dwin} "
-                     f"| halved {drug}")
-    lines.append("- gate stays CLOSED until this cohort proves positive "
-                 "expectancy (evidence first)")
-    return lines
+        body.append(f"- last 24h: {dn} | median {dmed:.2f}x | >=1.5x {dwin} "
+                    f"| halved {drug}")
+    body.append("- gate stays CLOSED until this cohort proves positive "
+                "expectancy (evidence first)")
+    return body + lines
+
+
+def _second_chance_scorer(cfg) -> list[str]:
+    """One line from the nightly offline scorer (Phase 0): the
+    pre-registered arm/park status and its rolling numbers. ARMED is a
+    recommendation to the owner, never an action."""
+    path = os.path.join(cfg.data_dir, "second-chance-scoreboard.jsonl")
+    last = None
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    last = json.loads(line)
+                except ValueError:
+                    continue
+    except OSError:
+        return []
+    if not last:
+        return []
+    arm = last.get("arm") or {}
+    mean = arm.get("harsh_14d_mean")
+    mean_s = f"{mean * 100:+.1f}%" if mean is not None else "n/a"
+    return ["", f"- offline scorer: **{arm.get('status', 'PARKED')}** | "
+                f"harsh 14d mean {mean_s} on {arm.get('n_14d', 0)} entries "
+                f"| green {arm.get('green_streak', 0)}/7 to arm, "
+                f"red {arm.get('red_streak', 0)}/5 to park"]
+
+
+def _bags_line(cfg) -> list[str]:
+    """One line splitting the two bag classes — the third-strike bag is a
+    2026-08-04 experiment and gets judged on its OWN realized number, never
+    blended into the micro-bag record. Reads the daemon's persisted state
+    (the brief runs out-of-process)."""
+    try:
+        with open(os.path.join(cfg.data_dir, "trader_state.json"),
+                  encoding="utf-8") as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        return []
+    bags = list((st.get("micro_bags") or {}).values())
+    strikes = sum(1 for b in bags
+                  if (b or {}).get("kind") == "third-strike")
+    micro = max(0, len(bags) - strikes)
+    total = float(st.get("bag_realized_total") or 0.0)
+    ts_real = float(st.get("bag_realized_third_strike") or 0.0)
+    return ["", f"**Bags**: micro {micro} held "
+                f"(${total - ts_real:+.2f} realized lifetime) · "
+                f"third-strike {strikes} held (${ts_real:+.2f})"]
+
+
+def experiments_line(cfg, now: float | None = None) -> str:
+    """One line: the running experiments and their verdict dates, derived
+    from each system's own artifacts (never hardcoded): verdict = the
+    experiment's first recorded run + 7 days (the owner's 1-week clocks,
+    2026-08-03/04). An experiment with no artifact reads 'not started'."""
+    now = now or time.time()
+    data_dir = cfg.data_dir
+
+    def _verdict(start_t: float | None) -> str:
+        if not start_t:
+            return "not started"
+        return "verdict " + date.fromtimestamp(start_t + 7 * 86400).isoformat()
+
+    def _grader_start():
+        # earliest run stamp in data/wallet-grader/ (YYYYMMDD-HHMMSS-*.json)
+        try:
+            names = sorted(n for n in os.listdir(
+                os.path.join(data_dir, "wallet-grader"))
+                if n.endswith("-summary.json"))
+            ts = time.strptime(names[0].split("-summary")[0],
+                               "%Y%m%d-%H%M%S")
+            return time.mktime(ts)
+        except (OSError, ValueError, IndexError):
+            return None
+
+    def _refined_start():
+        try:
+            with open(os.path.join(data_dir, "v2",
+                                   "refined-signals-runs.jsonl"),
+                      encoding="utf-8") as fh:
+                return float(json.loads(fh.readline()).get("started_at"))
+        except (OSError, ValueError, TypeError):
+            return None
+
+    def _clock_start(name):
+        # exp3/4/5 clock files share one shape: {"started_at": epoch}
+        try:
+            with open(os.path.join(data_dir, name), encoding="utf-8") as fh:
+                return float(json.load(fh).get("started_at"))
+        except (OSError, ValueError, TypeError):
+            return None
+
+    return (f"**Experiments**: wallet-grader {_verdict(_grader_start())} · "
+            f"refined first-finder {_verdict(_refined_start())} · "
+            f"ag-stamps {_verdict(_clock_start('ag-stamps-started.json'))} · "
+            f"dev-stamps {_verdict(_clock_start('dev-stamps-started.json'))}"
+            f" · x-first {_verdict(_clock_start('x-first-started.json'))}")
 
 
 def grading_line(cfg, now: float | None = None) -> str:
@@ -309,6 +425,7 @@ def render_brief(cfg, today: str | None = None) -> str:
     exp_life, exp_day = total(experiment)
     lines = [f"# memehound brief — {today}", ""]
     lines += [grading_line(cfg), ""]
+    lines += [experiments_line(cfg), ""]
     lines += [f"**Earning lanes** (proven-wallet entries): "
               f"today ${earn_day:+.2f}, lifetime ${earn_life:+.2f}", ""]
     lines += _lane_table(lanes, earning, status)
@@ -317,6 +434,7 @@ def render_brief(cfg, today: str | None = None) -> str:
     lines += _lane_table(lanes, experiment, status)
     lines += _leader_watch(cfg)
     lines += _second_chance(cfg)
+    lines += _bags_line(cfg)
 
     autopsy_path = os.path.join(data_dir, "v2", f"autopsy-{today}.json")
     try:

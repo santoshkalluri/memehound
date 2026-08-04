@@ -56,6 +56,19 @@ class KolBook:
         self.blocked = None       # app wires v2gate.reason (rug lineage)
         self.waves_blocked = 0
         self.on_call = None       # app wires MoonerFlag.note_handle
+        # x-first (experiment 5, record-only, verdict = start + 7d): ONE
+        # fresh call on a mint no tracked wallet has printed and the radar
+        # doesn't hold yet forces ONE full look — CATE's X layer led every
+        # other signal by 2h18m and nothing looked. Gates judge normally;
+        # the stamp is the experiment. Day cap is in-RAM (a restart resets
+        # the day's spend — worst case a few extra looks, never a flood).
+        self.x_first_per_day = 0  # app wires cfg.mooner.x_first_per_day
+        self.wallet_seen = None   # app wires a trader hold-flow lookup
+        self.x_first_started = os.path.join(data_dir, "x-first-started.json")
+        self._xfirst_meta: dict[str, dict] = {}
+        self._xfirst_ready: list[str] = []
+        self._xfirst_day = 0
+        self._xfirst_today = 0
 
     def _note_wave(self, mint: str, handle: str, now: float,
                    known: bool = False, audit=None) -> None:
@@ -105,6 +118,67 @@ class KolBook:
         out, self._wave_ready = (self._wave_ready[:max(1, limit)],
                                  self._wave_ready[max(1, limit):])
         return out
+
+    # ------------------------------------------------- x-first (exp 5)
+
+    def arm_x_first(self) -> None:
+        """Starts the experiment clock once, at app wiring time."""
+        try:
+            if not os.path.exists(self.x_first_started):
+                with open(self.x_first_started, "w", encoding="utf-8") as fh:
+                    json.dump({"experiment": "x-first",
+                               "started_at": time.time(),
+                               "verdict_days": 7}, fh)
+        except OSError:
+            pass
+
+    def _note_x_first(self, mint: str, handle: str, tweet_t: float,
+                      now: float, audit=None) -> None:
+        if self.x_first_per_day <= 0:
+            return                      # knob 0 = experiment dark (legacy)
+        day = int(now // 86400)
+        if day != self._xfirst_day:
+            self._xfirst_day, self._xfirst_today = day, 0
+        if mint in self._xfirst_meta:   # one forced look per mint, ever
+            return
+        if self._xfirst_today >= self.x_first_per_day:
+            return                      # spam-wave guard: capped looks/day
+        if self.wallet_seen is not None:
+            try:
+                if self.wallet_seen(mint):
+                    return              # a tracked wallet printed first —
+            except Exception:           # that's the ordinary discovery path
+                return                  # unknown wallet state: don't force
+        block = self.blocked(mint) if self.blocked is not None else None
+        if block:
+            return                      # rug lineage never earns a look
+        self._xfirst_meta[mint] = {"handle": handle, "t": tweet_t}
+        if len(self._xfirst_meta) > 2000:
+            oldest = min(self._xfirst_meta,
+                         key=lambda m: self._xfirst_meta[m]["t"])
+            del self._xfirst_meta[oldest]
+        self._xfirst_ready.append(mint)
+        self._xfirst_today += 1
+        if audit is not None:
+            audit.write("market", "x-first", mint=mint,
+                        decision="nominate", reason=handle,
+                        evidence={"tweet_t": tweet_t,
+                                  "min_ago": round((now - tweet_t) / 60, 1),
+                                  "today": self._xfirst_today})
+
+    def x_first_mints(self, limit: int = 10) -> list[str]:
+        """Drain forced-look nominations for scanner (source x-first)."""
+        out, self._xfirst_ready = (self._xfirst_ready[:max(1, limit)],
+                                   self._xfirst_ready[max(1, limit):])
+        return out
+
+    def x_first_state(self, mint: str) -> dict | None:
+        """Stamp payload for evidence/marks; None = not an x-first coin."""
+        meta = self._xfirst_meta.get(mint)
+        if not meta:
+            return None
+        return {"x_first": True, "handle": meta["handle"],
+                "min_ago": round((time.time() - meta["t"]) / 60, 1)}
 
     def _db(self) -> sqlite3.Connection | None:
         if self._con is None:
@@ -162,6 +236,12 @@ class KolBook:
                 # discovery gap: 90k X rows/day fed nothing. 2+ distinct
                 # handles naming the same mint in 30min nominate it for a
                 # look (rug-lineage-checked against our own records first).
+                if tok is None:
+                    # exp 5: X spoke and NO tracked wallet has printed —
+                    # force one look now instead of waiting for a 2nd
+                    # handle (CATE regression: X led by 2h18m, radar slept)
+                    self._note_x_first(mint, handle.lower(), float(t), now,
+                                       audit=audit)
                 self._note_wave(mint, handle.lower(), now,
                                 known=tok is not None, audit=audit)
                 continue                # unpriced: never invent a price
@@ -173,6 +253,10 @@ class KolBook:
             m = shadow.mark("kol-call", tok)
             if m is not None:
                 m["f"]["kol"] = handle
+                xf = self._xfirst_meta.get(mint)
+                if xf:                  # exp 5 join key on the scored mark
+                    m["f"]["x_first"] = True
+                    m["f"]["x_first_min"] = round((now - xf["t"]) / 60, 1)
                 marked += 1
                 self.calls_marked += 1
                 if audit is not None:

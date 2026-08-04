@@ -116,6 +116,18 @@ DEFAULTS = {
         "websocket": True,
         "ws_max_subs": 25,
         "watch_tier_max": 0,      # extra profitable graded wallets streamed watch-only (0=off; deploy sets 500)
+        "watch_tier_active_days": 0,  # 0 = legacy lifetime-net_sol ranking.
+                                    # >0: wallets with a walked event within
+                                    # this many days rank first — live seats
+                                    # go to wallets that still trade, not
+                                    # retired legends (deploy sets 7)
+        "watch_tier_trial_days": 7,  # fair-trial window: freshly graded
+                                    # wallets with no walk history yet (new
+                                    # imports) count as live until judged
+        "watch_tier_max_churn": 0,  # sticky seats: qualifying incumbents
+                                    # keep their seat; at most this many
+                                    # better newcomers displace per restart
+                                    # (0 = no stickiness, full re-sort)
         "poll_interval_s": 15,      # cadence when websocket is down
         "fallback_poll_s": 180,     # relaxed cadence when websocket is live
         "poll_floor_s": 1.2,        # sweep floor between wallet polls (legacy;
@@ -375,6 +387,9 @@ DEFAULTS = {
         "discord_per_hour": 6,
         "voice_per_handle_day": 0,     # trusted-voice flags per handle/day
                                        # (0=off; deploy 3)
+        "x_first_per_day": 0,          # exp 5: forced looks/day when X
+                                       # speaks before any tracked wallet
+                                       # (0=off; deploy 20)
     },
     "exits": {
         "take_profit_pct": 100,
@@ -383,6 +398,12 @@ DEFAULTS = {
         "micro_bag_liq_max": 0,
         "micro_bag_frac": 0.12,
         "micro_bag_trail_pct": 40,
+        # third-strike bag (CATE/YOTS 2026-08-04): a mint opened >=N times
+        # in 7 days keeps a bag on every normal full exit, any pool size.
+        # 0/0.0 = feature dark (deploy 4 / 0.30).
+        "third_strike_min_opens": 0,
+        "third_strike_bag_frac": 0.0,
+        "third_strike_max_bags": 25,
         # most winners peak below +100% and banked NOTHING (capture-of-peak
         # 0.15, autopsy 07-10): an earlier quarter banks the mid-size runs
         "early_tp_pct": 40,
@@ -510,6 +531,22 @@ DEFAULTS = {
         "rate_per_s": 4.0,           # local budget; GMGN docs say 20 but use headroom
         "burst": 8,
         "min_call_interval_s": 0.35,
+        # fleet-wide daily WEIGHT ceilings (bot + walletminer combined, read
+        # from both gmgn-*-spent.json meters). 0 = off (legacy). The miner
+        # yields at its lower bar; the bot refuses only at the day bar and
+        # then serves rug verdicts from gmgn_cache instead of hammering.
+        "day_weight_ceiling": 0,
+        "miner_weight_ceiling": 0,
+        # creator-verdict cache: remember every fetched rug_ratio so a GMGN
+        # outage still refuses known-dirty creators. Off = today's behavior.
+        "rug_cache_enabled": False,
+        "rug_cache_ttl_h": 168,
+        # AG drain layer of the cache (agbook harvests "Drained: X of Y"
+        # creator history from the paid feed): gap-fill second opinion,
+        # served only when both gmgn layers miss and only above THIS bar
+        # with at least min_n known launches. 0.0 = layer off (legacy).
+        "ag_drain_bad_frac": 0.0,
+        "ag_drain_min_n": 5,
         "market_ttl_s": 300,
         "market_limit": 50,
         "trending_intervals": ["1m", "5m", "1h", "6h", "24h"],
@@ -540,6 +577,21 @@ DEFAULTS = {
         "kline_resolution": "1m",
         "kline_lookback_s": 3600,
     },
+    "dune": {                       # weekly wallet pull off the owner's public
+                                    # Dune query (couldbebasic "Top Traders
+                                    # Query"). Key empty = tool refuses to run;
+                                    # the bot itself never calls Dune.
+        "api_key": "",
+        "query_id": 5263787,        # dune.com/couldbebasic/top-traders
+        "finder_query_id": 4824738, # couldbebasic/who-copy-trades (recorded
+                                    # for later — nothing calls it yet)
+        "max_result_age_h": 24,     # older cached result -> pay for a fresh run
+        "min_wallets": 20,          # smaller pull = refused (bad run, not data)
+        "poll_timeout_s": 1800,     # whole-chain scan: first live run blew a
+                                    # 600s cap; a timed-out execution still
+                                    # completes upstream and the NEXT pull
+                                    # takes it via the free cached path
+    },
     "pumpportal_key": "",           # optional: keyed data connection now;
                                     # Lightning execution option for live probes
     "pumpportal": {                 # extra subs on the ONE allowed socket
@@ -551,23 +603,6 @@ DEFAULTS = {
                                     # free, PumpSwap 0.01 SOL/10k events —
                                     # 20k/day caps worst case at 0.02 SOL
         "roster_sync_s": 60,        # reconcile subs to the tracker roster
-    },
-    "solanatracker_key": "",        # data API key (https://www.solanatracker.io
-                                    # /data-api, free tier, no card)
-    "solanatracker": {
-        "enabled": False,           # needs solanatracker_key; slow path only
-        "monthly_call_budget": 2250,  # hard guard at 90% of the free tier's
-                                    # 2,500 req/mo — the DASHBOARD number
-                                    # (2026-07-11); the docs' 10k is stale.
-                                    # ~75 calls/day ration: 1 leaderboard +
-                                    # up to ~70 first-buyer lookups
-        "leaderboard": True,        # nightly /v2/pnl/leaderboard/top pull ->
-                                    # grader candidates (chain grader judges)
-        "leaderboard_every_h": 24,
-        "leaderboard_limit": 100,
-        "leaderboard_grade_per_pull": 20,  # chain-grades this many per night
-        "first_buyers": True,       # first-buyer evidence on copy-path opens
-        "first_buyers_ttl_h": 24,   # one lookup per mint per day
     },
     "fees": {
         "priority_estimate": False, # record Helius getPriorityFeeEstimate
@@ -655,10 +690,10 @@ def load(path: str = "config.yaml") -> Section:
         cfg["gmgn_key"] = os.environ["MEMEHOUND_GMGN_KEY"]
     elif os.environ.get("GMGN_API_KEY"):
         cfg["gmgn_key"] = os.environ["GMGN_API_KEY"]
-    if os.environ.get("MEMEHOUND_SOLANATRACKER_KEY"):
-        cfg["solanatracker_key"] = os.environ["MEMEHOUND_SOLANATRACKER_KEY"]
     if os.environ.get("MEMEHOUND_JUPITER_KEY"):
         cfg["jupiter_key"] = os.environ["MEMEHOUND_JUPITER_KEY"]
     if os.environ.get("MEMEHOUND_JUPITER_KEY_2"):
         cfg["jupiter_key_2"] = os.environ["MEMEHOUND_JUPITER_KEY_2"]
+    if os.environ.get("MEMEHOUND_DUNE_KEY"):
+        cfg["dune"]["api_key"] = os.environ["MEMEHOUND_DUNE_KEY"]
     return Section(cfg)

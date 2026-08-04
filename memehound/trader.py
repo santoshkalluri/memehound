@@ -30,6 +30,10 @@ REENTRY_COOLDOWN_S = 3600      # never rebuy a mint within an hour of closing it
 # rolls off (TripleT 2026-07-14: 17 whale-print entries, 15 fade losses,
 # -$1.50 by paper cuts on a coin that never ran)
 FADE_CHURN_WINDOW_S = 24 * 3600
+# third-strike bag: opens counted over a WEEK, not the 24h the churn
+# breakers use — CATE (20 opens) and YOTS (13) accumulated their opens
+# across ~9 days; a day-window would never see the tell forming
+STRIKE_WINDOW_S = 7 * 86400
 LEADER_EXIT_FRAC = 0.50         # leader-keep: a >=50% sell of what the leader
                                # bought since our entry = "leader exited"
                                # (mirrors ghost.LEADER_EXIT_FRAC)
@@ -303,6 +307,12 @@ class Trader:
         self.ghost = Ghost(cfg, data_dir, self.log)
         from .waves import WaveBook              # narrative verdicts (LLM-fed)
         self.wavebook = WaveBook(os.path.join(data_dir, "wave-book.json"))
+        from .ag_stamps import AgStamps          # experiment 3: record-only
+        self.ag = AgStamps(data_dir)             # app seeds it before loops
+        from .devintel import DevIntel           # experiment 4: record-only
+        self.devintel = DevIntel(data_dir)       # app seeds + wires launches
+        self.x_first = None                      # experiment 5: app wires
+                                                 # KolBook.x_first_state
         self._symbol_words: dict[str, list] = {}
         self.conviction = ConvictionEngine(cfg)
         self.v2gate = BlockedGate(cfg)      # seam #1, off unless v2.blocked_gate
@@ -359,9 +369,6 @@ class Trader:
         self._opening: set[str] = set()           # entries in flight (slot cap)
         self.fees = None            # PriorityFees (fees.priority_estimate):
                                     # recommended fee recorded on every fill
-        self.token_intel = None     # async callable(tok): slow-path token
-                                    # evidence on opens (unwired; SolanaTracker
-                                    # removed 2026-07-31, generic hook kept)
         self.launch_birth = None    # callable mint -> create-time epoch from
                                     # the launch lane's LIVE watch map (app
                                     # wires it) — the newborn gate's clock
@@ -377,6 +384,14 @@ class Trader:
         # positions/closed — without this accumulator the retained
         # fallback and the equity curve silently drop every bag close
         self.bag_realized_total = 0.0
+        # third-strike: mint -> [open ts, STRIKE_WINDOW_S rolling]. The bot's
+        # own repeated attraction is the strongest runner tell on record
+        # (miss audit 08-04: 5+ opens = 21.4% runners vs 0.3% single-open;
+        # CATE 20 opens/$4.50 taken on a 2,468x, YOTS 13 opens/+$24 on 14.8x)
+        self.strike_opens: dict[str, list[float]] = {}
+        # split of bag_realized_total so reports can judge the two bag
+        # classes separately (total keeps carrying BOTH for equity math)
+        self.bag_realized_third_strike = 0.0
         self._hold_flow: dict[str, dict] = {}   # mint -> wallet -> [bought, net]
         self.persist = True         # False = CLI one-shot beside the daemon          # mint -> closed ts
         self._regime_ok = True                                # log transitions once
@@ -519,6 +534,18 @@ class Trader:
         except (TypeError, ValueError):
             self.bag_realized_total = 0.0
         try:
+            self.bag_realized_third_strike = float(
+                st.get("bag_realized_third_strike") or 0.0)
+        except (TypeError, ValueError):
+            self.bag_realized_third_strike = 0.0
+        # third-strike open counts survive restarts (the tell accumulates
+        # over days); stale timestamps prune on load
+        cut_strike = time.time() - STRIKE_WINDOW_S
+        self.strike_opens = {m: keep for m, ts in
+                             (st.get("strike_opens") or {}).items()
+                             if (keep := [x for x in (ts or [])
+                                          if x > cut_strike])}
+        try:
             self.overall_spent_sol = float(st["overall_spent_sol"])
             self.overall_spent_usd = float(st["overall_spent_usd"])
         except (KeyError, TypeError, ValueError):
@@ -584,6 +611,12 @@ class Trader:
                                   if ts > time.time() - 86400},
               "micro_bags": self.micro_bags,
               "bag_realized_total": self.bag_realized_total,
+              "bag_realized_third_strike": self.bag_realized_third_strike,
+              "strike_opens": {m: [x for x in ts
+                                   if x > time.time() - STRIKE_WINDOW_S]
+                               for m, ts in self.strike_opens.items()
+                               if any(x > time.time() - STRIKE_WINDOW_S
+                                      for x in ts)},
               "accum_count": self.accum_count,
               "rug_banned": {m: v for m, v in self.rug_banned.items()
                              if self.rug_ban_left_s(m) > 0}}
@@ -807,17 +840,6 @@ class Trader:
             return await asyncio.wait_for(self.fees.recommended(), timeout=2.5)
         except Exception:
             return None
-
-    def _spawn_token_intel(self, tok: Token):
-        """Fire-and-forget slow-path evidence lookup (never awaited on the
-        fill path; a lookup failure is a missing audit row, not a bad fill)."""
-        if self.token_intel is None:
-            return
-        import asyncio
-        try:
-            asyncio.get_running_loop().create_task(self.token_intel(tok))
-        except RuntimeError:
-            pass                       # no loop (sync tests/CLI one-shots)
 
     def journal(self, kind: str, **fields):
         if not self.persist:
@@ -1496,7 +1518,17 @@ class Trader:
         if convergence:
             tok.smart_buyers |= set(buys)
             share, holders_n = self.hold_share(ev.mint)
-            self.shadow.mark("convergence", tok)
+            # experiment 3 (verdict 08-11): AG attention rides on every
+            # convergence mark so the +$301/−$267 split re-measures itself
+            # on fresh data — record-only, sizing/gates untouched
+            ag = self.ag.attention(ev.mint)
+            dev = self.devintel.state(ev.mint)   # exp 4 join key
+            self.shadow.mark("convergence", tok, extra={
+                "ag_called": ag.get("called"),
+                "ag_min_ago": ag.get("first_call_min_ago"),
+                "ag_calls": ag.get("calls", 0),
+                "dev_exited_early": dev.get("exited_early"),
+                "dev_still_holding": dev.get("still_holding")})
             if self.shadow.marks:
                 self.shadow.marks[-1]["f"]["hold_share"] = round(share, 2)
             # ---- refusal-only entry gates (2026-07-29; knob 0 = off) ----
@@ -1581,19 +1613,32 @@ class Trader:
             self.journal("copy_rejected", mint=ev.mint, symbol=tok.symbol,
                          safety=tok.safety, wallet=ev.wallet)
             self._note_authority_reject(ev.mint)   # re-look 'cleaned' watch
+            reject_reason = ("bad-roundtrip" if tok.roundtrip_pct is not None
+                            and tok.roundtrip_pct < trip_min
+                            else "authorities-unverified" if not authorities_ok
+                            else "safety")
             self.audit.write(
                 "copy", "skip",
                 wallet=ev.wallet,
                 mint=ev.mint,
                 decision="reject",
-                reason=("bad-roundtrip" if tok.roundtrip_pct is not None
-                        and tok.roundtrip_pct < trip_min
-                        else "authorities-unverified" if not authorities_ok
-                        else "safety"),
+                reason=reject_reason,
                 evidence={"require_safety": c.require_safety,
                           "min_roundtrip_pct": trip_min,
                           "token": token_snapshot(tok)},
             )
+            # the cohort this refusal creates was invisible from 07-02 to
+            # 08-04 (returns wrote no mark; the brief's "safety-rejected"
+            # panel was actually reading slip/chase skips). `hard` legs are
+            # mechanical scams (honeypot/roundtrip/authorities) and stay
+            # permanently ineligible for any second-chance math — soft legs
+            # (reputation judgments) are the measurable cohort.
+            self.shadow.mark("safety-rejected", tok, extra={
+                "reject_reason": reject_reason,
+                "rug_reasons": self.active_rug_reasons(tok),
+                "hard": (reject_reason != "safety"
+                         or bool(self.hard_rug_reasons(tok))),
+            })
             return
 
         # ---- copyability guards: their PnL is not our PnL ----
@@ -1891,6 +1936,42 @@ class Trader:
         if ok:
             self.log(f"🐢 slow copy {tok.symbol}: following "
                      f"{ev.wallet[:6]}… (day-scale exits)")
+
+    def third_strike_flagged(self, mint: str) -> bool:
+        """True from the mint's Nth booked open (exits.third_strike_min_opens)
+        inside STRIKE_WINDOW_S. 0 = feature dark. The flag changes EXITS only
+        — a flagged mint's normal full closes keep third_strike_bag_frac as a
+        trailed bag instead of selling 100% (owner-approved 2026-08-04)."""
+        n = int(getattr(self.cfg.exits, "third_strike_min_opens", 0) or 0)
+        if n <= 0:
+            return False
+        cut = time.time() - STRIKE_WINDOW_S
+        hits = [x for x in self.strike_opens.get(mint, []) if x > cut]
+        if hits:
+            self.strike_opens[mint] = hits
+        else:
+            self.strike_opens.pop(mint, None)
+        return len(hits) >= n
+
+    def _evict_strike_bags_for(self, mint: str):
+        """Cap the third-strike bag population before keeping a new one:
+        at exits.third_strike_max_bags, the lowest-marked bag (tie: oldest)
+        books out at its last print so the population can't balloon."""
+        cap = int(getattr(self.cfg.exits, "third_strike_max_bags", 25) or 0)
+        if cap <= 0:
+            return
+        haircut = self.cfg.copy.sim_haircut_pct / 100.0
+        while True:
+            strikes = [(m, b) for m, b in self.micro_bags.items()
+                       if b.get("kind") == "third-strike" and m != mint]
+            if len(strikes) < cap:
+                return
+            m, b = min(strikes, key=lambda kv: (
+                float(kv[1].get("qty") or 0.0)
+                * float(kv[1].get("last_px") or 0.0),
+                float(kv[1].get("t") or 0.0)))
+            self._close_micro_bag(m, float(b.get("last_px") or 0.0),
+                                  "micro-bag-evicted", haircut)
 
     def fade_churn_blocked(self, mint: str) -> bool:
         """True when this mint has eaten fade_churn_max_losses losing
@@ -2319,6 +2400,17 @@ class Trader:
             "first_seen_px": tok.first_seen_price,
             "age_min": round(age_at, 1) if age_at is not None else None,
             "insider_flow": self.insiderflow.state(tok.mint),
+            # experiment 3 (record-only): AG attention + market heat at
+            # entry — every lane gets the stamp, the 08-11 readout joins
+            # these against the ledger
+            "ag": self.ag.attention(tok.mint),
+            "ag_heat": self.ag.heat(),
+            # experiments 4+5 (record-only, verdict = start+7d): the dev
+            # stamp pair and the X-first flag — join keys for the one-week
+            # readouts; nothing gates or sizes on either
+            "dev": self.devintel.state(tok.mint),
+            "x_first": (self.x_first(tok.mint)
+                        if self.x_first is not None else None),
         }
         pos = Position(mint=tok.mint, symbol=tok.symbol, entry_price=entry,
                        qty=qty, sol_in=sol, usd_in=usd_in, opened=time.time(),
@@ -2330,6 +2422,17 @@ class Trader:
                            reason == "convergence", leader),
                        evidence=evidence)
         self.positions[tok.mint] = pos
+        # third-strike counter: every BOOKED open counts, whatever the lane
+        # (re-look and accum re-entries are half the tell — CATE's 20 opens
+        # came through five different lanes)
+        _cut = time.time() - STRIKE_WINDOW_S
+        _hits = [x for x in self.strike_opens.get(tok.mint, []) if x > _cut]
+        _hits.append(time.time())
+        self.strike_opens[tok.mint] = _hits
+        if len(self.strike_opens) > 500:   # bound: drop the stalest mint
+            _oldest = min(self.strike_opens,
+                          key=lambda m: self.strike_opens[m][-1])
+            del self.strike_opens[_oldest]
         seed = self._leader_buy_tokens.pop((tok.mint, leader), (0.0, 0.0))
         leader_hands = self.hands_lookup(leader) if leader else ""
         # leader-keep bookkeeping (real book): the trigger buy seeds the
@@ -2356,7 +2459,6 @@ class Trader:
         await self._journal_trade("open", mint=tok.mint, symbol=tok.symbol,
                                   sol=sol, price=entry, qty=qty, reason=reason,
                                   mode=mode, fill_src=(fill or {}).get("src"))
-        self._spawn_token_intel(tok)
         self.save()
         return True
 
@@ -2425,25 +2527,44 @@ class Trader:
             # (+$144). Paper only; rug-reflex exits keep nothing.
             ecfg = self.cfg.exits
             bag_liq = float(getattr(ecfg, "micro_bag_liq_max", 0) or 0)
-            if (fraction >= 1.0 and bag_liq > 0
-                    and (getattr(pos, "entry_liq", 0) or 0) < bag_liq
+            micro_ok = (bag_liq > 0
+                        and (getattr(pos, "entry_liq", 0) or 0) < bag_liq)
+            # THIRD-STRIKE (owner-approved 2026-08-04 at 30%): a mint the
+            # bot opened >=N times in a week keeps a bag on every normal
+            # full exit, ANY pool size — the repeat-visit tell (CATE/YOTS).
+            # Stop-loss keeps nothing: a stopped print is a loser reading,
+            # not a runner tell. Rug-class exits keep nothing (shared gate
+            # below).
+            ts_frac = float(getattr(ecfg, "third_strike_bag_frac", 0) or 0)
+            strike_ok = (ts_frac > 0 and why != "stop-loss"
+                         and self.third_strike_flagged(mint))
+            if (fraction >= 1.0 and (micro_ok or strike_ok)
                     and why not in RUG_EXIT_REASONS
                     and mint not in self.micro_bags and pos.qty > 0):
-                bag_qty = pos.qty * float(getattr(ecfg, "micro_bag_frac",
-                                                  0.12))
+                micro_frac = float(getattr(ecfg, "micro_bag_frac", 0.12))
+                # one bag per mint per close: both triggers firing keeps the
+                # LARGER fraction and files the bag third-strike
+                if strike_ok and (not micro_ok or ts_frac >= micro_frac):
+                    frac, kind = ts_frac, "third-strike"
+                    self._evict_strike_bags_for(mint)
+                else:
+                    frac, kind = micro_frac, "micro"
+                bag_qty = pos.qty * frac
                 pos.qty -= bag_qty
                 now_t = time.time()
                 self.micro_bags[mint] = {
                     "mint": mint, "symbol": pos.symbol, "qty": bag_qty,
                     "entry_price": pos.entry_price, "keep_px": fill,
                     "peak": fill, "last_px": fill, "last_px_t": now_t,
-                    "t": now_t, "from": why}
-                self.log(f"🎒 micro-bag: keeping "
-                         f"{getattr(ecfg, 'micro_bag_frac', 0.12):.0%} of "
+                    "t": now_t, "from": why, "kind": kind}
+                label = ("micro-bag" if kind == "micro"
+                         else "third-strike bag")
+                self.log(f"🎒 {label}: keeping {frac:.0%} of "
                          f"{pos.symbol} to trail (entry pool "
                          f"${getattr(pos, 'entry_liq', 0):,.0f})")
                 self.journal("bag_kept", mint=mint, symbol=pos.symbol,
-                             qty=bag_qty, price=fill, exit_reason=why)
+                             qty=bag_qty, price=fill, exit_reason=why,
+                             bag_kind=kind)
             sell_qty = pos.qty * fraction
         realized = (fill - pos.entry_price) * sell_qty
         pos.realized_usd += realized
@@ -2939,17 +3060,24 @@ class Trader:
         realized = (fill - b["entry_price"]) * b["qty"]
         self.day_realized_usd += realized
         self.bag_realized_total += realized
+        kind = b.get("kind") or "micro"
+        if kind == "third-strike":
+            # split accumulator only — total above still carries every bag,
+            # so equity math is untouched
+            self.bag_realized_third_strike += realized
         mult = fill / b["keep_px"] if b["keep_px"] else 0
-        self.log(f"🎒 micro-bag close {b['symbol']}: ${realized:+.2f} "
+        self.log(f"🎒 {kind} bag close {b['symbol']}: ${realized:+.2f} "
                  f"({mult:.2f}x the kept price, {why})")
         self.journal("close", mint=mint, symbol=b["symbol"], fraction=1.0,
                      price=fill, pnl_usd=round(realized, 2), reason=why,
-                     entry_price=b["entry_price"], mode="PAPER")
+                     entry_price=b["entry_price"], mode="PAPER",
+                     bag_kind=kind)
         self.audit.write("trade", "micro-bag", mint=mint, decision="close",
                          reason=why,
                          evidence={"pnl_usd": round(realized, 2),
                                    "kept_at": b["keep_px"], "peak": b["peak"],
-                                   "from": b.get("from")})
+                                   "from": b.get("from"),
+                                   "bag_kind": kind})
         self.save()           # a restart must not resurrect the closed bag
                               # and book its pnl twice
 

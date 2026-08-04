@@ -155,6 +155,7 @@ class Launch:
     outcome_recorded: bool = False
     buyers: dict = field(default_factory=dict)  # first-100 wallets: net tok/sol/t
     dev_sold: bool = False
+    dev_sold_age_s: float | None = None   # coin age at the dev's FIRST sell
     trades_seen: int = 0
     mayhem: bool = False    # pump's AI agent trades it for 24h: velocity and
                             # volume are partly synthetic; recorded, not gated
@@ -598,7 +599,9 @@ class LaunchLane:
             return
         l.trades_seen += 1
         if tr["user"] == l.creator and not tr["is_buy"]:
-            l.dev_sold = True
+            if not l.dev_sold:
+                l.dev_sold = True
+                l.dev_sold_age_s = time.time() - l.t0
             return
         b = l.buyers.get(tr["user"])
         if b is None:

@@ -1779,6 +1779,7 @@ _EXIT_SHORT = {
     "leader-exit": "leader", "leader-sold": "leader",
     "momentum-fade": "fade", "micro-bag-trail": "bag",
     "micro-bag-dead": "bag0", "micro-bag-stale": "bag",
+    "micro-bag-evicted": "bag✂",
     "conviction-trim": "trim", "route-stop": "route",
     "take-profit-quarter": "tp¼", "take-profit-half": "tp½",
     "dead-token": "dead", "liquidity-rug": "rug", "warden-rug": "rug",

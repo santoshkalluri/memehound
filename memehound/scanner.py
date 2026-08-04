@@ -254,6 +254,7 @@ class Scanner:
         self.v2hot = HotFeed(cfg)          # seam #2, off unless v2.book_radar
         self.launch_recheck = None         # app wires LaunchLane.recheck_due
         self.x_wave = None                 # app wires KolBook.wave_mints
+        self.x_first = None                # app wires KolBook.x_first_mints
         self.ag_nominate = None            # app wires AgNominator.mints
         self.foreign_births = None         # app wires feed.drain_foreign
         self.enricher = safety.Enricher(rpc, cfg)
@@ -364,6 +365,15 @@ class Scanner:
             try:
                 for m in self.x_wave():
                     add(m, "x-wave")
+            except Exception:
+                pass
+        # exp 5 x-first: a single fresh KOL call, zero tracked-wallet
+        # prints, coin unknown to the radar -> ONE forced full look; every
+        # gate judges normally (record-only beyond the look itself)
+        if self.x_first is not None:
+            try:
+                for m in self.x_first():
+                    add(m, "x-first")
             except Exception:
                 pass
         # AG curated alerts (Tier 1 "eyes"): the pick enters discovery and

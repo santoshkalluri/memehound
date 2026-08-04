@@ -1242,6 +1242,14 @@ class App:
         S.GMGN_BURST = float(getattr(gcfg, "burst", 8.0))
         S.GMGN_MIN_CALL_INTERVAL_S = float(
             getattr(gcfg, "min_call_interval_s", 0.35))
+        from . import gmgn_budget, gmgn_cache
+        gmgn_budget.configure(getattr(gcfg, "day_weight_ceiling", 0),
+                              getattr(gcfg, "miner_weight_ceiling", 0),
+                              role="bot")
+        gmgn_cache.configure(getattr(gcfg, "rug_cache_enabled", False),
+                             getattr(gcfg, "rug_cache_ttl_h", 168))
+        gmgn_cache.configure_ag(getattr(gcfg, "ag_drain_bad_frac", 0.0),
+                                getattr(gcfg, "ag_drain_min_n", 5))
         pcfg = getattr(cfg, "pricing", object())
         S.JUP_PRICE_TTL_S = max(0.0, float(
             getattr(pcfg, "jupiter_cache_ttl_s", S.JUP_PRICE_TTL_S)))
@@ -1343,17 +1351,49 @@ class App:
                    | self.slow_wallets | set(cfg.tracked_wallets or []))
         n_watch = int(getattr(cfg.tracker, "watch_tier_max", 0) or 0)
         if n_watch > 0:
-            ranked = sorted(
-                (kv for kv in self.store.graded.items()
-                 if kv[0] not in already
-                 and float(kv[1].get("net_sol") or 0) > 0
-                 and int(kv[1].get("closed_trades") or 0) >= 3),
-                key=lambda kv: float(kv[1].get("net_sol") or 0), reverse=True)
-            for w, meta in ranked[:n_watch]:
+            active_days = float(getattr(cfg.tracker,
+                                        "watch_tier_active_days", 0) or 0)
+            active_map = None
+            incumbents: list[str] = []
+            wt_path = os.path.join(cfg.data_dir, "watch-tier.json")
+            if active_days > 0:
+                cache = walletcache.for_cfg(cfg)
+                active_map = cache.newest_ts_map() if cache else {}
+                try:
+                    with open(wt_path, encoding="utf-8") as fh:
+                        incumbents = [str(w) for w in json.load(fh)["watch"]]
+                except Exception:
+                    incumbents = []
+            chosen = scout_mod.select_watch_tier(
+                self.store.graded, already, n_watch,
+                active_map=active_map, active_days=active_days,
+                trial_days=float(getattr(cfg.tracker,
+                                         "watch_tier_trial_days", 7) or 7),
+                max_churn=int(getattr(cfg.tracker,
+                                      "watch_tier_max_churn", 0) or 0),
+                incumbents=incumbents)
+            n_active = 0
+            horizon = time.time() - active_days * 86400.0
+            for w, meta in chosen:
                 self.watch_wallets.add(w)
                 self.tracker.track(w, "watch:" + grade_line(meta), priority=80)
+                if active_map and (active_map.get(w) or 0) >= horizon:
+                    n_active += 1
             self.log(f"👁 watch-tier: streaming {len(self.watch_wallets)} "
-                     f"extra graded wallets (of {len(self.store.graded)} graded)")
+                     f"extra graded wallets (of {len(self.store.graded)} "
+                     f"graded"
+                     + (f", {n_active} active<={active_days:g}d"
+                        if active_days > 0 else "") + ")")
+            # export the ACTUAL picks: v2's Cielo allocator prefers this file
+            # over its net_sol mirror, which can't reproduce activity ranking
+            try:
+                tmp = wt_path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump({"ts": time.time(),
+                               "watch": sorted(self.watch_wallets)}, fh)
+                os.replace(tmp, wt_path)
+            except Exception as exc:
+                self.log(f"⚠ watch-tier export failed: {exc}")
 
         def _leader_row(w: str):
             # live view over the in-process store: rosters first (freshest
@@ -2073,6 +2113,14 @@ class App:
                     self.log)
             self._sync_pool_subs()              # restored positions subscribe now
 
+        # experiment 3 (record-only, verdict 08-11): the AG stamp index
+        # seeds its bounded backlog once here, before any loop runs — the
+        # per-entry stamp itself only ever drains new bytes
+        self.trader.ag.seed()
+        # experiment 4 (record-only, verdict = start+7d): dev stamp pair —
+        # same bounded-seed pattern over the same adapter file
+        self.trader.devintel.seed()
+
         launchlane = programfeed = None
         if self.cfg.launch.enabled and self.trader.executor is None:
             from .feeds import HeliusMintTape, PumpPortalCreates, SpineShadow
@@ -2094,7 +2142,20 @@ class App:
                 launch = _lane.launches.get(mint)
                 return launch.t0 if launch else None
             self.trader.launch_birth = _launch_birth
+            # exp 4: the launch tape outranks TG sheets as the dev source
+            self.trader.devintel.launches = launchlane.launches.get
             self.scanner.x_wave = self.kolbook.wave_mints
+            # exp 5 x-first (record-only, verdict = start+7d): one fresh
+            # KOL call + zero tracked-wallet prints + unknown to the radar
+            # -> one forced look; knob 0 keeps the experiment dark
+            self.kolbook.x_first_per_day = int(
+                getattr(self.cfg.mooner, "x_first_per_day", 0) or 0)
+            self.kolbook.wallet_seen = (
+                lambda m: m in self.trader._hold_flow)
+            self.scanner.x_first = self.kolbook.x_first_mints
+            self.trader.x_first = self.kolbook.x_first_state
+            if self.kolbook.x_first_per_day > 0:
+                self.kolbook.arm_x_first()
             # x-wave correlates with our own records before nominating:
             # rug-lineage coins shilled on X are refused at the door
             self.kolbook.blocked = self.trader.v2gate.reason
@@ -3244,7 +3305,7 @@ async def grade_wallets(app, wallets: list[str], *, rpc=None, progress=None,
     return stats
 
 
-async def cmd_grade(app: App, path: str):
+async def cmd_grade(app: App, path: str, via: str = "import"):
     """Batch-grade a file of wallet addresses on the 30-day position ruler.
 
     Grade-only by design: results land in graded.json where the tiers feed
@@ -3266,9 +3327,10 @@ async def cmd_grade(app: App, path: str):
     rpc = (Rpc(grade_url, fallback_url=alch_grader)
            if grade_url else app.rpc)
     source = "separate grade RPC" if grade_url else "main app RPC"
-    console.print(f"grading wallet import through {source}")
+    console.print(f"grading wallet import through {source} (via={via})")
     console.print(f"grading {len(wallets)} wallet(s) on the 30-day ruler…")
-    stats = await grade_wallets(app, wallets, rpc=rpc, progress=console.print)
+    stats = await grade_wallets(app, wallets, rpc=rpc, progress=console.print,
+                                via=via)
     keepers = stats["keepers"]
     console.print(f"\n[b]{len(keepers)}[/] of {stats['graded']} showed positive "
                   f"realized PnL over 30d — tiered into the smart-money "
@@ -3638,6 +3700,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("grade", help="batch-grade a file of wallet addresses "
                                      "(30-day ruler, grade-only)")
     p.add_argument("file", help="one address per line, # comments ok")
+    p.add_argument("--via", default="import",
+                   help="provenance tag on graded.json rows (e.g. "
+                        "dune-20260804); default keeps the legacy 'import'")
     p = sub.add_parser("watch", help="run radar + tracker + trader")
     p.add_argument("--live", action="store_true",
                    help="arm live trading (also needs config + env key)")
@@ -3789,7 +3854,8 @@ def main(argv=None):
             elif args.cmd == "scout":
                 await cmd_scout(app)
             elif args.cmd == "grade":
-                await cmd_grade(app, args.file)
+                await cmd_grade(app, args.file,
+                                via=getattr(args, "via", "import"))
             elif args.cmd == "watch":
                 # fd intentionally held (never closed) for process lifetime
                 acquire_watch_lock(app.cfg.data_dir)

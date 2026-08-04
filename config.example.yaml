@@ -78,6 +78,12 @@ tracker:
   websocket: true          # realtime push feed (falls back to polling if it drops)
   ws_max_subs: 600          # helius free tier handles this comfortably
   watch_tier_max: 500       # stream this many extra profitable graded wallets (watch-only)
+  watch_tier_active_days: 7 # >0: seats prefer wallets with a walked event this
+                            # recent (0 = legacy lifetime-net_sol ranking)
+  watch_tier_trial_days: 7  # freshly graded wallets with no walk history yet
+                            # count as live (fair trial for new imports)
+  watch_tier_max_churn: 50  # sticky seats: max better-newcomer displacements
+                            # per restart (0 = no stickiness)
   poll_interval_s: 15      # poll cadence when the websocket is DOWN
   fallback_poll_s: 180     # WS is realtime; the net only catches its misses
   poll_floor_s: 3.0        # sweep floor: with 600+ tracked wallets the floor IS the
@@ -282,12 +288,20 @@ mooner:                    # mooner flag: record-only Discord alerts (research 2
   handle_window_min: 360
   discord_per_hour: 6      # ping cap; overflow still recorded + shadow-marked
   voice_per_handle_day: 3   # a caller who calls everything calls nothing
+  x_first_per_day: 20       # X-first forced looks/day (0 = off)
 
 exits:
   take_profit_pct: 100     # at +100%: sell half, trail the rest (moonbag)
   micro_bag_liq_max: 25000  # micro-cap full exits keep a trailed remainder (backtest +28%)
   micro_bag_frac: 0.12
   micro_bag_trail_pct: 40
+  # third-strike bag: a mint opened >= min_opens times in 7 days keeps
+  # bag_frac on every normal full exit regardless of pool size (0/0 = off).
+  # OFF by default: the 2026-08-04 full-population backtest was net-negative
+  # at every fraction — re-run it before arming.
+  third_strike_min_opens: 0
+  third_strike_bag_frac: 0.0
+  third_strike_max_bags: 25
   early_tp_pct: 40         # at +40%: bank a quarter — most peaks never reach +100%
   early_tp_frac: 0.25
   fade_in_profit_only: true # conviction trim/fade only in profit; reds go to hard defenses
@@ -380,6 +394,12 @@ gmgn:
   rate_per_s: 4.0          # local throttle; GMGN docs say 20/20, stay below it
   burst: 8
   min_call_interval_s: 0.35
+  day_weight_ceiling: 0    # fleet-wide daily weight cap, bot+miner combined; 0 = off
+  miner_weight_ceiling: 0  # walletminer yields here first (must be < day ceiling)
+  rug_cache_enabled: false # remember fetched rug_ratios; outage still refuses dirty creators
+  rug_cache_ttl_h: 168     # cached verdicts older than this stay UNKNOWN
+  ag_drain_bad_frac: 0.0   # AG "Drained: X of Y" second source; refuse at frac>=bar (0 = off)
+  ag_drain_min_n: 5        # ...only when AG knows >= this many of the creator's launches
   market_ttl_s: 300        # cache combined market scan; protects GMGN rate limit
   market_limit: 50
   trending_intervals: [1m, 5m, 1h, 6h, 24h]
@@ -420,59 +440,12 @@ pumpportal:                # extra subscriptions on the ONE allowed socket
   trade_events_per_day: 20000   # visible cap + carry file (data/pumpportal-events.json)
   roster_sync_s: 60        # reconcile subs to the tracker roster this often
 
-solanatracker_key: ""      # SolanaTracker Data API key — free tier is 10,000
-                           # req/mo at 3 rps, no card: sign up at
-                           # https://www.solanatracker.io/data-api and paste
-                           # the key here (or MEMEHOUND_SOLANATRACKER_KEY)
-solanatracker:
-  enabled: false           # needs solanatracker_key; slow-path intel only
-  monthly_call_budget: 9000  # hard monthly guard (carry file survives
-                           # restarts); the 10k free quota RECURS monthly
-                           # (verified 2026-07-11) => ~300 calls/day forever
-  leaderboard: true        # nightly /v2/pnl/leaderboard/top pull nominates
-                           # trader wallets into the scout's import channel —
-                           # the chain grader stays the judge
-  leaderboard_every_h: 24
-  leaderboard_limit: 100
-  leaderboard_grade_per_pull: 20
-  first_buyers: true       # first-buyer/insider evidence on copy-path opens
-                           # (audit + token fields; deliberately NOT a gate)
-  first_buyers_ttl_h: 24
-
-solscan_key: ""            # Solscan Pro API v2 key(s) — free tier verified
-solscan_key_2: ""          # 2026-07-11: 10M CU/mo PER ACCOUNT, recurring
-                           # monthly, 1,000 req/60s, v2 endpoints 100 CU
-                           # => ~100k req/mo per key. A second key shards
-                           # the burn (or MEMEHOUND_SOLSCAN_KEY for slot 1).
-solscan:
-  enabled: false           # needs >=1 ACTIVATED key (generate the key AND
-                           # click "Activate my API key" for a plan — even
-                           # the free one — at https://solscan.io/apis;
-                           # unactivated keys 401 on every v2 endpoint);
-                           # slow path only, never a gate
-  monthly_call_budget: 90000  # hard guard (carry file survives restarts);
-                           # ~180000 is safe when both key slots are filled
-  warden_holders: true     # warden reads TOTAL holder count on open
-                           # positions — a collapsing count is a rug tell
-                           # the top10 RPC read can't see (evidence + a
-                           # warden-holder-drain mark, never an exit gate)
-  holders_every_s: 600     # per-mint pacing: 6 positions ~ 864 calls/day
-  holder_drain_pct: 30.0   # mark when holders drop this far below baseline
-
 fees:
   priority_estimate: false # record Helius getPriorityFeeEstimate (recommended
                            # level, µ-lamports/CU) on every paper fill's
                            # ledger row — 1 credit/call on the existing key,
                            # 30s cache; calibration data for live fills
   cache_s: 30
-
-jito:
-  tip_floor: false         # poll the free Jito tip-floor API every 5 min and
-                           # journal landed-tip percentiles to
-                           # data/jito-tips.jsonl (rotated); latest sample
-                           # shows on the diagnostics page
-  poll_s: 300
-  file_max_mb: 5
 
 jupiter_key: ""            # optional free Jupiter portal key: sign up at
                            # https://portal.jup.ag — raises jup_* calls from
