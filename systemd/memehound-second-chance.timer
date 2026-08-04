@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the memehound second-chance offline scorer nightly
+
+[Timer]
+OnCalendar=*-*-* 02:50:00
+Persistent=true
+RandomizedDelaySec=5m
+Unit=memehound-second-chance.service
+
+[Install]
+WantedBy=timers.target

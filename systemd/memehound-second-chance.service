@@ -1,0 +1,10 @@
+[Unit]
+Description=memehound second-chance offline scorer (Phase 0 — measurement only, no lane)
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/user/f2/memehound
+ExecStart=/home/user/f2/memehound/.venv/bin/python -m memehound.second_chance_scorer --db data/memehound.db --data data
+TimeoutStartSec=15min
+StandardOutput=journal
+StandardError=journal
