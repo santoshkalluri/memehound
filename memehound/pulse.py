@@ -236,7 +236,7 @@ def _bar(frac: float, width: int = 12) -> Text:
 
 # ------------------------------------------------------------------ panels
 def _header(data_dir: str, cfg) -> Panel:
-    from .eras import HONEST_SINCE, PRE_LABEL, realized_split
+    from .eras import PNL_LABEL, realized_split
     st = _json(os.path.join(data_dir, "trader_state.json"), {})
     day = st.get("day_realized_usd") or 0.0
     pos = st.get("positions") or {}
@@ -245,20 +245,18 @@ def _header(data_dir: str, cfg) -> Panel:
     t.add_column(justify="left")
     t.add_column(justify="center")
     t.add_column(justify="right")
-    # lifetime money, split at the 2026-08-05 pricing cut. On-screen labels
-    # are a bare date split, zero narrative (owner ruling 2026-08-05) —
-    # the why lives in CHANGELOG/research, never in dashboard copy.
+    # ONE pnl number (owner ruling, final 2026-08-05): the era-2 running
+    # total, labeled simply `pnl`. No dates, no split — the pre-cut book
+    # lives only on page 6's `prior book` line; the why lives in
+    # CHANGELOG/research, never in dashboard copy.
     split = realized_split(data_dir)
     left = Text.assemble("day ", _money(day))
     if split is None:
         left.append_text(Text.assemble(
             "   lifetime ", _money(_lifetime_realized(data_dir))))
     else:
-        left.append(f"   {HONEST_SINCE}: ")
+        left.append(f"   {PNL_LABEL} ")
         left.append_text(_money(split["honest_usd"]))
-        left.append(f" ({split['honest_closes']} closes)", style="dim")
-        left.append(f"   {PRE_LABEL}: ", style="dim")
-        left.append_text(_money(split["pre_usd"]))
     left.append(f"   equity ${eq:,.0f}")
     mid = Text(f"positions {len(pos)}   spent "
                f"{st.get('day_spent_sol', 0):.2f}/"

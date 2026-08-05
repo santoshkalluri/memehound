@@ -8,9 +8,10 @@ prints that ran 7-13% rich on fresh thin coins, so their P&L is inflated
 (research/audit-2026-08-03/pricing-truth-verification.md). History is never
 rewritten; it is labeled by the stamp's absence.
 
-Doctrine for the surfaces: the HONEST era is the headline number; the
-pre-era total is never hidden, only demoted and labeled. This module is the
-one place that reads the split, so the three surfaces can't drift apart.
+Doctrine for the surfaces (owner's final ruling): screens show ONE pnl
+number — the era-2 running total — and the pre-cut total is never hidden,
+only demoted to page 6's single `prior book` line. This module is the one
+place that reads the split, so the surfaces can't drift apart.
 
 Reads the same ledger generations as trader._ledger_paths (live file +
 numeric-suffix rotations only — the data/ directory holds .bak trap files
@@ -23,11 +24,14 @@ import json
 import os
 
 HONEST_ERA = 2
-# first pricing_era:2 row landed 2026-08-05 01:39 UTC — label by UTC date.
-# On-screen labels are TERSE AND NEUTRAL by owner ruling (2026-08-05): a
-# bare date split, zero narrative — the story lives in CHANGELOG/research.
-HONEST_SINCE = "since 08-05"
-PRE_LABEL = "before 08-05"
+# first pricing_era:2 row landed 2026-08-05 01:39 UTC. Owner display ruling
+# (final, 2026-08-05): "a terminal, not a timeline" — screens show ONE pnl
+# number, the era-2 running total, labeled simply `pnl`. The pre-cut total
+# surfaces in exactly ONE place (page-6 `prior book` line, no date, no
+# explanation). No since/before date-split phrasing anywhere on screen;
+# the story lives in CHANGELOG/research.
+PNL_LABEL = "pnl"
+PRIOR_LABEL = "prior book"
 
 _LEDGER = "ledger.jsonl"
 

@@ -481,16 +481,14 @@ def render_brief(cfg, today: str | None = None) -> str:
     _mn = moonernet.brief_lines(cfg)
     if _mn:
         lines += _mn + [""]
-    # lifetime money, split at the 2026-08-05 pricing cut. Labels are a
-    # bare date split, zero narrative (owner ruling 2026-08-05) — the why
-    # lives in CHANGELOG/research, never in report copy.
-    from .eras import HONEST_SINCE, PRE_LABEL, realized_split
+    # ONE pnl number (owner ruling, final 2026-08-05): the era-2 running
+    # total; the pre-cut book is one `prior book` sub-line. No dates, no
+    # split phrasing — the why lives in CHANGELOG/research.
+    from .eras import PNL_LABEL, PRIOR_LABEL, realized_split
     split = realized_split(data_dir)
     if split is not None:
-        lines += [f"**P&L**: {HONEST_SINCE}: ${split['honest_usd']:+.2f} "
-                  f"({split['honest_closes']} closes) · "
-                  f"{PRE_LABEL}: ${split['pre_usd']:+.2f}",
-                  ""]
+        lines += [f"**{PNL_LABEL}**: ${split['honest_usd']:+.2f}",
+                  f"_{PRIOR_LABEL}: ${split['pre_usd']:+.2f}_", ""]
     lines += [f"**Earning lanes** (proven-wallet entries): "
               f"today ${earn_day:+.2f}, lifetime ${earn_life:+.2f}", ""]
     lines += _lane_table(lanes, earning, status)

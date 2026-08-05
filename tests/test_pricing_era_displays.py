@@ -1,9 +1,11 @@
-"""Honest-pricing era split on every lifetime P&L display (2026-08-05 cut).
+"""Pricing-era split behind every lifetime P&L display (2026-08-05 cut).
 
 Ledger rows stamped pricing_era>=2 booked routed (jup) prices; rows without
-the stamp predate the cut and their P&L is inflated. Doctrine pinned here:
-the HONEST era is the headline, the pre-era total is demoted + labeled,
-never hidden, and .bak trap files are never summed.
+the stamp predate the cut. Owner's FINAL display ruling pinned here ("a
+terminal, not a timeline"): screens show ONE pnl number — the era-2 running
+total, labeled simply `pnl` — and the pre-cut total appears in exactly one
+place, page 6's `prior book` line. No date-split phrasing, no narrative,
+and .bak trap files are never summed.
 """
 import json
 
@@ -55,21 +57,27 @@ def test_realized_split_absent_ledger_returns_none(tmp_path):
     assert eras.realized_split("") is None
 
 
-def test_page6_era_strip_is_a_terse_date_split():
+BANNED_ON_SCREEN = ("honest", "era", "inflated", "fake", "pricing note",
+                    # owner's final ruling: no date-split phrasing either —
+                    # "a terminal, not a timeline"
+                    "since 08-", "before 08-", "since the cut")
+
+
+def test_page6_prior_book_line_is_one_bare_number():
     era = {"honest_usd": 2.0, "honest_closes": 2,
            "pre_usd": 75.0, "pre_closes": 2}
-    out = ui.era_money_strip(era).plain
-    assert "since 08-05: $+2.00 (2 closes)" in out
-    # the before-cut number is present and labeled — never hidden
-    assert "before 08-05: $+75.00" in out
-    # owner ruling 2026-08-05: zero narrative on screen
-    for banned in ("honest", "era", "inflated", "fake", "pricing note"):
+    out = ui.prior_book_line(era).plain
+    # the pre-cut book, in its ONE allowed place — word "prior", no date,
+    # no explanation, and NOT the era-2 number (that lives in the header)
+    assert "prior book $+75.00" in out
+    assert "$+2.00" not in out and "closes" not in out
+    for banned in BANNED_ON_SCREEN:
         assert banned not in out.lower(), banned
 
 
-def test_page6_era_strip_says_when_split_unavailable():
-    out = ui.era_money_strip(None, blended_usd=12.5).plain
-    assert "no split" in out and "$+12.50" in out
+def test_page6_prior_book_line_when_split_unavailable():
+    out = ui.prior_book_line(None, blended_usd=12.5).plain
+    assert "total $+12.50" in out and "prior" not in out
 
 
 def _header_text(width=220, **over):
@@ -83,15 +91,17 @@ def _header_text(width=220, **over):
     return console.export_text()
 
 
-def test_header_headlines_since_cut_and_demotes_before():
+def test_header_shows_one_pnl_number_only():
     era = {"honest_usd": 2.0, "honest_closes": 2,
            "pre_usd": 2457.0, "pre_closes": 5000}
     out = _header_text(era=era)
-    assert "since 08-05 $+2.00/2" in out
-    assert "before 08-05 $+2,457" in out
-    # the blended total must NOT headline anymore; zero narrative on screen
+    # ONE number, the era-2 book, labeled simply `pnl` — no dates, no
+    # split, no second figure, no close count (owner: "just show overall
+    # profit"; the prior book lives on page 6 alone)
+    assert "pnl $+2.00" in out
     assert "total pnl" not in out
-    for banned in ("honest", "era", "inflated", "fake"):
+    assert "2,457" not in out and "/2" not in out
+    for banned in BANNED_ON_SCREEN:
         assert banned not in out.lower(), banned
 
 
@@ -146,9 +156,12 @@ def test_pulse_header_carries_the_era_split(tmp_path):
     console = Console(record=True, width=200)
     console.print(build_pulse(str(tmp_path), cfg))
     out = console.export_text()
-    assert "since 08-05: +2.00$" in out and "(2 closes)" in out
-    assert "before 08-05: +75.00$" in out
-    for banned in ("honest", "inflated", "fake", "pricing note"):
+    # pulse header: day · pnl (era-2 total) · equity — one pnl number,
+    # no prior book here (page 6 is its one place)
+    assert "pnl +2.00$" in out
+    assert "+75.00$" not in out and "closes)" not in out
+    for banned in ("honest", "inflated", "fake", "pricing note",
+                   "since 08-", "before 08-", "prior book"):
         assert banned not in out.lower(), banned
 
 
@@ -162,7 +175,8 @@ def test_brief_carries_the_era_split(tmp_path, monkeypatch):
     monkeypatch.setattr(brief, "_second_chance", lambda c: [])
     monkeypatch.setattr(brief, "_leader_watch", lambda c: [])
     out = brief.render_brief(cfg, today="2026-08-05")
-    assert "**P&L**: since 08-05: $+2.00 (2 closes)" in out
-    assert "before 08-05: $+75.00" in out
-    for banned in ("honest", "inflated", "fake", "pricing note"):
+    assert "**pnl**: $+2.00" in out
+    assert "_prior book: $+75.00_" in out
+    for banned in ("honest", "inflated", "fake", "pricing note",
+                   "since 08-", "before 08-"):
         assert banned not in out.lower(), banned
