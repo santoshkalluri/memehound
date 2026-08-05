@@ -423,12 +423,26 @@ def experiments_line(cfg, now: float | None = None) -> str:
         except (OSError, ValueError, TypeError):
             return None
 
+    def _pinned_verdict(name):
+        # clocks that carry a PINNED calendar verdict ({"verdict_date"}) —
+        # whale-ab's is the mooner re-run date, not started_at + 7d
+        try:
+            with open(os.path.join(data_dir, name), encoding="utf-8") as fh:
+                d = json.load(fh)
+            if not d.get("started_at"):
+                return "not started"
+            pinned = d.get("verdict_date")
+            return ("verdict " + str(pinned) if pinned
+                    else _verdict(float(d["started_at"])))
+        except (OSError, ValueError, TypeError):
+            return "not started"
     return (f"**Experiments**: wallet-grader {_verdict(_grader_start())} · "
             f"refined first-finder {_verdict(_refined_start())} · "
             f"ag-stamps {_verdict(_clock_start('ag-stamps-started.json'))} · "
             f"dev-stamps {_verdict(_clock_start('dev-stamps-started.json'))}"
             f" · x-first {_verdict(_clock_start('x-first-started.json'))}"
-            f" · relook-ab {_verdict(_clock_start('relook-ab-started.json'))}")
+            f" · relook-ab {_verdict(_clock_start('relook-ab-started.json'))}"
+            f" · whale-ab {_pinned_verdict('whale-ab-started.json')}")
 
 
 def grading_line(cfg, now: float | None = None) -> str:

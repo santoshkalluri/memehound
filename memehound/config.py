@@ -448,6 +448,28 @@ DEFAULTS = {
                                      # on re-look; -50 gives back ~$68
         "relook_b_maxhold_h": 4,     # arm-B hard time-box (the +4h
                                      # counterfactual: +$719 vs actual -$116)
+        # THE TWO-CONTRACT EXIT SYSTEM — paper A/B (2026-08-05; basis:
+        # mooner-filter-study treatments, third-strike backtest's
+        # strength-condition law, cate-xsignals-ladder autopsy, relook
+        # fault split). Every position starts NORMAL (today's exits,
+        # bit-identical). Live during hold: mooner FULL score >=
+        # whale_min_score AND price above our booked entry -> the position
+        # QUALIFIES; deterministic mint-hash 50/50 deals arm W (whale
+        # contract: leader-exit/leader-sold take HALF unless the leader
+        # grades 💎; stop floor ratchets to entry once 2x printed; after
+        # both banking rungs the remainder trails whale_trail_pct) or arm
+        # C (control: qualifies, stamped, stays normal). Demotion is
+        # instant on a score reading below the bar or price at/below
+        # entry; rug-class + route-stop exits always close full in both
+        # contracts. False = off/legacy (deploy true; verdict 2026-08-18,
+        # aligned with the pre-registered mooner re-run).
+        "whale_contract": False,
+        "whale_min_score": 4,        # mooner FULL bar: score 4 = 36.5%
+                                     # >=5x on 9,708 outcome mints
+        "whale_trail_pct": 55,       # post-rungs remainder trail — the
+                                     # strength-conditioned patience; the
+                                     # blanket wide trails the studies
+                                     # killed never had this gate
         # slow-copy overrides: a day-scale thesis dies by leader exit, rug
         # reflex, stop or wide trail — never by the 6h scalper clock
         "slow_max_hold_h": 72,

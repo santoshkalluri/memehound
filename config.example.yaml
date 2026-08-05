@@ -341,6 +341,19 @@ exits:
   relook_b_stop_pct: 40    # arm-B stop distance (audit optimum; -50 rides
                            # mid-collapses ~$68 worse)
   relook_b_maxhold_h: 4    # arm-B hard time-box in hours
+  # THE TWO-CONTRACT EXIT SYSTEM — paper A/B (2026-08-05). Every position
+  # starts NORMAL (bit-identical to today). Promotion, checked live at
+  # every exit tick: mooner FULL score >= whale_min_score AND price above
+  # OUR booked entry -> QUALIFIES -> deterministic mint-hash 50/50: arm W
+  # runs the whale contract (leader exits take half unless the leader
+  # grades 💎; stop floor ratchets to entry once 2x printed; post-rungs
+  # remainder trails whale_trail_pct), arm C is the control (qualifies,
+  # stamped, stays normal). Demotion is instant on score-drop or
+  # price<=entry; rug-class + route-stop exits always close full in both
+  # arms. whale_contract false = off/legacy.
+  whale_contract: true
+  whale_min_score: 4       # mooner FULL bar (score 4 = 36.5% >=5x, n=9,708)
+  whale_trail_pct: 55      # wide trail for the banked-out remainder
   slow_max_hold_h: 72      # slow-copy positions ride a day-scale clock...
   slow_trail_pct: 45       # ...and a wider trail (leader exit is the thesis)
   momentum_fade_exit: true # exit if sells overwhelm buys while underwater

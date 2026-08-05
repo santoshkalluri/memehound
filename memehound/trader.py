@@ -90,6 +90,18 @@ def relook_arm_for(mint: str) -> str:
         else "a"
 
 
+def whale_arm_for(mint: str) -> str:
+    """Two-contract exit system A/B (mooner-filter study + third-strike
+    strength-condition law + CATE ladder autopsy, 2026-08-05): deterministic
+    50/50 among QUALIFYING positions, by mint content — stable across
+    restarts and replays, and decorrelated from relook_arm_for by the salt
+    (a different SHA-256 input, hence an independent bit). "w" = the whale
+    contract runs; "c" = control (qualifies, stamped, stays normal)."""
+    import hashlib
+    return "w" if int(hashlib.sha256((mint + ":whale").encode())
+                      .hexdigest(), 16) & 1 else "c"
+
+
 def trade_label(symbol: str, mint: str) -> str:
     sym = symbol or (mint[:8] if mint else "?")
     return f"{sym}@{mint[:8]}" if mint else sym
@@ -392,6 +404,25 @@ class Trader:
                         json.dump({"experiment": "relook-ab",
                                    "started_at": time.time(),
                                    "verdict_days": 7}, fh)
+                except OSError:
+                    pass                         # clock is telemetry, never fatal
+        if getattr(cfg.exits, "whale_contract", False):
+            # two-contract exit system clock: starts the first time the
+            # daemon runs with the flag on. The verdict date is FIXED at
+            # 2026-08-18 — aligned with the pre-registered mooner re-run
+            # (the score that promotes is the score under re-test), so
+            # verdict_days is whatever remains from first light.
+            p = os.path.join(data_dir, "whale-ab-started.json")
+            if not os.path.exists(p):
+                try:
+                    os.makedirs(data_dir, exist_ok=True)
+                    _v = time.mktime(time.strptime("2026-08-18", "%Y-%m-%d"))
+                    with open(p, "w", encoding="utf-8") as fh:
+                        json.dump({"experiment": "whale-ab",
+                                   "started_at": time.time(),
+                                   "verdict_date": "2026-08-18",
+                                   "verdict_days": max(1, round(
+                                       (_v - time.time()) / 86400))}, fh)
                 except OSError:
                     pass                         # clock is telemetry, never fatal
         self._symbol_words: dict[str, list] = {}
@@ -1306,6 +1337,16 @@ class Trader:
                 x_heat=self.xheat.snapshot(tok.mint))
         except Exception:
             pass
+        try:
+            # two-contract A/B: a held, QUALIFIED mint stamps its arm +
+            # live contract on every mark, so mark-side readouts split
+            # W-vs-C exactly like the ledger does
+            p = self.positions.get(tok.mint)
+            if p is not None and getattr(p, "whale_arm", ""):
+                out["whale"] = {"arm": p.whale_arm,
+                                "contract": p.contract or "normal"}
+        except Exception:
+            pass
         return out
 
     def _note_budget_refusal(self, tok: Token, reason: str) -> None:
@@ -1577,7 +1618,10 @@ class Trader:
                 # old resolve_token read returned the cache frozen at the
                 # entry print (app.py's short-circuit) and booked flat closes
                 price, src = await self._fresh_close_price(ev.mint)
+                # whale rule (a): a scalper leader's sell takes HALF of a
+                # promoted position; 💎 leaders keep full authority
                 await self.close(ev.mint, price, "leader-sold", sol_price,
+                                 self._whale_leader_frac(ev.mint, pos, price),
                                  price_src=src)
                 return
             # leader-keep: we borrowed a 💎 leader's patience (the clock was
@@ -1590,7 +1634,10 @@ class Trader:
                 # 1,081 leader-exit closes booked exactly exit == entry off
                 # the frozen cache (pricing-truth-verification.md A.1)
                 price, src = await self._fresh_close_price(ev.mint)
+                # whale rule (a) applies here too: leader-exit takes half
+                # of a whale position unless the leader grades 💎
                 await self.close(ev.mint, price, "leader-exit", sol_price,
+                                 self._whale_leader_frac(ev.mint, pos, price),
                                  price_src=src)
                 return
             # soft mode: the flow note above is enough — the conviction ladder
@@ -2896,7 +2943,10 @@ class Trader:
                     "mint": mint, "symbol": pos.symbol, "qty": bag_qty,
                     "entry_price": pos.entry_price, "keep_px": fill,
                     "peak": fill, "last_px": fill, "last_px_t": now_t,
-                    "t": now_t, "from": why, "kind": kind}
+                    "t": now_t, "from": why, "kind": kind,
+                    # two-contract A/B: the bag is the position's money —
+                    # it inherits the arm so its close row splits W-vs-C
+                    "whale_arm": getattr(pos, "whale_arm", "")}
                 label = ("micro-bag" if kind == "micro"
                          else "third-strike bag")
                 self.log(f"🎒 {label}: keeping {frac:.0%} of "
@@ -3014,7 +3064,13 @@ class Trader:
             # re-look exit A/B: the arm on every close row so the ledger
             # splits into control-vs-contract without position archaeology
             **({"relook_arm": pos.relook_arm}
-               if getattr(pos, "relook_arm", "") else {}))
+               if getattr(pos, "relook_arm", "") else {}),
+            # two-contract A/B: every close row of a QUALIFIED position
+            # carries its arm + the contract in force at this close, so
+            # the W-vs-C readout is a ledger filter, not archaeology
+            **({"whale_arm": pos.whale_arm,
+                "contract": pos.contract or "normal"}
+               if getattr(pos, "whale_arm", "") else {}))
         self.save()
         self._intent_done(close_id)
         return True
@@ -3036,6 +3092,119 @@ class Trader:
             pass
         return None
 
+    # ------------------------------ two-contract exit system (2026-08-05)
+    #
+    # Every position starts NORMAL — today's exits, bit-identical (pinned
+    # by test). A position whose live mooner FULL score reaches the bar
+    # WHILE the price is above our booked entry QUALIFIES; the mint hash
+    # deals it into arm W (whale contract) or arm C (control: qualifies,
+    # stamped, stays normal). The whale contract changes exactly three
+    # things: leader-exit/leader-sold take HALF (💎 leaders keep full
+    # authority), the stop floor ratchets to entry once 2x has printed,
+    # and the post-rungs remainder trails whale_trail_pct. Demotion is
+    # instant on a score reading below the bar or price at/below entry.
+    # Rug-class exits and the route stop always close full, both arms.
+    # Basis: the classifier is real (score 4 = 36.5% >=5x, n=9,708) but
+    # every blanket actuator failed — this is the strength-conditioned
+    # actuator the third-strike backtest demanded, run as a paper A/B.
+
+    def _mooner_full_now(self, tok) -> int | None:
+        """Live mooner FULL score for promotion/demotion. None = not
+        readable right now (no token in hand / a provider blew up) —
+        unknown is not a reading: it never promotes and never demotes."""
+        if tok is None:
+            return None
+        try:
+            share, holders_n = self.hold_share(tok.mint)
+            s = moonerscore.compute(
+                tok, hold_share=share, holders_n=holders_n,
+                dev=self.devintel.state(tok.mint),
+                ag=self.ag.attention(tok.mint),
+                x_first_state=(self.x_first(tok.mint)
+                               if self.x_first is not None else None),
+                x_first_wired=self.x_first is not None,
+                x_heat=self.xheat.snapshot(tok.mint))
+            return int(s["full"])
+        except Exception:
+            return None
+
+    @staticmethod
+    def _whale_ratchet_armed(pos: Position) -> bool:
+        """Whale rule (b): once the position has SEEN 2x entry, the stop
+        floor is the entry price (break-even), replacing the book stop.
+        Peak only ever rises, so the ratchet never lowers."""
+        return (pos.contract == "whale" and pos.entry_price > 0
+                and pos.peak_price >= 2.0 * pos.entry_price)
+
+    def _whale_flip(self, mint: str, pos: Position, to: str, price: float,
+                    score: int | None, why: str) -> None:
+        """Stamp a contract flip: position + ledger row + audit row."""
+        frm = pos.contract or "normal"
+        pos.contract = to
+        label = to or "normal"
+        mark = "🐋" if to == "whale" else "🐟"
+        self.log(f"{mark} {pos.symbol} contract {frm} → {label} "
+                 f"({why}, score {'?' if score is None else score}, "
+                 f"arm {pos.whale_arm})")
+        self.journal("whale_contract", mint=mint, symbol=pos.symbol,
+                     frm=frm, to=label, why=why, price=price,
+                     score=score, whale_arm=pos.whale_arm)
+        self.save()
+
+    def _whale_eval(self, mint: str, pos: Position, tok: Token | None,
+                    price: float) -> None:
+        """Promotion / instant demotion, evaluated at every exit tick.
+
+        Demotion nuance: price at/below entry with the ratchet ARMED is
+        not a demotion — it is the ratchet's own close (the break-even
+        floor), and the ladder fires it this same pass. Rug/route exits
+        win regardless: they run in the ladder with full authority."""
+        e = self.cfg.exits
+        if not getattr(e, "whale_contract", False) or price <= 0:
+            return
+        bar = int(getattr(e, "whale_min_score", 4))
+        score = self._mooner_full_now(tok)
+        if pos.contract == "whale":
+            if (price <= pos.entry_price
+                    and not self._whale_ratchet_armed(pos)):
+                self._whale_flip(mint, pos, "", price, score, "price<=entry")
+            elif score is not None and score < bar:
+                self._whale_flip(mint, pos, "", price, score, "score-drop")
+            return
+        if score is None or score < bar or price <= pos.entry_price:
+            return
+        # the QUALIFYING moment: the arm is dealt once, deterministically;
+        # re-qualification after a demotion re-promotes but never re-deals
+        if not pos.whale_arm:
+            pos.whale_arm = whale_arm_for(mint)
+            pos.whale_score = score
+            pos.whale_at = time.time()
+            self.journal("whale_qualify", mint=mint, symbol=pos.symbol,
+                         whale_arm=pos.whale_arm, score=score, price=price,
+                         entry_price=pos.entry_price)
+        if pos.whale_arm == "w":
+            self._whale_flip(mint, pos, "whale", price, score, "promotion")
+        # arm "c" stays NORMAL despite qualifying — that is the control
+
+    def _whale_leader_frac(self, mint: str, pos: Position,
+                           price: float | None) -> float:
+        """Whale rule (a): leader-exit/leader-sold take HALF of a whale
+        position — a scalper leader's exit is one opinion on a promoted
+        runner, not a command. 💎-handed leaders keep full authority (their
+        patience is the graded article — the hands grade finally has its
+        job). At/below entry the contract demotes first (instant-demotion
+        law) and the trigger closes full as normal. Rug-class and
+        route-stop closes never pass through here — always full."""
+        if pos.contract != "whale":
+            return 1.0
+        if (pos.leader_hands or "") == "diamond":
+            return 1.0
+        if (price is not None and price <= pos.entry_price
+                and not self._whale_ratchet_armed(pos)):
+            self._whale_flip(mint, pos, "", price, None, "price<=entry")
+            return 1.0
+        return 0.5
+
     async def _exit_ladder(self, mint: str, pos: Position, tok: Token | None,
                            price: float, sol_price: float, now: float):
         """One position through the full exit decision — shared by the scan
@@ -3055,6 +3224,10 @@ class Trader:
         self.ghost.on_price(mint, price, now, cond=cond, veto=veto,
                             feats=feats, mcap=mcap)
         pos.peak_price = max(pos.peak_price, price)
+        # two-contract exit system: promotion / instant demotion decided
+        # BEFORE any exit rule below reads the contract. The route stop and
+        # every rug-class exit keep full authority in both contracts.
+        self._whale_eval(mint, pos, tok, price)
         # route health runs BEFORE the price ladder: the whole point is to
         # leave while the door is still open, and every rule below waits on
         # a print that arrives after the liquidity is gone. Self-rate-limited
@@ -3070,6 +3243,16 @@ class Trader:
         is_slow = pos.reason.startswith("slow-copy")
         trail_pct = (float(getattr(e, "slow_trail_pct", 45)) if is_slow
                      else e.trail_pct)
+        if (pos.contract == "whale" and pos.took_profit
+                and getattr(pos, "took_early", False)):
+            # whale rule (c): both rungs banked (+40% quarter, +100% half,
+            # themselves UNCHANGED) — the remainder trails WIDE instead of
+            # the book trail. Strength-conditioned patience only: the
+            # blanket wide trails the studies killed (-$697/-$1,104) never
+            # ran under a live score + above-entry condition. The blow-off
+            # tightener below keeps its authority (a frenzy top is a
+            # reading, not a rung).
+            trail_pct = float(getattr(e, "whale_trail_pct", 55))
         if getattr(pos, "blowoff_fired", False):
             # after a blow-off bank the top is in evidence — the remainder
             # trails tight (ghost keep 0.75), never wider than the lane trail
@@ -3161,6 +3344,13 @@ class Trader:
                 tok is not None and pos.entry_liq and tok.liquidity_usd
                 and tok.liquidity_usd / pos.entry_liq < LIQ_RUG_RATIO):
             await self.close(mint, price, "liquidity-rug", sol_price)
+        elif self._whale_ratchet_armed(pos) and pnl <= 0:
+            # whale rule (b): the position has seen 2x — the stop floor is
+            # our entry, replacing the book stop. It books as what it
+            # literally is: a break-even stop. Rug/route exits above and
+            # the -20 stop (which can only fire first on a gap print, an
+            # even earlier close) keep priority.
+            await self.close(mint, price, "break-even-stop", sol_price)
         elif (getattr(e, "blowoff_bank", False) and not is_slow
               and not pos.blowoff_fired and not pos.took_profit
               and pnl >= float(getattr(e, "blowoff_min_pnl_pct", 40))
@@ -3466,7 +3656,9 @@ class Trader:
         self.journal("close", mint=mint, symbol=b["symbol"], fraction=1.0,
                      price=fill, pnl_usd=round(realized, 2), reason=why,
                      entry_price=b["entry_price"], mode="PAPER",
-                     bag_kind=kind)
+                     bag_kind=kind,
+                     **({"whale_arm": b["whale_arm"]}
+                        if b.get("whale_arm") else {}))
         self.audit.write("trade", "micro-bag", mint=mint, decision="close",
                          reason=why,
                          evidence={"pnl_usd": round(realized, 2),

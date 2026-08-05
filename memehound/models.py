@@ -438,6 +438,19 @@ class Position:
     relook_arm: str = ""         # re-look exit A/B (2026-08-04): "a"=control
                                  # exits, "b"=wide-stop+time-box contract;
                                  # "" = not a re-look entry / A/B off
+    contract: str = ""           # two-contract exit system (2026-08-05):
+                                 # "" = NORMAL (today's exits, bit-identical);
+                                 # "whale" = promoted contract (leader exits
+                                 # take half, entry-floor ratchet after 2x,
+                                 # wide remainder trail). Flips live; every
+                                 # flip is stamped in the ledger + audit.
+    whale_arm: str = ""          # paper A/B arm, stamped once at the
+                                 # QUALIFYING moment (score>=bar AND price
+                                 # above entry): "w" = whale contract runs,
+                                 # "c" = control (qualifies, stays normal);
+                                 # "" = never qualified / experiment off
+    whale_score: int = 0         # mooner FULL score at first qualification
+    whale_at: float = 0.0        # first-qualification timestamp
     closed: float = 0.0
     exit_price: float = 0.0
     exit_reason: str = ""

@@ -139,5 +139,6 @@ def test_brief_experiments_line_renders(cfg):
 
 def test_brief_experiments_line_honest_when_missing(cfg):
     line = brief.experiments_line(cfg)
-    assert line.count("not started") == 6     # exp 1-5 + relook-ab, all
-                                              # clock-derived, none hardcoded
+    assert line.count("not started") == 7     # exp 1-5 + relook-ab +
+                                              # whale-ab, all clock-derived,
+                                              # none hardcoded
