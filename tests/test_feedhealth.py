@@ -87,12 +87,15 @@ def test_age_fmt():
 
 def test_sources_panel_renders(tmp_path):
     from rich.console import Console
+    from memehound.config import Section
     from memehound.pulse import _sources
     console = Console(width=44, record=True)
-    console.print(_sources(str(tmp_path)))       # empty dir: all down
+    cfg = Section({"data_dir": str(tmp_path)})   # v2 gate off: dim OFF row
+    console.print(_sources(str(tmp_path), cfg))  # empty dir: all down
     out = console.export_text()
     assert "SOURCES" in out and "daemon" in out and "v2-brdg" in out
     assert "—" in out                            # missing files show no age
+    assert "v2 gate: OFF" in out                 # the gate row is permanent
 
 
 def test_x_cdp_collector_has_a_pulse_row():

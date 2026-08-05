@@ -1271,6 +1271,10 @@ class App:
                                         getattr(alch, "failover_url_2", "")]
                        if alch else None)
         self.scanner = Scanner(cfg, self.rpc, audit=self.audit)
+        # hot-feed degradation visible in watch.log (08-04 hardening); the
+        # launch lane's own HotFeed instance stays silent — one reporter
+        # per file, or every stale hot.json costs two lines an hour
+        self.scanner.v2hot.log = self.log
         self.tracker = Tracker(cfg, self.rpc, audit=self.audit)
         self.store = scout_mod.Store(cfg.data_dir)
         self.traderdb = TraderDB(self.store.graded)

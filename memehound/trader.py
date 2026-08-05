@@ -368,7 +368,10 @@ class Trader:
                     pass                         # clock is telemetry, never fatal
         self._symbol_words: dict[str, list] = {}
         self.conviction = ConvictionEngine(cfg)
-        self.v2gate = BlockedGate(cfg)      # seam #1, off unless v2.blocked_gate
+        # seam #1, off unless v2.blocked_gate; log wired so a stale/missing
+        # blocked.json alerts loudly instead of failing open in silence
+        # (08-04 hardening — behavior unchanged, visibility only)
+        self.v2gate = BlockedGate(cfg, log=self.log)
         # mint -> wallet -> (ts, sol): the buy's SOL rides in the tuple so
         # crowd-in sizing can read the window's tracked-SOL sum without a
         # parallel structure (per wallet the LATEST in-window buy is kept)

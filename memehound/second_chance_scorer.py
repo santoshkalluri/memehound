@@ -26,6 +26,12 @@ Arm rule (pre-registered, hysteresis): ARMED after 7 consecutive daily
 readings with rolling-14d harsh mean > 0 and n >= 100; PARKED after 5
 consecutive readings with rolling-14d harsh mean < 0. ARMED is a
 printed recommendation only — Phase 0 opens nothing.
+
+2026-08-04 addition, INFORMATION ONLY: each nightly row also splits its
+entries by the creator rug-ratio band stamped on the refusal mark
+(borderline 0.3-0.5 vs flagrant >0.5; unknown tracked apart, never
+guessed). The arm/park rule stays pooled and untouched — no constant,
+cohort, trigger, or payoff changed, so pre-registration holds.
 """
 from __future__ import annotations
 
@@ -64,9 +70,31 @@ ARM_MIN_N = 100
 PARK_RED_READINGS = 5
 ROLLING_S = 14 * 86400
 
+# creator rug-ratio bands (info only — the arm rule never reads them).
+# BORDERLINE_MIN mirrors safety.py's 0.3 red bar; a stamped ratio under
+# it means the block came from another soft leg (rugcheck/safety) and
+# lands in "low". No ratio stamped on the mark = "unknown", never guessed.
+BAND_FLAGRANT_MIN = 0.5          # ratio > 0.5  => "flagrant"
+BAND_BORDERLINE_MIN = 0.3        # 0.3..0.5     => "borderline"
+
 SCOREBOARD = "second-chance-scoreboard.jsonl"
 STATE = "second-chance-scorer-state.json"
 STATE_MINT_TTL_S = 30 * 86400
+
+
+# ------------------------------------------------------------------ bands
+
+def rug_band(ratio: float | None) -> str:
+    """Which creator rug-ratio band a blocked mint belongs to, from the
+    ratio stamped on its refusal mark. None in, "unknown" out — a missing
+    reading is tracked apart, never guessed into a band."""
+    if ratio is None:
+        return "unknown"
+    if ratio > BAND_FLAGRANT_MIN:
+        return "flagrant"
+    if ratio >= BAND_BORDERLINE_MIN:
+        return "borderline"
+    return "low"
 
 
 # ---------------------------------------------------------------- payoffs
@@ -177,13 +205,28 @@ def _chunks(seq, size=400):
         yield seq[i:i + size]
 
 
-def collect_blocks(con, since_t: float, until_t: float) -> dict[str, float]:
-    """mint -> first soft-leg block time inside the window, hard-leg
-    mints excluded forever."""
-    q_soft = ("select mint, min(t) from events where decision='reject' "
+def collect_blocks(con, since_t: float, until_t: float
+                   ) -> dict[str, tuple[float, float | None]]:
+    """mint -> (first soft-leg block time inside the window, creator
+    rug-ratio stamped on that mark's evidence — None when it carried
+    none), hard-leg mints excluded forever. The ratio is read off the
+    refusal event itself, never re-fetched later."""
+    q_soft = ("select t, mint, payload_json from events where "
+              "decision='reject' "
               f"and reason in ({','.join('?' * len(SOFT_REASONS))}) "
-              "and t >= ? and t < ? and mint is not null group by mint")
-    soft = dict(con.execute(q_soft, (*SOFT_REASONS, since_t, until_t)))
+              "and t >= ? and t < ? and mint is not null order by t")
+    soft: dict[str, tuple[float, float | None]] = {}
+    for t, mint, payload in con.execute(q_soft,
+                                        (*SOFT_REASONS, since_t, until_t)):
+        if mint in soft:                 # first refusal per mint wins
+            continue
+        try:
+            ev = (json.loads(payload).get("evidence") or {})
+            r = ev.get("gmgn_rug_ratio")
+            ratio = float(r) if r is not None else None
+        except (ValueError, TypeError, AttributeError):
+            ratio = None
+        soft[mint] = (t, ratio)
     if not soft:
         return {}
     hard: set[str] = set()
@@ -235,17 +278,22 @@ def run_once(db_path: str, data_dir: str, now: float | None = None) -> dict:
     con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     con.execute("pragma query_only=1")
     try:
-        blocks = {m: t for m, t in
+        blocks = {m: v for m, v in
                   collect_blocks(con, watermark, until).items()
                   if m not in scored}
         sightings = collect_sightings(con, sorted(blocks),
-                                      min(blocks.values()) if blocks else now)
+                                      min(t for t, _ in blocks.values())
+                                      if blocks else now)
         entries = []
-        for mint, bt in blocks.items():
+        band_blocked: dict[str, int] = {}
+        for mint, (bt, ratio) in blocks.items():
+            band = rug_band(ratio)
+            band_blocked[band] = band_blocked.get(band, 0) + 1
             sim = simulate(bt, sightings.get(mint) or [])
             scored[mint] = bt
             if sim:
                 sim["mint"] = mint
+                sim["band"] = band
                 entries.append(sim)
     finally:
         con.close()
@@ -264,6 +312,20 @@ def run_once(db_path: str, data_dir: str, now: float | None = None) -> dict:
                            if harsh else None)
     row["win"] = sum(1 for e in entries
                      if e["out4h"] is not None and e["out4h"] >= 1.5)
+    # per-band split (info only, arm rule stays pooled): n_blocked from the
+    # cohort, n/harsh from the triggered entries of that band
+    bands: dict[str, dict] = {}
+    for name, nb in band_blocked.items():
+        bands[name] = {"n_blocked": nb, "n": 0, "harsh_sum": 0.0}
+    for e in entries:
+        b = bands[e["band"]]
+        b["n"] += 1
+        b["harsh_sum"] += e["harsh"]
+    for b in bands.values():
+        b["harsh_sum"] = round(b["harsh_sum"], 4)
+        b["harsh_mean"] = (round(b["harsh_sum"] / b["n"], 4)
+                           if b["n"] else None)
+    row["bands"] = bands
 
     rows = read_scoreboard(board) + [row]
     row["arm"] = arm_status(rows)

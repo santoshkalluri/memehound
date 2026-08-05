@@ -159,9 +159,12 @@ def _events_db(path, rows):
                 "stage text, action text, decision text, reason text, "
                 "mint text, symbol text, wallet text, side text, mode text, "
                 "payload_json text)")
-    for t, decision, reason, mint, fdv, liq in rows:
-        payload = {"evidence": {"fdv": fdv, "liquidity_usd": liq}} \
-            if fdv else {}
+    for t, decision, reason, mint, fdv, liq, *rest in rows:
+        ratio = rest[0] if rest else None     # stamped creator rug-ratio
+        ev = {"fdv": fdv, "liquidity_usd": liq} if fdv else {}
+        if ratio is not None:
+            ev["gmgn_rug_ratio"] = ratio
+        payload = {"evidence": ev} if ev else {}
         con.execute("insert into events (t, stage, action, decision, reason, "
                     "mint, payload_json) values (?,?,?,?,?,?,?)",
                     (t, "radar", "candidate", decision, reason, mint,
@@ -197,6 +200,51 @@ def test_run_once_scores_soft_cohort_and_never_rescoreS(tmp_path):
     # second run: watermark + scored-mints state prevent double counting
     row2 = sc.run_once(db, str(tmp_path), now=now + 60)
     assert row2["n"] == 0 and row2["n_blocked"] == 0
+
+
+# --------------------------------------------------------- rug bands
+
+def test_rug_band_classification():
+    # borderline is inclusive 0.3..0.5; flagrant strictly above 0.5
+    assert sc.rug_band(None) == "unknown"       # never guessed
+    assert sc.rug_band(0.62) == "flagrant"
+    assert sc.rug_band(0.51) == "flagrant"
+    assert sc.rug_band(0.5) == "borderline"
+    assert sc.rug_band(0.3) == "borderline"
+    assert sc.rug_band(0.29) == "low"           # blocked by another soft leg
+
+
+def test_run_once_splits_bands_from_stamped_evidence(tmp_path):
+    now = time.time()
+    bt = now - 9 * 3600
+    db = str(tmp_path / "events.db")
+    _events_db(db, [
+        # flagrant (0.62 stamped on the refusal): triggers, 2x outcome
+        (bt, "reject", "gmgn-rug-ratio", "F1", None, None, 0.62),
+        (bt + sc.TRIGGER_WAIT_S + 60, None, None, "F1", 10_000.0, 20_000.0),
+        (bt + sc.TRIGGER_WAIT_S + 60 + sc.OUTCOME_S + 1, None, None, "F1",
+         20_000.0, 20_000.0),
+        # borderline (0.4): triggers, halves
+        (bt, "reject", "gmgn-rug-ratio", "B1", None, None, 0.4),
+        (bt + sc.TRIGGER_WAIT_S + 60, None, None, "B1", 10_000.0, 20_000.0),
+        (bt + sc.TRIGGER_WAIT_S + 60 + sc.OUTCOME_S + 1, None, None, "B1",
+         5_000.0, 20_000.0),
+        # no ratio stamped: unknown band, never triggers (thin)
+        (bt, "reject", "safety", "U1", None, None),
+        (bt + sc.TRIGGER_WAIT_S + 60, None, None, "U1", 9_000.0, 1_000.0),
+    ])
+    row = sc.run_once(db, str(tmp_path), now=now)
+    bands = row["bands"]
+    assert bands["flagrant"]["n_blocked"] == 1 and bands["flagrant"]["n"] == 1
+    assert abs(bands["flagrant"]["harsh_mean"] - 0.625) < 1e-9
+    assert bands["borderline"]["n"] == 1
+    assert abs(bands["borderline"]["harsh_mean"] - (-0.5)) < 1e-9
+    # unknown is tracked apart with no invented numbers
+    assert bands["unknown"]["n_blocked"] == 1 and bands["unknown"]["n"] == 0
+    assert bands["unknown"]["harsh_mean"] is None
+    # the pooled arm-rule inputs are untouched by the split
+    assert row["n"] == 2 and row["n_blocked"] == 3
+    assert abs(row["harsh_sum"] - 0.125) < 1e-9
 
 
 # ------------------------------------------------------------- brief
@@ -250,3 +298,38 @@ def test_brief_scorer_line_renders_arm_state(cfg, tmp_path):
     text = "\n".join(brief._second_chance_scorer(cfg))
     assert "PARKED" in text
     assert "-5.1%" in text and "123" in text
+
+
+def test_brief_scorer_line_renders_band_split(cfg, tmp_path):
+    data = tmp_path / "data"
+    data.mkdir(exist_ok=True)
+    now = time.time()
+    rows = [
+        # an old row outside the 14d window: its bands must not pool in
+        {"t": now - 20 * 86400, "n": 9, "bands": {
+            "flagrant": {"n_blocked": 9, "n": 9, "harsh_sum": 9.0,
+                         "harsh_mean": 1.0}}},
+        {"t": now - 86400, "n": 1, "bands": {
+            "borderline": {"n_blocked": 3, "n": 1, "harsh_sum": -0.1,
+                           "harsh_mean": -0.1}}},
+        {"t": now, "n": 3, "arm": {
+            "status": "PARKED", "harsh_14d_mean": -0.051, "n_14d": 123,
+            "green_streak": 0, "red_streak": 2},
+         "bands": {
+            "borderline": {"n_blocked": 4, "n": 1, "harsh_sum": -0.06,
+                           "harsh_mean": -0.06},
+            "flagrant": {"n_blocked": 6, "n": 2, "harsh_sum": -0.5,
+                         "harsh_mean": -0.25},
+            "unknown": {"n_blocked": 2, "n": 0, "harsh_sum": 0.0,
+                        "harsh_mean": None}}},
+    ]
+    with open(data / sc.SCOREBOARD, "w", encoding="utf-8") as fh:
+        for r in rows:
+            fh.write(json.dumps(r) + "\n")
+    text = "\n".join(brief._second_chance_scorer(cfg))
+    # 14d pooling: borderline (2 entries, -0.16), flagrant (2, -0.5),
+    # unknown shows n/a; the 20-day-old flagrant windfall stays out
+    assert "borderline n=2 harsh -8.0%" in text
+    assert "flagrant n=2 harsh -25.0%" in text
+    assert "unknown n=0 harsh n/a" in text
+    assert "arm rule stays pooled" in text

@@ -435,7 +435,31 @@ def _experiments(data_dir: str, top_n: int = 12) -> Panel:
                  title_align="left", border_style="cyan")
 
 
-def _sources(data_dir: str, max_rows: int = 12) -> Panel:
+# v2 blocked-gate reader for the pulse: same BlockedGate class as the
+# daemon, own instance (pulse is out-of-process), silent (log=None). One
+# 12MB parse per bridge snapshot (60s), mtime-cached inside the gate.
+_V2GATE_CACHE: dict[str, object] = {}
+
+
+def v2gate_line(data_dir: str, cfg) -> tuple[str, str]:
+    """One (text, style) row for the veto that used to disappear in
+    silence (v2-decision-path-trace 08-03): stale/missing/corrupt
+    blocked.json now shows on the pulse instead of failing open unseen."""
+    from .feedhealth import age_fmt
+    from .v2gate import BlockedGate
+    gate = _V2GATE_CACHE.get(data_dir)
+    if gate is None:
+        gate = _V2GATE_CACHE[data_dir] = BlockedGate(cfg)
+    s = gate.status()
+    if s["state"] == "OFF":
+        return "v2 gate: OFF", "dim"
+    if s["state"] == "OK":
+        return (f"v2 gate: OK n={s['n']:,} mints, age {age_fmt(s['age_s'])}",
+                "green")
+    return f"v2 gate: {s['state']} — {s['detail']}", "red"
+
+
+def _sources(data_dir: str, cfg, max_rows: int = 12) -> Panel:
     from .feedhealth import age_fmt, source_rows, worst_state
     rows = source_rows(data_dir)
     t = Table(box=None, expand=True, pad_edge=False, show_header=False,
@@ -451,7 +475,9 @@ def _sources(data_dir: str, max_rows: int = 12) -> Panel:
                   Text(age_fmt(r["age_s"]), style="dim"))
     worst = worst_state(rows)
     style = {"ok": "green", "stale": "yellow", "down": "red"}[worst]
-    return Panel(t, box=box.ROUNDED,
+    gate_text, gate_style = v2gate_line(data_dir, cfg)
+    return Panel(Group(t, Text(gate_text, style=gate_style)),
+                 box=box.ROUNDED,
                  title="[bold]SOURCES[/] [bright_black]file heartbeats[/]",
                  title_align="left", border_style=style)
 
@@ -489,7 +515,7 @@ def build_pulse(data_dir: str, cfg, height: int | None = None) -> Layout:
     )
     root["low"].split_row(
         Layout(_experiments(data_dir, top_n=low - 6), name="exp", ratio=2),
-        Layout(_sources(data_dir, max_rows=low - 4), name="src", ratio=2),
+        Layout(_sources(data_dir, cfg, max_rows=low - 5), name="src", ratio=2),
         Layout(_activity(data_dir, keep=low - 4), name="act", ratio=3),
     )
     return root

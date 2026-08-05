@@ -286,27 +286,51 @@ def _second_chance(cfg, liq_min: float = 15000.0,
 def _second_chance_scorer(cfg) -> list[str]:
     """One line from the nightly offline scorer (Phase 0): the
     pre-registered arm/park status and its rolling numbers. ARMED is a
-    recommendation to the owner, never an action."""
+    recommendation to the owner, never an action. The rug-band sub-line
+    (08-04) pools the same 14d window per creator rug-ratio band —
+    information only, the arm rule stays pooled."""
     path = os.path.join(cfg.data_dir, "second-chance-scoreboard.jsonl")
-    last = None
+    rows = []
     try:
         with open(path, encoding="utf-8") as fh:
             for line in fh:
                 try:
-                    last = json.loads(line)
+                    rows.append(json.loads(line))
                 except ValueError:
                     continue
     except OSError:
         return []
-    if not last:
+    if not rows:
         return []
+    last = rows[-1]
     arm = last.get("arm") or {}
     mean = arm.get("harsh_14d_mean")
     mean_s = f"{mean * 100:+.1f}%" if mean is not None else "n/a"
-    return ["", f"- offline scorer: **{arm.get('status', 'PARKED')}** | "
-                f"harsh 14d mean {mean_s} on {arm.get('n_14d', 0)} entries "
-                f"| green {arm.get('green_streak', 0)}/7 to arm, "
-                f"red {arm.get('red_streak', 0)}/5 to park"]
+    out = ["", f"- offline scorer: **{arm.get('status', 'PARKED')}** | "
+               f"harsh 14d mean {mean_s} on {arm.get('n_14d', 0)} entries "
+               f"| green {arm.get('green_streak', 0)}/7 to arm, "
+               f"red {arm.get('red_streak', 0)}/5 to park"]
+    cut = float(last.get("t") or 0) - SECOND_CHANCE_MATURE_S
+    pool: dict[str, dict] = {}
+    for r in rows:
+        if float(r.get("t") or 0) < cut:
+            continue
+        for name, b in (r.get("bands") or {}).items():
+            agg = pool.setdefault(name, {"n": 0, "harsh_sum": 0.0})
+            agg["n"] += int(b.get("n") or 0)
+            agg["harsh_sum"] += float(b.get("harsh_sum") or 0.0)
+    if pool:
+        parts = []
+        for name in ("borderline", "flagrant", "low", "unknown"):
+            agg = pool.get(name)
+            if not agg:
+                continue
+            m = (f"{agg['harsh_sum'] / agg['n'] * 100:+.1f}%"
+                 if agg["n"] else "n/a")
+            parts.append(f"{name} n={agg['n']} harsh {m}")
+        out.append("  - by creator rug band (14d, info only — arm rule "
+                   "stays pooled): " + " · ".join(parts))
+    return out
 
 
 def _bags_line(cfg) -> list[str]:
