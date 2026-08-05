@@ -396,11 +396,13 @@ launch:                    # pump.fun second-zero lane (PAPER ONLY)
   regime_lookback: 30
   min_regime_samples: 10
   tape_max_subs: 45
-  tape_mb_per_day: 400     # size to your key's plan (live 2026-07-14: 2500 on a
-                           # paid 10M-credit key). Raise only with the spend
-                           # governors armed (they persist across restarts and
-                           # re-arm with hysteresis) and verify against the
-                           # provider dashboard for 2 days after any raise
+  tape_mb_per_day: 400     # size to your key's plan (live 2026-08-04: 1000 on a
+                           # paid 10M-credit key — cut from 3000 per the scare-key
+                           # value audit: candidate tape twice-refuted — fed vs
+                           # starved identical; held coins shed-exempt). Raise only
+                           # with the spend governors armed (they persist across
+                           # restarts and re-arm with hysteresis) and verify against
+                           # the provider dashboard for 2 days after any raise
                            # (2026-07-07 burn-incident doctrine)
   tape_when_parked: false  # when parked, keep tape only for open positions
 
