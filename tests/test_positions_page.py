@@ -47,14 +47,16 @@ def _pos(mint="M1", symbol="COIN", entry=0.001, qty=1000.0, **kw):
 
 
 def _render(trader, prices, width=170, height=34, page="positions",
-            search=None, trades_scroll=0):
+            search=None, trades_scroll=0, book_selected_mint=None,
+            book_scroll=None):
     console = Console(record=True, width=width, height=height)
     console.print(ui.build(
         console, mode=None, daemon=True, ws_live=None, pushes=0, sol=150,
         scan_n=1, scan_s=1.0, scan_age=1.0, tokens=[], trader=trader,
         prices=prices, feed=[], n_wallets=1, roster={}, breaker="",
         attach_mode=True, page=page, search=search,
-        trades_scroll=trades_scroll))
+        trades_scroll=trades_scroll,
+        book_selected_mint=book_selected_mint, book_scroll=book_scroll))
     return console.export_text()
 
 
@@ -73,14 +75,57 @@ def test_page_three_is_positions_and_flow_moved_to_seven():
     assert ui.page_key("book") == "ledger"
 
 
-def test_positions_page_scroll_shares_the_ledger_offset():
+def test_positions_page_no_longer_rides_the_ledger_offset():
+    # 2026-08-05: the book scrolls by SELECTION (arrows move the cursor,
+    # the viewport follows) — the ledger's shared offset ignores page 3
     from memehound.app import _top_flow_scrolls_after_key
+    for key in ("\x1b[5~", "\x1b[6~", "\x1b[A", "\x1b[B"):
+        scrolls, handled = _top_flow_scrolls_after_key(
+            "positions", (0, 0, 0, 0), key, 170, 40)
+        assert not handled and scrolls == (0, 0, 0, 0)
+    # page 6 keeps its shared offset
     scrolls, handled = _top_flow_scrolls_after_key(
-        "positions", (0, 0, 0, 0), "\x1b[5~", 170, 40)
+        "ledger", (0, 0, 0, 0), "\x1b[5~", 170, 40)
     assert handled and scrolls[1] > 0
-    scrolls, handled = _top_flow_scrolls_after_key(
-        "positions", scrolls, "\x1b[6~", 170, 40)
-    assert handled and scrolls[1] == 0
+
+
+def test_book_cursor_moves_and_clamps_at_both_edges():
+    from memehound.app import _book_cursor_after_key
+    # ↑/↓ and j/k move one row; the cursor clamps, never wraps
+    assert _book_cursor_after_key(0, "\x1b[B", 5) == 1
+    assert _book_cursor_after_key(1, "j", 5) == 2
+    assert _book_cursor_after_key(2, "\x1b[A", 5) == 1
+    assert _book_cursor_after_key(1, "k", 5) == 0
+    assert _book_cursor_after_key(0, "\x1b[A", 5) == 0     # top edge
+    assert _book_cursor_after_key(4, "\x1b[B", 5) == 4     # bottom edge
+    # PgUp/PgDn step; the wheel moves the selection too
+    assert _book_cursor_after_key(0, "\x1b[6~", 30) == 10
+    assert _book_cursor_after_key(10, "\x1b[5~", 30) == 0
+    assert _book_cursor_after_key(3, "\x1b[<64;5;5M", 30) == 2   # wheel up
+    assert _book_cursor_after_key(3, "\x1b[<65;5;5M", 30) == 4   # wheel down
+    # not a selection key → None (falls through to page keys)
+    assert _book_cursor_after_key(3, "\x1b[C", 30) is None
+    assert _book_cursor_after_key(3, "5", 30) is None
+    # empty book pins to 0
+    assert _book_cursor_after_key(7, "\x1b[B", 0) == 0
+
+
+def test_book_viewport_follows_the_selection():
+    # the render-side follow: position_window keeps the selected row in
+    # the visible slice, shifting only when it walks past an edge
+    t, prices = _book(n_extra=20)
+    rows = ui.ordered_positions_by_open_pnl(t.positions, prices)
+    # selection below the window pulls the window down
+    sel = rows[9].mint
+    visible, scroll, total = ui.position_window(rows, sel, 5, 0)
+    assert total == 23 and scroll == 5
+    assert any(p.mint == sel for p in visible)
+    # selection above the window pulls it back up
+    visible, scroll, _ = ui.position_window(rows, sel, 5, 12)
+    assert scroll == 9 and any(p.mint == sel for p in visible)
+    # selection inside the window leaves the scroll alone
+    visible, scroll, _ = ui.position_window(rows, rows[6].mint, 5, 4)
+    assert scroll == 4
 
 
 # ------------------------------------------------------------- the order
@@ -462,3 +507,180 @@ def test_manual_positions_are_never_auto_evicted(cfg):
     assert not t._evictable(_pos(reason="manual"))
     assert not t._evictable(_pos(reason="manual-ui"))
     assert t._evictable(_pos(reason="fresh-green"))
+
+
+# ------------------------------------------------ the command bar (2026-08-05)
+
+def test_command_bar_stays_visible_across_the_width_ladder():
+    t, prices = _book()
+    for w in (208, 170, 150, 120, 100):
+        # the attach viewer always hands a search dict — that is what
+        # arms the command verbs, and what shows the bar
+        out = _render(t, prices, width=w,
+                      search={"active": False, "text": "", "status": ""})
+        assert "/ find coin" in out, w
+        assert "buy <mint|ticker> [sol]" in out, w
+        assert "sell <ticker> [25|50|100%]" in out, w
+        assert "hold <ticker>" in out, w
+        assert "esc close" in out, w
+        if w >= 132:
+            assert "enter starts sell on selected" in out, w
+    # the bar survives the card and the search line too
+    out = _render(t, prices, width=100,
+                  search={"active": True, "text": "sell CA", "status": ""})
+    assert "sell <ticker> [25|50|100%]" in out
+
+
+def test_card_contextual_verbs_follow_held_state():
+    held = ui.coin_card_panel({"mint": "M" * 32, "symbol": "CATE",
+                               "held": True})
+    console = Console(record=True, width=120)
+    console.print(held)
+    out = console.export_text()
+    assert "sell CATE [25|50|100%] · hold CATE" in out
+    unheld = ui.coin_card_panel({"mint": "M" * 32, "symbol": "WIF",
+                                 "held": False})
+    console = Console(record=True, width=120)
+    console.print(unheld)
+    out = console.export_text()
+    assert "buy WIF [sol] · buy! forces the soft gates" in out
+
+
+def test_reply_line_renders_visibly_on_the_page():
+    t, prices = _book()
+    for w in (208, 170, 150, 120, 100):
+        out = _render(t, prices, width=w,
+                      search={"active": False,
+                              "status": "sold 50% of CATE @ $0.00080"})
+        assert "sold 50% of CATE" in out, w
+
+
+# --------------------------------------- selection + follow (2026-08-05)
+
+def test_selected_row_marker_and_window_follow_in_the_render():
+    t, prices = _book(n_extra=20)
+    rows = ui.ordered_positions_by_open_pnl(t.positions, prices)
+    sel = rows[15]
+    # 18-row terminal → 3 book rows; selection deep below the stored
+    # window pulls the viewport down to it
+    out = _render(t, prices, width=170, height=18,
+                  book_selected_mint=sel.mint, book_scroll=0)
+    assert f">{sel.symbol}" in out
+    assert "showing 14-16" in out
+    # and walking back to the top pulls the viewport back up
+    top = rows[0]
+    out = _render(t, prices, width=170, height=18,
+                  book_selected_mint=top.mint, book_scroll=13)
+    assert f">{top.symbol}" in out and "showing 1-3" in out
+
+
+def test_book_max_rows_formula():
+    # header 3 + borders 2 + table header 3 + command bar 1 + bags 6 = 15
+    assert ui.positions_book_max_rows(18, bags_n=1) == 3
+    assert ui.positions_book_max_rows(34, bags_n=1) == 19
+    assert ui.positions_book_max_rows(34, search_line=True, bags_n=1) == 18
+    assert ui.positions_book_max_rows(34, card=True) == 18
+    assert ui.positions_book_max_rows(34, card=True, card_status=True) == 17
+    assert ui.positions_book_max_rows(8, bags_n=4) == 3     # floor
+
+
+# --------------------------------------- sell/hold from the command line
+
+def test_parse_search_submit_sell_and_hold_forms():
+    from memehound.app import _parse_search_submit
+    kind, p = _parse_search_submit("sell CATE")
+    assert kind == "sell"
+    assert p == {"query": "CATE", "fraction": 1.0, "label": "100"}
+    _, p = _parse_search_submit("sell CATE 50")
+    assert p["fraction"] == 0.5 and p["label"] == "50"
+    _, p = _parse_search_submit("sell CATE 25%")
+    assert p["fraction"] == 0.25 and p["label"] == "25"
+    assert _parse_search_submit("sell")[0] == "error"
+    assert _parse_search_submit("sell CATE x")[0] == "error"
+    assert _parse_search_submit("sell CATE 0")[0] == "error"
+    assert _parse_search_submit("sell CATE 150")[0] == "error"
+    assert _parse_search_submit("hold CATE") == ("hold", "CATE")
+    assert _parse_search_submit("hold")[0] == "error"
+    assert _parse_search_submit("hold a b")[0] == "error"
+
+
+def test_match_held_position_resolves_only_the_open_book():
+    from memehound.app import _match_held_position
+    positions = {"B" * 32: _pos("B" * 32, "WIF")}
+    assert _match_held_position("wif", positions) \
+        == ("B" * 32, "WIF", "")
+    mint, _, err = _match_held_position("cate", positions)
+    assert mint is None and "not holding" in err
+    # a pasted mint outside the book refuses too — matching itself in
+    # _search_matches is not the same as being held
+    mint, _, err = _match_held_position("D" * 32, positions)
+    assert mint is None and "not holding" in err
+    assert _match_held_position("B" * 32, positions)[0] == "B" * 32
+
+
+# ------------------------------------------- the daemon's sell/hold replies
+
+class _SellTrader:
+    executor = None
+
+    def __init__(self, positions=None, ok=True):
+        self.positions = positions or {}
+        self.micro_bags = {}
+        self.closed = []
+        self._ok = ok
+
+    async def close(self, mint, price, why, sol_price, fraction,
+                    force=False, price_src=""):
+        self.closed.append((mint, price, why, fraction))
+        return self._ok
+
+
+def _sell_app(cfg, trader, prices=None):
+    from memehound.app import App
+    app = App.__new__(App)
+    app.cfg = cfg
+    app.trader = trader
+    app.sol = 100.0
+    app.prices = prices or {}
+    app.log = lambda *_: None
+    app.alert = lambda *_: None
+    app._sync_pool_subs = lambda: None
+    app.audit = _Audit()
+    return app
+
+
+def test_manual_sell_reports_fill_and_refusal_on_the_reply_file(cfg):
+    t = _SellTrader({MINT: _pos(MINT, "WIF")})
+    app = _sell_app(cfg, t, {MINT: 0.01})
+    assert asyncio.run(app.manual_sell_mint(MINT, 0.5, "50"))
+    assert t.closed[0][2] == "manual-50" and t.closed[0][3] == 0.5
+    row = _replies(cfg)[-1]
+    assert row["kind"] == "sell_reply" and row["ok"]
+    assert "sold 50% of WIF" in row["msg"]
+    # refusal, with the reason where the owner is looking
+    assert not asyncio.run(app.manual_sell_mint("X" * 32, 1.0, "100"))
+    row = _replies(cfg)[-1]
+    assert not row["ok"] and "no open position" in row["msg"]
+    # a close the book refuses says so too
+    t2 = _SellTrader({MINT: _pos(MINT, "WIF")}, ok=False)
+    app2 = _sell_app(cfg, t2, {MINT: 0.01})
+    assert not asyncio.run(app2.manual_sell_mint(MINT, 1.0, "100"))
+    assert "refused the sell" in _replies(cfg)[-1]["msg"]
+
+
+def test_hold_toggle_answers_on_the_reply_file(cfg):
+    class _T:
+        positions = {MINT: _pos(MINT, "WIF")}
+
+        def save(self):
+            pass
+
+    app = _sell_app(cfg, _T())
+    assert app.toggle_hold(MINT)
+    row = _replies(cfg)[-1]
+    assert row["kind"] == "hold_reply" and row["ok"]
+    assert "HOLD ON" in row["msg"] and "WIF" in row["msg"]
+    assert app.toggle_hold(MINT)
+    assert "off — normal exits resume" in _replies(cfg)[-1]["msg"]
+    assert not app.toggle_hold("Y" * 32)
+    assert not _replies(cfg)[-1]["ok"]

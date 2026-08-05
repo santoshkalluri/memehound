@@ -1469,8 +1469,13 @@ def positions_book_cols(width: int) -> list[tuple[str, str, int]]:
 def positions_book_table(trader, prices: dict, *, roster=None,
                          slow_roster=None, token_registry=None,
                          width: int = 0, max_rows: int | None = None,
-                         scroll: int = 0, now: float | None = None):
+                         scroll: int = 0, now: float | None = None,
+                         selected_mint: str | None = None):
     """Every open position, one row each — the page-3 table.
+
+    `selected_mint` marks the arrow-key selection: the row gets a `>`
+    on the token cell and a background tint, and the window follows it
+    (position_window keeps the selected row inside the visible slice).
     Returns (table, shown, total, clamped_scroll)."""
     cols = positions_book_cols(width)
     names = [c[0] for c in cols]
@@ -1485,8 +1490,10 @@ def positions_book_table(trader, prices: dict, *, roster=None,
     via_w = next(w for n, _, w in cols if n == "via")
     rows = ordered_positions_by_open_pnl(
         getattr(trader, "positions", {}) or {}, prices)
-    visible, scroll, total = position_window(rows, None, max_rows, scroll)
+    visible, scroll, total = position_window(rows, selected_mint, max_rows,
+                                             scroll)
     for pos in visible:
+        selected = selected_mint is not None and pos.mint == selected_mint
         current = (prices or {}).get(pos.mint, pos.entry_price)
         pct = pos.pnl_pct(current)
         upnl = pos.unrealized_usd(current)
@@ -1494,7 +1501,8 @@ def positions_book_table(trader, prices: dict, *, roster=None,
         remaining = position_remaining_fraction(pos)
         in_usd = float(getattr(pos, "usd_in", 0.0) or 0.0) * remaining
         held = getattr(pos, "hold", False)
-        symbol = ("✋" if held else "") + str(pos.symbol)
+        symbol = (("✋" if held else "") + (">" if selected else "")
+                  + str(pos.symbol))
         via = position_leader_text(pos, roster, slow_roster,
                                    tight=via_w < _BOOK_VIA_MAX)
         badge = position_badge(pos, roster, slow_roster)
@@ -1525,7 +1533,8 @@ def positions_book_table(trader, prices: dict, *, roster=None,
             "guard": position_guard_text(pos, exits),
             "flags": position_flags_text(pos),
         }
-        t.add_row(*[cells[n] for n in names])
+        t.add_row(*[cells[n] for n in names],
+                  style="on grey19" if selected else None)
     if not rows:
         empty = {n: Text("", style="dim") for n in names}
         empty["token"] = Text("no open", style="dim")
@@ -1595,12 +1604,43 @@ def search_input_text(text: str, active: bool, status: str = "") -> Text:
     out.append(text or "", style="bold cyan")
     if active:
         out.append("▌", style="bold cyan")
-        out.append("  mint or ticker · buy <mint> [sol] · buy! forces the "
-                   "soft gates · esc closes", style="bright_black")
+        out.append("  mint or ticker · buy! forces the soft gates · "
+                   "esc closes", style="bright_black")
     elif status:
         out.append(" ")
         out.append(status, style="bold yellow")
     return out
+
+
+def positions_command_bar(width: int) -> Text:
+    """Page-3 persistent command bar: every verb the page answers to,
+    spelled out in words, always on screen at the bottom of the page.
+
+    The base line is 94 cells and clears the 100-col floor of the width
+    ladder; the enter hint joins only when the terminal pays for it."""
+    parts = ["/ find coin", "buy <mint|ticker> [sol]",
+             "sell <ticker> [25|50|100%]", "hold <ticker>"]
+    if int(width or 0) >= 132:
+        parts.append("enter starts sell on selected")
+    parts.append("esc close")
+    return Text(" " + " · ".join(parts), style="bright_black",
+                no_wrap=True, overflow="crop")
+
+
+def positions_book_max_rows(height: int, *, search_line: bool = False,
+                            card: bool = False, card_status: bool = False,
+                            bags_n: int = 0) -> int:
+    """Position rows the page-3 book can show at this height.
+
+    One formula shared by build() and the viewer's selection-follow
+    (cmd_top) so the keyboard's idea of the window never drifts from
+    the rendered one: header 3 + panel borders 2 + table header 3 +
+    the command bar 1 + the search line when up + the lower section
+    (coin card, or the bags block)."""
+    overhead = 3 + 5 + 1 + (1 if search_line else 0) \
+        + ((8 if card_status else 7) if card
+           else min(4, max(1, int(bags_n or 0))) + 5)
+    return max(3, int(height or 0) - overhead)
 
 
 def _card_usd(v) -> Text:
@@ -1699,7 +1739,17 @@ def coin_card_panel(card: dict, status: str = "") -> Group:
         stamps.append("stayed", style="green")
     else:
         stamps.append("·", style="bright_black")
-    lines = [head, live, ours, stamps]
+    # the card's own contextual verbs: a held coin offers its exits, an
+    # unheld one offers the buy — the owner never has to remember syntax
+    sym = str(card.get("symbol") or "?")[:12]
+    hint = Text()
+    if card.get("held"):
+        hint.append(f"sell {sym} [25|50|100%] · hold {sym}",
+                    style="bright_black")
+    else:
+        hint.append(f"buy {sym} [sol] · buy! forces the soft gates",
+                    style="bright_black")
+    lines = [head, live, ours, stamps, hint]
     if status:
         lines.append(Text(status, style="bold yellow", no_wrap=True,
                           overflow="ellipsis"))
@@ -2830,7 +2880,9 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
           slow_roster: dict | None = None,
           trade_rows: list | None = None,
           launch_pipeline: list | None = None,
-          search: dict | None = None) -> Layout:
+          search: dict | None = None,
+          book_selected_mint: str | None = None,
+          book_scroll: int | None = None) -> Layout:
     page = page_key(page)
     # mcap for open bags is read from the in-memory token board only; when the
     # caller has no dedicated registry, index the ranked tokens we already hold.
@@ -2908,6 +2960,9 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
         rows.append(Layout(name="book"))
         rows.append(Layout(name="card", size=card_size) if card
                     else Layout(name="bags", size=bag_size))
+        # the persistent command bar: one dim line, always the last row —
+        # the page's verbs stay on screen instead of hiding behind `/`
+        rows.append(Layout(name="cmdbar", size=1))
         body.split_column(*rows)
         feed_rows = max(5, height - 7)
         lower_rows = feed_rows
@@ -3071,17 +3126,18 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
                 str(search.get("text") or ""),
                 bool(search.get("active")),
                 str(search.get("status") or "")))
-        # hdr 3 + panel borders 2 + table header 3 (leading pad + names +
-        # rule) + the lower section, + the search line when it is up
-        book_overhead = 3 + 5 + (1 if search_line else 0) \
-            + ((7 if not search.get("status") else 8) if card
-               else min(4, max(1, bags_n)) + 5)
-        book_rows = max(3, height - book_overhead)
-        book_scroll = max(0, int(trades_scroll or 0))
+        # the row budget: one formula shared with the viewer's selection-
+        # follow so the keyboard and the render agree on the window
+        book_rows = positions_book_max_rows(
+            height, search_line=search_line, card=bool(card),
+            card_status=bool(card and search.get("status")), bags_n=bags_n)
+        book_scroll = max(0, int((trades_scroll if book_scroll is None
+                                  else book_scroll) or 0))
         table, shown, total_open, book_scroll = positions_book_table(
             trader, prices, roster=roster or {},
             slow_roster=slow_roster or {}, token_registry=token_registry,
-            width=console.width, max_rows=book_rows, scroll=book_scroll)
+            width=console.width, max_rows=book_rows, scroll=book_scroll,
+            selected_mint=book_selected_mint)
         scroll_tag = f" · ↑{book_scroll}" if book_scroll else ""
         window_tag = (f" · showing {book_scroll + 1}-"
                       f"{book_scroll + shown}{scroll_tag}"
@@ -3091,11 +3147,12 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
             title=f"[bold]POSITIONS[/] [bright_black]open {total_open} · "
                   f"biggest open profit first · "
                   f"banked ${open_banked:+.2f}{window_tag}[/]",
-            subtitle=("[bright_black]/ finds a coin · buy <mint> "
-                      "\\[sol][/]" if search_supported else None),
-            subtitle_align="right",
             title_align="left", box=box.ROUNDED,
             border_style="bright_black"))
+        # the command bar renders only where the verbs actually work (the
+        # attach viewer wires them; watch mode keeps its page-1 keys)
+        body["cmdbar"].update(positions_command_bar(console.width)
+                              if search_supported else Text(""))
         if card:
             body["card"].update(Panel(
                 coin_card_panel(card, str(search.get("status") or "")),

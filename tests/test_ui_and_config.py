@@ -158,7 +158,11 @@ def test_top_keyboard_page_actions():
     assert _top_page_after_key("trade", "\x1b[D") == ("flow", False)
     assert _top_page_after_key("trade", "\x1b[A") == ("flow", False)
     assert _top_page_after_key("trade", "\x1b[B") == ("positions", False)
-    assert _top_page_after_key("positions", "\x1b[A") == ("trade", False)
+    # on the book ↑/↓ belong to the row selection (2026-08-05) — even the
+    # page-nav fallback never yanks the owner off page 3; ←/→ still cycle
+    assert _top_page_after_key("positions", "\x1b[A") == ("positions", False)
+    assert _top_page_after_key("positions", "\x1b[B") == ("positions", False)
+    assert _top_page_after_key("positions", "\x1b[D") == ("intel", False)
     assert _top_page_after_key("trade", "x") == ("trade", False)
     assert _top_page_after_key("intel", "q") == ("intel", True)
 

@@ -397,10 +397,15 @@ def _top_page_after_key(page: str | int | None,
             # down from page 1 opens the full book — the expansion of the
             # POSITIONS panel the cursor is sitting on
             return "positions", False
+        if current == "positions":
+            # on the book ↑/↓ belong to the row selection (handled before
+            # page nav in the viewer); even as a fallback they never
+            # yank the owner off the page — ←/→ and numbers change pages
+            return "positions", False
         return pages[(idx + 1) % len(pages)], False
     if key == "\x1b[A":
         if current == "positions":
-            return "trade", False
+            return "positions", False
         return pages[(idx - 1) % len(pages)], False
     if key == "\t":
         return ("intel" if current == "trade" else "trade"), False
@@ -494,10 +499,11 @@ def _top_flow_scrolls_after_key(page: str | int | None, scrolls, key: str,
     feed_scroll, trades_scroll, memehound_scroll, wallets_scroll = (
         _normal_flow_scrolls(scrolls)
     )
-    if ui.page_key(page) in ("ledger", "positions"):
+    if ui.page_key(page) == "ledger":
         # page 6: one shared offset scrolls both the PROFITS and LOSSES
         # columns (wheel anywhere on the page, or PgUp/PgDn). Page 3
-        # (positions) rides the same offset for its one book table.
+        # stopped riding this offset 2026-08-05: the book scrolls by
+        # SELECTION now (arrows/wheel move the cursor, viewport follows).
         wheel = _mouse_wheel_event(key)
         delta = wheel[0] if wheel is not None \
             else _top_scroll_delta_after_key(key)
@@ -764,8 +770,10 @@ def _search_matches(query: str, tokens=None, positions=None,
 
 
 def _parse_search_submit(text: str):
-    """Parse the page-3 search line: ('card', query) for a lookup,
-    ('buy', {query, sol, force}) for a money order, ('error', msg)."""
+    """Parse the page-3 command line: ('card', query) for a lookup,
+    ('buy', {query, sol, force}) for a money order,
+    ('sell', {query, fraction, label}) / ('hold', query) for the exits,
+    ('error', msg)."""
     words = str(text or "").split()
     if not words:
         return "card", ""
@@ -783,9 +791,69 @@ def _parse_search_submit(text: str):
                 return "error", f"size {sol} is out of range"
         return "buy", {"query": words[1], "sol": sol,
                        "force": head.endswith("!")}
+    if head == "sell":
+        if len(words) < 2 or len(words) > 3:
+            return "error", "sell <ticker> [25|50|100%]"
+        fraction, label = 1.0, "100"
+        if len(words) == 3:
+            try:
+                pct = float(words[2].rstrip("%"))
+            except ValueError:
+                return "error", f"{words[2]} is not a percent"
+            if not 0 < pct <= 100:
+                return "error", f"{words[2]} is out of range (1-100)"
+            fraction, label = pct / 100.0, f"{pct:.0f}"
+        return "sell", {"query": words[1], "fraction": fraction,
+                        "label": label}
+    if head == "hold":
+        if len(words) != 2:
+            return "error", "hold <ticker> — flips bot exits off/on"
+        return "hold", words[1]
     if len(words) > 1:
         return "error", "one coin at a time — a mint or a ticker"
     return "card", words[0]
+
+
+def _match_held_position(query: str, positions):
+    """Resolve a sell/hold target against the open book ONLY.
+
+    Returns (mint, symbol, error). The exits work on coins we actually
+    hold — a ticker that only lives on the radar or in the ledger is
+    refused here, before anything reaches the daemon."""
+    matches = [(m, s) for m, s in _search_matches(query, None, positions)
+               if m in (positions or {})]
+    if not matches:
+        return None, None, (f"not holding {query} — sell and hold work "
+                            f"on the open book")
+    if len(matches) > 1:
+        return None, None, (" or ".join(
+            f"{sym} {m[:4]}…{m[-4:]}" for m, sym in matches[:4])
+            + " — paste the mint")
+    mint, sym = matches[0]
+    return mint, sym, ""
+
+
+def _book_cursor_after_key(cursor: int, key: str, total: int,
+                           page_step: int = 10):
+    """Page-3 selection movement: ↑/↓ (and j/k, the wheel, PgUp/PgDn)
+    move the cursor one row (or one step); None = not a selection key.
+
+    The cursor CLAMPS at both ends instead of wrapping, and the viewport
+    follows it at render time (position_window keeps the selected row
+    inside the window) — standard list-follow behavior."""
+    deltas = {"\x1b[A": -1, "k": -1, "K": -1,
+              "\x1b[B": 1, "j": 1, "J": 1,
+              "\x1b[5~": -page_step, "\x1b[6~": page_step}
+    wheel = _mouse_wheel_delta(key)
+    if wheel is not None:
+        delta = -wheel            # wheel up moves the selection up
+    elif key in deltas:
+        delta = deltas[key]
+    else:
+        return None
+    if total <= 0:
+        return 0
+    return max(0, min(total - 1, int(cursor or 0) + delta))
 
 
 def _ui_commands_path(data_dir: str) -> str:
@@ -1703,13 +1771,23 @@ class App:
 
     async def manual_sell_mint(self, mint: str | None, fraction: float,
                                label: str) -> bool:
-        """Paper-safe dashboard action: sell a fraction of a specific mint."""
+        """Paper-safe dashboard action: sell a fraction of a specific mint.
+
+        Every outcome — the fill or the refusal reason — goes back to the
+        viewer on ui_replies.jsonl so the owner SEES it on page 3 instead
+        of hunting watch.log."""
+        def reply(ok: bool, msg: str) -> bool:
+            self.log(("🖐 " if ok else "⛔ ") + f"manual SELL {label}: {msg}")
+            self._ui_reply({"kind": "sell_reply", "mint": mint or "",
+                            "ok": ok, "msg": msg})
+            return ok
         if self.trader.executor is not None:
-            self.log("manual SELL disabled in LIVE mode")
-            return False
+            return reply(False, "live mode — manual sell stays paper-only")
         if not mint or mint not in self.trader.positions:
-            self.log(f"manual SELL {label}: no open position")
-            return False
+            return reply(False, "no open position — sell works on the "
+                                "open book")
+        pos = self.trader.positions[mint]
+        sym = str(getattr(pos, "symbol", "") or mint[:6])
         price = self.prices.get(mint)
         if not price:
             try:
@@ -1720,7 +1798,11 @@ class App:
         ok = await self.trader.close(
             mint, price, f"manual-{label}", sol_price, fraction, force=False)
         self._sync_pool_subs()
-        return ok
+        if ok:
+            at = ui.fmt_price(price) if price else "the last print"
+            return reply(True, f"sold {fraction:.0%} of {sym} @ {at}")
+        return reply(False, f"the book refused the sell on {sym} "
+                            f"(watch.log has the line)")
 
     def _ui_reply(self, payload: dict) -> None:
         """Answer the viewer on the reply file — the passive viewer only
@@ -1912,10 +1994,16 @@ class App:
         pos = self.trader.positions.get(mint or "")
         if pos is None:
             self.log(f"✋ hold: no open position for {str(mint)[:8]}")
+            self._ui_reply({"kind": "hold_reply", "mint": mint or "",
+                            "ok": False,
+                            "msg": "no open position — hold works on "
+                                   "the open book"})
             return False
         pos.hold = not getattr(pos, "hold", False)
         state = "ON — bot exits stand down" if pos.hold else "off — normal exits resume"
         self.alert(f"✋ HOLD {state}: {pos.symbol}")
+        self._ui_reply({"kind": "hold_reply", "mint": pos.mint, "ok": True,
+                        "msg": f"HOLD {state}: {pos.symbol}"})
         self.audit.write("trade", "hold-toggle", mint=pos.mint,
                          symbol=pos.symbol,
                          decision="hold" if pos.hold else "release",
@@ -3296,6 +3384,13 @@ async def cmd_top(app: App):
     wallets_scroll = 0
     position_cursor = 0
     position_scroll = 0
+    # page-3 book selection: its own cursor + scroll (the page-1 pair
+    # above orders by pnl %, the book orders by open dollars — sharing a
+    # cursor across two orderings would select different coins per page).
+    # The viewport FOLLOWS the cursor: book_state_for() below keeps the
+    # selected row inside the rendered window.
+    book_cursor = 0
+    book_scroll = 0
     # page-3 coin search: the viewer stays passive — lookups and money
     # orders go out on ui_commands.jsonl, the daemon answers on
     # ui_replies.jsonl and this state renders whatever came back
@@ -3332,7 +3427,11 @@ async def cmd_top(app: App):
                         search["card"] = row
                         if str(search["status"]).startswith("asking"):
                             search["status"] = ""
-                    elif row.get("kind") == "buy_reply":
+                    elif row.get("kind") in ("buy_reply", "sell_reply",
+                                             "hold_reply"):
+                        # fills and refusals land on the page-3 status
+                        # line verbatim — the owner sees the outcome
+                        # without hunting watch.log
                         search["status"] = str(row.get("msg") or "")
                 replies_offset = f.tell()
         except OSError:
@@ -3387,6 +3486,29 @@ async def cmd_top(app: App):
             search["status"] = str(payload)
             return
         t = trader_cache.get()
+        if kind in ("sell", "hold"):
+            # the exits resolve against the open book only, then ride the
+            # same ui_commands channel the page-1 keys always used
+            query = payload["query"] if kind == "sell" else payload
+            mint, sym, err = _match_held_position(query, t.positions)
+            if err:
+                search["status"] = err
+                return
+            if not daemon_alive():
+                search["status"] = "daemon down — nobody to take the order"
+                return
+            search["pending"] = mint
+            if kind == "hold":
+                append_ui_command(data, {"kind": "hold", "mint": mint})
+                search["status"] = (f"sent: hold {sym} — waiting on "
+                                    f"the daemon")
+            else:
+                append_ui_command(data, {"kind": "sell", "mint": mint,
+                                         "fraction": payload["fraction"],
+                                         "label": payload["label"]})
+                search["status"] = (f"sent: sell {payload['label']}% {sym}"
+                                    f" — waiting on the daemon")
+            return
         ranked, _meta = load_radar(os.path.join(data, RADAR_FILE))
         query = payload["query"] if kind == "buy" else payload
         matches = _search_matches(query, ranked, t.positions,
@@ -3456,6 +3578,36 @@ async def cmd_top(app: App):
             position_scroll = position_cursor - max_rows + 1
         return mints[position_cursor]
 
+    def book_mints(t) -> list[str]:
+        return [pos.mint for pos in ui.ordered_positions_by_open_pnl(
+            t.positions, prices)]
+
+    def book_state_for(t) -> str | None:
+        """Selected mint on the page-3 book, with the viewport following
+        the cursor (list-follow: the window only shifts when the cursor
+        walks past an edge). Shares positions_book_max_rows with build()
+        so the keyboard's window never drifts from the rendered one."""
+        nonlocal book_cursor, book_scroll
+        mints = book_mints(t)
+        if not mints:
+            book_cursor = 0
+            book_scroll = 0
+            return None
+        book_cursor = max(0, min(book_cursor, len(mints) - 1))
+        max_rows = ui.positions_book_max_rows(
+            console.height,
+            search_line=bool(search.get("active") or search.get("status")),
+            card=bool(search.get("card")),
+            card_status=bool(search.get("card") and search.get("status")),
+            bags_n=len(getattr(t, "micro_bags", None) or {}))
+        book_scroll = max(0, min(book_scroll,
+                                 max(0, len(mints) - max_rows)))
+        if book_cursor < book_scroll:
+            book_scroll = book_cursor
+        elif book_cursor >= book_scroll + max_rows:
+            book_scroll = book_cursor - max_rows + 1
+        return mints[book_cursor]
+
     # ledger closes only change when the ledger file does — cache the parsed
     # rows on its (mtime_ns, size) instead of re-reading ~1 MB every tick
     # (~12 ms measured 2026-07-11)
@@ -3500,6 +3652,8 @@ async def cmd_top(app: App):
             return build_pulse(data, app.cfg, height=console.height)
         t = trader_cache.get()                 # reparsed only when files change
         selected_mint = selected_mint_for(t)
+        on_book = ui.page_key(app.page) == "positions"
+        book_mint = book_state_for(t) if on_book else None
         ranked, meta = load_radar(os.path.join(data, RADAR_FILE))
         try:
             tail_n = _top_tail_line_count(app.page, feed_scroll,
@@ -3548,6 +3702,8 @@ async def cmd_top(app: App):
             trade_rows=trade_rows_cache,
             launch_pipeline=launch_pipeline_rows(),
             search=search,
+            book_selected_mint=book_mint,
+            book_scroll=book_scroll,
         )
 
     await refresh_prices()
@@ -3594,6 +3750,32 @@ async def cmd_top(app: App):
                                           pending="", text="")
                             key = keys.read_key()
                             continue
+                        if on_positions and key in ("\r", "\n"):
+                            # enter on the selected row pre-fills the sell
+                            # in the command line — selection and command
+                            # bar working together; enter again sends it
+                            t_book = trader_cache.get()
+                            mint = book_state_for(t_book)
+                            if mint is not None:
+                                pos = t_book.positions.get(mint)
+                                sym = str(getattr(pos, "symbol", "")
+                                          or mint[:6])
+                                search.update(active=True,
+                                              text=f"sell {sym} ",
+                                              status="")
+                            key = keys.read_key()
+                            continue
+                        if on_positions:
+                            # ↑/↓ (j/k, wheel, PgUp/PgDn) move the book
+                            # selection; the viewport follows the cursor
+                            # at render. ←/→ and the numbers change pages.
+                            nxt = _book_cursor_after_key(
+                                book_cursor, key,
+                                len(trader_cache.get().positions))
+                            if nxt is not None:
+                                book_cursor = nxt
+                                key = keys.read_key()
+                                continue
                         if key in ("r", "R"):
                             # was "jump to diag + force refresh" — that
                             # lives on d/4 pressed while already on diag
