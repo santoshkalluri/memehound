@@ -12,15 +12,24 @@ watch daemon is a no-op with an error string, never an exec.
 
 The mtime/debounce logic is pure functions over plain dicts so it is
 unit-testable without touching the filesystem clock.
+
+Exec is gated by `health_check()`: a subprocess import probe of the
+on-disk source. Broken/mid-edit code fails the probe and the viewer
+holds the running version instead of exec'ing into a crash.
 """
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 import time
 
 POLL_SECONDS = 5.0        # mtime sweep cadence inside the viewer tick
-DEBOUNCE_SECONDS = 3.0    # a change burst must sit still this long
+DEBOUNCE_SECONDS = 10.0   # a change burst must sit still this long —
+                          # sized for a human mid-edit in another session
+                          # (half-written windows run longer than agent
+                          # commit bursts; 3s was not enough headroom)
+HEALTH_TIMEOUT_SECONDS = 10.0  # hard cap on the pre-exec import probe
 GENERATION_ENV = "MEMEHOUND_TOP_GENERATION"
 
 
@@ -109,6 +118,42 @@ class SourceWatcher:
         self.baseline = snapshot(self.files)
 
 
+def health_check(timeout: float = HEALTH_TIMEOUT_SECONDS,
+                 run=None) -> str | None:
+    """Probe the on-disk source in a throwaway subprocess BEFORE exec'ing.
+
+    Other sessions edit memehound/*.py interactively; exec'ing into a
+    half-written module kills the viewer with a SyntaxError/ImportError it
+    can never recover from (the old code is gone the moment execv runs).
+    So first ask a fresh interpreter to `import memehound.app` — that
+    byte-compiles and executes every module the viewer needs at import
+    time, which is exactly the surface a broken edit crashes. ~1s when
+    healthy; a hard `timeout` (default 10s) bounds the pathological case,
+    and a timeout counts as FAIL — an import that slow is not code we
+    want to exec into blind.
+
+    Returns None when healthy, else a one-line reason for the status bar.
+    The caller must NOT exec on a non-None return: hold the current
+    viewer, warn once, and rebaseline so the burst retries only when the
+    files change again.
+    """
+    runner = subprocess.run if run is None else run
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    cmd = [sys.executable, "-c", "import memehound.app"]
+    try:
+        proc = runner(cmd, cwd=repo_root, capture_output=True, text=True,
+                      timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return f"import probe timed out after {timeout:.0f}s"
+    except OSError as exc:
+        return f"import probe could not start: {exc}"
+    if proc.returncode != 0:
+        tail = (proc.stderr or "").strip().splitlines()
+        detail = tail[-1] if tail else f"exit {proc.returncode}"
+        return detail
+    return None
+
+
 def is_top_invocation(argv: list[str] | None = None) -> bool:
     """True when argv is a `run.py top` command line (any interpreter path,
     any flags after the subcommand)."""
@@ -127,18 +172,29 @@ def generation() -> int:
         return 0
 
 
-def reexec() -> str:
+def reexec(health=None) -> str:
     """Replace this process with a fresh `run.py top` — same argv, same pid
     (execv swaps the process image; the pid never changes).
+
+    Health-gated: `health_check()` must pass BEFORE execv. Exec destroys
+    the current process image, so exec'ing into mid-edit/broken source is
+    an unrecoverable crash — the probe fails instead, we return the
+    status string, and the caller keeps the old viewer running and
+    rebaselines the burst (both the auto path and the `r` key land in the
+    same caller, so a manual reload on broken code warns, never dies).
 
     Touches no data files: the only state carried across is the
     generation counter env var, which the fresh process prints so a
     reload is visible and countable. Returns an error string instead of
-    raising when exec is refused or fails, so the caller keeps the old
-    viewer running with a warning.
+    raising when exec is refused, unhealthy, or fails, so the caller
+    keeps the old viewer running with a warning.
     """
     if not is_top_invocation():
         return "refused: not a `run.py top` process"
+    unhealthy = (health_check() if health is None else health())
+    if unhealthy is not None:
+        return ("new code failing import — holding current version; "
+                f"retrying on next change ({unhealthy})")
     gen = generation()
     os.environ[GENERATION_ENV] = str(gen + 1)
     try:
