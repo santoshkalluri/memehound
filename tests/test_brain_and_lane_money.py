@@ -63,7 +63,10 @@ def test_radar_file_old_snapshot_still_loads_counts(tmp_path):
 
 # --------------------------------------------------- radar smart display
 
-def test_radar_wide_shows_copy_watch_words_no_glyphs():
+def test_radar_wide_shows_roster_watch_split_under_legend_header():
+    # the column header IS the legend (owner: no cryptic letters): a
+    # `roster+watch` header over `1+1` cells — first number roster,
+    # second watch-only
     tok = _tok(smart_buyers={W_COPY, W_WATCH})
     roster = {W_COPY: {"label": "scout"}}
     console = Console(record=True, width=170)
@@ -72,9 +75,44 @@ def test_radar_wide_shows_copy_watch_words_no_glyphs():
                                  roster=roster, width=170))
     out = console.export_text()
 
-    assert "copy 1" in out
-    assert "watch 1" in out
+    assert "roster+watch" in out          # the header is the legend
+    assert "1+1" in out
     assert "👁" not in out and "🧠" not in out
+
+
+def test_radar_prefers_daemon_stamped_counts_over_wallet_set():
+    # daemon counts include streamed buys the tape never saw — 124 roster +
+    # 600 watch scale; the wallet set alone under-counts (audit 2026-08-04)
+    tok = _tok(smart_buyers={W_COPY}, in_roster=2, in_watch=7)
+    roster = {W_COPY: {"label": "scout"}}
+
+    assert ui.radar_smart_cell(tok, roster).plain == "2+7"
+    assert ui.radar_smart_badge(tok, roster) == " 🧠2 👀7"
+    # a zero side still renders two-part — header keeps it unambiguous
+    assert ui.radar_smart_cell(_tok(in_roster=0, in_watch=3),
+                               roster).plain == "0+3"
+    # counts present but coin empty: cell stays blank
+    assert ui.radar_smart_cell(_tok(in_roster=0, in_watch=0),
+                               roster).plain == ""
+
+
+def test_radar_file_roundtrips_roster_watch_counts(tmp_path):
+    path = str(tmp_path / "radar.json")
+    dump_radar(path, [_tok(in_roster=3, in_watch=9)], scans=1, scan_s=1.0)
+
+    toks, _meta = load_radar(path)
+
+    assert (toks[0].in_roster, toks[0].in_watch) == (3, 9)
+    # old snapshots without the keys stay unknown, not zero
+    dump_radar(path, [_tok()], scans=1, scan_s=1.0)
+    with open(path, encoding="utf-8") as f:
+        blob = json.load(f)
+    for row in blob["rows"]:
+        row.pop("in_roster"), row.pop("in_watch")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(blob, f)
+    toks, _meta = load_radar(path)
+    assert toks[0].in_roster is None and toks[0].in_watch is None
 
 
 def test_radar_narrow_badge_splits_copy_and_watch_legibly():
@@ -105,7 +143,7 @@ def test_radar_squeezed_wide_keeps_compact_badge():
     out = console.export_text()
 
     assert "🧠1" in out
-    assert "smart" not in out.splitlines()[0]
+    assert "roster+watch" not in out.splitlines()[0]
 
 
 # ------------------------------------------------ positions leader + lane
@@ -153,6 +191,65 @@ def test_positions_show_lane_and_short_leader_at_wide_and_narrow():
         assert "fresh-green probe" in out
         assert "pile-in" in out
         assert "explor " not in out
+
+
+def test_positions_carry_roster_watch_column_when_room():
+    # same split as the radar column, on every held coin ("at this scale
+    # there should be more numbers showing per coin" — owner 2026-08-04)
+    registry = {"M1": _tok(mint="M1", in_roster=1, in_watch=4)}
+    console = Console(record=True, width=118, height=30)
+    console.print(ui.positions_panel(
+        _PosTrader(_leader_positions()), {}, now=0.0,
+        roster={"other": {}}, width=118, token_registry=registry))
+    out = console.export_text()
+
+    assert "roster+watch" in out
+    assert "1+4" in out
+    assert "copy XppY…K45f" in out          # via keeps lane + leader
+
+
+def test_positions_shed_roster_watch_before_money_when_tight():
+    # 88 cols: the new column must not steal the money columns — it sheds
+    console = Console(record=True, width=88, height=30)
+    console.print(ui.positions_panel(
+        _PosTrader(_leader_positions()), {}, now=0.0,
+        roster={"other": {}}, width=88,
+        token_registry={"M1": _tok(mint="M1", in_roster=1, in_watch=4)}))
+    out = console.export_text()
+
+    assert "roster+watch" not in out
+    assert "net$" in out and "held" in out
+
+
+def test_app_coin_wallet_split_counts_streamed_buys_and_exits():
+    # the audit gap (2026-08-04): a streamed watch-tier buy never reached
+    # tok.smart_buyers unless the tape or a convergence quorum caught it —
+    # the per-coin numbers under-counted at the 124-roster/600-watch scale.
+    # The app-side ledger counts every on_event; full exits drop out.
+    from memehound.app import App
+    from memehound.models import WalletEvent
+
+    app = App.__new__(App)
+    app.store = type("S", (), {"wallets": {W_COPY: {}}})()
+    app._note_coin_wallet(WalletEvent(wallet=W_COPY, side="BUY", mint="M",
+                                      token_amount=10.0, sol_amount=0.5,
+                                      sig="s1", ts=1.0))
+    app._note_coin_wallet(WalletEvent(wallet=W_WATCH, side="BUY", mint="M",
+                                      token_amount=5.0, sol_amount=0.2,
+                                      sig="s2", ts=2.0))
+    tok = _tok(smart_buyers=set())
+
+    assert app.coin_wallet_split(tok) == (1, 1)
+
+    # the watcher exits in full — it stops counting as "in" the coin
+    app._note_coin_wallet(WalletEvent(wallet=W_WATCH, side="SELL", mint="M",
+                                      token_amount=5.0, sol_amount=0.2,
+                                      sig="s3", ts=3.0))
+    assert app.coin_wallet_split(tok) == (1, 0)
+
+    # tape-proven wallets (smart_buyers) union in without double-counting
+    tok2 = _tok(smart_buyers={W_COPY, "someProvenGradedWallet"})
+    assert app.coin_wallet_split(tok2) == (1, 1)
 
 
 def test_positions_via_never_steals_money_columns_when_tight():

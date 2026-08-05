@@ -49,6 +49,25 @@ def test_header_counts_wear_words_not_letters():
     assert "radar 43" in out and "r43" not in out
 
 
+def test_header_shows_watchers_and_sheds_them_before_roster():
+    # "show watchers" (owner 2026-08-04): `watch 600` rides beside roster.
+    # On tight bars it sheds BEFORE roster — the capped copy-roster number
+    # is the one the operator tracks; watch is capacity context.
+    for width in (208, 170, 120):
+        out = _header_text(width, n_watch=600)
+        assert "roster 36 · watch 600" in out, width
+        assert "total pnl $-64.02" in out, width
+        assert len(out.rstrip("\n").split("\n")) == 3, width   # no wrap
+    # 100 cols: watch and the radar count both yield, roster + money stay
+    out = _header_text(100, n_watch=600)
+    assert "roster 36" in out
+    assert "watch" not in out
+    assert "total pnl $-64.02" in out
+    assert len(out.rstrip("\n").split("\n")) == 3
+    # no watch tier configured: the segment simply isn't there
+    assert "watch" not in _header_text(220)
+
+
 def test_header_carries_only_the_lifetime_money_number():
     # one concept = one number on screen (operator 2026-07-28): day pnl was
     # the strip's 'made today' twice, unrl was the strip's up/down minus

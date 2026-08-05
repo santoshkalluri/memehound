@@ -72,6 +72,14 @@ class Token:
     t22_traps: list = field(default_factory=list)  # seizure/hook/soulbound extensions
     xfer_fee_bps: int = 0               # Token-2022 on-chain transfer tax
     smart_buyers: set = field(default_factory=set)
+    # daemon-stamped roster-vs-watch split of OUR wallets seen in the coin:
+    # in_roster = copy-roster wallets (tracked.json), in_watch = every other
+    # tracked wallet (watch tier / sensors / slow / graded proven off tape).
+    # Unlike smart_buyers (tape-proven only, never shrinks), these also count
+    # live streamed buys and drop a streamed wallet once it fully exits.
+    # None = pre-fix radar snapshot (viewer falls back to smart_buyers).
+    in_roster: int | None = None
+    in_watch: int | None = None
     inflow_proven: dict = field(default_factory=dict)  # proven wallet -> USD bought (tape window)
     inflow_promising: int = 0
     inflow_dumb: int = 0      # proven losers buying = exit liquidity arriving

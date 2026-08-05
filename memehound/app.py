@@ -94,7 +94,7 @@ RADAR_KEYS = ("mint", "symbol", "price_usd", "score", "trend", "spark",
               "vol_m5", "vol_h1",
               "chg_m5", "chg_m30", "chg_h1", "chg_h24",
               "pair_created_ms", "pair_address", "dex", "seen_at",
-              "roundtrip_pct",
+              "roundtrip_pct", "in_roster", "in_watch",
               "mint_renounced", "freeze_renounced", "rug_score", "verdict",
               "boosts", "tape_organic", "inflow_dumb",
               "phase", "whale_net_sol", "dolphin_net_sol",
@@ -1333,6 +1333,12 @@ class App:
         self._pool_last: dict[str, float] = {}
         self._alerted: set[str] = set()
         self._inflow_alerted: set[str] = set()
+        # per-coin ledger of OUR streamed wallets' flows (display only —
+        # trading state lives in trader._hold_flow, which never sees the
+        # slow lane). Every on_event lands here: roster, watch tier,
+        # sensors, slow, gmgn-collector. mint -> wallet -> [bought, net]
+        # (+ "_t" recency stamp); bounded like trader._hold_flow.
+        self._coin_wallets: dict[str, dict] = {}
         self.sensor_wallets: set[str] = set()
         for w in cfg.tracked_wallets or []:
             self.tracker.track(w, "config", priority=0)
@@ -1676,6 +1682,13 @@ class App:
                     (self.ws, getattr(self, "poolfeed", None),
                      getattr(self, "programfeed", None),
                      getattr(self, "tapefeed", None)) if f) / 1e6
+        # stamp the roster-vs-watch wallet split on every published token
+        # (and on held mints, so the POSITIONS column reads in-process too)
+        stamp = list(self.ranked or [])
+        stamp += [t for m in self.trader.positions
+                  if (t := self.scanner.tokens.get(m)) is not None]
+        for t in stamp:
+            t.in_roster, t.in_watch = self.coin_wallet_split(t)
         dump_radar(os.path.join(self.cfg.data_dir, RADAR_FILE),
                    self.ranked, self.scanner.scans,
                    self.scanner.last_scan_s, top_series,
@@ -1716,6 +1729,52 @@ class App:
         except OSError:
             pass
 
+    def _note_coin_wallet(self, ev) -> None:
+        """Fold a tracked wallet's event into the per-coin display ledger.
+
+        BUYS add, SELLS subtract — a wallet that fully exits stops counting
+        as "in" the coin. Amount-less buys still register (1 wei of proof
+        beats losing the sighting). Display bookkeeping only.
+        """
+        if not ev.mint or not ev.wallet:
+            return
+        # lazy init: some tests drive scan/publish on a partially-built App
+        book = self.__dict__.setdefault("_coin_wallets", {})
+        d = book.setdefault(ev.mint, {})
+        bought, net = d.get(ev.wallet, (0.0, 0.0))
+        amt = float(ev.token_amount or 0.0)
+        if (ev.side or "").upper() == "BUY":
+            bought += amt or 1e-9
+            net += amt or 1e-9
+        else:
+            net -= amt
+        d[ev.wallet] = (bought, net)
+        d["_t"] = time.time()
+        if len(book) > 2000:                    # same bound as _hold_flow
+            stale = sorted(book, key=lambda m: book[m].get("_t", 0))[:500]
+            for m in stale:
+                book.pop(m, None)
+
+    def coin_wallet_split(self, tok) -> tuple[int, int]:
+        """(roster_n, watch_n): how many of OUR wallets are in this coin.
+
+        Union of the tape-proven smart set (tok.smart_buyers — proven graded
+        wallets seen on the coin's tape, plus convergence quorums) and the
+        streamed-event ledger (every wallet we subscribe to: roster + watch
+        tier + sensors + slow + gmgn-collector; net > 0 = still in).
+        roster = the copy roster (tracked.json); watch = everything else.
+        """
+        ours = {w for w in (getattr(tok, "smart_buyers", None) or ())
+                if isinstance(w, str)}
+        d = (getattr(self, "_coin_wallets", None)
+             or {}).get(getattr(tok, "mint", None)) or {}
+        ours |= {w for w, rec in d.items()
+                 if w != "_t" and isinstance(rec, (tuple, list))
+                 and rec[1] > 0}
+        roster = getattr(getattr(self, "store", None), "wallets", {}) or {}
+        r_n = sum(1 for w in ours if w in roster)
+        return r_n, len(ours) - r_n
+
     def _update_growth(self):
         """Fold the current radar mcaps into the per-mint tracker: session
         high-water, a trailing-24h day baseline, and the source's chg_h24."""
@@ -1739,16 +1798,9 @@ class App:
             except Exception:
                 age_min = None
             # tier-split smart money on the coin: 🧠 copyable roster wallets
-            # vs 👁 watch-only sensor wallets (same split as the radar badge)
-            sb = getattr(t, "smart_buyers", None) or set()
-            roster_w = getattr(self, "store", None)
-            copy_n = watch_n = 0
-            if roster_w is not None:
-                for w in sb:
-                    if w in roster_w.wallets:
-                        copy_n += 1
-                    else:
-                        watch_n += 1
+            # vs 👁 watch-only wallets — same split as the radar column,
+            # streamed buys included (coin_wallet_split, 2026-08-04)
+            copy_n, watch_n = self.coin_wallet_split(t)
             e = self._growth.get(mint)
             if e is None:
                 self._growth[mint] = {
@@ -1913,6 +1965,7 @@ class App:
         label_part = f" {label}" if label else ""
         self.log(f"👁{label_part} {ev.wallet} {ev.side} {sym} "
                  f"{ev.sol_amount:.2f} SOL")
+        self._note_coin_wallet(ev)
         if ev.side == "BUY":
             # mooner flag: every tracked buy feeds the pile counter
             self.moonerflag.note_buy(ev.mint, ev.wallet, ev.ts or time.time(),
@@ -2072,6 +2125,7 @@ class App:
             prices=self.prices,
             feed=list(self.loglines),
             n_wallets=len(self.tracker.wallets),
+            n_watch=len(self.watch_wallets) or None,
             db=self.traderdb.counts(),
             roster=self.store.wallets,
             slow_roster=self.store.slow,
@@ -2955,6 +3009,26 @@ async def cmd_top(app: App):
             return 0.0
 
     _store_cache = _StoreCache()
+
+    # header `watch N` = the watch tier the daemon actually streams — its
+    # own export (watch-tier.json, written at every daemon start). mtime-
+    # cached like the store; unreadable file renders as absence, never 0.
+    _watch_cache: dict = {}
+
+    def watch_tier_count() -> int | None:
+        p = os.path.join(data, "watch-tier.json")
+        m = _safe_mtime(p)
+        if not m:
+            return None
+        if _watch_cache.get("m") != m:
+            try:
+                with open(p, encoding="utf-8") as fh:
+                    _watch_cache["n"] = len(json.load(fh)["watch"]) or None
+            except Exception:
+                _watch_cache["n"] = None
+            _watch_cache["m"] = m
+        return _watch_cache.get("n")
+
     logpath = os.path.join(data, "watch.log")
     prices: dict[str, float] = {}
     solp = 0.0
@@ -3075,6 +3149,7 @@ async def cmd_top(app: App):
             prices=prices,
             feed=tail,
             n_wallets=len(app.tracker.wallets),
+            n_watch=watch_tier_count(),
             db=app.traderdb.counts(),
             roster=_attach_store.wallets,
             slow_roster=_attach_store.slow,

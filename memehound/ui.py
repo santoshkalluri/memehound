@@ -994,32 +994,54 @@ def trade_position_max_rows(width: int, height: int) -> int:
 
 # ----------------------------------------------------------------- panels
 
-def radar_smart_cell(tok, roster=None) -> Text:
-    """Plain words for the tracked-wallet split — 'copy 2 watch 1'.
+def _smart_split(tok, roster=None) -> tuple[int, int] | None:
+    """(roster_n, watch_n) of OUR wallets in the coin, or None = unknown.
 
-    copy = COPYABLE roster wallets bought this (we follow them);
-    watch = watch-only sensor/other tracked wallets. Words, not glyphs:
-    the 👁 glyph is ambiguous-width in many terminals and shredded the
-    column (the operator's unreadable-brain complaint)."""
-    smart_count = len(tok.smart_buyers)
-    if not smart_count:
-        return Text("", style="dim")
+    Daemon-stamped counts win (tok.in_roster/in_watch — streamed buys
+    included, published in radar.json since 2026-08-04). Older snapshots
+    fall back to splitting the smart_buyers wallet set against the roster;
+    a count-only placeholder set (ints) or a missing roster stays UNKNOWN —
+    claiming 'watch' for a roster wallet would lie."""
+    r_n = getattr(tok, "in_roster", None)
+    w_n = getattr(tok, "in_watch", None)
+    if r_n is not None and w_n is not None:
+        return int(r_n), int(w_n)
     rset = set(roster or ())
-    # a pre-fix radar.json carries count-only placeholders (ints) — the
-    # split is UNKNOWN then, and claiming 'watch' for a roster wallet lies
     known = all(isinstance(w, str) for w in tok.smart_buyers)
-    copy_n = (sum(1 for w in tok.smart_buyers if w in rset)
-              if rset and known else 0)
-    watch_n = smart_count - copy_n
     if not rset or not known:
-        return Text(f"smart {smart_count}", style="magenta")
+        return None
+    copy_n = sum(1 for w in tok.smart_buyers if w in rset)
+    return copy_n, len(tok.smart_buyers) - copy_n
+
+
+def smart_total(tok) -> int:
+    """How many of our wallets are in the coin (0 when nothing is known)."""
+    r_n = getattr(tok, "in_roster", None)
+    w_n = getattr(tok, "in_watch", None)
+    if r_n is not None and w_n is not None:
+        return int(r_n) + int(w_n)
+    return len(tok.smart_buyers)
+
+
+def radar_smart_cell(tok, roster=None) -> Text:
+    """The roster+watch column cell — '2+5' under a `roster+watch` header.
+
+    First number = copy-roster wallets in the coin (we follow them),
+    second = watch-only tracked wallets (watch tier / sensors / slow /
+    graded proven off the tape). The column HEADER is the legend — no
+    cryptic single letters (owner ruling 2026-08-04). Unknown split
+    (pre-fix snapshot) says 'smart N' and claims no split."""
+    total = smart_total(tok)
+    if not total:
+        return Text("", style="dim")
+    split = _smart_split(tok, roster)
+    if split is None:
+        return Text(f"smart {total}", style="magenta")
+    copy_n, watch_n = split
     out = Text()
-    if copy_n:
-        out.append(f"copy {copy_n}", style="bold magenta")
-    if watch_n:
-        if copy_n:
-            out.append(" ")
-        out.append(f"watch {watch_n}", style="cyan")
+    out.append(str(copy_n), style="bold magenta")
+    out.append("+", style="bright_black")
+    out.append(str(watch_n), style="cyan")
     return out
 
 
@@ -1030,16 +1052,13 @@ def radar_smart_badge(tok, roster=None) -> str:
     the old 👁 (U+1F441): 👁 is East-Asian-Width Neutral so terminals
     disagree on its cell width and the row misaligns/crops; 👀 is
     unambiguously wide."""
-    smart_count = len(tok.smart_buyers)
-    if not smart_count:
+    total = smart_total(tok)
+    if not total:
         return ""
-    rset = set(roster or ())
-    known = all(isinstance(w, str) for w in tok.smart_buyers)
-    copy_n = (sum(1 for w in tok.smart_buyers if w in rset)
-              if rset and known else 0)
-    watch_n = smart_count - copy_n
-    if not rset or not known:
-        return f" 🧠{smart_count}"   # no roster / count-only: no split claim
+    split = _smart_split(tok, roster)
+    if split is None:
+        return f" 🧠{total}"        # no roster / count-only: no split claim
+    copy_n, watch_n = split
     parts = []
     if copy_n:
         parts.append(f"🧠{copy_n}")
@@ -1048,9 +1067,9 @@ def radar_smart_badge(tok, roster=None) -> str:
     return " " + " ".join(parts)
 
 
-# a dedicated words column ('copy 2 watch 1') needs ~16 extra cells; below
-# this width the wide table is already squeezed (fixed cols sum past the
-# terminal) and the compact 🧠/👀 badge rides the token cell instead
+# a dedicated roster+watch column needs ~16 extra cells; below this width
+# the wide table is already squeezed (fixed cols sum past the terminal)
+# and the compact 🧠/👀 badge rides the token cell instead
 SMART_COL_AT = 150
 
 
@@ -1062,7 +1081,9 @@ def radar_table(tokens, wide: bool, max_rows: int = 12,
     smart_col = wide and width >= SMART_COL_AT
     cols = [("", 2), ("token", token_width)]
     if smart_col:
-        cols.append(("smart", 14))
+        # the header IS the legend: first number = copy-roster wallets in
+        # the coin, second = watch-only tracked wallets
+        cols.append(("roster+watch", 14))
     if wide:
         cols.append(("spark", 8))
     cols.extend([("scr", 5),
@@ -1085,7 +1106,7 @@ def radar_table(tokens, wide: bool, max_rows: int = 12,
                 else "·")
         name = tok.symbol if any(ch.isalnum() for ch in tok.symbol) \
             else tok.mint[:6] + "…"
-        smart_count = len(tok.smart_buyers)
+        smart_count = smart_total(tok)
         compact_gmgn = gmgn_cell(tok, compact=True) if not wide else Text()
         include_compact = not smart_count or compact_gmgn.plain != "·"
         # with a dedicated words column the token cell carries no badge;
@@ -1212,13 +1233,21 @@ def positions_panel(trader, prices: dict, now: float | None = None,
     # via wants lane word + shortened wallet + tier badge
     # ('convergence 7cVy…ZQBh S💎' = 25); when the caller tells us the
     # panel width, via takes only what's left AFTER the money columns
-    # (73 cells) — the leader display flexes, the numbers never crop
+    # (73 cells) — the leader display flexes, the numbers never crop.
+    # roster+watch (12 cells, same split as the radar column) rides along
+    # only when the via still gets its 11-cell minimum after paying for it.
+    # the column asks for 13 cells for its 12-char header: rich's expand
+    # distribution shaves a cell off a tight table, and a shaved header
+    # read 'roster+watc' (render-verified at 101-115 cols)
+    smart_col = width is not None and int(width) - 4 - 73 - 13 >= 11
     if width is not None:
-        via_width = max(11, min(25, int(width) - 4 - 73))
+        via_width = max(11, min(25, int(width) - 4 - 73
+                                - (13 if smart_col else 0)))
     else:
         via_width = 25 if (roster or slow_roster) else 6
     tight_via = via_width < 25
     cols = (("token", "left", 10), ("via", "left", via_width),
+            *((("roster+watch", "left", 13),) if smart_col else ()),
             ("conv", "left", 8), ("mcap", "right", 7),
             ("SOL", "right", 5),
             ("left", "right", 5),
@@ -1267,10 +1296,16 @@ def positions_panel(trader, prices: dict, now: float | None = None,
         badge = position_badge(pos, roster, slow_roster)
         if badge:
             via.append(f" {badge}", style="bold bright_black")
+        smart_cells = ()
+        if smart_col:
+            tok = (token_registry or {}).get(pos.mint)
+            smart_cells = (radar_smart_cell(tok, roster)
+                           if tok is not None else Text("", style="dim"),)
         t.add_row(Text(symbol[:10],
                        style="bold yellow" if getattr(pos, "hold", False)
                        else "bold"),
                   via,
+                  *smart_cells,
                   position_risk_cell(pos, c),
                   position_mcap_cell(pos, token_registry, current),
                   f"{position_remaining_sol(pos):.2f}",
@@ -2226,7 +2261,7 @@ def header_bar(*, mode, daemon, ws_live, pushes, sol, scan_n, scan_age,
                n_radar, n_wallets, breaker, total_pnl_usd, regime,
                db=None, page=None, compact: bool = False,
                width: int | None = None, money: Text | None = None,
-               era: dict | None = None) -> Panel:
+               era: dict | None = None, n_watch: int | None = None) -> Panel:
     """Status bar. One lifetime money number up here: `pnl` = the era-2
     realized total when the split is readable (2026-08-05 pricing cut;
     the pre-cut book lives ONLY on page 6's `prior book` line), else the
@@ -2239,7 +2274,7 @@ def header_bar(*, mode, daemon, ws_live, pushes, sol, scan_n, scan_age,
     was lifetime recycled turnover, misread as money committed — the same
     trap that killed the strip's 'spent today' (a0226db)."""
     def assemble(show_clock: bool, show_db: bool,
-                 show_radar: bool = True) -> Text:
+                 show_radar: bool = True, show_watch: bool = True) -> Text:
         h = Text()
         h.append(" memehound ", style="bold white on dark_green")
         if mode:
@@ -2277,11 +2312,13 @@ def header_bar(*, mode, daemon, ws_live, pushes, sol, scan_n, scan_age,
             # 2026-08-04 owner flag) — short words cost ~11 cells, so the
             # drop ladder gained a rung: at 100 cols the radar count goes
             # before the money does; roster (the capped number) stays.
-            if show_radar:
-                h.append(f" | radar {n_radar} · roster {n_wallets}",
-                         style="white")
-            else:
-                h.append(f" | roster {n_wallets}", style="white")
+            # watch = the watch tier the daemon streams ("show watchers",
+            # owner 2026-08-04); it sheds BEFORE roster on tight bars.
+            seg = (f" | radar {n_radar} · roster {n_wallets}" if show_radar
+                   else f" | roster {n_wallets}")
+            if show_watch and n_watch:
+                seg += f" · watch {n_watch}"
+            h.append(seg, style="white")
         if not compact:
             if era is not None:
                 # ONE pnl number (owner ruling, final): the era-2 running
@@ -2306,12 +2343,14 @@ def header_bar(*, mode, daemon, ws_live, pushes, sol, scan_n, scan_age,
         return h
 
     # money numbers must never fall off the right edge: drop the least
-    # important segments (clock, then sensors, then the radar count)
+    # important segments (clock, then sensors, then the watch count, then
+    # the radar count — watch sheds before roster, which never sheds)
     # until the bar fits
     h = assemble(True, True)
     if width:
-        for flags in ((False, True, True), (False, False, True),
-                      (False, False, False)):
+        for flags in ((False, True, True, True), (False, False, True, True),
+                      (False, False, True, False),
+                      (False, False, False, False)):
             if h.cell_len <= width - 2:
                 break
             h = assemble(*flags)
@@ -2405,6 +2444,7 @@ def diagnostics_panel(snapshot, wide: bool, max_rows: int = 24,
 def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
           scan_age, tokens, trader, prices, feed, n_wallets, breaker,
           attach_mode, charts=None, db=None, roster=None, diagnostics=None,
+          n_watch: int | None = None,
           page: str | int | None = "trade", feed_scroll: int = 0,
           trades_scroll: int = 0, memehound_scroll: int | None = None,
           wallets_scroll: int = 0,
@@ -2552,15 +2592,20 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
     root["hdr"].update(header_bar(
         mode=mode, daemon=daemon, ws_live=ws_live, pushes=pushes, sol=sol,
         scan_n=scan_n, scan_age=scan_age, n_radar=len(tokens),
-        n_wallets=n_roster, breaker=breaker, total_pnl_usd=total_pnl,
+        n_wallets=n_roster, n_watch=n_watch, breaker=breaker,
+        total_pnl_usd=total_pnl,
         regime=regime, db=db, page=page, compact=not wide,
         width=console.width, money=money, era=era))
     if page not in ("flow", "intel", "ledger"):
+        # on-page legend for the wallet column: plain words, no decoding
+        # needed (owner: no cryptic letters)
+        smart_legend = (" · roster+watch = our wallets in the coin"
+                        if wide and console.width >= SMART_COL_AT else "")
         radar_title = (f"[bold]DIAGNOSTICS[/] [bright_black]"
                        f"{getattr(diagnostics, 'worst_status', 'UNKNOWN')}[/]"
                        if page == "diag"
                        else f"[bold]RADAR[/] [bright_black]{scan_s:.0f}s scan · "
-                       "5m / 30m / 1h[/]")
+                       f"5m / 30m / 1h{smart_legend}[/]")
         body["radar"].update(Panel(
             diagnostics_summary_panel(diagnostics, wide) if page == "diag"
             else radar_table(tokens, wide, radar_rows, roster=roster,
