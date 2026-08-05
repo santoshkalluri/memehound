@@ -22,6 +22,7 @@ from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
+from . import eras
 from .diagnostics import STATUS_ORDER
 from .models import evidence_card, leader_badge
 
@@ -1973,6 +1974,34 @@ def lane_money_strip(day_lanes: dict | None) -> Text:
     return txt
 
 
+def era_money_strip(era: dict | None,
+                    blended_usd: float | None = None) -> Text:
+    """Page-6 lifetime line, split at the 2026-08-05 pricing cut.
+
+    Closes before the cut booked feed-print entries (marks ran rich on
+    fresh thin coins); closes since book routed prices. The screen carries
+    ONLY the date split — terse and neutral by owner ruling — the story
+    lives in CHANGELOG/research, not in dashboard copy."""
+    txt = Text(no_wrap=True, overflow="ellipsis")
+    txt.append(" P&L  ", style="bold")
+    if era is None:
+        # no ledger readable — fall back to the blended figure, said plainly
+        txt.append("no split", style="bright_black")
+        if blended_usd is not None:
+            txt.append(f" · total ${blended_usd:+.2f}",
+                       style="bright_black")
+        return txt
+    h = float(era.get("honest_usd") or 0.0)
+    n = int(era.get("honest_closes") or 0)
+    txt.append(f"{eras.HONEST_SINCE}: ", style="white")
+    txt.append(f"${h:+.2f}", style="bold green" if h >= 0 else "bold red")
+    txt.append(f" ({n} close{'s' if n != 1 else ''})", style="bright_black")
+    p = float(era.get("pre_usd") or 0.0)
+    txt.append("  ·  ", style="bright_black")
+    txt.append(f"{eras.PRE_LABEL}: ${p:+,.2f}", style="bright_black")
+    return txt
+
+
 _STAGE_STYLE = {"graduated": "magenta", "qualified": "green",
                 "vetoed": "yellow", "curve": "bright_black"}
 
@@ -2169,8 +2198,8 @@ def money_strip(*, in_play_usd: float, open_pnl_usd: float, day_usd: float,
     """One line in plain words for the operator: money on the table now,
     how it's doing, and profit locked today. 'made today' is realized
     (ledger-true); the up/down segment is the paper move on whatever is
-    still open (incl. micro-bags at mark). All-time pnl lives elsewhere
-    (header 'total pnl', page-6 subtitle). A turnover/'spent today' figure
+    still open (incl. micro-bags at mark). Lifetime pnl lives elsewhere
+    (header since-08-05 number, page-6 P&L strip). A turnover/'spent today' figure
     was tried and removed — recycled-stake totals read as money lost
     (operator 2026-07-28); day_spent_sol stays visible on the pulse page
     for anyone who wants the busy-ness number."""
@@ -2204,9 +2233,12 @@ def money_strip(*, in_play_usd: float, open_pnl_usd: float, day_usd: float,
 def header_bar(*, mode, daemon, ws_live, pushes, sol, scan_n, scan_age,
                n_radar, n_wallets, breaker, total_pnl_usd, regime,
                db=None, page=None, compact: bool = False,
-               width: int | None = None, money: Text | None = None) -> Panel:
-    """Status bar. 'total pnl' (lifetime realized + open marks) is the ONLY
-    money number up here — everything else the operator needs is in the
+               width: int | None = None, money: Text | None = None,
+               era: dict | None = None) -> Panel:
+    """Status bar. One lifetime money number up here: the since-08-05
+    realized P&L when the split is readable (2026-08-05 pricing cut; the
+    before-08-05 total rides demoted beside it), else the legacy blended
+    'total pnl' (realized + open marks). Everything else is in the
     MONEY strip on the same panel (in play / up-down / made today), and one
     concept gets one number on screen. Removed 2026-07-28 (operator: "why
     do we have 'day pnl' AND 'made today'?"): 'day pnl' was literally the
@@ -2243,11 +2275,33 @@ def header_bar(*, mode, daemon, ws_live, pushes, sol, scan_n, scan_age,
         if compact:
             h.append(f" | r{n_radar}", style="white")
         else:
+            # c = the COPY ROSTER (tracked.json), the number the operator
+            # tracks against the 1,000 cap. It silently drifted to "every
+            # streamed wallet" (roster + 600 watch tier + sensors + slow,
+            # ~744) when the watch tier landed — callers now pass the
+            # roster count here (2026-08-05 owner flag: "c 744").
             h.append(f" | r{n_radar} | c{n_wallets}", style="white")
         if not compact:
-            h.append(" | total pnl ", style="white")
-            h.append(f"${total_pnl_usd:+.2f}",
-                     style="bold green" if total_pnl_usd >= 0 else "bold red")
+            if era is not None:
+                # pricing-cut split (2026-08-05): the headline money number
+                # is the since-cut sum ONLY; the before-cut total rides
+                # demoted (page-6 strip carries it at every width). Labels
+                # are a bare date split — no narrative on screen.
+                hp = float(era.get("honest_usd") or 0.0)
+                h.append(f" | {eras.HONEST_SINCE} ", style="white")
+                h.append(f"${hp:+.2f}",
+                         style="bold green" if hp >= 0 else "bold red")
+                h.append(f"/{int(era.get('honest_closes') or 0)}",
+                         style="bright_black")
+                if show_db:
+                    h.append(f" | {eras.PRE_LABEL} "
+                             f"${float(era.get('pre_usd') or 0.0):+,.0f}",
+                             style="bright_black")
+            else:
+                h.append(" | total pnl ", style="white")
+                h.append(f"${total_pnl_usd:+.2f}",
+                         style="bold green" if total_pnl_usd >= 0
+                         else "bold red")
         if db and not compact and show_db:
             h.append(f"  | sensors {db.get('proven', 0)}✓ "
                      f"{db.get('promising', 0)}≈ "
@@ -2408,6 +2462,13 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
         in_play_usd=in_play, open_pnl_usd=unrealized_pnl + bag_mark,
         day_usd=day_pnl, live=(mode == "LIVE"),
         has_open=bool(positions) or bag_mark > 0)
+    # honest-pricing era split (2026-08-05 cut): read once per frame,
+    # mtime-cached inside eras — the header and page 6 must never headline
+    # a lifetime figure that blends inflated pre-cut marks into it
+    try:
+        era = eras.realized_split(str(getattr(trader, "data_dir", "") or ""))
+    except Exception:
+        era = None
     regime = None
     try:
         regime = trader.shadow.recent_hit_rate()
@@ -2435,10 +2496,11 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
             lower_rows = feed_rows
         elif page == "ledger":
             body.split_column(Layout(name="lane_strip", size=1),
+                              Layout(name="era_strip", size=1),
                               Layout(name="coins"))
             body["coins"].split_row(Layout(name="wins"),
                                     Layout(name="losses"))
-            feed_rows = max(5, height - 8)
+            feed_rows = max(5, height - 9)
             lower_rows = feed_rows
         else:
             rows = [Layout(name="radar", size=radar_rows + 4),
@@ -2469,8 +2531,9 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
         elif page == "ledger":
             # narrow terminals stack the two halves instead of side-by-side
             body.split_column(Layout(name="lane_strip", size=1),
+                              Layout(name="era_strip", size=1),
                               Layout(name="wins"), Layout(name="losses"))
-            feed_rows = max(3, (height - 11) // 2)
+            feed_rows = max(3, (height - 12) // 2)
             lower_rows = feed_rows
         else:
             rows = [Layout(name="radar", ratio=3)]
@@ -2484,12 +2547,17 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
             feed_rows = max(3, height // 4)
             lower_rows = feed_rows
 
+    # header 'c' = copy roster size (tracked.json). n_wallets arrives as
+    # len(tracker.wallets) = EVERYTHING streamed (roster + 600-wallet watch
+    # tier + sensors + slow ≈ 744) — that read as a wrong roster count
+    # (owner 2026-08-05). The roster dict handed to this frame is the truth.
+    n_roster = len(roster) if roster else n_wallets
     root["hdr"].update(header_bar(
         mode=mode, daemon=daemon, ws_live=ws_live, pushes=pushes, sol=sol,
         scan_n=scan_n, scan_age=scan_age, n_radar=len(tokens),
-        n_wallets=n_wallets, breaker=breaker, total_pnl_usd=total_pnl,
+        n_wallets=n_roster, breaker=breaker, total_pnl_usd=total_pnl,
         regime=regime, db=db, page=page, compact=not wide,
-        width=console.width, money=money))
+        width=console.width, money=money, era=era))
     if page not in ("flow", "intel", "ledger"):
         radar_title = (f"[bold]DIAGNOSTICS[/] [bright_black]"
                        f"{getattr(diagnostics, 'worst_status', 'UNKNOWN')}[/]"
@@ -2523,25 +2591,23 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
         body["pipeline"].update(gb_panel)
     if page == "ledger":
         # page 6 (key 's'): profits left, losses right, ONE ROW PER COIN,
-        # latest close first, shared scroll. The panel carries the ALL-TIME
-        # number only — "made today" already sits in the MONEY strip directly
-        # above, and repeating it here read as clutter.
+        # latest close first, shared scroll. Lifetime money lives on the
+        # ERA strip (honest era headline + demoted pre-era) — "made today"
+        # already sits in the MONEY strip directly above.
         closes = ledger_closes or []
         # WHAT is making the money: per-lane strip above the coin panels.
         # day_lane_pnl memoizes on ledger mtimes — free on unchanged files.
         day_lanes = getattr(trader, "day_lane_pnl", None)
         body["lane_strip"].update(
             lane_money_strip(day_lanes() if callable(day_lanes) else None))
+        # lifetime money, era-split: honest era headlines, pre-era demoted —
+        # this line REPLACES the old blended 'all time' subtitle (one
+        # lifetime concept, one honest number; 2026-08-05 pricing cut)
+        body["era_strip"].update(
+            era_money_strip(era, s.get("realized_usd")))
         wn, wsum, ln_, lsum = pnl_split_totals(closes)
         scroll = max(0, int(trades_scroll or 0))
         scroll_tag = f" · ↑{scroll}" if scroll else ""
-        try:
-            life = s.get("realized_usd") or 0.0
-            head = (f"[bold]all time "
-                    f"[{'green' if life >= 0 else 'red'}]"
-                    f"{life:+.2f}[/][/]")
-        except Exception:
-            head = ""
         window_net = wsum + lsum
         half_w = console.width // 2 if wide else console.width
         body["wins"].update(Panel(
@@ -2549,7 +2615,6 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
                             scroll=scroll, width=half_w),
             title=f"[bold green]WINNING COINS[/] [bright_black]{wn} coins · "
                   f"+${wsum:.2f} · latest first{scroll_tag}[/]",
-            subtitle=head, subtitle_align="right",
             title_align="left", box=box.ROUNDED, border_style="green"))
         body["losses"].update(Panel(
             pnl_split_panel(closes, False, max_rows=max(8, feed_rows),

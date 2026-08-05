@@ -37,13 +37,15 @@ _FILE_SOURCES = (
     ("gmgn-wal", "gmgn-wallet-bridge-state.json", 300, 1800),
     ("collect", "/home/user/private_feeds/out/"
      "gmgn_wallet_trades_prod.jsonl", 120, 600),
-    # the X CDP collector's own output (the bridge checkpoint above stays
+    # the X collector's own output (the bridge checkpoint above stays
     # fresh even when THIS feed is dead — the bridge scans other sources
-    # too). 2026-07-28: the unit crash-looped through 91 restarts with
-    # nobody told; this row is the tell. Lax ok_s: Cloudflare 429 blocks
-    # legitimately quiet it for ~2min.
-    ("x-cdp", "/home/user/private_feeds/out/"
-     "gmgn_x_collect_prod.jsonl", 300, 1800),
+    # too). 2026-07-28: a collector crash-looped through 91 restarts with
+    # nobody told; this row is the tell. 2026-08-04: repointed from the
+    # RETIRED CDP/emulator mirror (gmgn_x_collect_prod.jsonl, dead 3 days
+    # while the row read 'down') to the live gmgn-x-direct REST collector.
+    # Lax ok_s: rate-limit blocks legitimately quiet it for ~2min.
+    ("x-direct", "/home/user/private_feeds/out/"
+     "gmgn_x_direct_prod.jsonl", 300, 1800),
     ("v2-brdg", os.path.join("v2", "tokenbook.jsonl"), 120, 600),
 )
 

@@ -98,15 +98,18 @@ def test_sources_panel_renders(tmp_path):
     assert "v2 gate: OFF" in out                 # the gate row is permanent
 
 
-def test_x_cdp_collector_has_a_pulse_row():
-    """The gmgn-x-cdp collector crash-looped 91 restarts with nobody told:
-    its output jsonl is the heartbeat (pulse doctrine — mtime, no
-    systemctl), so it must be in the roster. Cadence is lax enough for
-    Cloudflare's ~2-min 429 blocks not to read as trouble."""
+def test_x_collector_has_a_pulse_row():
+    """An X collector once crash-looped 91 restarts with nobody told: its
+    output jsonl is the heartbeat (pulse doctrine — mtime, no systemctl),
+    so it must be in the roster. 2026-08-04: the row follows the LIVE
+    collector — gmgn-x-direct's jsonl, not the retired CDP mirror (which
+    sat 'down' for 3 days while the real feed flowed). Cadence stays lax
+    enough for ~2-min rate-limit blocks not to read as trouble."""
     by = {n: (o, w) for n, _, o, w in feedhealth._FILE_SOURCES}
-    assert "x-cdp" in by
-    ok_s, warn_s = by["x-cdp"]
+    assert "x-cdp" not in by                     # retired feed: row gone
+    assert "x-direct" in by
+    ok_s, warn_s = by["x-direct"]
     assert ok_s >= 300 and warn_s > ok_s
     path = next(p for n, p, _, _ in feedhealth._FILE_SOURCES
-                if n == "x-cdp")
-    assert os.path.isabs(path) and path.endswith("gmgn_x_collect_prod.jsonl")
+                if n == "x-direct")
+    assert os.path.isabs(path) and path.endswith("gmgn_x_direct_prod.jsonl")

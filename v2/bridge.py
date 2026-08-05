@@ -42,7 +42,9 @@ STREAM_ROSTERS = ("tracked.json", "sensors.json", "slow-tracked.json")
 # asserts this against the live config, so drift fails the guard. Since
 # 2026-08-04 these constants are FALLBACK-only: v1 exports its actual picks
 # to data/watch-tier.json and compute_streamed prefers that file.
-WATCH_TIER_MAX = 500
+WATCH_TIER_MAX = 600               # mirrors tracker.watch_tier_max (500->600
+                                   # 2026-08-04; fallback synced 2026-08-05
+                                   # when verify_page flagged the drift)
 WATCH_TIER_MIN_CLOSED = 3          # app.py watch-tier quality bar
 
 

@@ -66,7 +66,7 @@ def test_streamed_set_mirrors_v1s_own_subscriptions(tmp_path):
     """The copy roster, the sensors and the slow roster are all on our own
     socket, so none of them may take a Cielo seat (app.py:1319-1354)."""
     graded = {f"N{i}": grade_row(f"N{i}", False, 6.0 - i * 0.01, 2, 4)
-              for i in range(600)}
+              for i in range(700)}
     data, bridge = make(tmp_path, graded)
     (data / "tracked.json").write_text(json.dumps({"ROSTER1": {}}))
     (data / "sensors.json").write_text(json.dumps({"SENSOR1": {}}))
@@ -74,7 +74,9 @@ def test_streamed_set_mirrors_v1s_own_subscriptions(tmp_path):
 
     streamed = bridge._recompute_streamed()
     assert {"ROSTER1", "SENSOR1", "SLOW1"} <= streamed
-    assert len(streamed) == 503                   # 3 rosters + the 500 watch tier
+    # 3 rosters + the 600 watch tier (tracker.watch_tier_max 500->600
+    # 2026-08-04; fallback constant synced 2026-08-05)
+    assert len(streamed) == 603
 
     # a read failure must KEEP the old set, never shrink it to "nothing is
     # streamed" — that would refill Cielo with our own feed

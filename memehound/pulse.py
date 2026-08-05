@@ -236,31 +236,37 @@ def _bar(frac: float, width: int = 12) -> Text:
 
 # ------------------------------------------------------------------ panels
 def _header(data_dir: str, cfg) -> Panel:
+    from .eras import HONEST_SINCE, PRE_LABEL, realized_split
     st = _json(os.path.join(data_dir, "trader_state.json"), {})
-    closed = st.get("closed") or []
     day = st.get("day_realized_usd") or 0.0
-    life = sum(float(c.get("realized_usd") or 0) for c in closed)
     pos = st.get("positions") or {}
     eq = (st.get("equity") or [[0, 0]])[-1][1]
     t = Table.grid(expand=True, padding=(0, 2))
     t.add_column(justify="left")
     t.add_column(justify="center")
     t.add_column(justify="right")
-    left = Text.assemble("day ", _money(day), "   recent ", _money(life),
-                         "   lifetime ", _money(_lifetime_realized(data_dir)),
-                         f"   equity ${eq:,.0f}")
+    # lifetime money, split at the 2026-08-05 pricing cut. On-screen labels
+    # are a bare date split, zero narrative (owner ruling 2026-08-05) —
+    # the why lives in CHANGELOG/research, never in dashboard copy.
+    split = realized_split(data_dir)
+    left = Text.assemble("day ", _money(day))
+    if split is None:
+        left.append_text(Text.assemble(
+            "   lifetime ", _money(_lifetime_realized(data_dir))))
+    else:
+        left.append(f"   {HONEST_SINCE}: ")
+        left.append_text(_money(split["honest_usd"]))
+        left.append(f" ({split['honest_closes']} closes)", style="dim")
+        left.append(f"   {PRE_LABEL}: ", style="dim")
+        left.append_text(_money(split["pre_usd"]))
+    left.append(f"   equity ${eq:,.0f}")
     mid = Text(f"positions {len(pos)}   spent "
                f"{st.get('day_spent_sol', 0):.2f}/"
                f"{getattr(cfg.copy, 'paper_daily_sol_budget', 25)} SOL",
                style="bold")
     right = Text(time.strftime("%H:%M:%S"), style="dim")
     t.add_row(left, mid, right)
-    # era marker: the day/recent/lifetime sums blend both pricing eras —
-    # honest (jup-booked) rows only since the 2026-08-04 cut
     return Panel(t, box=box.HEAVY, title="[b]memehound pulse[/b]",
-                 subtitle="[dim]honest-era pricing since 2026-08-04 — "
-                          "prior-era P&L inflated "
-                          "(pricing-truth-verification.md)[/dim]",
                  border_style="bright_blue")
 
 
