@@ -1,8 +1,8 @@
 [Unit]
-Description=memehound learned-scorer retrain, daily 06:20
+Description=memehound learned-scorer retrain, weekly Mon 06:20
 
 [Timer]
-OnCalendar=*-*-* 06:20
+OnCalendar=Mon *-*-* 06:20
 Persistent=true
 
 [Install]

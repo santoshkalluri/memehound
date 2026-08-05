@@ -1,5 +1,5 @@
 [Unit]
-Description=memehound learned-scorer daily retrain (offline; refusal on thin data exits 0)
+Description=memehound learned-scorer weekly retrain (offline; refusal on thin data exits 0)
 
 [Service]
 Type=oneshot

@@ -3,9 +3,17 @@
 
 Reads entry-kind marks (green, fresh-green, copy-taken, convergence) with a
 settled p240 from data/shadow-scored.jsonl; label = p240/p0 >= 3.0 (a 3x
-within 4h — the move worth catching). Fits logistic regression on the f{}
-snapshot features: sklearn when importable, else full-batch gradient descent
-(this is hundreds-to-thousands of rows — a few hundred iterations converge).
+within 4h — the move worth catching), with the house corrupt-print guard:
+rows moving >50x inside the window are fake prints and are dropped, not
+labeled. Fits logistic regression on the f{} snapshot features: sklearn when
+importable, else full-batch gradient descent (this is hundreds-to-thousands
+of rows — a few hundred iterations converge).
+
+Cross-validation is MINT-GROUPED: one coin can contribute up to ~90 marks,
+and row-shuffled folds put the same coin on both sides of the split — the
+2026-08-03 autopsy measured 0.619 row-shuffled vs 0.566 honest on the same
+data. All of a mint's rows stay in one fold, so the 0.60 gate is judged on
+an honest ruler.
 
 Writes data/learned-scorer.json ATOMICALLY with coefficients folded back to
 the raw feature scale (memehound/learnscore.py scores without means/stds),
@@ -32,6 +40,8 @@ FEATURES = ["score", "safety", "mom", "liq", "vol5", "age", "br", "trip",
             "tape", "rug", "src", "whale_net", "large_buyers", "meta", "trend"]
 ENTRY_KINDS = {"green", "fresh-green", "copy-taken", "convergence"}
 LABEL_MULT = 3.0
+X_CAP = 50.0        # corrupt-print guard, same as every study: >50x in 4h
+                    # is near-always a fake print — drop the row, don't label
 MIN_N = 300
 MIN_CV_AUC = 0.60
 GD_ITERS = 400
@@ -51,8 +61,8 @@ def _num(v):
 
 
 def load_rows(path):
-    """(raw feature dicts, labels) from the shadow evidence file."""
-    feats, labels = [], []
+    """(raw feature dicts, labels, mints) from the shadow evidence file."""
+    feats, labels, mints = [], [], []
     with open(path, encoding="utf-8") as fh:
         for line in fh:
             try:
@@ -64,12 +74,17 @@ def load_rows(path):
             p0, p240 = _num(r.get("p0")), _num(r.get("p240"))
             if p240 is None or not p0 or p0 <= 0:
                 continue        # unsettled or unpriceable mark
+            x = p240 / p0
+            if x > X_CAP:
+                continue        # corrupt print: not a real 50x, not a label
             f = r.get("f")
             if not isinstance(f, dict):
                 continue
             feats.append({k: _num(f.get(k)) for k in FEATURES})
-            labels.append(1 if p240 / p0 >= LABEL_MULT else 0)
-    return feats, labels
+            labels.append(1 if x >= LABEL_MULT else 0)
+            # mintless rows (shouldn't happen) each become their own group
+            mints.append(str(r.get("mint") or f"row-{len(mints)}"))
+    return feats, labels, mints
 
 
 def medians(feats):
@@ -169,20 +184,35 @@ def _predict(X, coef, intercept):
             for row in X]
 
 
-def cv_auc(X, y, k=5, seed=7):
-    """Stratified k-fold CV AUC (mean over folds). Stratified because ~3%
-    positives: plain shuffling can starve a fold of positives and undefine
-    its AUC."""
+def mint_folds(mints, y, k=5, seed=7):
+    """Deal whole mints to k folds — every row of a coin lands in exactly
+    one fold, so no coin sits on both sides of a split. Mints holding a
+    positive row are dealt round-robin first (the mint-level analogue of
+    stratification: ~3% positives, and a fold without positives has an
+    undefined AUC)."""
     rng = random.Random(seed)
-    pos = [i for i, yi in enumerate(y) if yi]
-    neg = [i for i, yi in enumerate(y) if not yi]
+    groups = {}
+    for i, m in enumerate(mints):
+        groups.setdefault(m, []).append(i)
+    pos = [m for m, idxs in groups.items() if any(y[i] for i in idxs)]
+    pos_set = set(pos)
+    neg = [m for m in groups if m not in pos_set]
     rng.shuffle(pos)
     rng.shuffle(neg)
     folds = [[] for _ in range(k)]
-    for i, idx in enumerate(pos):
-        folds[i % k].append(idx)
-    for i, idx in enumerate(neg):
-        folds[i % k].append(idx)
+    for j, m in enumerate(pos):
+        folds[j % k].extend(groups[m])
+    for j, m in enumerate(neg):
+        folds[j % k].extend(groups[m])
+    return folds
+
+
+def cv_auc(X, y, mints, k=5, seed=7):
+    """Mint-grouped stratified k-fold CV AUC (mean over folds). Grouped
+    because one coin can contribute dozens of near-duplicate marks: row
+    shuffling leaks the coin across the split and inflates the score
+    (0.619 row-shuffled vs 0.566 honest, per the 2026-08-03 autopsy)."""
+    folds = mint_folds(mints, y, k, seed)
     scores = []
     for held in folds:
         held_set = set(held)
@@ -214,13 +244,15 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     try:
-        feats, y = load_rows(args.data)
+        feats, y, mints = load_rows(args.data)
     except OSError as e:
         print(f"refusing to train: cannot read {args.data}: {e}")
         return 0
     n, positives = len(y), sum(y)
-    print(f"loaded n={n} entry marks with settled p240 "
-          f"({positives} positives at >= {LABEL_MULT}x)")
+    print(f"loaded n={n} entry marks with settled p240 across "
+          f"{len(set(mints))} mints "
+          f"({positives} positives at >= {LABEL_MULT}x, corrupt prints "
+          f">{X_CAP:.0f}x dropped)")
     if n < args.min_n:
         print(f"REFUSED: n={n} < min {args.min_n} — model file not written")
         return 0
@@ -230,12 +262,12 @@ def main(argv=None):
 
     med = medians(feats)
     X = matrix(feats, med)
-    cv = cv_auc(X, y)
+    cv = cv_auc(X, y, mints)
     Xs, means, stds = standardize(X)
     w, b = fit_standardized(Xs, y)
     coef, intercept = unfold(w, b, means, stds)
     train = auc(y, _predict(X, coef, intercept))
-    print(f"train AUC={train:.3f}  5-fold CV AUC="
+    print(f"train AUC={train:.3f}  5-fold mint-grouped CV AUC="
           f"{'n/a' if cv is None else f'{cv:.3f}'}")
     if cv is None or cv < args.min_auc:
         print(f"REFUSED: CV AUC {'undefined' if cv is None else f'{cv:.3f}'}"
@@ -245,7 +277,8 @@ def main(argv=None):
     model = {"features": FEATURES, "coef": coef, "intercept": intercept,
              "medians": med, "trained_at": time.time(), "n": n,
              "positives": positives, "auc": cv, "train_auc": train,
-             "label": f"p240/p0 >= {LABEL_MULT}"}
+             "cv": "mint-grouped-5fold",
+             "label": f"p240/p0 >= {LABEL_MULT} (x<={X_CAP:.0f} guard)"}
     write_atomic(args.out, model)
     print(f"wrote {args.out}")
     return 0
