@@ -18,8 +18,8 @@ from rich.text import Text
 
 from . import (__version__, brief, config, confluence,
                diagnostics as diag_mod,
-               scout as scout_mod, sources as S, ui, wallet_control,
-               walletcache)
+               scout as scout_mod, selfreload, sources as S, ui,
+               wallet_control, walletcache)
 from .audit import AuditTrail, token_snapshot
 from .clusters import Clusters
 from .eventbus import set_default_bus
@@ -743,6 +743,13 @@ def _read_ui_commands_since(path: str, offset: int) -> tuple[int, list[dict]]:
 def _set_mouse_reporting(out, enabled: bool):
     out.write(MOUSE_ON if enabled else MOUSE_OFF)
     out.flush()
+
+
+class _ReloadRequested(Exception):
+    """Raised inside the top viewer loop to unwind the Live + keyboard
+    context managers (restoring alt-screen, cbreak and mouse reporting)
+    before the viewer re-execs itself. Viewer-only: raised and caught in
+    cmd_top exclusively — the watch daemon never sees it."""
 
 
 class _TopKeyboard:
@@ -3090,106 +3097,128 @@ async def cmd_top(app: App):
         )
 
     await refresh_prices()
-    try:
-        with _TopKeyboard() as keys, Live(render(), console=console,
-                                          screen=True,
-                                          refresh_per_second=TOP_REFRESH_PER_SECOND) as live:
-            keys.enable_mouse()
-            running = True
-            while True:
-                diag_force = False
-                key = keys.read_key()
-                while key:
-                    if key in ("r", "R"):
-                        app.page = "diag"
-                        diag_force = True
-                        feed_scroll = 0
-                        trades_scroll = 0
-                        memehound_scroll = 0
-                        wallets_scroll = 0
-                    elif ui.page_key(app.page) == "trade" and key in ("j", "J"):
-                        mints = [pos.mint for pos in ui.ordered_positions_by_pnl(
-                            trader_cache.get().positions, prices)]
-                        if mints:
-                            position_cursor = (position_cursor + 1) % len(mints)
-                            selected_mint_for(trader_cache.get())
-                    elif ui.page_key(app.page) == "trade" and key in ("k", "K"):
-                        mints = [pos.mint for pos in ui.ordered_positions_by_pnl(
-                            trader_cache.get().positions, prices)]
-                        if mints:
-                            position_cursor = (position_cursor - 1) % len(mints)
-                            selected_mint_for(trader_cache.get())
-                    elif ui.page_key(app.page) == "trade" and key in ("h", "H"):
-                        mint = selected_mint_for(trader_cache.get())
-                        if mint and daemon_alive():
-                            append_ui_command(data, {"kind": "hold",
-                                                     "mint": mint})
-                    else:
-                        top_trader = trader_cache.get()
-                        action, mouse_handled = _trade_mouse_action_after_key(
-                            app.page, key, console.width, console.height,
-                            len(top_trader.positions),
-                            position_scroll=position_scroll,
-                            panel_width=console.width
-                            - ui.trade_lanes_width(console.width))
-                        if mouse_handled:
-                            if action and action[0] == "select":
-                                position_cursor = int(action[1])
-                                selected_mint_for(top_trader)
-                            else:
-                                command = _ui_command_for_trade_action(
-                                    action, selected_mint_for(top_trader))
-                                if command and daemon_alive():
-                                    append_ui_command(data, command)
-                            key = keys.read_key()
-                            continue
-                        wheel = _mouse_wheel_delta(key)
-                        if (ui.page_key(app.page) == "trade"
-                                and wheel is not None):
-                            mints = [pos.mint for pos in
-                                     ui.ordered_positions_by_pnl(
-                                         top_trader.positions, prices)]
-                            if mints:
-                                position_cursor = (
-                                    position_cursor - wheel) % len(mints)
-                                selected_mint_for(top_trader)
-                            key = keys.read_key()
-                            continue
-                        scrolls, handled = _top_flow_scrolls_after_key(
-                            app.page, (feed_scroll, trades_scroll,
-                                       memehound_scroll, wallets_scroll),
-                            key, console.width, console.height)
-                        (feed_scroll, trades_scroll, memehound_scroll,
-                         wallets_scroll) = scrolls
-                        if not handled:
-                            old_page = app.page
-                            app.page, quit_viewer = _top_page_after_key(
-                                app.page, key)
-                            if app.page != old_page:
-                                feed_scroll = 0
-                                trades_scroll = 0
-                                memehound_scroll = 0
-                                wallets_scroll = 0
-                            if quit_viewer:
-                                running = False
-                                break
+    # Self-reload (viewer only — the watch daemon has no counterpart to
+    # this): poll our own source mtimes; on a settled change, or on the
+    # `r` key, unwind the terminal contexts and re-exec in place.
+    reload_watch = selfreload.SourceWatcher()
+    if selfreload.generation():
+        console.print(f"[dim]viewer reloaded — generation "
+                      f"{selfreload.generation()}, pid {os.getpid()}[/dim]")
+    while True:
+        try:
+            with _TopKeyboard() as keys, Live(render(), console=console,
+                                              screen=True,
+                                              refresh_per_second=TOP_REFRESH_PER_SECOND) as live:
+                keys.enable_mouse()
+                running = True
+                while True:
+                    diag_force = False
                     key = keys.read_key()
-                if not running:
-                    break
-                if (ui.page_key(app.page) == "diag"
-                        and diag_cache.needs_refresh(force=diag_force)):
-                    await diag_cache.refresh(app.cfg, app, force=diag_force)
-                if time.time() - last_px > 10:
-                    await refresh_prices()
-                live.update(render())
-                # data cadence stays ~1 s, but wake early the moment a key
-                # arrives so page switches feel immediate instead of waiting
-                # out the sleep (worst-case key latency was tick + render)
-                deadline = time.monotonic() + 1.0
-                while time.monotonic() < deadline and not keys.pending():
-                    await asyncio.sleep(0.05)
-    except KeyboardInterrupt:
-        pass
+                    while key:
+                        if key in ("r", "R"):
+                            # was "jump to diag + force refresh" — that
+                            # lives on d/4 pressed while already on diag
+                            raise _ReloadRequested("reload key pressed")
+                        elif ui.page_key(app.page) == "trade" and key in ("j", "J"):
+                            mints = [pos.mint for pos in ui.ordered_positions_by_pnl(
+                                trader_cache.get().positions, prices)]
+                            if mints:
+                                position_cursor = (position_cursor + 1) % len(mints)
+                                selected_mint_for(trader_cache.get())
+                        elif ui.page_key(app.page) == "trade" and key in ("k", "K"):
+                            mints = [pos.mint for pos in ui.ordered_positions_by_pnl(
+                                trader_cache.get().positions, prices)]
+                            if mints:
+                                position_cursor = (position_cursor - 1) % len(mints)
+                                selected_mint_for(trader_cache.get())
+                        elif ui.page_key(app.page) == "trade" and key in ("h", "H"):
+                            mint = selected_mint_for(trader_cache.get())
+                            if mint and daemon_alive():
+                                append_ui_command(data, {"kind": "hold",
+                                                         "mint": mint})
+                        else:
+                            top_trader = trader_cache.get()
+                            action, mouse_handled = _trade_mouse_action_after_key(
+                                app.page, key, console.width, console.height,
+                                len(top_trader.positions),
+                                position_scroll=position_scroll,
+                                panel_width=console.width
+                                - ui.trade_lanes_width(console.width))
+                            if mouse_handled:
+                                if action and action[0] == "select":
+                                    position_cursor = int(action[1])
+                                    selected_mint_for(top_trader)
+                                else:
+                                    command = _ui_command_for_trade_action(
+                                        action, selected_mint_for(top_trader))
+                                    if command and daemon_alive():
+                                        append_ui_command(data, command)
+                                key = keys.read_key()
+                                continue
+                            wheel = _mouse_wheel_delta(key)
+                            if (ui.page_key(app.page) == "trade"
+                                    and wheel is not None):
+                                mints = [pos.mint for pos in
+                                         ui.ordered_positions_by_pnl(
+                                             top_trader.positions, prices)]
+                                if mints:
+                                    position_cursor = (
+                                        position_cursor - wheel) % len(mints)
+                                    selected_mint_for(top_trader)
+                                key = keys.read_key()
+                                continue
+                            scrolls, handled = _top_flow_scrolls_after_key(
+                                app.page, (feed_scroll, trades_scroll,
+                                           memehound_scroll, wallets_scroll),
+                                key, console.width, console.height)
+                            (feed_scroll, trades_scroll, memehound_scroll,
+                             wallets_scroll) = scrolls
+                            if not handled:
+                                old_page = app.page
+                                app.page, quit_viewer = _top_page_after_key(
+                                    app.page, key)
+                                if app.page != old_page:
+                                    feed_scroll = 0
+                                    trades_scroll = 0
+                                    memehound_scroll = 0
+                                    wallets_scroll = 0
+                                elif (ui.page_key(app.page) == "diag"
+                                        and key in ("4", "d", "D")):
+                                    # d/4 on the diag page itself: force a
+                                    # probe refresh (was the r key's job)
+                                    diag_force = True
+                                if quit_viewer:
+                                    running = False
+                                    break
+                        key = keys.read_key()
+                    if not running:
+                        break
+                    if (ui.page_key(app.page) == "diag"
+                            and diag_cache.needs_refresh(force=diag_force)):
+                        await diag_cache.refresh(app.cfg, app, force=diag_force)
+                    if time.time() - last_px > 10:
+                        await refresh_prices()
+                    if reload_watch.due():
+                        raise _ReloadRequested("code updated")
+                    live.update(render())
+                    # data cadence stays ~1 s, but wake early the moment a key
+                    # arrives so page switches feel immediate instead of waiting
+                    # out the sleep (worst-case key latency was tick + render)
+                    deadline = time.monotonic() + 1.0
+                    while time.monotonic() < deadline and not keys.pending():
+                        await asyncio.sleep(0.05)
+        except KeyboardInterrupt:
+            return
+        except _ReloadRequested as req:
+            # Live + keyboard contexts unwound above: main screen, cooked
+            # mode and mouse reporting are already restored here.
+            console.print(f"[yellow]{req} — reloading[/yellow]")
+            error = selfreload.reexec()  # returns only on refusal/failure
+            console.print(f"[red]reload failed — {error}; keeping the "
+                          f"running code[/red]")
+            reload_watch.rebaseline()    # this burst is spent; don't retrigger
+            continue
+        return  # 'q' quit fell out of the with block
 
 
 async def cmd_check(app: App, mint: str):
