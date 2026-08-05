@@ -451,6 +451,14 @@ class Position:
                                  # "" = never qualified / experiment off
     whale_score: int = 0         # mooner FULL score at first qualification
     whale_at: float = 0.0        # first-qualification timestamp
+    whale_key: str = ""          # which key opened the CURRENT promotion /
+                                 # latest qualification (b-key-design
+                                 # 2026-08-05): "a" = mooner score >= bar,
+                                 # "b" = the B-key (whale tape net-buy OR
+                                 # holder growth, at mid-cap); "" = never
+                                 # qualified / experiment off. Stamped on
+                                 # close rows, bag rows and marks so the
+                                 # 08-18 verdict judges the keys separately.
     closed: float = 0.0
     exit_price: float = 0.0
     exit_reason: str = ""

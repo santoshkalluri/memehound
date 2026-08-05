@@ -62,6 +62,20 @@ WHALE_FOMO_MIN_LARGE_BUYERS = 2     # distinct whales/dolphins, cluster-deduped
 WHALE_FOMO_MIN_NET_SOL = 8.0        # net whale flow in the tape window
 WHALE_FOMO_MIN_BREADTH = 12         # distinct buyers, all sizes
 WHALE_FOMO_MIN_ORGANIC = 40         # tape must be known AND organic (None fails)
+
+# B-key bars (b-key-design 2026-08-05): the second whale-contract promotion
+# condition, for big coins met mid-run. Whale leg: net tape flow >=
+# exits.whale_b_min SOL AND >= WHALE_B_LB_MIN deduped large buyers (the
+# whale-fomo bars — measured 17/44 class runners lit, 11/17 confirmed >=1.5x
+# legs, 2/45 control FPs). Holder leg: >= +25% AND >= +100 holders vs a
+# reading 1.5-3h back, current reading fresh (6/44 lit, 4/6 legs, med 5.0x).
+# The mid-cap floor keeps B off the A-key's small-cap turf (band < $100k).
+WHALE_B_LB_MIN = 2                  # distinct whale/dolphin buyers
+WHALE_B_MCAP_MIN = 150_000.0        # "met mid-run" context floor
+WHALE_B_HOLDER_FRAC = 1.25          # holder growth: >= +25% ...
+WHALE_B_HOLDER_ABS = 100            # ... AND >= +100 holders
+WHALE_B_HOLDER_FRESH_S = 2700.0     # current reading <= 45 min old
+WHALE_B_HOLDER_LOOK_S = (5400.0, 10800.0)   # prev reading 1.5-3h back
 # exits allowed to close an operator-HELD position: rug reflexes and the
 # reaper (a dead route is a fact, not a judgment); manual-* passes by prefix
 HOLD_EXEMPT_REASONS = {"rug-risk", "liquidity-rug", "warden-rug",
@@ -508,6 +522,11 @@ class Trader:
         # (miss audit 08-04: 5+ opens = 21.4% runners vs 0.3% single-open;
         # CATE 20 opens/$4.50 taken on a 2,468x, YOTS 13 opens/+$24 on 14.8x)
         self.strike_opens: dict[str, list[float]] = {}
+        # B-key holder ledger: per-HELD-mint rolling (t, holders) readings
+        # so the growth leg can read +25%/+100 over 1.5-3h at any exit
+        # tick. Fed free from the token's GMGN holder count; persisted so
+        # a restart keeps the trend readable within one refresh.
+        self.holder_hist: dict[str, list] = {}
         # split of bag_realized_total so reports can judge the two bag
         # classes separately (total keeps carrying BOTH for equity math)
         self.bag_realized_third_strike = 0.0
@@ -664,6 +683,15 @@ class Trader:
                              (st.get("strike_opens") or {}).items()
                              if (keep := [x for x in (ts or [])
                                           if x > cut_strike])}
+        # B-key holder ledger survives restarts (the growth leg needs the
+        # 1.5-3h-back reading); held mints only, stale readings prune
+        cut_hold = time.time() - (WHALE_B_HOLDER_LOOK_S[1]
+                                  + WHALE_B_HOLDER_FRESH_S)
+        self.holder_hist = {
+            m: keep for m, rs in (st.get("holder_hist") or {}).items()
+            if m in self.positions
+            and (keep := [(float(a), int(b)) for a, b in (rs or [])
+                          if float(a) > cut_hold])}
         try:
             self.overall_spent_sol = float(st["overall_spent_sol"])
             self.overall_spent_usd = float(st["overall_spent_usd"])
@@ -739,6 +767,8 @@ class Trader:
                                if any(x > time.time() - STRIKE_WINDOW_S
                                       for x in ts)},
               "accum_count": self.accum_count,
+              "holder_hist": {m: v for m, v in self.holder_hist.items()
+                              if m in self.positions and v},
               "rug_banned": {m: v for m, v in self.rug_banned.items()
                              if self.rug_ban_left_s(m) > 0}}
         path = os.path.join(self.data_dir, STATE)
@@ -1344,7 +1374,8 @@ class Trader:
             p = self.positions.get(tok.mint)
             if p is not None and getattr(p, "whale_arm", ""):
                 out["whale"] = {"arm": p.whale_arm,
-                                "contract": p.contract or "normal"}
+                                "contract": p.contract or "normal",
+                                "key": getattr(p, "whale_key", "")}
         except Exception:
             pass
         return out
@@ -2945,8 +2976,10 @@ class Trader:
                     "peak": fill, "last_px": fill, "last_px_t": now_t,
                     "t": now_t, "from": why, "kind": kind,
                     # two-contract A/B: the bag is the position's money —
-                    # it inherits the arm so its close row splits W-vs-C
-                    "whale_arm": getattr(pos, "whale_arm", "")}
+                    # it inherits the arm (and the key that opened the
+                    # door) so its close row splits W-vs-C and A-vs-B
+                    "whale_arm": getattr(pos, "whale_arm", ""),
+                    "whale_key": getattr(pos, "whale_key", "")}
                 label = ("micro-bag" if kind == "micro"
                          else "third-strike bag")
                 self.log(f"🎒 {label}: keeping {frac:.0%} of "
@@ -3069,7 +3102,8 @@ class Trader:
             # carries its arm + the contract in force at this close, so
             # the W-vs-C readout is a ledger filter, not archaeology
             **({"whale_arm": pos.whale_arm,
-                "contract": pos.contract or "normal"}
+                "contract": pos.contract or "normal",
+                "whale_key": getattr(pos, "whale_key", "")}
                if getattr(pos, "whale_arm", "") else {}))
         self.save()
         self._intent_done(close_id)
@@ -3128,6 +3162,60 @@ class Trader:
         except Exception:
             return None
 
+    def _note_holders(self, mint: str, tok, now: float) -> None:
+        """B-key holder ledger: record the token's holder count for a HELD
+        mint (min-gap 120s, trimmed to the growth leg's lookback). Rides
+        the exit ladder, so only live positions accumulate readings."""
+        n = int(getattr(tok, "gmgn_holder_count", 0) or 0) if tok else 0
+        if n <= 0:
+            return
+        hs = self.holder_hist.setdefault(mint, [])
+        if hs and now - hs[-1][0] < 120.0:
+            return
+        hs.append((now, n))
+        cut = now - (WHALE_B_HOLDER_LOOK_S[1] + WHALE_B_HOLDER_FRESH_S)
+        while hs and hs[0][0] < cut:
+            hs.pop(0)
+        if len(self.holder_hist) > max(32, 3 * len(self.positions)):
+            for m in list(self.holder_hist):     # closed mints fall away
+                if m not in self.positions:
+                    del self.holder_hist[m]
+
+    def _whale_b_now(self, mint: str, tok) -> bool | None:
+        """The B-key reading (b-key-design 2026-08-05). None = unreadable
+        (no token in hand) — unknown is not a reading: it never promotes
+        and never demotes, the same law the A score obeys.
+
+        B = mid-cap context (mcap >= $150k) AND (whale tape net-buying
+        >= whale_b_min SOL with >= 2 large buyers, OR holder count grown
+        >= +25% and >= +100 over the trailing 1.5-3h)."""
+        if tok is None:
+            return None
+        mcap = tok.market_cap_usd or tok.fdv
+        if not mcap or mcap < WHALE_B_MCAP_MIN:
+            return False
+        net_min = float(getattr(self.cfg.exits, "whale_b_min", 8.0))
+        if ((tok.whale_net_sol or 0.0) >= net_min
+                and (tok.large_buyers or 0) >= WHALE_B_LB_MIN):
+            return True
+        hs = self.holder_hist.get(mint) or []
+        if not hs:
+            return False
+        now = time.time()
+        t1, n1 = hs[-1]
+        if now - t1 > WHALE_B_HOLDER_FRESH_S:
+            return False
+        lo, hi = WHALE_B_HOLDER_LOOK_S
+        prev = None
+        for t0, n0 in reversed(hs):
+            if t0 <= now - lo:
+                prev = n0 if t0 >= now - hi else None
+                break
+        if not prev:
+            return False
+        return (n1 >= WHALE_B_HOLDER_FRAC * prev
+                and n1 - prev >= WHALE_B_HOLDER_ABS)
+
     @staticmethod
     def _whale_ratchet_armed(pos: Position) -> bool:
         """Whale rule (b): once the position has SEEN 2x entry, the stop
@@ -3148,7 +3236,8 @@ class Trader:
                  f"arm {pos.whale_arm})")
         self.journal("whale_contract", mint=mint, symbol=pos.symbol,
                      frm=frm, to=label, why=why, price=price,
-                     score=score, whale_arm=pos.whale_arm)
+                     score=score, whale_arm=pos.whale_arm,
+                     key=getattr(pos, "whale_key", ""))
         self.save()
 
     def _whale_eval(self, mint: str, pos: Position, tok: Token | None,
@@ -3164,24 +3253,36 @@ class Trader:
             return
         bar = int(getattr(e, "whale_min_score", 4))
         score = self._mooner_full_now(tok)
+        b_ok = (self._whale_b_now(mint, tok)
+                if getattr(e, "whale_b_key", False) else None)
         if pos.contract == "whale":
             if (price <= pos.entry_price
                     and not self._whale_ratchet_armed(pos)):
                 self._whale_flip(mint, pos, "", price, score, "price<=entry")
+            elif getattr(pos, "whale_key", "") == "b":
+                # B-demotion law: the door that opened is the door that
+                # closes — a definite B fade demotes; unknown is not a
+                # reading. (If the A score is lit, the next pass simply
+                # re-promotes through key "a" — every flip is a ledger row.)
+                if b_ok is False:
+                    self._whale_flip(mint, pos, "", price, score, "b-fade")
             elif score is not None and score < bar:
                 self._whale_flip(mint, pos, "", price, score, "score-drop")
             return
-        if score is None or score < bar or price <= pos.entry_price:
+        a_ok = score is not None and score >= bar
+        if price <= pos.entry_price or not (a_ok or b_ok):
             return
+        key = "a" if a_ok else "b"      # A is the incumbent: it names the
+        pos.whale_key = key             # key whenever both doors are lit
         # the QUALIFYING moment: the arm is dealt once, deterministically;
         # re-qualification after a demotion re-promotes but never re-deals
         if not pos.whale_arm:
             pos.whale_arm = whale_arm_for(mint)
-            pos.whale_score = score
+            pos.whale_score = int(score or 0)
             pos.whale_at = time.time()
             self.journal("whale_qualify", mint=mint, symbol=pos.symbol,
                          whale_arm=pos.whale_arm, score=score, price=price,
-                         entry_price=pos.entry_price)
+                         entry_price=pos.entry_price, key=key)
         if pos.whale_arm == "w":
             self._whale_flip(mint, pos, "whale", price, score, "promotion")
         # arm "c" stays NORMAL despite qualifying — that is the control
@@ -3227,6 +3328,7 @@ class Trader:
         # two-contract exit system: promotion / instant demotion decided
         # BEFORE any exit rule below reads the contract. The route stop and
         # every rug-class exit keep full authority in both contracts.
+        self._note_holders(mint, tok, now)      # feeds the B-key holder leg
         self._whale_eval(mint, pos, tok, price)
         # route health runs BEFORE the price ladder: the whole point is to
         # leave while the door is still open, and every rule below waits on
@@ -3658,7 +3760,9 @@ class Trader:
                      entry_price=b["entry_price"], mode="PAPER",
                      bag_kind=kind,
                      **({"whale_arm": b["whale_arm"]}
-                        if b.get("whale_arm") else {}))
+                        if b.get("whale_arm") else {}),
+                     **({"whale_key": b["whale_key"]}
+                        if b.get("whale_key") else {}))
         self.audit.write("trade", "micro-bag", mint=mint, decision="close",
                          reason=why,
                          evidence={"pnl_usd": round(realized, 2),

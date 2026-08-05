@@ -354,6 +354,18 @@ exits:
   whale_contract: true
   whale_min_score: 4       # mooner FULL bar (score 4 = 36.5% >=5x, n=9,708)
   whale_trail_pct: 55      # wide trail for the banked-out remainder
+  # THE B-KEY (2026-08-05, b-key-design study): second promotion door
+  # for BIG coins met mid-run — the >=4 score has a structural ceiling
+  # of 3 on the $1M+ runner class (band anti-big, xfirst 0% there).
+  # B lights during a hold at mcap >= $150k on whale tape net-buying
+  # (>= whale_b_min SOL net AND >= 2 large buyers) OR holder growth
+  # (>= +25% AND >= +100 holders over the trailing 1.5-3h). Measured:
+  # lights on 20/44 traded class runners (45%) at median 2.58x still
+  # ahead (Doom lit at $371k/21x ahead, CATE $649k/127x); control FP
+  # 5/45 (11%); ~2.9 promotions/day. Same contract, same arms, same
+  # demotion law (B fade or price<=entry); key stamped "a"|"b".
+  whale_b_key: true
+  whale_b_min: 8.0         # whale-tape net-SOL bar (5 and 8 identical on class)
   slow_max_hold_h: 72      # slow-copy positions ride a day-scale clock...
   slow_trail_pct: 45       # ...and a wider trail (leader exit is the thesis)
   momentum_fade_exit: true # exit if sells overwhelm buys while underwater

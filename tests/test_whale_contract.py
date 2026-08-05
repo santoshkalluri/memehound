@@ -282,7 +282,7 @@ def test_marks_carry_the_arm_and_contract(cfg):
     m = mint_for_arm("w", base="MARKS")
     promote(t, m)
     stamps = t.coin_stamps(hi_tok(m))
-    assert stamps["whale"] == {"arm": "w", "contract": "whale"}
+    assert stamps["whale"] == {"arm": "w", "contract": "whale", "key": "a"}
     un = t.coin_stamps(hi_tok("NEVERHELD"))
     assert "whale" not in un                 # unqualified mints stamp nothing
 

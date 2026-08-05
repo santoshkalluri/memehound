@@ -470,6 +470,26 @@ DEFAULTS = {
                                      # strength-conditioned patience; the
                                      # blanket wide trails the studies
                                      # killed never had this gate
+        # THE B-KEY (2026-08-05, b-key-design study): a SECOND promotion
+        # condition for BIG coins met mid-run. The mooner >=4 key has a
+        # structural score-3 ceiling on the $1M+ runner class (band is
+        # anti-big by construction, xfirst 0% there — Doom/CATE/旺旺 never
+        # armed). B lights during a hold at mcap >= $150k when the live
+        # tape shows whale net-buying (whale_net_sol >= whale_b_min AND
+        # large_buyers >= 2 — the whale-fomo bars) OR holder growth
+        # (>= +25% AND >= +100 holders over the trailing 1.5-3h).
+        # Measured on the 152-coin class + 45 mid-cap non-runner controls:
+        # lights on 20/44 traded runners (45%) at median 2.58x still ahead
+        # (13/20 confirmed >=1.5x next legs; Doom lit at $371k with 21x
+        # ahead, CATE at $649k with 127x); control false-positives 5/45
+        # (11%); ~2.9 promotions/day. Same contract, same A/B arms, same
+        # demotion law (B-reading fades or price <= entry); positions,
+        # close/bag rows and marks stamp which key opened the door
+        # ("a"|"b"). False = A-key only (deploy true; same 08-18 verdict).
+        "whale_b_key": False,
+        "whale_b_min": 8.0,          # whale-tape net-SOL bar (>=5 and >=8
+                                     # read identically on the class:
+                                     # 17/44 lit, 11/17 legs, ctrl 2/45)
         # slow-copy overrides: a day-scale thesis dies by leader exit, rug
         # reflex, stop or wide trail — never by the 6h scalper clock
         "slow_max_hold_h": 72,
