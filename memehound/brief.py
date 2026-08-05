@@ -483,6 +483,11 @@ def render_brief(cfg, today: str | None = None) -> str:
         lines += _mn + [""]
     lines += [f"**Earning lanes** (proven-wallet entries): "
               f"today ${earn_day:+.2f}, lifetime ${earn_life:+.2f}", ""]
+    # era marker (one line, permanent): lifetime sums above and below blend
+    # both pricing eras — the reader must never take the blend at face value
+    lines += ["_honest-era pricing since 2026-08-04; prior-era numbers "
+              "inflated (entries booked stale feed prints) — see "
+              "research/audit-2026-08-03/pricing-truth-verification.md_", ""]
     lines += _lane_table(lanes, earning, status)
     lines += ["", f"**Experiment lanes** (paper R&D — tuition, not losses): "
               f"today ${exp_day:+.2f}, lifetime ${exp_life:+.2f}", ""]

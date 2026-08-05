@@ -386,6 +386,12 @@ class Position:
     usd_in: float
     opened: float
     reason: str                  # copy:<wallet> | convergence | fresh-green
+    feed_price: float = 0.0      # the aggregator print at entry (pricing era 2:
+                                 # the BOOKED entry is jup-routed; this keeps
+                                 # the old print beside it so the divergence
+                                 # stays auditable forever)
+    price_src: str = ""          # "jup" | "feed-fallback" | "live-fill";
+                                 # "" = pre-era-2 position (entry booked feed)
     leader: str = ""
     peak_price: float = 0.0
     took_profit: bool = False    # sold half at TP, trailing the rest

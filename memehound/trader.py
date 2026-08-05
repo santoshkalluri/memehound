@@ -25,6 +25,14 @@ from .v2gate import BlockedGate
 
 LEDGER = "ledger.jsonl"
 STATE = "trader_state.json"
+# Pricing era (honest-pricing fix, 2026-08-04 — see
+# research/audit-2026-08-03/pricing-truth-verification.md). Era 2: entries
+# book the routed Jupiter price (dual-stamped beside the feed print) and
+# leader-sold/leader-exit closes refresh their price at close time. Every
+# new ledger row carries this stamp; historical rows are labeled by its
+# ABSENCE — history is never rewritten. Era-1 P&L is inflated (entries
+# booked aggregator prints 7-13% below routable on fresh coins).
+PRICING_ERA = 2
 SHADOW_MAX = 1000
 REENTRY_COOLDOWN_S = 3600      # never rebuy a mint within an hour of closing it
 # fade-churn breaker: N losing momentum-fade closes on ONE mint inside this
@@ -228,6 +236,26 @@ class Shadow:
         self._evict_if_full()
         return m
 
+    def rebase_entry_mark(self, mint: str, jup_price: float,
+                          window_s: float = 120.0):
+        """Entry-class honesty (pricing era 2): a mark minted moments before
+        an actual entry re-bases its p0 to the routed Jupiter price the entry
+        booked, so lane studies compare against the same honest mark the book
+        uses. The old feed p0 rides along as f.p0_feed with f.p0_src stamped;
+        marks never rebased carry no p0_src (absence = feed print, same
+        labeling convention as the era stamp). Checkpoint fills (p15/p60/
+        p240) stay feed-based — they are comparative, all kinds share them."""
+        if not jup_price:
+            return
+        now = time.time()
+        for m in self.marks:
+            if (m["mint"] == mint and now - m["t0"] <= window_s
+                    and m["p15"] is None
+                    and not m["f"].get("p0_src")):
+                m["f"]["p0_feed"] = m["p0"]
+                m["f"]["p0_src"] = "jup"
+                m["p0"] = jup_price
+
     def _evict_if_full(self):
         if len(self.marks) > SHADOW_MAX:
             # evict fully-scored oldest first — an unscored mark is the
@@ -391,6 +419,10 @@ class Trader:
         self.last_price_at: dict[str, float] = {}            # mint -> ts (reaper)
         self.last_route_check: dict[str, float] = {}         # mint -> ts (route stop)
         self.route_strikes: dict[str, int] = {}              # mint -> consecutive thin quotes
+        # mint -> (realizable $/token, ts): the route-stop check's own-size
+        # Jupiter quote, cached so an event-driven close moments later reuses
+        # the freshest realizable price instead of a second fetch (era 2)
+        self._route_px: dict[str, tuple[float, float]] = {}
         self.recently_closed: dict[str, float] = {}
         # post-rug re-buy ban: mint -> [close_ts, exit_reason]. A rug-class
         # exit (RUG_EXIT_REASONS) bans re-buying the mint for
@@ -909,7 +941,11 @@ class Trader:
                 os.replace(path, path + "." + time.strftime("%Y%m%d%H%M%S"))
         except OSError:
             pass
-        row = {"t": round(time.time(), 1), "kind": kind, **fields}
+        # era boundary (2026-08-04): every row written after the honest-
+        # pricing cut carries the era stamp; prior rows are labeled by its
+        # absence. History is never rewritten.
+        row = {"t": round(time.time(), 1), "kind": kind,
+               "pricing_era": PRICING_ERA, **fields}
         with open(path, "a", encoding="utf-8") as f:
             f.write(json.dumps(row) + "\n")
         self.audit.write("trade", kind, decision=kind, **fields)
@@ -1537,12 +1573,12 @@ class Trader:
             pos = self.positions.get(ev.mint)
             mode = str(self.cfg.exits.follow_leader_sell).lower()
             if pos and mode in ("hard", "true") and pos.leader == ev.wallet:
-                price = None                     # book at market, never at peak
-                if self.resolve_token:
-                    t = await self.resolve_token(ev.mint)
-                    if t is not None and t.price_usd:
-                        price = t.price_usd
-                await self.close(ev.mint, price, "leader-sold", sol_price)
+                # era-2 exit truth: refresh the price AT close time — the
+                # old resolve_token read returned the cache frozen at the
+                # entry print (app.py's short-circuit) and booked flat closes
+                price, src = await self._fresh_close_price(ev.mint)
+                await self.close(ev.mint, price, "leader-sold", sol_price,
+                                 price_src=src)
                 return
             # leader-keep: we borrowed a 💎 leader's patience (the clock was
             # suppressed), so we leave when THEY do — a cumulative >=50% sell
@@ -1550,12 +1586,12 @@ class Trader:
             if (pos and getattr(self.cfg.exits, "leader_keep", False)
                     and pos.leader == ev.wallet
                     and self._leader_exited(pos)):
-                price = None                     # book at market, never at peak
-                if self.resolve_token:
-                    t = await self.resolve_token(ev.mint)
-                    if t is not None and t.price_usd:
-                        price = t.price_usd
-                await self.close(ev.mint, price, "leader-exit", sol_price)
+                # era-2 exit truth: same refresh as leader-sold — 537 of
+                # 1,081 leader-exit closes booked exactly exit == entry off
+                # the frozen cache (pricing-truth-verification.md A.1)
+                price, src = await self._fresh_close_price(ev.mint)
+                await self.close(ev.mint, price, "leader-exit", sol_price,
+                                 price_src=src)
                 return
             # soft mode: the flow note above is enough — the conviction ladder
             # reacts on the next refresh with full context, not a knee jerk
@@ -2540,12 +2576,23 @@ class Trader:
                              decision="skip", reason=blocked,
                              evidence={"entry_reason": reason, "leader": leader})
             return False
-        price = tok.price_usd
-        # confirm the print against Jupiter's routed price: a parasite pool's
-        # fantasy tick must never become an entry (observed: feed $1.43 vs
-        # real $0.0004 — a 3600x phantom that booked a guaranteed "loss")
+        # ENTRY TRUTH (era 2, 2026-08-04): the entry BOOKS the routed Jupiter
+        # price that was always fetched here — it used to be compared and
+        # thrown away while the stale aggregator print became the entry
+        # (7-13% below routable on fresh coins; the whole booked edge —
+        # pricing-truth-verification.md B.1-B.6). The feed print stays for
+        # the ±35% parasite guard and rides every open row as feed_price so
+        # the divergence is never unauditable again. A failed/absent jup
+        # fetch falls back to the feed with an honest src stamp — pricing
+        # never blocks an entry.
+        feed_price = tok.price_usd
+        price = feed_price
+        price_src = "feed-fallback"
         if price:
             jup = (await S.jup_prices([tok.mint])).get(tok.mint, 0.0)
+            # parasite guard, unchanged: a parasite pool's fantasy tick must
+            # never become an entry (observed: feed $1.43 vs real $0.0004 —
+            # a 3600x phantom that booked a guaranteed "loss")
             if jup and abs(price / jup - 1) > 0.35:
                 self.log(f"⛔ price print rejected for {tok.symbol}: "
                          f"feed ${price:.8f} vs jupiter ${jup:.8f}")
@@ -2561,6 +2608,12 @@ class Trader:
                               "token": token_snapshot(tok)},
                 )
                 return False
+            if jup:
+                price = jup
+                price_src = "jup"
+                # entry-class shadow marks minted for this entry inherit the
+                # same honest base (their src stamped; feed p0 kept beside)
+                self.shadow.rebase_entry_mark(tok.mint, jup)
         fill = None
         if self.executor is not None:
             # fail CLOSED: real money never buys a mint whose authorities we
@@ -2608,13 +2661,21 @@ class Trader:
             # LIVE: cost basis is the chain truth — what was actually paid for
             # what actually arrived. The feed print and sim haircut stay out
             # of real-money accounting.
+            price_src = "live-fill"
             sol = fill["sol"]
             qty = fill["qty"]
             usd_in = sol * sol_price
-            if not usd_in and price:      # SOL price feed down: routed feed
-                usd_in = qty * price      # print is the best USD basis left
+            if not usd_in and price:      # SOL price feed down: routed price
+                usd_in = qty * price      # is the best USD basis left
             entry = usd_in / qty if qty else 0.0
         else:
+            # PAPER: the haircut stays ON TOP of the routed price. jup_prices
+            # is Jupiter's small-notional routed price, not an our-size
+            # quote, so the 1.5% still covers exactly what it always claimed
+            # to: our size impact, fees and fill latency (the slippage study
+            # measured our round-trip AMM cost under the 3% both-sides
+            # envelope). No double count — the routed print contains none of
+            # our own impact.
             entry = price * (1 + haircut)
             usd_in = sol * sol_price
             qty = usd_in / entry if entry else 0.0
@@ -2656,6 +2717,7 @@ class Trader:
                if (str(reason).startswith(("re-look", "second-look"))
                    and getattr(self.cfg.exits, "relook_ab", False)) else "")
         pos = Position(mint=tok.mint, symbol=tok.symbol, entry_price=entry,
+                       feed_price=feed_price or 0.0, price_src=price_src,
                        qty=qty, sol_in=sol, usd_in=usd_in, opened=time.time(),
                        reason=reason, leader=leader, peak_price=entry,
                        decimals=tok.decimals, pair_address=tok.pair_address,
@@ -2701,6 +2763,10 @@ class Trader:
                  f"{sol:.3f} SOL @ ${entry:.8f} ({reason})")
         await self._journal_trade("open", mint=tok.mint, symbol=tok.symbol,
                                   sol=sol, price=entry, qty=qty, reason=reason,
+                                  # dual stamp (era 2): booked beside the old
+                                  # print, with how the booking was sourced
+                                  feed_price=feed_price or 0.0,
+                                  price_src=price_src,
                                   mode=mode, fill_src=(fill or {}).get("src"),
                                   **({"relook_arm": arm} if arm else {}))
         self.save()
@@ -2708,21 +2774,43 @@ class Trader:
 
     # ------------------------------------------------------------ exits
 
+    async def _fresh_close_price(self, mint: str) -> tuple[float | None, str]:
+        """Honest close mark for the event-driven leader exits (era 2).
+
+        leader-sold/leader-exit used to price the close via resolve_token's
+        frozen cache — 537 closes booked exit == entry off the same stale
+        print that booked the entry (pricing-truth-verification.md A.1).
+        Now the close REFRESHES at close time: the freshest route-stop quote
+        wins when ≤60s old (already realizable, already paid for), else one
+        live jup_prices call. (None, "") sends the caller into _close's
+        last-resort ladder — pos.path[-1], then entry — with the src stamped
+        on the row either way."""
+        px, at = self._route_px.get(mint, (0.0, 0.0))
+        if px > 0 and time.time() - at <= 60.0:
+            return px, "route-quote"
+        try:
+            px = (await S.jup_prices([mint])).get(mint, 0.0)
+        except Exception:
+            px = 0.0
+        if px:
+            return px, "jup"
+        return None, ""
+
     async def close(self, mint: str, price: float | None, why: str,
                     sol_price: float, fraction: float = 1.0,
-                    force: bool = False) -> bool:
+                    force: bool = False, price_src: str = "") -> bool:
         if mint in self._inflight:            # tick + sweep can race a mint
             return False
         self._inflight.add(mint)
         try:
             return await self._close(mint, price, why, sol_price, fraction,
-                                     force)
+                                     force, price_src)
         finally:
             self._inflight.discard(mint)
 
     async def _close(self, mint: str, price: float | None, why: str,
                      sol_price: float, fraction: float = 1.0,
-                     force: bool = False) -> bool:
+                     force: bool = False, price_src: str = "") -> bool:
         pos = self.positions.get(mint)
         if not pos:
             return False
@@ -2740,10 +2828,12 @@ class Trader:
             last = pos.path[-1][1] if pos.path else 0.0
             if last > 0:
                 price = last
+                price_src = "path-print"
             else:
                 self.log(f"⚠ {pos.symbol} close({why}): no market print "
                          f"recorded — booking at entry")
                 price = pos.entry_price
+                price_src = "entry-fallback"
         fill_info = None
         written_off = False
         pre_qty = pos.qty          # stack before this close touches anything
@@ -2917,6 +3007,9 @@ class Trader:
             price=fill, pnl_usd=round(realized, 2), reason=why,
             entry_price=pos.entry_price,      # page-6 % column
             mode=mode, close_id=close_id,
+            # era-2 src stamp: how this close's price was sourced. "" =
+            # caller-priced (the tick/sweep mark the exit ladder passed in)
+            **({"price_src": price_src} if price_src else {}),
             risk_flags=getattr(pos, "risk_flags", []) or [],
             # re-look exit A/B: the arm on every close row so the ledger
             # splits into control-vs-contract without position archaeology
@@ -3256,6 +3349,10 @@ class Trader:
             self.audit.write("trade", "route_check_deferred", mint=mint,
                              decision="wait", reason="feed-outage")
             return False
+        if retention > 0:
+            # cache the realizable $/token so an event-driven close inside
+            # the next 60s reuses this quote instead of fetching again
+            self._route_px[mint] = (price * retention / 100.0, now)
         soft = float(getattr(e, "route_exit_retention_pct", 85.0))
         hard = float(getattr(e, "route_hard_retention_pct", 70.0))
         need = max(1, int(getattr(e, "route_confirm", 2) or 1))
@@ -3426,6 +3523,9 @@ class Trader:
         for m in list(self.last_route_check):
             if m not in self.positions:
                 self.last_route_check.pop(m, None)
+        for m in list(self._route_px):
+            if m not in self.positions:
+                self._route_px.pop(m, None)
         # GC the convergence windows so multi-day runs don't accrete mints
         cutoff = now - self.cfg.copy.convergence_window_min * 60
         for m in list(self.recent_buys):

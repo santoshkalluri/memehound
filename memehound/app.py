@@ -1470,13 +1470,26 @@ class App:
 
 
     async def resolve_token(self, mint: str) -> Token | None:
+        # Freshness is seen_at AGE, not the accident of a honeypot stamp
+        # (era-2 repair, pricing-truth-verification.md A.1/fix 3).
+        # roundtrip_pct is set once at entry vetting and never cleared, so
+        # the old short-circuit made deep_check permanently unreachable for
+        # every mint we ever bought — second-look's price test, the
+        # sell-into-strength check and the copy-time re-resolves all read a
+        # price frozen at the entry print. A stale token now refreshes;
+        # roundtrip_pct stays what it is — a honeypot verdict, not a cache
+        # stamp (deep_check merges onto the same Token, so vetting fields
+        # survive the refresh).
         tok = self.scanner.tokens.get(mint)
-        if tok is not None and tok.roundtrip_pct is not None:
+        if (tok is not None and tok.price_usd
+                and time.time() - (tok.seen_at or 0.0) < 120):
             return tok
         try:
-            return await self.scanner.deep_check(mint)
+            return await self.scanner.deep_check(mint) or tok
         except Exception:
-            return None
+            # refresh failed: the stale token (clearly aged by seen_at)
+            # still beats nothing — callers already gate on price_usd
+            return tok
 
     def _on_pool_activity(self, pair: str, _sig: str):
         """A swap just happened in a pool we hold — schedule a fast re-price

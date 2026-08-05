@@ -255,7 +255,12 @@ def _header(data_dir: str, cfg) -> Panel:
                style="bold")
     right = Text(time.strftime("%H:%M:%S"), style="dim")
     t.add_row(left, mid, right)
+    # era marker: the day/recent/lifetime sums blend both pricing eras —
+    # honest (jup-booked) rows only since the 2026-08-04 cut
     return Panel(t, box=box.HEAVY, title="[b]memehound pulse[/b]",
+                 subtitle="[dim]honest-era pricing since 2026-08-04 — "
+                          "prior-era P&L inflated "
+                          "(pricing-truth-verification.md)[/dim]",
                  border_style="bright_blue")
 
 

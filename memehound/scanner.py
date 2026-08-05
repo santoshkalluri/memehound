@@ -727,6 +727,12 @@ class Scanner:
         trusted_pair = bool(getattr(tok, "_pair_market_seen_at", 0.0) or 0.0)
         if merge_pair_fields(tok, pair_fields, trusted_pair):
             _mark_pair_market_fresh(tok, pair_fields)
+            # market fields just refreshed from a live pair fetch — stamp it,
+            # exactly like the scan loop does. resolve_token's freshness gate
+            # (era-2 repair) reads seen_at; without this every resolve of a
+            # held mint would deep_check again 120s later even though this
+            # fetch just answered.
+            tok.seen_at = time.time()
         tok.sources.add("manual")
         self.note_first_seen(tok)
         self.tokens[mint] = tok
