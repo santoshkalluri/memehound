@@ -245,30 +245,33 @@ def move_cell(value) -> Text:
 
 def page_key(page: str | int | None) -> str:
     p = str(page or "trade").lower()
+    if p in {"7", "flow", "feed", "wallets", "overview"}:
+        return "flow"
     if p in {"6", "ledger", "trades", "book", "s"}:
         return "ledger"
     if p in {"5", "pulse", "brain", "mission"}:
         return "pulse"
     if p in {"4", "diag", "diagnostics", "doctor", "health"}:
         return "diag"
-    if p in {"3", "flow", "feed", "wallets", "overview"}:
-        return "flow"
+    if p in {"3", "positions", "pos", "open", "p"}:
+        return "positions"
     if p in {"2", "intel", "intelligence", "signals", "gmgn"}:
         return "intel"
     return "trade"
 
 
 def page_label(page: str | int | None) -> str:
+    # page 3 became the full-length POSITIONS page (2026-08-05); the old
+    # page-3 flow board moved to key 7 — its behavior rides page_key("flow")
+    # so nothing else had to learn the new number
     page = page_key(page)
-    if page == "ledger":
-        return "page 6/6 trades"
-    if page == "pulse":
-        return "page 5/6 pulse"
-    if page == "diag":
-        return "page 4/6 diag"
-    if page == "flow":
-        return "page 3/6 flow"
-    return "page 2/6 ops" if page == "intel" else "page 1/6 trade"
+    labels = {"flow": "page 7/7 flow",
+              "ledger": "page 6/7 trades",
+              "pulse": "page 5/7 pulse",
+              "diag": "page 4/7 diag",
+              "positions": "page 3/7 positions",
+              "intel": "page 2/7 ops"}
+    return labels.get(page, "page 1/7 trade")
 
 
 def gmgn_cell(tok, compact: bool = False) -> Text:
@@ -620,7 +623,8 @@ def position_via(reason: str, roster: dict | None = None) -> str:
 
 # lane renames only — everything else shows under its own name; the page-6
 # money strip additionally folds unfamiliar lanes into "other"
-LANE_WORDS = {"conviction": "pile-in", "launch-smart": "launch"}
+LANE_WORDS = {"conviction": "pile-in", "launch-smart": "launch",
+              "manual-ui": "manual"}
 
 
 def position_lane(reason: str) -> str:
@@ -1332,6 +1336,376 @@ def positions_panel(trader, prices: dict, now: float | None = None,
         total=total_positions, badge=sel_badge), t, *card)
 
 
+# ---------------------------------------------- page 3: the open book
+# The full-length POSITIONS page: every open position, one row each, no
+# corner-panel truncation. Money columns are fixed and never crop; the
+# via column flexes; optional columns join in priority order only while
+# the terminal width pays for them (same drop-ladder discipline as the
+# page-1 panel and the radar table).
+
+def ordered_positions_by_open_pnl(positions, prices: dict) -> list:
+    """Page-3 order: biggest open (unrealized) dollars first — the money
+    on the table ranks the table. Ties fall to net, then name."""
+    def key(pos):
+        current = (prices or {}).get(pos.mint, pos.entry_price)
+        upnl = pos.unrealized_usd(current)
+        net = float(getattr(pos, "realized_usd", 0.0) or 0.0) + upnl
+        return (upnl, net, str(pos.symbol))
+    return sorted(positions.values(), key=key, reverse=True)
+
+
+def position_contract_text(pos) -> Text:
+    """Two-contract exit system column: the contract in force plus the
+    paper A/B arm once dealt. Never qualified renders a dim dot — the
+    column claims nothing it does not know."""
+    arm = str(getattr(pos, "whale_arm", "") or "").upper()
+    if (getattr(pos, "contract", "") or "") == "whale":
+        out = Text("whale", style="bold cyan")
+    elif arm:
+        out = Text("normal", style="bright_black")
+    else:
+        return Text("·", style="bright_black")
+    if arm:
+        out.append(f" {arm}", style="magenta")
+    return out
+
+
+def position_guard_text(pos, exits=None) -> Text:
+    """The next protective line under the position, in plain words.
+
+    Mirrors the exit ladder's guard order (trader._exit_ladder): a
+    rug-marked row rides the rug reflexes; HOLD leaves only the rug
+    reflexes armed; the whale ratchet and the break-even lock floor at
+    entry; a banked position trails its peak (whale wide 55, blow-off
+    tight 25, slow 45); everything else sits on the stop."""
+    def knob(name, default):
+        try:
+            return float(getattr(exits, name, default))
+        except (TypeError, ValueError):
+            return float(default)
+    if getattr(pos, "risk_flags", None):
+        return Text("rug watch", style="bold red")
+    if getattr(pos, "hold", False):
+        return Text("rug only", style="yellow")
+    reason = str(getattr(pos, "reason", "") or "")
+    trail = (knob("slow_trail_pct", 45) if reason.startswith("slow-copy")
+             else knob("trail_pct", 30))
+    if (getattr(pos, "contract", "") == "whale"
+            and getattr(pos, "took_profit", False)
+            and getattr(pos, "took_early", False)):
+        trail = knob("whale_trail_pct", 55)
+    if getattr(pos, "blowoff_fired", False):
+        trail = min(trail, knob("blowoff_trail_pct", 25))
+    entry = float(getattr(pos, "entry_price", 0.0) or 0.0)
+    peak = float(getattr(pos, "peak_price", 0.0) or 0.0)
+    ratchet = (getattr(pos, "contract", "") == "whale"
+               and entry > 0 and peak >= 2.0 * entry)
+    if getattr(pos, "took_profit", False) \
+            or getattr(pos, "blowoff_fired", False):
+        # the trail is live; show the ratchet floor only when it sits
+        # ABOVE the trail line (then it is the one that fires first)
+        if ratchet and entry >= peak * (1 - trail / 100.0):
+            return Text("floor entry", style="bold green")
+        return Text(f"trail {trail:.0f}%", style="cyan")
+    if ratchet or getattr(pos, "be_armed", False):
+        return Text("floor entry", style="bold green")
+    stop = (-abs(knob("relook_b_stop_pct", 40))
+            if getattr(pos, "relook_arm", "") == "b"
+            else knob("stop_loss_pct", -35))
+    return Text(f"stop {stop:.0f}%", style="bright_black")
+
+
+def position_flags_text(pos) -> Text:
+    """One word of standing: operator-bought / golden signal / held.
+    HOLD also rides the ✋ token prefix, so `manual` and `golden` win
+    the single cell when both apply."""
+    reason = str(getattr(pos, "reason", "") or "")
+    lane = reason.split(":", 1)[0]
+    if lane in ("manual", "manual-ui"):
+        return Text("manual", style="bold yellow")
+    if reason == "convergence" or lane == "conviction":
+        return Text("golden", style="bold yellow")
+    if getattr(pos, "hold", False):
+        return Text("held", style="yellow")
+    return Text("", style="dim")
+
+
+_BOOK_VIA_MIN, _BOOK_VIA_MAX = 11, 25
+# always-on columns (money never crops); via width 0 = flex placeholder
+_BOOK_CORE = (("token", "left", 10), ("via", "left", 0),
+              ("conv", "left", 8), ("SOL", "right", 5),
+              ("in$", "right", 6), ("entry", "right", 9),
+              ("now", "right", 9), ("pnl", "right", 7),
+              ("open$", "right", 8), ("held", "right", 6),
+              ("guard", "left", 12))
+# priority order: each joins only while the width still pays for it
+_BOOK_OPTIONAL = (("contract", "left", 9), ("flags", "left", 7),
+                  ("left", "right", 5), ("mcap", "right", 7),
+                  ("roster+watch", "left", 13), ("net$", "right", 8))
+_BOOK_ORDER = ("token", "via", "contract", "conv", "roster+watch", "mcap",
+               "SOL", "in$", "left", "entry", "now", "pnl", "open$",
+               "net$", "held", "guard", "flags")
+
+
+def positions_book_cols(width: int) -> list[tuple[str, str, int]]:
+    """(name, justify, width) columns for the page-3 book at this width.
+
+    Two slack cells stay unspent on purpose: when the fixed widths sum
+    to exactly the panel interior, rich's expand distribution shaves a
+    cell off a column and mid-chops a word (render-verified at 120/150:
+    `floor entry` read `floor entr`)."""
+    usable = max(60, int(width or 0) - 6)
+    picked = {name: (just, w) for name, just, w in _BOOK_CORE}
+    spent = sum(w for _, _, w in _BOOK_CORE) + _BOOK_VIA_MIN
+    for name, just, w in _BOOK_OPTIONAL:
+        if spent + w <= usable:
+            picked[name] = (just, w)
+            spent += w
+    via_w = min(_BOOK_VIA_MAX, usable - (spent - _BOOK_VIA_MIN))
+    picked["via"] = ("left", max(_BOOK_VIA_MIN, via_w))
+    return [(name, *picked[name]) for name in _BOOK_ORDER if name in picked]
+
+
+def positions_book_table(trader, prices: dict, *, roster=None,
+                         slow_roster=None, token_registry=None,
+                         width: int = 0, max_rows: int | None = None,
+                         scroll: int = 0, now: float | None = None):
+    """Every open position, one row each — the page-3 table.
+    Returns (table, shown, total, clamped_scroll)."""
+    cols = positions_book_cols(width)
+    names = [c[0] for c in cols]
+    t = Table(box=box.SIMPLE_HEAD, expand=True, pad_edge=False,
+              padding=(0, 0), header_style="bold bright_black")
+    for name, just, w in cols:
+        t.add_column(name, justify=just, no_wrap=True, width=w,
+                     overflow="crop")
+    conv = getattr(trader, "conv_scores", {}) or {}
+    exits = getattr(getattr(trader, "cfg", None), "exits", None)
+    ts = time.time() if now is None else now
+    via_w = next(w for n, _, w in cols if n == "via")
+    rows = ordered_positions_by_open_pnl(
+        getattr(trader, "positions", {}) or {}, prices)
+    visible, scroll, total = position_window(rows, None, max_rows, scroll)
+    for pos in visible:
+        current = (prices or {}).get(pos.mint, pos.entry_price)
+        pct = pos.pnl_pct(current)
+        upnl = pos.unrealized_usd(current)
+        net = float(getattr(pos, "realized_usd", 0.0) or 0.0) + upnl
+        remaining = position_remaining_fraction(pos)
+        in_usd = float(getattr(pos, "usd_in", 0.0) or 0.0) * remaining
+        held = getattr(pos, "hold", False)
+        symbol = ("✋" if held else "") + str(pos.symbol)
+        via = position_leader_text(pos, roster, slow_roster,
+                                   tight=via_w < _BOOK_VIA_MAX)
+        badge = position_badge(pos, roster, slow_roster)
+        if badge:
+            via.append(f" {badge}", style="bold bright_black")
+        tok = (token_registry or {}).get(pos.mint)
+        cells = {
+            "token": Text(symbol[:10],
+                          style="bold yellow" if held else "bold"),
+            "via": via,
+            "contract": position_contract_text(pos),
+            "conv": position_risk_cell(pos, conv.get(pos.mint)),
+            "roster+watch": (radar_smart_cell(tok, roster)
+                             if tok is not None else Text("", style="dim")),
+            "mcap": position_mcap_cell(pos, token_registry, current),
+            "SOL": f"{position_remaining_sol(pos):.2f}",
+            "in$": f"${in_usd:,.0f}",
+            "left": Text(f"{remaining:.0%}" if remaining < 0.999 else "",
+                         style="yellow"),
+            "entry": fmt_price(pos.entry_price),
+            "now": fmt_price(current),
+            "pnl": pnl_cell(pct),
+            "open$": Text(f"{upnl:+.2f}",
+                          style="green" if upnl >= 0 else "red"),
+            "net$": Text(f"{net:+.2f}",
+                         style="green" if net >= 0 else "red"),
+            "held": fmt_age((ts - pos.opened) / 60),
+            "guard": position_guard_text(pos, exits),
+            "flags": position_flags_text(pos),
+        }
+        t.add_row(*[cells[n] for n in names])
+    if not rows:
+        empty = {n: Text("", style="dim") for n in names}
+        empty["token"] = Text("no open", style="dim")
+        empty["via"] = Text("positions", style="dim")
+        empty["conv"] = Text("hunting", style="dim")
+        t.add_row(*[empty[n] for n in names])
+    return t, len(visible), total, scroll
+
+
+def micro_bag_rows(trader, prices: dict) -> list[dict]:
+    """Kept remainders ranked by what they are worth at mark right now."""
+    out = []
+    for mint, b in (getattr(trader, "micro_bags", None) or {}).items():
+        try:
+            qty = float(b.get("qty") or 0.0)
+            keep = float(b.get("keep_px") or 0.0)
+            px = float((prices or {}).get(mint) or b.get("last_px") or 0.0)
+        except (TypeError, ValueError, AttributeError):
+            continue
+        out.append({"mint": mint,
+                    "symbol": str(b.get("symbol") or mint[:6]),
+                    "kind": str(b.get("kind") or "micro"),
+                    "mark": qty * px,
+                    "mult": (px / keep) if keep > 0 else None,
+                    "from": str(b.get("from") or ""),
+                    "kept_at": float(b.get("t") or 0.0)})
+    out.sort(key=lambda r: r["mark"], reverse=True)
+    return out
+
+
+def bags_panel_table(trader, prices: dict, max_rows: int = 4,
+                     now: float | None = None) -> Table:
+    """Bags are positions too: the page-3 second section keeps the kept
+    remainders on screen — top bags by mark value, compact."""
+    ts = time.time() if now is None else now
+    # left-packed (expand would strand the six short columns across an
+    # ultrawide panel with cavernous gaps — same ruling as the growth board)
+    t = Table(box=box.SIMPLE_HEAD, expand=False, pad_edge=False,
+              padding=(0, 1), header_style="bold bright_black")
+    for name, just, w in (("token", "left", 10), ("kind", "left", 12),
+                          ("worth", "right", 8), ("vs kept", "right", 8),
+                          ("kept on", "left", 20), ("age", "right", 6)):
+        t.add_column(name, justify=just, no_wrap=True, width=w,
+                     overflow="crop")
+    rows = micro_bag_rows(trader, prices)
+    for r in rows[:max(1, int(max_rows or 1))]:
+        mult = r["mult"]
+        t.add_row(Text(r["symbol"][:10], style="bold"),
+                  Text(r["kind"], style="magenta"),
+                  Text(f"${r['mark']:,.2f}",
+                       style="green" if r["mark"] > 0 else "bright_black"),
+                  Text(f"{mult:.2f}x" if mult is not None else "·",
+                       style="green" if (mult or 0) >= 1 else "red"),
+                  Text(r["from"][:19], style="bright_black"),
+                  fmt_age((ts - r["kept_at"]) / 60 if r["kept_at"] else None))
+    if not rows:
+        t.add_row(Text("no bags", style="dim"),
+                  Text("riding", style="dim"), "", "", "", "")
+    return t
+
+
+def search_input_text(text: str, active: bool, status: str = "") -> Text:
+    """The page-3 coin-search line: input while typing, reply after."""
+    out = Text()
+    out.append(" find ", style="bold black on cyan")
+    out.append(" ")
+    out.append(text or "", style="bold cyan")
+    if active:
+        out.append("▌", style="bold cyan")
+        out.append("  mint or ticker · buy <mint> [sol] · buy! forces the "
+                   "soft gates · esc closes", style="bright_black")
+    elif status:
+        out.append(" ")
+        out.append(status, style="bold yellow")
+    return out
+
+
+def _card_usd(v) -> Text:
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return Text("·", style="bright_black")
+    return Text(fmt_usd(v), style="cyan") if v else Text("·",
+                                                         style="bright_black")
+
+
+def coin_card_panel(card: dict, status: str = "") -> Group:
+    """The searched coin on one small card: live numbers, our history
+    with it, the daemon's stamps. Unknown renders a dot — never a guess."""
+    card = card or {}
+    head = Text()
+    head.append(str(card.get("symbol") or "?")[:18], style="bold")
+    mint = str(card.get("mint") or "")
+    if mint:
+        head.append(f"  {shorten_wallet(mint)}",
+                    style=Style(color="bright_black",
+                                link=f"https://gmgn.ai/sol/token/{mint}"))
+    if card.get("held"):
+        head.append("  holding now", style="bold green")
+    elif card.get("bag"):
+        head.append("  bag riding", style="green")
+    else:
+        head.append("  not held", style="bright_black")
+    live = Text()
+    live.append("price ", style="bright_black")
+    px = card.get("price")
+    if px:
+        live.append(fmt_price(float(px)), style="bold")
+    else:
+        live.append("·", style="bright_black")
+    live.append("   mcap ", style="bright_black")
+    live.append_text(_card_usd(card.get("mcap")))
+    live.append("   liq ", style="bright_black")
+    live.append_text(_card_usd(card.get("liq")))
+    ours = Text()
+    ours.append("ours  ", style="bright_black")
+    ours.append(f"buys {int(card.get('opens') or 0)}", style="white")
+    ours.append(f" · closes {int(card.get('closes') or 0)}", style="white")
+    net = card.get("pnl")
+    if net is not None:
+        try:
+            net = float(net)
+            ours.append(" · net ", style="bright_black")
+            ours.append(f"${net:+.2f}",
+                        style="green" if net >= 0 else "red")
+        except (TypeError, ValueError):
+            pass
+    pos = card.get("pos") or {}
+    if pos:
+        ours.append(f" · open {float(pos.get('sol') or 0):.2f} SOL at ",
+                    style="bright_black")
+        ours.append(fmt_price(float(pos.get("entry") or 0)), style="bold")
+        ours.append(f" via {str(pos.get('reason') or '')[:20]}",
+                    style="cyan")
+    st = card.get("stamps") or {}
+    stamps = Text()
+    stamps.append("stamps  ", style="bright_black")
+    score = st.get("score")
+    stamps.append(f"score {score}" if score is not None else "score ·",
+                  style="magenta" if score is not None else "bright_black")
+    taint = st.get("taint")
+    stamps.append("  birth ", style="bright_black")
+    if not isinstance(taint, dict):
+        stamps.append("·", style="bright_black")
+    elif taint.get("bundled") or taint.get("snipers"):
+        stamps.append(f"bundled {int(taint.get('bundled') or 0)} "
+                      f"sniped {int(taint.get('snipers') or 0)}",
+                      style="bold red")
+    else:
+        stamps.append("clean", style="green")
+    pros = st.get("pros")
+    n_pros = (sum(int(v or 0) for v in pros.values())
+              if isinstance(pros, dict) else None)
+    stamps.append("  pros ", style="bright_black")
+    stamps.append(str(n_pros) if n_pros is not None else "·",
+                  style="bold red" if n_pros else "bright_black")
+    wf = st.get("whale_flow")
+    stamps.append("  whales ", style="bright_black")
+    if isinstance(wf, dict):
+        stamps.append(f"{int(wf.get('whales_in') or 0)} "
+                      f"{str(wf.get('net') or '')}", style="cyan")
+    else:
+        stamps.append("·", style="bright_black")
+    dev = st.get("dev")
+    stamps.append("  dev ", style="bright_black")
+    if not isinstance(dev, dict) or not dev:
+        stamps.append("·", style="bright_black")
+    elif dev.get("exited_early") is True:
+        stamps.append("sold early", style="bold red")
+    elif dev.get("exited_early") is False:
+        stamps.append("stayed", style="green")
+    else:
+        stamps.append("·", style="bright_black")
+    lines = [head, live, ours, stamps]
+    if status:
+        lines.append(Text(status, style="bold yellow", no_wrap=True,
+                          overflow="ellipsis"))
+    return Group(*lines)
+
+
 def wallets_panel(wallets: dict, max_rows: int = 8) -> Table:
     """The earned roster — the product's core state, on the board."""
     t = Table(box=None, expand=True, pad_edge=False, padding=(0, 1),
@@ -1637,7 +2011,7 @@ MEMEHOUND_TAPE_COMPACT_AT = 84   # panel narrower than this drops size+px
 def memehound_tape_panel(lines: list[str], max_rows: int,
                          scroll: int = 0, ledger_closes=None,
                          width: int | None = None) -> Table:
-    # narrow panels (page-3 lower split) render a compact column set —
+    # narrow panels (flow-page lower split) render a compact column set —
     # letting Rich collapse the full set crops time/side/why into confetti
     compact = bool(width and width < MEMEHOUND_TAPE_COMPACT_AT)
     t = Table(box=box.SIMPLE_HEAD, expand=True, pad_edge=False,
@@ -2455,7 +2829,8 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
           token_registry: dict | None = None,
           slow_roster: dict | None = None,
           trade_rows: list | None = None,
-          launch_pipeline: list | None = None) -> Layout:
+          launch_pipeline: list | None = None,
+          search: dict | None = None) -> Layout:
     page = page_key(page)
     # mcap for open bags is read from the in-memory token board only; when the
     # caller has no dedicated registry, index the ranked tokens we already hold.
@@ -2517,7 +2892,26 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
                       Layout(name="body"))
     body = root["body"]
     radar_rows = max(5, min(12, height - 18))
-    if wide:
+    # page 3 (positions) lays out the same at every width: one full-length
+    # book table + the bags section (or the search card while one is open)
+    search_supported = search is not None    # viewer wired the search keys
+    search = search or {}
+    card = search.get("card") if page == "positions" else None
+    search_line = bool(page == "positions"
+                       and (search.get("active") or search.get("status")))
+    bags_n = len(getattr(trader, "micro_bags", None) or {})
+    if page == "positions":
+        bag_shown = min(4, max(1, bags_n))
+        bag_size = bag_shown + 5          # borders 2 + header 3
+        card_size = 7 if not search.get("status") else 8
+        rows = ([Layout(name="search", size=1)] if search_line else [])
+        rows.append(Layout(name="book"))
+        rows.append(Layout(name="card", size=card_size) if card
+                    else Layout(name="bags", size=bag_size))
+        body.split_column(*rows)
+        feed_rows = max(5, height - 7)
+        lower_rows = feed_rows
+    elif wide:
         if page == "flow":
             body.split_column(Layout(name="upper", ratio=3),
                               Layout(name="lower", ratio=2))
@@ -2596,7 +2990,7 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
         total_pnl_usd=total_pnl,
         regime=regime, db=db, page=page, compact=not wide,
         width=console.width, money=money, era=era))
-    if page not in ("flow", "intel", "ledger"):
+    if page not in ("flow", "intel", "ledger", "positions"):
         # on-page legend for the wallet column: plain words, no decoding
         # needed (owner: no cryptic letters)
         smart_legend = (" · roster+watch = our wallets in the coin"
@@ -2667,6 +3061,56 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
                      f"{window_net:+.2f}[/]",
             subtitle_align="right",
             title_align="left", box=box.ROUNDED, border_style="red"))
+    if page == "positions":
+        # page 3 (key p): the whole open book, one row per position,
+        # biggest open profit first. Scroll shares the ledger page's
+        # offset (wheel / PgUp / PgDn). Header + MONEY strip above are
+        # the same panel every page gets.
+        if search_line:
+            body["search"].update(search_input_text(
+                str(search.get("text") or ""),
+                bool(search.get("active")),
+                str(search.get("status") or "")))
+        # hdr 3 + panel borders 2 + table header 3 (leading pad + names +
+        # rule) + the lower section, + the search line when it is up
+        book_overhead = 3 + 5 + (1 if search_line else 0) \
+            + ((7 if not search.get("status") else 8) if card
+               else min(4, max(1, bags_n)) + 5)
+        book_rows = max(3, height - book_overhead)
+        book_scroll = max(0, int(trades_scroll or 0))
+        table, shown, total_open, book_scroll = positions_book_table(
+            trader, prices, roster=roster or {},
+            slow_roster=slow_roster or {}, token_registry=token_registry,
+            width=console.width, max_rows=book_rows, scroll=book_scroll)
+        scroll_tag = f" · ↑{book_scroll}" if book_scroll else ""
+        window_tag = (f" · showing {book_scroll + 1}-"
+                      f"{book_scroll + shown}{scroll_tag}"
+                      if total_open > shown else "")
+        body["book"].update(Panel(
+            table,
+            title=f"[bold]POSITIONS[/] [bright_black]open {total_open} · "
+                  f"biggest open profit first · "
+                  f"banked ${open_banked:+.2f}{window_tag}[/]",
+            subtitle=("[bright_black]/ finds a coin · buy <mint> "
+                      "\\[sol][/]" if search_supported else None),
+            subtitle_align="right",
+            title_align="left", box=box.ROUNDED,
+            border_style="bright_black"))
+        if card:
+            body["card"].update(Panel(
+                coin_card_panel(card, str(search.get("status") or "")),
+                title="[bold]COIN[/] [bright_black]searched · esc closes[/]",
+                title_align="left", box=box.ROUNDED, border_style="cyan"))
+        else:
+            bag_total = sum(r["mark"] for r in micro_bag_rows(trader,
+                                                              prices))
+            body["bags"].update(Panel(
+                bags_panel_table(trader, prices,
+                                 max_rows=min(4, max(1, bags_n))),
+                title=f"[bold]BAGS[/] [bright_black]kept remainders · "
+                      f"{bags_n} riding · worth ${bag_total:,.2f} at mark[/]",
+                title_align="left", box=box.ROUNDED,
+                border_style="bright_black"))
     feed_w = ((console.width * 3 // 5 if page == "flow" and wide
                else console.width // 2 if page == "intel" and wide
                else console.width * 2 // 5 if wide

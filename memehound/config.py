@@ -216,6 +216,8 @@ DEFAULTS = {
         "enabled": True,
         "base_sol": 0.1,
         "max_sol_per_trade": 0.25,
+        "manual_buy_sol": 0.1,      # default stake for the page-3
+                                    # `buy <mint>` command (paper)
         # VIP slots (2026-07-15): the golden signal (convergence) must never
         # wait behind stale drifting positions. A roster leader bought
         # SOLdiers 15min after birth; all 8 seats were squatted (3 by ONE

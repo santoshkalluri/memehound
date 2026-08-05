@@ -133,26 +133,32 @@ def test_top_keyboard_page_actions():
     from memehound.app import _top_page_after_key
 
     assert _top_page_after_key("trade", "2") == ("intel", False)
-    assert _top_page_after_key("trade", "3") == ("flow", False)
+    # page 3 = the full-length POSITIONS page (2026-08-05); the old flow
+    # board lives on 7 and keeps its letter key
+    assert _top_page_after_key("trade", "3") == ("positions", False)
+    assert _top_page_after_key("trade", "p") == ("positions", False)
+    assert _top_page_after_key("trade", "7") == ("flow", False)
+    assert _top_page_after_key("trade", "f") == ("flow", False)
     assert _top_page_after_key("trade", "4") == ("diag", False)
     assert _top_page_after_key("trade", "d") == ("diag", False)
     assert _top_page_after_key("intel", "1") == ("trade", False)
     assert _top_page_after_key("trade", "\t") == ("intel", False)
     assert _top_page_after_key("intel", "\t") == ("trade", False)
     assert _top_page_after_key("trade", "\x1b[C") == ("intel", False)
-    assert _top_page_after_key("intel", "\x1b[C") == ("flow", False)
-    assert _top_page_after_key("flow", "\x1b[C") == ("diag", False)
+    assert _top_page_after_key("intel", "\x1b[C") == ("positions", False)
+    assert _top_page_after_key("positions", "\x1b[C") == ("diag", False)
     assert _top_page_after_key("diag", "\x1b[C") == ("pulse", False)
     assert _top_page_after_key("pulse", "\x1b[C") == ("ledger", False)
-    assert _top_page_after_key("ledger", "\x1b[C") == ("trade", False)
+    assert _top_page_after_key("ledger", "\x1b[C") == ("flow", False)
+    assert _top_page_after_key("flow", "\x1b[C") == ("trade", False)
     assert _top_page_after_key("trade", "5") == ("pulse", False)
     assert _top_page_after_key("intel", "s") == ("ledger", False)
     assert _top_page_after_key("trade", "6") == ("ledger", False)
     assert _top_page_after_key("intel", "\x1b[D") == ("trade", False)
-    assert _top_page_after_key("trade", "\x1b[D") == ("ledger", False)
-    assert _top_page_after_key("trade", "\x1b[A") == ("ledger", False)
-    assert _top_page_after_key("trade", "\x1b[B") == ("flow", False)
-    assert _top_page_after_key("flow", "\x1b[A") == ("trade", False)
+    assert _top_page_after_key("trade", "\x1b[D") == ("flow", False)
+    assert _top_page_after_key("trade", "\x1b[A") == ("flow", False)
+    assert _top_page_after_key("trade", "\x1b[B") == ("positions", False)
+    assert _top_page_after_key("positions", "\x1b[A") == ("trade", False)
     assert _top_page_after_key("trade", "x") == ("trade", False)
     assert _top_page_after_key("intel", "q") == ("intel", True)
 
@@ -597,14 +603,18 @@ def test_top_keyboard_mouse_reporting_uses_original_stdout(monkeypatch):
 
 
 def test_diag_page_key_and_label():
-    assert ui.page_key("3") == "flow"
+    assert ui.page_key("3") == "positions"
+    assert ui.page_key("positions") == "positions"
+    assert ui.page_key("p") == "positions"
+    assert ui.page_label("positions") == "page 3/7 positions"
+    assert ui.page_key("7") == "flow"
     assert ui.page_key("flow") == "flow"
     assert ui.page_key("feed") == "flow"
-    assert ui.page_label("flow") == "page 3/6 flow"
+    assert ui.page_label("flow") == "page 7/7 flow"
     assert ui.page_key("4") == "diag"
     assert ui.page_key("diag") == "diag"
     assert ui.page_key("diagnostics") == "diag"
-    assert ui.page_label("diag") == "page 4/6 diag"
+    assert ui.page_label("diag") == "page 4/7 diag"
 
 
 def test_gmgn_cell_summarizes_relevant_signals():
@@ -887,7 +897,7 @@ def test_flow_page_memehound_tape_uses_ledger_pnl_backfill():
         console, mode=None, daemon=True, ws_live=None, pushes=0,
         sol=80.0, scan_n=1, scan_s=12.0, scan_age=2.0, tokens=[],
         trader=Trader(), prices={}, feed=feed, n_wallets=0, breaker="",
-        attach_mode=True, roster={}, page="3", ledger_closes=ledger_closes))
+        attach_mode=True, roster={}, page="flow", ledger_closes=ledger_closes))
     out = console.export_text()
 
     assert "SENDIT" in out
@@ -1035,7 +1045,7 @@ def test_ops_page_replaces_intel_table_at_wide_width():
     out = console.export_text()
     # page 2 is now the ops view (positions + launches + happenings), not the
     # old intelligence table which merely duplicated page 1's radar signals.
-    assert "page 2/6 ops" in out
+    assert "page 2/7 ops" in out
     assert "GROWTH BOARD" in out
     assert "TRADE LEDGER" not in out
     assert "HAPPENINGS" not in out
@@ -1134,7 +1144,7 @@ def test_build_renders_trade_and_intel_pages():
         )))
     diag = diag_console.export_text()
 
-    assert "page 1/6 trade" in trade
+    assert "page 1/7 trade" in trade
     assert "made today -$3.25" in trade      # MONEY strip, the one day number
     assert "day pnl" not in trade            # was the same variable twice
     assert "total pnl $-65.00" in trade
@@ -1146,12 +1156,12 @@ def test_build_renders_trade_and_intel_pages():
     assert "signals:" not in trade
     assert "5m" in trade and "30m" in trade and "1h" in trade
     assert "gmgn flow" not in trade
-    assert "page 2/6 ops" in intel
+    assert "page 2/7 ops" in intel
     assert "GROWTH BOARD" in intel
     assert "TRADE LEDGER" not in intel
     assert "HAPPENINGS" not in intel
     assert "SMART WALLETS" not in intel
-    assert "page 4/6 diag" in diag
+    assert "page 4/7 diag" in diag
     assert "DIAGNOSTICS" in diag
     assert "main rpc" in diag
 
@@ -1202,7 +1212,7 @@ def test_diag_page_replaces_positions_with_api_diagnostic_sections():
         diagnostics=diagnostics))
     out = console.export_text()
 
-    assert "page 4/6 diag" in out
+    assert "page 4/7 diag" in out
     assert "API" in out
     assert "main rpc" in out
     assert "jupiter sol" in out
@@ -1253,7 +1263,7 @@ def test_flow_page_trade_panel_shows_trade_events_only():
         console, mode=None, daemon=True, ws_live=None, pushes=0,
         sol=80.0, scan_n=1, scan_s=12.0, scan_age=2.0, tokens=[],
         trader=Trader(), prices={}, feed=feed, n_wallets=0, breaker="",
-        attach_mode=True, roster={}, page="3"))
+        attach_mode=True, roster={}, page="flow"))
     out = console.export_text()
     top_row = out[:out.find("MEMEHOUND")]
     feed_text = "\n".join(
@@ -1367,7 +1377,7 @@ def test_flow_page_shows_independent_scroll_offsets():
         console, mode=None, daemon=True, ws_live=None, pushes=0,
         sol=80.0, scan_n=1, scan_s=12.0, scan_age=2.0, tokens=[],
         trader=Trader(), prices={}, feed=feed, n_wallets=0, breaker="",
-        attach_mode=True, roster={}, page="3", feed_scroll=1,
+        attach_mode=True, roster={}, page="flow", feed_scroll=1,
         trades_scroll=2, memehound_scroll=3, wallets_scroll=4))
     out = console.export_text()
 
@@ -1426,10 +1436,10 @@ def test_flow_page_shows_feed_and_smart_wallets_with_room():
         trader=Trader(), prices={},
         feed=["00:01:00 📡 scan #1", "00:01:01 🚀 launch: DOG"],
         n_wallets=0, breaker="", attach_mode=True, roster=roster,
-        page="3"))
+        page="flow"))
     out = console.export_text()
 
-    assert "page 3/6 flow" in out
+    assert "page 7/7 flow" in out
     assert "FEED" in out
     assert "scan #1" in out
     assert "TRADES" in out
@@ -1484,7 +1494,7 @@ def test_ops_page_renders_at_live_terminal_width():
         attach_mode=True, roster={}, page="2"))
     out = console.export_text()
 
-    assert "page 2/6 ops" in out
+    assert "page 2/7 ops" in out
     assert "GROWTH BOARD" in out
     assert "TRADE LEDGER" not in out
     assert "HAPPENINGS" not in out

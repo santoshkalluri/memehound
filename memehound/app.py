@@ -51,6 +51,8 @@ RADAR_FILE = "radar.json"
 LAUNCHES_LIVE_FILE = "launches_live.json"
 GROWTH_TRACK_FILE = "growth-track.json"
 UI_COMMANDS_FILE = "ui_commands.jsonl"
+UI_REPLIES_FILE = "ui_replies.jsonl"    # daemon → viewer answers (search
+                                        # cards, buy refusal reasons)
 
 
 def _launch_involved(trader, prices) -> dict:
@@ -362,7 +364,8 @@ def _top_page_after_key(page: str | int | None,
                         key: str) -> tuple[str, bool]:
     """Return (page, quit_viewer) after one top-viewer keypress."""
     current = ui.page_key(page)
-    pages = ("trade", "intel", "flow", "diag", "pulse", "ledger")
+    pages = ("trade", "intel", "positions", "diag", "pulse", "ledger",
+             "flow")
     idx = pages.index(current)
     if key in ("q", "Q"):
         return current, True
@@ -370,27 +373,33 @@ def _top_page_after_key(page: str | int | None,
         return "trade", False
     if key in ("2", "i", "I"):
         return "intel", False
-    if key in ("3", "f", "F"):
-        return "flow", False
+    # page 3 is the full-length POSITIONS page (2026-08-05); the old flow
+    # board moved to 7 and keeps its letter key
+    if key in ("3", "p", "P"):
+        return "positions", False
     if key in ("4", "d", "D"):
         return "diag", False
     if key == "5":
         return "pulse", False
     # 's' opens the TRADES page (all my buys & sells). On page 1, 's' arms the
     # manual-sell two-key action and is consumed before this handler runs, so
-    # here it only fires on pages 2-6 — the user's "press s to see my trades".
+    # here it only fires on pages 2-7 — the user's "press s to see my trades".
     if key in ("6", "s", "S"):
         return "ledger", False
+    if key in ("7", "f", "F"):
+        return "flow", False
     if key == "\x1b[C":
         return pages[(idx + 1) % len(pages)], False
     if key == "\x1b[D":
         return pages[(idx - 1) % len(pages)], False
     if key == "\x1b[B":
         if current == "trade":
-            return "flow", False
+            # down from page 1 opens the full book — the expansion of the
+            # POSITIONS panel the cursor is sitting on
+            return "positions", False
         return pages[(idx + 1) % len(pages)], False
     if key == "\x1b[A":
-        if current == "flow":
+        if current == "positions":
             return "trade", False
         return pages[(idx - 1) % len(pages)], False
     if key == "\t":
@@ -485,9 +494,10 @@ def _top_flow_scrolls_after_key(page: str | int | None, scrolls, key: str,
     feed_scroll, trades_scroll, memehound_scroll, wallets_scroll = (
         _normal_flow_scrolls(scrolls)
     )
-    if ui.page_key(page) == "ledger":
+    if ui.page_key(page) in ("ledger", "positions"):
         # page 6: one shared offset scrolls both the PROFITS and LOSSES
-        # columns (wheel anywhere on the page, or PgUp/PgDn)
+        # columns (wheel anywhere on the page, or PgUp/PgDn). Page 3
+        # (positions) rides the same offset for its one book table.
         wheel = _mouse_wheel_event(key)
         delta = wheel[0] if wheel is not None \
             else _top_scroll_delta_after_key(key)
@@ -657,6 +667,27 @@ def _normalize_ui_command(command) -> dict | None:
     if kind == "hold":
         mint = str(command.get("mint") or "").strip()
         return {"kind": "hold", "mint": mint} if mint else None
+    if kind == "buy_mint":
+        # operator "put money" from the page-3 search: paper open by mint.
+        # force rides along for the soft gates; the hard gates ignore it.
+        mint = str(command.get("mint") or "").strip()
+        if not mint or len(mint) < 25:
+            return None
+        out = {"kind": "buy_mint", "mint": mint,
+               "force": bool(command.get("force"))}
+        if command.get("sol") is not None:
+            try:
+                sol = float(command.get("sol"))
+            except (TypeError, ValueError):
+                return None
+            if not 0 < sol <= 10:
+                return None
+            out["sol"] = sol
+        return out
+    if kind == "card":
+        # page-3 coin search: the daemon answers on ui_replies.jsonl
+        mint = str(command.get("mint") or "").strip()
+        return {"kind": "card", "mint": mint} if mint else None
     if kind != "sell":
         return None
     mint = str(command.get("mint") or "").strip()
@@ -691,6 +722,70 @@ def _ui_command_for_trade_action(action, selected_mint: str | None):
             "label": str(label),
         }
     return None
+
+
+def _search_matches(query: str, tokens=None, positions=None,
+                    closes=None) -> list[tuple[str, str]]:
+    """(mint, symbol) candidates for the page-3 coin search.
+
+    A pasted mint (25+ chars) matches itself; a ticker matches case-
+    insensitively across the radar board, the open book and the ledger's
+    close rows. More than one hit = the caller shows the choices and
+    asks for the mint — a ticker is a costume, only the mint is a name."""
+    q = str(query or "").strip()
+    if not q:
+        return []
+    if len(q) >= 25:
+        sym = next((str(getattr(t, "symbol", "")) for t in (tokens or [])
+                    if getattr(t, "mint", "") == q), "")
+        if not sym:
+            p = (positions or {}).get(q)
+            sym = str(getattr(p, "symbol", "")) if p is not None else ""
+        if not sym:
+            sym = next((str(r.get("symbol") or "") for r in (closes or [])
+                        if r.get("mint") == q), "")
+        return [(q, sym or q[:6])]
+    ql = q.lower()
+    seen: dict[str, str] = {}
+    for t in tokens or []:
+        if str(getattr(t, "symbol", "")).lower() == ql:
+            seen.setdefault(str(getattr(t, "mint", "")),
+                            str(getattr(t, "symbol", "")))
+    for p in (positions or {}).values():
+        if str(getattr(p, "symbol", "")).lower() == ql:
+            seen.setdefault(str(getattr(p, "mint", "")),
+                            str(getattr(p, "symbol", "")))
+    for row in closes or []:
+        if (str(row.get("symbol") or "").lower() == ql
+                and row.get("mint")):
+            seen.setdefault(str(row["mint"]), str(row["symbol"]))
+    seen.pop("", None)
+    return list(seen.items())
+
+
+def _parse_search_submit(text: str):
+    """Parse the page-3 search line: ('card', query) for a lookup,
+    ('buy', {query, sol, force}) for a money order, ('error', msg)."""
+    words = str(text or "").split()
+    if not words:
+        return "card", ""
+    head = words[0].lower()
+    if head in ("buy", "buy!"):
+        if len(words) < 2:
+            return "error", "buy needs a mint (or a ticker)"
+        sol = None
+        if len(words) > 2:
+            try:
+                sol = float(words[2])
+            except ValueError:
+                return "error", f"size {words[2]} is not a number"
+            if not 0 < sol <= 10:
+                return "error", f"size {sol} is out of range"
+        return "buy", {"query": words[1], "sol": sol,
+                       "force": head.endswith("!")}
+    if len(words) > 1:
+        return "error", "one coin at a time — a mint or a ticker"
+    return "card", words[0]
 
 
 def _ui_commands_path(data_dir: str) -> str:
@@ -1627,6 +1722,159 @@ class App:
         self._sync_pool_subs()
         return ok
 
+    def _ui_reply(self, payload: dict) -> None:
+        """Answer the viewer on the reply file — the passive viewer only
+        ever reads it, the daemon only ever appends. Never raises."""
+        try:
+            os.makedirs(self.cfg.data_dir, exist_ok=True)
+            path = os.path.join(self.cfg.data_dir, UI_REPLIES_FILE)
+            if os.path.exists(path) and os.path.getsize(path) > 2 * 2**20:
+                os.replace(path, path + ".old")
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"t": round(time.time(), 3),
+                                    **payload}) + "\n")
+        except (OSError, TypeError, ValueError):
+            pass
+
+    async def manual_buy_mint(self, mint: str, sol: float | None = None,
+                              force: bool = False) -> bool:
+        """Operator "put money" from the page-3 search: paper open with
+        reason `manual`, era-2 jup pricing through the normal open() path.
+
+        Safety still judges. HARD gates refuse even the force form:
+        honeypot, roundtrip, unverified authorities, the post-rug re-buy
+        ban and the v2 rug-lineage block. SOFT gates (safety score, red
+        verdict, creator rug record) refuse with the reason on the reply
+        file and step aside only for `buy!`. Every refusal reason goes
+        back to the viewer verbatim."""
+        def reply(ok: bool, msg: str) -> bool:
+            self.log(("🖐 " if ok else "⛔ ") + f"manual buy "
+                     f"{mint[:6]}…: {msg}")
+            self._ui_reply({"kind": "buy_reply", "mint": mint,
+                            "ok": ok, "msg": msg})
+            return ok
+        if self.trader.executor is not None:
+            return reply(False, "live mode — manual buy stays paper-only")
+        if mint in self.trader.positions:
+            return reply(False, "already open — the sell keys work on it")
+        tok = await self.resolve_token(mint)
+        if tok is None or not tok.price_usd:
+            return reply(False, "no live price — not buyable right now")
+        hard = list(self.trader.hard_rug_reasons(tok))
+        if not (tok.mint_renounced is True and tok.freeze_renounced is True):
+            hard.append("authorities-unverified")
+        ban_left = self.trader.rug_ban_left_s(mint)
+        if ban_left > 0:
+            hard.append(f"rug-ban {ban_left / 60:.0f}m left")
+        lineage = self.trader.v2gate.reason(mint)
+        if lineage:
+            hard.append(f"lineage: {lineage}")
+        if hard:
+            self.audit.write("trade", "manual-buy", mint=mint,
+                             decision="reject", reason="hard-gate",
+                             evidence={"hard": hard, "force": force})
+            return reply(False, "refused, no override: " + ", ".join(hard))
+        soft = []
+        c = self.cfg.copy
+        if tok.verdict == "🔴":
+            soft.append("verdict red")
+        bar = float(c.require_safety)
+        if float(tok.safety or 0.0) < bar:
+            soft.append(f"safety {float(tok.safety or 0.0):.0f} "
+                        f"under {bar:.0f}")
+        soft += self.trader.soft_rug_reasons(tok)
+        if soft and not force:
+            self.audit.write("trade", "manual-buy", mint=mint,
+                             decision="reject", reason="soft-gate",
+                             evidence={"soft": soft})
+            return reply(False, "refused: " + ", ".join(soft)
+                         + " — buy! overrides")
+        if self.trader._slot_full("manual"):
+            return reply(False, f"seats full "
+                                f"({len(self.trader.positions)} open) — "
+                                f"sell something first")
+        if sol is None:
+            sol = float(getattr(c, "manual_buy_sol", 0.1) or 0.1)
+        sol = min(float(sol), float(c.max_sol_per_trade))
+        sol_price = self.sol or await S.sol_price()
+        ok = await self.trader.open(tok, sol, "manual", "", sol_price)
+        if ok:
+            self._sync_pool_subs()
+            self.audit.write("trade", "manual-buy", mint=mint,
+                             decision="open", reason="operator",
+                             evidence={"sol": sol, "forced": bool(soft),
+                                       "soft": soft})
+            note = (" — forced past " + ", ".join(soft)) if soft else ""
+            return reply(True, f"bought {tok.symbol} for "
+                               f"{sol:.2f} SOL{note}")
+        return reply(False, "the book refused — budget, seats or price "
+                            "sanity (watch.log has the line)")
+
+    async def publish_coin_card(self, mint: str) -> bool:
+        """Answer the viewer's coin search with one json card on the
+        reply file: live numbers, our full ledger history with the mint,
+        the composite stamps. Unknown fields stay absent — the card
+        renders them as dots, never as guesses."""
+        try:
+            tok = await self.resolve_token(mint)
+        except Exception:
+            tok = None
+        pos = self.trader.positions.get(mint)
+        card: dict = {
+            "kind": "card", "mint": mint,
+            "symbol": (getattr(tok, "symbol", "") or "")
+            or (getattr(pos, "symbol", "") or "") or mint[:6],
+            "held": pos is not None,
+            "bag": mint in (self.trader.micro_bags or {}),
+        }
+        if tok is not None:
+            card["price"] = tok.price_usd or None
+            card["mcap"] = tok.market_cap_usd or tok.fdv or None
+            card["liq"] = tok.liquidity_usd or None
+        if pos is not None:
+            card["pos"] = {"sol": float(getattr(pos, "sol_in", 0.0) or 0.0),
+                           "entry": float(pos.entry_price or 0.0),
+                           "reason": str(pos.reason or "")}
+        opens = closes = 0
+        net = 0.0
+        try:
+            for row in self.trader._ledger_trade_rows():
+                if row.get("mint") != mint:
+                    continue
+                if row.get("kind") == "open":
+                    opens += 1
+                elif row.get("kind") == "close":
+                    closes += 1
+                    try:
+                        net += float(row.get("pnl_usd") or 0.0)
+                    except (TypeError, ValueError):
+                        pass
+        except Exception:
+            pass
+        card.update(opens=opens, closes=closes,
+                    pnl=(net if closes else None))
+        stamps: dict = {}
+        try:
+            stamps = self.trader.coin_stamps(tok) if tok is not None else {}
+        except Exception:
+            stamps = {}
+        dev: dict = {}
+        try:
+            dev = self.trader.devintel.state(mint)
+        except Exception:
+            dev = {}
+        mooner = stamps.get("mooner")
+        card["stamps"] = {
+            "score": (mooner.get("full")
+                      if isinstance(mooner, dict) else None),
+            "taint": stamps.get("launch_taint"),
+            "pros": stamps.get("pro_buyers_30m"),
+            "whale_flow": stamps.get("whale_flow"),
+            "dev": dev or None,
+        }
+        self._ui_reply(card)
+        return True
+
     def _prime_ui_command_offset(self):
         try:
             self._ui_command_offset = os.path.getsize(
@@ -1645,6 +1893,12 @@ class App:
             return False
         if command["kind"] == "buy":
             return await self.manual_buy_top()
+        if command["kind"] == "buy_mint":
+            return await self.manual_buy_mint(
+                command["mint"], command.get("sol"),
+                bool(command.get("force")))
+        if command["kind"] == "card":
+            return await self.publish_coin_card(command["mint"])
         if command["kind"] == "hold":
             return self.toggle_hold(command["mint"])
         if command["kind"] == "sell":
@@ -3042,6 +3296,129 @@ async def cmd_top(app: App):
     wallets_scroll = 0
     position_cursor = 0
     position_scroll = 0
+    # page-3 coin search: the viewer stays passive — lookups and money
+    # orders go out on ui_commands.jsonl, the daemon answers on
+    # ui_replies.jsonl and this state renders whatever came back
+    search = {"active": False, "text": "", "status": "", "card": None,
+              "pending": ""}
+    replies_path = os.path.join(data, UI_REPLIES_FILE)
+    try:
+        replies_offset = os.path.getsize(replies_path)
+    except OSError:
+        replies_offset = 0
+
+    def poll_replies():
+        nonlocal replies_offset
+        try:
+            size = os.path.getsize(replies_path)
+        except OSError:
+            return
+        if size == replies_offset:
+            return
+        if size < replies_offset:      # rotated underneath us
+            replies_offset = 0
+        try:
+            with open(replies_path, encoding="utf-8") as f:
+                f.seek(replies_offset)
+                for line in f:
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if (not isinstance(row, dict)
+                            or row.get("mint") != search["pending"]):
+                        continue
+                    if row.get("kind") == "card":
+                        search["card"] = row
+                        if str(search["status"]).startswith("asking"):
+                            search["status"] = ""
+                    elif row.get("kind") == "buy_reply":
+                        search["status"] = str(row.get("msg") or "")
+                replies_offset = f.tell()
+        except OSError:
+            pass
+
+    def local_card(mint: str) -> dict:
+        """File-truth fallback card — what the viewer can see without the
+        daemon: the radar row, the open book and the ledger. Stamps stay
+        absent and render as dots."""
+        t = trader_cache.get()
+        ranked, _meta = load_radar(os.path.join(data, RADAR_FILE))
+        tok = next((tk for tk in ranked
+                    if getattr(tk, "mint", "") == mint), None)
+        pos = t.positions.get(mint)
+        card: dict = {
+            "kind": "card", "mint": mint,
+            "symbol": (getattr(tok, "symbol", "") or "")
+            or (getattr(pos, "symbol", "") or "")
+            or next((str(r.get("symbol") or "") for r in ledger_closes(t)
+                     if r.get("mint") == mint), "") or mint[:6],
+            "held": pos is not None,
+            "bag": mint in (getattr(t, "micro_bags", None) or {}),
+        }
+        if tok is not None:
+            card["price"] = tok.price_usd or None
+            card["mcap"] = tok.market_cap_usd or tok.fdv or None
+            card["liq"] = tok.liquidity_usd or None
+        elif pos is not None and prices.get(mint):
+            card["price"] = prices.get(mint)
+        if pos is not None:
+            card["pos"] = {"sol": float(getattr(pos, "sol_in", 0.0) or 0.0),
+                           "entry": float(pos.entry_price or 0.0),
+                           "reason": str(pos.reason or "")}
+        closes = [r for r in ledger_closes(t) if r.get("mint") == mint]
+        net = 0.0
+        for r in closes:
+            try:
+                net += float(r.get("pnl_usd") or 0.0)
+            except (TypeError, ValueError):
+                pass
+        card.update(opens=0, closes=len(closes),
+                    pnl=(net if closes else None))
+        return card
+
+    def submit_search():
+        text = search["text"].strip()
+        search["active"] = False
+        if not text:
+            return
+        kind, payload = _parse_search_submit(text)
+        if kind == "error":
+            search["status"] = str(payload)
+            return
+        t = trader_cache.get()
+        ranked, _meta = load_radar(os.path.join(data, RADAR_FILE))
+        query = payload["query"] if kind == "buy" else payload
+        matches = _search_matches(query, ranked, t.positions,
+                                  ledger_closes(t))
+        if not matches:
+            search["status"] = (f"nothing called {query} in radar, book "
+                                f"or ledger — paste the mint")
+            return
+        if len(matches) > 1:
+            search["status"] = (" or ".join(
+                f"{sym} {m[:4]}…{m[-4:]}" for m, sym in matches[:4])
+                + " — paste the mint")
+            return
+        mint, sym = matches[0]
+        search["pending"] = mint
+        if kind == "buy":
+            if not daemon_alive():
+                search["status"] = "daemon down — nobody to take the order"
+                return
+            cmd = {"kind": "buy_mint", "mint": mint,
+                   "force": payload["force"]}
+            if payload["sol"] is not None:
+                cmd["sol"] = payload["sol"]
+            append_ui_command(data, cmd)
+            search["status"] = f"sent: buy {sym} — waiting on the daemon"
+            return
+        search["card"] = local_card(mint)
+        if daemon_alive():
+            append_ui_command(data, {"kind": "card", "mint": mint})
+            search["status"] = "asking the daemon for stamps"
+        else:
+            search["status"] = "daemon down — file numbers only"
 
     async def refresh_prices():
         """Prime/read mark prices for open positions in the passive viewer."""
@@ -3117,6 +3494,7 @@ async def cmd_top(app: App):
             return []
 
     def render():
+        poll_replies()
         if ui.page_key(app.page) == "pulse":
             from .pulse import build_pulse     # passive page: files only
             return build_pulse(data, app.cfg, height=console.height)
@@ -3169,6 +3547,7 @@ async def cmd_top(app: App):
             lanes=lanes_snapshot(app.cfg, t, lane_reasons.get(app.cfg)),
             trade_rows=trade_rows_cache,
             launch_pipeline=launch_pipeline_rows(),
+            search=search,
         )
 
     await refresh_prices()
@@ -3190,6 +3569,31 @@ async def cmd_top(app: App):
                     diag_force = False
                     key = keys.read_key()
                     while key:
+                        on_positions = ui.page_key(app.page) == "positions"
+                        if on_positions and search["active"]:
+                            # the search line owns the keyboard while it
+                            # is open — letters must type, not navigate
+                            if key == "\x1b":
+                                search.update(active=False, text="")
+                            elif key in ("\r", "\n"):
+                                submit_search()
+                            elif key in ("\x7f", "\x08"):
+                                search["text"] = search["text"][:-1]
+                            elif len(key) == 1 and key.isprintable():
+                                if len(search["text"]) < 64:
+                                    search["text"] += key
+                            key = keys.read_key()
+                            continue
+                        if on_positions and key == "/":
+                            search.update(active=True, status="")
+                            key = keys.read_key()
+                            continue
+                        if (on_positions and key == "\x1b"
+                                and (search["card"] or search["status"])):
+                            search.update(card=None, status="",
+                                          pending="", text="")
+                            key = keys.read_key()
+                            continue
                         if key in ("r", "R"):
                             # was "jump to diag + force refresh" — that
                             # lives on d/4 pressed while already on diag
@@ -3257,6 +3661,9 @@ async def cmd_top(app: App):
                                     trades_scroll = 0
                                     memehound_scroll = 0
                                     wallets_scroll = 0
+                                    search.update(active=False, text="",
+                                                  status="", card=None,
+                                                  pending="")
                                 elif (ui.page_key(app.page) == "diag"
                                         and key in ("4", "d", "D")):
                                     # d/4 on the diag page itself: force a
@@ -3842,13 +4249,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--headless", action="store_true",
                    help="log lines instead of the dashboard")
     p.add_argument("--page", default="trade",
-                   choices=("1", "2", "3", "4", "5", "6", "trade", "intel",
-                            "intelligence", "signals", "gmgn", "flow",
+                   choices=("1", "2", "3", "4", "5", "6", "7", "trade",
+                            "intel", "intelligence", "signals", "gmgn",
+                            "positions", "pos", "open", "flow",
                             "feed", "wallets", "overview", "diag",
                             "diagnostics", "doctor", "health", "pulse",
                             "ledger", "trades", "book"),
-                   help="dashboard page: 1/trade, 2/intel, 3/flow, "
-                        "4/diag, 5/pulse, 6/trades")
+                   help="dashboard page: 1/trade, 2/intel, 3/positions, "
+                        "4/diag, 5/pulse, 6/trades, 7/flow")
     sub.add_parser("report", help="PnL + shadow-ledger signal quality")
     sub.add_parser("brief", help="write data/briefs/<date>.md morning brief")
     p = sub.add_parser("hold", help="toggle operator-HOLD on an open position"
@@ -3876,13 +4284,14 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("top", help="live dashboard attached to the watch daemon "
                                    "(read-only, Ctrl-C to detach)")
     p.add_argument("--page", default="trade",
-                   choices=("1", "2", "3", "4", "5", "6", "trade", "intel",
-                            "intelligence", "signals", "gmgn", "flow",
+                   choices=("1", "2", "3", "4", "5", "6", "7", "trade",
+                            "intel", "intelligence", "signals", "gmgn",
+                            "positions", "pos", "open", "flow",
                             "feed", "wallets", "overview", "diag",
                             "diagnostics", "doctor", "health", "pulse",
                             "ledger", "trades", "book"),
-                   help="dashboard page: 1/trade, 2/intel, 3/flow, "
-                        "4/diag, 5/pulse, 6/trades")
+                   help="dashboard page: 1/trade, 2/intel, 3/positions, "
+                        "4/diag, 5/pulse, 6/trades, 7/flow")
     _add_wallet_control_parser(sub)
     return ap
 

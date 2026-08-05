@@ -2537,7 +2537,10 @@ class Trader:
         golden entry — never a copy/convergence/slow-copy, a HOLD, or a
         profit-locked winner."""
         lane = pos.reason.split(":", 1)[0]
-        if lane in ("copy", "convergence", "conviction", "slow-copy"):
+        # manual = the operator's own money order (page-3 buy / b key):
+        # never auto-evicted, same standing as golden/HOLD
+        if lane in ("copy", "convergence", "conviction", "slow-copy",
+                    "manual", "manual-ui"):
             return False
         if getattr(pos, "hold", False):
             return False

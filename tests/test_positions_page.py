@@ -1,0 +1,464 @@
+"""Page 3 — the full-length POSITIONS page (2026-08-05).
+
+Every open position gets one full row (the page-1 corner panel stays as
+it was); the old page-3 flow board moved to key 7. Bags render as the
+compact second section — bags are positions too. The page carries the
+coin search (`/`) and the operator money order (`buy <mint> [sol]`,
+`buy!` for the soft gates) through the existing viewer→daemon command
+file; the daemon answers on ui_replies.jsonl.
+"""
+import asyncio
+import json
+import time
+
+from rich.console import Console
+
+from memehound import ui
+from memehound.models import Position, Token
+
+
+class _Shadow:
+    def recent_hit_rate(self):
+        return None
+
+
+class _Trader:
+    conv_scores = {}
+    closed = []
+    shadow = _Shadow()
+
+    def __init__(self, positions=None, micro_bags=None):
+        self.positions = positions or {}
+        self.micro_bags = micro_bags or {}
+
+    def pnl_summary(self, _prices):
+        return {"realized_usd": 0.0, "unrealized_usd": 0.0,
+                "open_banked_usd": 0.0, "open_total_usd": 0.0,
+                "total_pnl_usd": 0.0, "day_realized_usd": 0.0,
+                "open": len(self.positions), "closed": 0, "shadow": {}}
+
+
+def _pos(mint="M1", symbol="COIN", entry=0.001, qty=1000.0, **kw):
+    return Position(mint=mint, symbol=symbol, entry_price=entry, qty=qty,
+                    sol_in=kw.pop("sol_in", 0.1),
+                    usd_in=kw.pop("usd_in", entry * qty),
+                    opened=kw.pop("opened", time.time() - 600),
+                    reason=kw.pop("reason", "copy:7cVy"), **kw)
+
+
+def _render(trader, prices, width=170, height=34, page="positions",
+            search=None, trades_scroll=0):
+    console = Console(record=True, width=width, height=height)
+    console.print(ui.build(
+        console, mode=None, daemon=True, ws_live=None, pushes=0, sol=150,
+        scan_n=1, scan_s=1.0, scan_age=1.0, tokens=[], trader=trader,
+        prices=prices, feed=[], n_wallets=1, roster={}, breaker="",
+        attach_mode=True, page=page, search=search,
+        trades_scroll=trades_scroll))
+    return console.export_text()
+
+
+# ------------------------------------------------------- keys and labels
+
+def test_page_three_is_positions_and_flow_moved_to_seven():
+    assert ui.page_key("3") == "positions"
+    assert ui.page_key("positions") == "positions"
+    assert ui.page_key("p") == "positions"
+    assert ui.page_label("3") == "page 3/7 positions"
+    assert ui.page_key("7") == "flow"
+    assert ui.page_key("feed") == "flow"
+    assert ui.page_key("wallets") == "flow"
+    assert ui.page_label("7") == "page 7/7 flow"
+    # page 6 keeps its aliases — "book" stays the trades ledger
+    assert ui.page_key("book") == "ledger"
+
+
+def test_positions_page_scroll_shares_the_ledger_offset():
+    from memehound.app import _top_flow_scrolls_after_key
+    scrolls, handled = _top_flow_scrolls_after_key(
+        "positions", (0, 0, 0, 0), "\x1b[5~", 170, 40)
+    assert handled and scrolls[1] > 0
+    scrolls, handled = _top_flow_scrolls_after_key(
+        "positions", scrolls, "\x1b[6~", 170, 40)
+    assert handled and scrolls[1] == 0
+
+
+# ------------------------------------------------------------- the order
+
+def test_book_orders_by_open_dollars_not_percent():
+    a = _pos("A", "SMALL", entry=0.001, qty=100)      # +900% but tiny $
+    b = _pos("B", "BIG", entry=0.01, qty=10000)       # +10% but big $
+    prices = {"A": 0.01, "B": 0.011}
+    rows = ui.ordered_positions_by_open_pnl({"A": a, "B": b}, prices)
+    assert [p.mint for p in rows] == ["B", "A"]
+
+
+# ---------------------------------------------------------------- guards
+
+def test_guard_ladder_words():
+    e = None
+    assert ui.position_guard_text(_pos(), e).plain == "stop -35%"
+    assert ui.position_guard_text(_pos(relook_arm="b"), e).plain \
+        == "stop -40%"
+    assert ui.position_guard_text(_pos(be_armed=True), e).plain \
+        == "floor entry"
+    assert ui.position_guard_text(_pos(took_profit=True), e).plain \
+        == "trail 30%"
+    assert ui.position_guard_text(
+        _pos(reason="slow-copy:w", took_profit=True), e).plain \
+        == "trail 45%"
+    assert ui.position_guard_text(
+        _pos(took_profit=True, blowoff_fired=True), e).plain \
+        == "trail 25%"
+    assert ui.position_guard_text(
+        _pos(contract="whale", took_profit=True, took_early=True,
+             peak_price=0.0015), e).plain == "trail 55%"
+    # the whale ratchet: 2x printed → the floor is the entry, and it
+    # outranks a trail line that sits below it
+    assert ui.position_guard_text(
+        _pos(contract="whale", peak_price=0.002), e).plain == "floor entry"
+    assert ui.position_guard_text(
+        _pos(contract="whale", took_profit=True, took_early=True,
+             peak_price=0.002), e).plain == "floor entry"
+    assert ui.position_guard_text(_pos(hold=True), e).plain == "rug only"
+    assert ui.position_guard_text(
+        _pos(risk_flags=["gmgn-rug-ratio"]), e).plain == "rug watch"
+
+
+def test_guard_reads_config_knobs_when_handed():
+    class E:
+        trail_pct = 20
+        stop_loss_pct = -50
+    assert ui.position_guard_text(_pos(), E()).plain == "stop -50%"
+    assert ui.position_guard_text(_pos(took_profit=True), E()).plain \
+        == "trail 20%"
+
+
+def test_contract_and_flag_cells():
+    assert ui.position_contract_text(_pos()).plain == "·"
+    assert ui.position_contract_text(
+        _pos(contract="whale", whale_arm="w")).plain == "whale W"
+    assert ui.position_contract_text(
+        _pos(whale_arm="c")).plain == "normal C"
+    assert ui.position_flags_text(_pos(reason="manual")).plain == "manual"
+    assert ui.position_flags_text(
+        _pos(reason="manual-ui")).plain == "manual"
+    assert ui.position_flags_text(
+        _pos(reason="convergence")).plain == "golden"
+    assert ui.position_flags_text(_pos(hold=True)).plain == "held"
+    assert ui.position_flags_text(_pos()).plain == ""
+
+
+# ------------------------------------------------------------ the render
+
+def _book(n_extra=0):
+    now = time.time()
+    positions = {
+        "M1": _pos("M1", "DOGWIF", entry=0.0001, qty=50000,
+                   reason="convergence", contract="whale", whale_arm="w",
+                   took_profit=True, took_early=True, peak_price=0.00025,
+                   opened=now - 3600),
+        "M2": _pos("M2", "CATE", entry=0.001, qty=3000, hold=True,
+                   opened=now - 7200),
+        "M3": _pos("M3", "PONKE", entry=0.01, qty=100, reason="manual",
+                   be_armed=True, opened=now - 600),
+    }
+    for i in range(n_extra):
+        positions[f"X{i}"] = _pos(f"X{i}", f"COIN{i}", entry=0.001,
+                                  qty=100)
+    bags = {"M9": {"symbol": "YOTS", "qty": 1000, "keep_px": 0.0001,
+                   "peak": 0.0002, "last_px": 0.00015,
+                   "last_px_t": now, "t": now - 3600,
+                   "from": "take-profit-half", "kind": "third-strike"}}
+    prices = {"M1": 0.0002, "M2": 0.0008, "M3": 0.013}
+    return _Trader(positions, bags), prices
+
+
+def test_positions_page_full_rows_money_strip_and_bags():
+    t, prices = _book()
+    out = _render(t, prices, width=170)
+    assert "page 3/7 positions" in out
+    assert "MONEY" in out                        # money strip identical
+    assert "POSITIONS" in out and "biggest open profit first" in out
+    for sym in ("DOGWIF", "CATE", "PONKE"):
+        assert sym in out
+    # the drop-ladder's full set at 170
+    for header in ("contract", "conv", "roster+watch", "mcap", "guard",
+                   "flags", "open$", "net$"):
+        assert header in out, header
+    assert "whale W" in out
+    assert "trail 55%" in out and "floor entry" in out and "rug only" in out
+    assert "golden" in out and "manual" in out and "held" in out
+    # bags are positions too — the compact second section
+    assert "BAGS" in out and "1 riding" in out
+    assert "YOTS" in out and "third-strike" in out
+    # banned-on-screen words stay off this page as well
+    for banned in ("honest", "era", "inflated", "fake"):
+        assert banned not in out.lower(), banned
+
+
+def test_positions_page_drop_ladder_narrow_widths():
+    t, prices = _book()
+    wide = _render(t, prices, width=208)
+    assert "roster+watch" in wide and "net$" in wide
+    mid = _render(t, prices, width=120)
+    # roster+watch, mcap and net$ pay for themselves only on wide bars
+    assert "roster+watch" not in mid and "net$" not in mid
+    assert "contract" in mid and "guard" in mid
+    # no mid-word chops on the guard words at the tight widths
+    for w in (150, 120, 100):
+        out = _render(t, prices, width=w)
+        assert "floor entry" in out
+        assert "floor entr " not in out
+        assert "guard" in out
+        # money columns never crop
+        assert "+" in out and "▲" in out
+    narrow = _render(t, prices, width=100)
+    assert "contract" not in narrow and "flags" not in narrow
+
+
+def test_positions_page_scrolls_and_reports_the_window():
+    t, prices = _book(n_extra=20)
+    out = _render(t, prices, width=170, height=18, trades_scroll=3)
+    assert "showing 4-" in out and "↑3" in out
+
+
+def test_positions_page_empty_book_says_so():
+    out = _render(_Trader(), {}, width=170)
+    assert "no open" in out and "no bags" in out
+
+
+def test_positions_page_search_line_and_card():
+    t, prices = _book()
+    out = _render(t, prices, width=170,
+                  search={"active": True, "text": "buy Abc", "status": ""})
+    assert "find" in out and "buy Abc▌" in out
+    card = {"kind": "card", "mint": "M" * 32, "symbol": "WIFARG",
+            "held": False, "bag": False, "price": 0.00042, "mcap": 420000,
+            "liq": 136000, "opens": 3, "closes": 3, "pnl": -4.2,
+            "stamps": {"score": 4,
+                       "taint": {"bundled": 2, "snipers": 5},
+                       "pros": {"sniper": 2},
+                       "whale_flow": {"whales_in": 3, "net": "holding"},
+                       "dev": {"exited_early": False}}}
+    out = _render(t, prices, width=170,
+                  search={"active": False, "card": card,
+                          "status": "refused: verdict red — buy! overrides"})
+    assert "WIFARG" in out and "not held" in out
+    assert "score 4" in out and "bundled 2 sniped 5" in out
+    assert "whales 3 holding" in out and "dev stayed" in out
+    assert "buys 3 · closes 3" in out and "$-4.20" in out
+    assert "refused: verdict red" in out
+    # the card takes the lower section; bags return when it closes
+    assert "BAGS" not in out
+
+
+def test_card_renders_dots_for_unknowns_never_guesses():
+    lines = ui.coin_card_panel({"mint": "M" * 32, "symbol": "X"})
+    console = Console(record=True, width=120)
+    console.print(lines)
+    out = console.export_text()
+    assert "price ·" in out and "mcap ·" in out and "liq ·" in out
+    assert "score ·" in out and "birth ·" in out and "dev ·" in out
+
+
+# ------------------------------------------- search parsing and matching
+
+def test_parse_search_submit_forms():
+    from memehound.app import _parse_search_submit
+    assert _parse_search_submit("Abc") == ("card", "Abc")
+    kind, p = _parse_search_submit("buy Mint111 0.2")
+    assert kind == "buy" and p == {"query": "Mint111", "sol": 0.2,
+                                   "force": False}
+    kind, p = _parse_search_submit("buy! Mint111")
+    assert kind == "buy" and p["force"] and p["sol"] is None
+    assert _parse_search_submit("buy")[0] == "error"
+    assert _parse_search_submit("buy m x")[0] == "error"
+    assert _parse_search_submit("buy m 99")[0] == "error"
+    assert _parse_search_submit("two words")[0] == "error"
+
+
+def test_search_matches_ticker_across_radar_book_and_ledger():
+    from memehound.app import _search_matches
+    tokens = [Token(mint="A" * 32, symbol="WIF", price_usd=0.1)]
+    positions = {"B" * 32: _pos("B" * 32, "WIF")}
+    closes = [{"mint": "C" * 32, "symbol": "CATE"}]
+    hits = _search_matches("wif", tokens, positions, closes)
+    assert {m for m, _ in hits} == {"A" * 32, "B" * 32}   # ambiguous
+    assert _search_matches("cate", tokens, positions, closes) \
+        == [("C" * 32, "CATE")]
+    # a pasted mint always matches itself
+    assert _search_matches("D" * 32, tokens, positions, closes) \
+        == [("D" * 32, "D" * 6)]
+
+
+# --------------------------------------------------- the command channel
+
+def test_ui_command_channel_carries_buy_mint_and_card(tmp_path):
+    from memehound.app import (_normalize_ui_command, append_ui_command,
+                               _read_ui_commands_since, _ui_commands_path)
+    mint = "M" * 32
+    assert _normalize_ui_command({"kind": "buy_mint", "mint": mint}) \
+        == {"kind": "buy_mint", "mint": mint, "force": False}
+    assert _normalize_ui_command({"kind": "buy_mint", "mint": mint,
+                                  "sol": 0.2, "force": True}) \
+        == {"kind": "buy_mint", "mint": mint, "force": True, "sol": 0.2}
+    # garbage never reaches the daemon: short mint, bad or oversized sol
+    assert _normalize_ui_command({"kind": "buy_mint", "mint": "short"}) \
+        is None
+    assert _normalize_ui_command({"kind": "buy_mint", "mint": mint,
+                                  "sol": "x"}) is None
+    assert _normalize_ui_command({"kind": "buy_mint", "mint": mint,
+                                  "sol": 99}) is None
+    assert _normalize_ui_command({"kind": "card", "mint": mint}) \
+        == {"kind": "card", "mint": mint}
+    assert _normalize_ui_command({"kind": "card"}) is None
+    # file roundtrip — the same path manual sell/hold rides
+    data = str(tmp_path)
+    assert append_ui_command(data, {"kind": "buy_mint", "mint": mint,
+                                    "force": True})
+    assert append_ui_command(data, {"kind": "card", "mint": mint})
+    _, commands = _read_ui_commands_since(_ui_commands_path(data), 0)
+    assert [c["kind"] for c in commands] == ["buy_mint", "card"]
+
+
+# ------------------------------------------------- the daemon buy verb
+
+class _V2Gate:
+    def __init__(self, why=""):
+        self.why = why
+
+    def reason(self, _mint):
+        return self.why
+
+
+class _BuyTrader:
+    executor = None
+
+    def __init__(self, hard=(), soft=(), ban=0.0, lineage=""):
+        self.positions = {}
+        self.micro_bags = {}
+        self.opened = []
+        self._hard = list(hard)
+        self._soft = list(soft)
+        self._ban = ban
+        self.v2gate = _V2Gate(lineage)
+
+    def hard_rug_reasons(self, _tok):
+        return list(self._hard)
+
+    def soft_rug_reasons(self, _tok):
+        return list(self._soft)
+
+    def rug_ban_left_s(self, _mint):
+        return self._ban
+
+    def _slot_full(self, _reason):
+        return False
+
+    async def open(self, tok, sol, reason, leader, sol_price):
+        self.opened.append((tok.mint, sol, reason, leader, sol_price))
+        self.positions[tok.mint] = object()
+        return True
+
+
+class _Audit:
+    def __init__(self):
+        self.rows = []
+
+    def write(self, *a, **kw):
+        self.rows.append((a, kw))
+
+
+def _buy_app(cfg, trader, tok):
+    from memehound.app import App
+    app = App.__new__(App)
+    app.cfg = cfg
+    app.trader = trader
+    app.audit = _Audit()
+    app.sol = 100.0
+    app.log = lambda *_: None
+    app._sync_pool_subs = lambda: None
+
+    async def resolve(_mint):
+        return tok
+    app.resolve_token = resolve
+    return app
+
+
+MINT = "N" * 32
+
+
+def _clean_tok():
+    return Token(mint=MINT, symbol="WIF", price_usd=0.01, safety=90.0,
+                 verdict="🟢", mint_renounced=True, freeze_renounced=True)
+
+
+def _replies(cfg):
+    import os
+    path = os.path.join(cfg.data_dir, "ui_replies.jsonl")
+    with open(path, encoding="utf-8") as f:
+        return [json.loads(line) for line in f]
+
+
+def test_manual_buy_mint_opens_with_reason_manual(cfg):
+    t = _BuyTrader()
+    app = _buy_app(cfg, t, _clean_tok())
+    assert asyncio.run(app.manual_buy_mint(MINT))
+    mint, sol, reason, leader, sol_price = t.opened[0]
+    assert (mint, reason, leader) == (MINT, "manual", "")
+    assert sol == cfg.copy.manual_buy_sol
+    rows = _replies(cfg)
+    assert rows[-1]["ok"] and "bought WIF" in rows[-1]["msg"]
+
+
+def test_manual_buy_soft_gate_refuses_verbatim_and_force_overrides(cfg):
+    tok = _clean_tok()
+    tok.safety = 10.0
+    tok.verdict = "🔴"
+    t = _BuyTrader(soft=["gmgn-rug-ratio"])
+    app = _buy_app(cfg, t, tok)
+    assert not asyncio.run(app.manual_buy_mint(MINT))
+    assert t.opened == []
+    msg = _replies(cfg)[-1]["msg"]
+    assert "verdict red" in msg and "gmgn-rug-ratio" in msg
+    assert "buy! overrides" in msg
+    # the force form steps past the soft gates — and says it did
+    assert asyncio.run(app.manual_buy_mint(MINT, force=True))
+    assert t.opened and t.opened[0][2] == "manual"
+    assert "forced past" in _replies(cfg)[-1]["msg"]
+
+
+def test_manual_buy_hard_gates_refuse_even_forced(cfg):
+    for trader in (_BuyTrader(hard=["gmgn-honeypot"]),
+                   _BuyTrader(ban=1800.0),
+                   _BuyTrader(lineage="rug-lineage")):
+        app = _buy_app(cfg, trader, _clean_tok())
+        assert not asyncio.run(app.manual_buy_mint(MINT, force=True))
+        assert trader.opened == []
+        msg = _replies(cfg)[-1]["msg"]
+        assert "no override" in msg
+
+
+def test_manual_buy_unverified_authorities_is_hard(cfg):
+    tok = _clean_tok()
+    tok.mint_renounced = None
+    t = _BuyTrader()
+    app = _buy_app(cfg, t, tok)
+    assert not asyncio.run(app.manual_buy_mint(MINT, force=True))
+    assert "authorities-unverified" in _replies(cfg)[-1]["msg"]
+
+
+def test_manual_buy_respects_size_argument_and_cap(cfg):
+    t = _BuyTrader()
+    app = _buy_app(cfg, t, _clean_tok())
+    assert asyncio.run(app.manual_buy_mint(MINT, sol=5.0))
+    assert t.opened[0][1] == cfg.copy.max_sol_per_trade
+
+
+def test_manual_positions_are_never_auto_evicted(cfg):
+    from memehound.trader import Trader
+    t = Trader.__new__(Trader)
+    assert not t._evictable(_pos(reason="manual"))
+    assert not t._evictable(_pos(reason="manual-ui"))
+    assert t._evictable(_pos(reason="fresh-green"))

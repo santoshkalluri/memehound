@@ -1,0 +1,9 @@
+[Unit]
+Description=Run the lane tuner weekly, Mondays 03:10 (quiet slot after the 02:12-02:54 nightlies)
+
+[Timer]
+OnCalendar=Mon *-*-* 03:10:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
