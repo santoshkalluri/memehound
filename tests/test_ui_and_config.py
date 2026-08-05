@@ -129,42 +129,63 @@ def test_meter_bands():
     assert ui.meter(0).plain.startswith("▱▱▱▱▱")
 
 
+ALL_PAGES = ("trade", "positions", "intel", "diag", "pulse", "ledger",
+             "bags", "flow")
+
+
 def test_top_keyboard_page_actions():
+    """The eight-page map (owner ruling 2026-08-05): positions 3->2, ops
+    2->3, bags NEW on 7, flow 7->8. Letters follow their page."""
     from memehound.app import _top_page_after_key
 
-    assert _top_page_after_key("trade", "2") == ("intel", False)
-    # page 3 = the full-length POSITIONS page (2026-08-05); the old flow
-    # board lives on 7 and keeps its letter key
-    assert _top_page_after_key("trade", "3") == ("positions", False)
-    assert _top_page_after_key("trade", "p") == ("positions", False)
-    assert _top_page_after_key("trade", "7") == ("flow", False)
-    assert _top_page_after_key("trade", "f") == ("flow", False)
+    assert _top_page_after_key("trade", "1") == ("trade", False)
+    assert _top_page_after_key("trade", "2") == ("positions", False)
+    assert _top_page_after_key("trade", "3") == ("intel", False)
     assert _top_page_after_key("trade", "4") == ("diag", False)
+    assert _top_page_after_key("trade", "5") == ("pulse", False)
+    assert _top_page_after_key("trade", "6") == ("ledger", False)
+    assert _top_page_after_key("trade", "7") == ("bags", False)
+    assert _top_page_after_key("trade", "8") == ("flow", False)
+    # letters ride along with their page
+    assert _top_page_after_key("trade", "p") == ("positions", False)
+    assert _top_page_after_key("trade", "i") == ("intel", False)
     assert _top_page_after_key("trade", "d") == ("diag", False)
+    assert _top_page_after_key("trade", "g") == ("bags", False)
+    assert _top_page_after_key("trade", "f") == ("flow", False)
+    assert _top_page_after_key("intel", "s") == ("ledger", False)
     assert _top_page_after_key("intel", "1") == ("trade", False)
+    # tab is unchanged by the move: still trade <-> ops, now 1 <-> 3
     assert _top_page_after_key("trade", "\t") == ("intel", False)
     assert _top_page_after_key("intel", "\t") == ("trade", False)
-    assert _top_page_after_key("trade", "\x1b[C") == ("intel", False)
-    assert _top_page_after_key("intel", "\x1b[C") == ("positions", False)
-    assert _top_page_after_key("positions", "\x1b[C") == ("diag", False)
-    assert _top_page_after_key("diag", "\x1b[C") == ("pulse", False)
-    assert _top_page_after_key("pulse", "\x1b[C") == ("ledger", False)
-    assert _top_page_after_key("ledger", "\x1b[C") == ("flow", False)
-    assert _top_page_after_key("flow", "\x1b[C") == ("trade", False)
-    assert _top_page_after_key("trade", "5") == ("pulse", False)
-    assert _top_page_after_key("intel", "s") == ("ledger", False)
-    assert _top_page_after_key("trade", "6") == ("ledger", False)
-    assert _top_page_after_key("intel", "\x1b[D") == ("trade", False)
-    assert _top_page_after_key("trade", "\x1b[D") == ("flow", False)
-    assert _top_page_after_key("trade", "\x1b[A") == ("flow", False)
-    assert _top_page_after_key("trade", "\x1b[B") == ("positions", False)
-    # on the book ↑/↓ belong to the row selection (2026-08-05) — even the
-    # page-nav fallback never yanks the owner off page 3; ←/→ still cycle
-    assert _top_page_after_key("positions", "\x1b[A") == ("positions", False)
-    assert _top_page_after_key("positions", "\x1b[B") == ("positions", False)
-    assert _top_page_after_key("positions", "\x1b[D") == ("intel", False)
     assert _top_page_after_key("trade", "x") == ("trade", False)
     assert _top_page_after_key("intel", "q") == ("intel", True)
+
+
+def test_arrows_are_destinations_not_a_cycle_from_every_page():
+    """The owner's complaint, pinned: "up arrow on page 3 didn't return to
+    page 1". Each arrow now has ONE address and gives the same answer from
+    all eight pages — including the two books, which used to eat up/down
+    for their row selection."""
+    from memehound.app import _top_page_after_key
+
+    for page in ALL_PAGES:
+        assert _top_page_after_key(page, "\x1b[A") == ("trade", False)
+        assert _top_page_after_key(page, "\x1b[B") == ("positions", False)
+        assert _top_page_after_key(page, "\x1b[D") == ("bags", False)
+        assert _top_page_after_key(page, "\x1b[C") == ("positions", False)
+
+
+def test_books_no_longer_swallow_the_arrow_keys():
+    """Row movement lives on j/k, PgUp/PgDn and the wheel so the arrows can
+    reach the page map from inside both books."""
+    from memehound.app import _book_cursor_after_key
+
+    for arrow in ("\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D"):
+        assert _book_cursor_after_key(5, arrow, 40) is None
+    assert _book_cursor_after_key(5, "j", 40) == 6
+    assert _book_cursor_after_key(5, "k", 40) == 4
+    assert _book_cursor_after_key(5, "\x1b[6~", 40) == 15
+    assert _book_cursor_after_key(5, "\x1b[5~", 40) == 0
 
 
 def test_watch_trade_action_keys_parse_buy_and_fractional_sells():
@@ -607,18 +628,24 @@ def test_top_keyboard_mouse_reporting_uses_original_stdout(monkeypatch):
 
 
 def test_diag_page_key_and_label():
-    assert ui.page_key("3") == "positions"
+    assert ui.page_key("2") == "positions"
     assert ui.page_key("positions") == "positions"
     assert ui.page_key("p") == "positions"
-    assert ui.page_label("positions") == "page 3/7 positions"
-    assert ui.page_key("7") == "flow"
+    assert ui.page_label("positions") == "page 2/8 positions"
+    assert ui.page_key("8") == "flow"
     assert ui.page_key("flow") == "flow"
     assert ui.page_key("feed") == "flow"
-    assert ui.page_label("flow") == "page 7/7 flow"
+    assert ui.page_key("f") == "flow"
+    assert ui.page_label("flow") == "page 8/8 flow"
+    assert ui.page_key("7") == "bags"
+    assert ui.page_key("bags") == "bags"
+    assert ui.page_key("tails") == "bags"
+    assert ui.page_key("g") == "bags"
+    assert ui.page_label("bags") == "page 7/8 bags"
     assert ui.page_key("4") == "diag"
     assert ui.page_key("diag") == "diag"
     assert ui.page_key("diagnostics") == "diag"
-    assert ui.page_label("diag") == "page 4/7 diag"
+    assert ui.page_label("diag") == "page 4/8 diag"
 
 
 def test_gmgn_cell_summarizes_relevant_signals():
@@ -1045,11 +1072,11 @@ def test_ops_page_replaces_intel_table_at_wide_width():
         console, mode=None, daemon=True, ws_live=None, pushes=0,
         sol=80.0, scan_n=1, scan_s=7.0, scan_age=35.0, tokens=[tok],
         trader=Trader(), prices={}, feed=[], n_wallets=0, breaker="",
-        attach_mode=True, roster={}, page="2"))
+        attach_mode=True, roster={}, page="3"))
     out = console.export_text()
     # page 2 is now the ops view (positions + launches + happenings), not the
     # old intelligence table which merely duplicated page 1's radar signals.
-    assert "page 2/7 ops" in out
+    assert "page 3/8 ops" in out
     assert "GROWTH BOARD" in out
     assert "TRADE LEDGER" not in out
     assert "HAPPENINGS" not in out
@@ -1133,7 +1160,7 @@ def test_build_renders_trade_and_intel_pages():
         intel_console, mode=None, daemon=True, ws_live=None, pushes=0,
         sol=80.0, scan_n=1, scan_s=12.0, scan_age=2.0, tokens=[tok],
         trader=Trader(), prices={}, feed=[], n_wallets=0, breaker="",
-        attach_mode=True, roster={}, page="2"))
+        attach_mode=True, roster={}, page="3"))
     intel = intel_console.export_text()
 
     diag_console = Console(record=True, width=160, height=36)
@@ -1148,7 +1175,7 @@ def test_build_renders_trade_and_intel_pages():
         )))
     diag = diag_console.export_text()
 
-    assert "page 1/7 trade" in trade
+    assert "page 1/8 trade" in trade
     assert "made today -$3.25" in trade      # MONEY strip, the one day number
     assert "day pnl" not in trade            # was the same variable twice
     assert "total pnl $-65.00" in trade
@@ -1160,12 +1187,12 @@ def test_build_renders_trade_and_intel_pages():
     assert "signals:" not in trade
     assert "5m" in trade and "30m" in trade and "1h" in trade
     assert "gmgn flow" not in trade
-    assert "page 2/7 ops" in intel
+    assert "page 3/8 ops" in intel
     assert "GROWTH BOARD" in intel
     assert "TRADE LEDGER" not in intel
     assert "HAPPENINGS" not in intel
     assert "SMART WALLETS" not in intel
-    assert "page 4/7 diag" in diag
+    assert "page 4/8 diag" in diag
     assert "DIAGNOSTICS" in diag
     assert "main rpc" in diag
 
@@ -1216,7 +1243,7 @@ def test_diag_page_replaces_positions_with_api_diagnostic_sections():
         diagnostics=diagnostics))
     out = console.export_text()
 
-    assert "page 4/7 diag" in out
+    assert "page 4/8 diag" in out
     assert "API" in out
     assert "main rpc" in out
     assert "jupiter sol" in out
@@ -1333,7 +1360,7 @@ def test_ops_page_shows_happenings_not_flow_panels():
         console, mode=None, daemon=True, ws_live=None, pushes=0,
         sol=80.0, scan_n=1, scan_s=12.0, scan_age=2.0, tokens=[],
         trader=Trader(), prices={}, feed=feed, n_wallets=0, breaker="",
-        attach_mode=True, roster=roster, page="2"))
+        attach_mode=True, roster=roster, page="3"))
     out = console.export_text()
 
     # page 2 is the GROWTH BOARD alone now
@@ -1443,7 +1470,7 @@ def test_flow_page_shows_feed_and_smart_wallets_with_room():
         page="flow"))
     out = console.export_text()
 
-    assert "page 7/7 flow" in out
+    assert "page 8/8 flow" in out
     assert "FEED" in out
     assert "scan #1" in out
     assert "TRADES" in out
@@ -1495,10 +1522,10 @@ def test_ops_page_renders_at_live_terminal_width():
         console, mode=None, daemon=True, ws_live=None, pushes=0,
         sol=80.0, scan_n=1, scan_s=12.0, scan_age=2.0, tokens=[tok],
         trader=Trader(), prices={}, feed=[], n_wallets=0, breaker="",
-        attach_mode=True, roster={}, page="2"))
+        attach_mode=True, roster={}, page="3"))
     out = console.export_text()
 
-    assert "page 2/7 ops" in out
+    assert "page 3/8 ops" in out
     assert "GROWTH BOARD" in out
     assert "TRADE LEDGER" not in out
     assert "HAPPENINGS" not in out

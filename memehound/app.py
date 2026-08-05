@@ -364,50 +364,46 @@ def _top_page_after_key(page: str | int | None,
                         key: str) -> tuple[str, bool]:
     """Return (page, quit_viewer) after one top-viewer keypress."""
     current = ui.page_key(page)
-    pages = ("trade", "intel", "positions", "diag", "pulse", "ledger",
-             "flow")
-    idx = pages.index(current)
     if key in ("q", "Q"):
         return current, True
+    # THE MAP (owner ruling 2026-08-05). Numbers 1-8 address every page;
+    # letters follow their page wherever it moves.
     if key in ("1", "t", "T"):
         return "trade", False
-    if key in ("2", "i", "I"):
-        return "intel", False
-    # page 3 is the full-length POSITIONS page (2026-08-05); the old flow
-    # board moved to 7 and keeps its letter key
-    if key in ("3", "p", "P"):
+    if key in ("2", "p", "P"):
         return "positions", False
+    if key in ("3", "i", "I"):
+        return "intel", False
     if key in ("4", "d", "D"):
         return "diag", False
     if key == "5":
         return "pulse", False
     # 's' opens the TRADES page (all my buys & sells). On page 1, 's' arms the
     # manual-sell two-key action and is consumed before this handler runs, so
-    # here it only fires on pages 2-7 — the user's "press s to see my trades".
+    # here it only fires on pages 2-8 — the user's "press s to see my trades".
     if key in ("6", "s", "S"):
         return "ledger", False
-    if key in ("7", "f", "F"):
+    if key in ("7", "g", "G"):
+        return "bags", False
+    if key in ("8", "f", "F"):
         return "flow", False
-    if key == "\x1b[C":
-        return pages[(idx + 1) % len(pages)], False
-    if key == "\x1b[D":
-        return pages[(idx - 1) % len(pages)], False
-    if key == "\x1b[B":
-        if current == "trade":
-            # down from page 1 opens the full book — the expansion of the
-            # POSITIONS panel the cursor is sitting on
-            return "positions", False
-        if current == "positions":
-            # on the book ↑/↓ belong to the row selection (handled before
-            # page nav in the viewer); even as a fallback they never
-            # yank the owner off the page — ←/→ and numbers change pages
-            return "positions", False
-        return pages[(idx + 1) % len(pages)], False
+    # ARROWS ARE DESTINATIONS, NOT A CYCLE (owner 2026-08-05: "up arrow on
+    # page 3 didn't return to page 1"). A cycling arrow puts a different
+    # page under the same key depending on where you already stand, which
+    # is precisely the confusion being removed. Each arrow has one address
+    # and gives the same answer from all eight pages — including the two
+    # books, where row movement now lives on j/k, PgUp/PgDn and the wheel.
     if key == "\x1b[A":
-        if current == "positions":
-            return "positions", False
-        return pages[(idx - 1) % len(pages)], False
+        return "trade", False           # up    → page 1, from anywhere
+    if key == "\x1b[B":
+        return "positions", False       # down  → open the book (page 2)
+    if key == "\x1b[D":
+        return "bags", False            # left  → the tails (page 7)
+    if key == "\x1b[C":
+        return "positions", False       # right → the book (page 2)
     if key == "\t":
+        # unchanged by the 08-05 move: tab still toggles trade ↔ ops, which
+        # now reads 1 ↔ 3 instead of 1 ↔ 2
         return ("intel" if current == "trade" else "trade"), False
     return current, False
 
@@ -469,7 +465,7 @@ def _top_tail_line_count(page: str | int | None, *scrolls: int) -> int:
 
 def _flow_panel_at_mouse(x: int, y: int, width: int,
                          height: int) -> str | None:
-    """Map SGR mouse coordinates to the page-3 panel under the cursor."""
+    """Map SGR mouse coordinates to the page-8 flow panel under the cursor."""
     if width <= 0 or height <= 0:
         return None
     if x < 1 or y < 1 or x > width:
@@ -495,7 +491,7 @@ def _top_flow_scrolls_after_key(page: str | int | None, scrolls, key: str,
                                 width: int,
                                 height: int) -> tuple[tuple[int, int, int, int],
                                                       bool]:
-    """Return page-3 panel scroll offsets after one key or mouse event."""
+    """Return page-8 flow panel scroll offsets after one key or mouse event."""
     feed_scroll, trades_scroll, memehound_scroll, wallets_scroll = (
         _normal_flow_scrolls(scrolls)
     )
@@ -674,7 +670,7 @@ def _normalize_ui_command(command) -> dict | None:
         mint = str(command.get("mint") or "").strip()
         return {"kind": "hold", "mint": mint} if mint else None
     if kind == "buy_mint":
-        # operator "put money" from the page-3 search: paper open by mint.
+        # operator "put money" from the page-2 search: paper open by mint.
         # force rides along for the soft gates; the hard gates ignore it.
         mint = str(command.get("mint") or "").strip()
         if not mint or len(mint) < 25:
@@ -691,7 +687,7 @@ def _normalize_ui_command(command) -> dict | None:
             out["sol"] = sol
         return out
     if kind == "card":
-        # page-3 coin search: the daemon answers on ui_replies.jsonl
+        # page-2 coin search: the daemon answers on ui_replies.jsonl
         mint = str(command.get("mint") or "").strip()
         return {"kind": "card", "mint": mint} if mint else None
     if kind != "sell":
@@ -732,7 +728,7 @@ def _ui_command_for_trade_action(action, selected_mint: str | None):
 
 def _search_matches(query: str, tokens=None, positions=None,
                     closes=None) -> list[tuple[str, str]]:
-    """(mint, symbol) candidates for the page-3 coin search.
+    """(mint, symbol) candidates for the page-2 coin search.
 
     A pasted mint (25+ chars) matches itself; a ticker matches case-
     insensitively across the radar board, the open book and the ledger's
@@ -770,7 +766,7 @@ def _search_matches(query: str, tokens=None, positions=None,
 
 
 def _parse_search_submit(text: str):
-    """Parse the page-3 command line: ('card', query) for a lookup,
+    """Parse the page-2 command line: ('card', query) for a lookup,
     ('buy', {query, sol, force}) for a money order,
     ('sell', {query, fraction, label}) / ('hold', query) for the exits,
     ('error', msg)."""
@@ -835,14 +831,20 @@ def _match_held_position(query: str, positions):
 
 def _book_cursor_after_key(cursor: int, key: str, total: int,
                            page_step: int = 10):
-    """Page-3 selection movement: ↑/↓ (and j/k, the wheel, PgUp/PgDn)
-    move the cursor one row (or one step); None = not a selection key.
+    """Book selection movement, shared by the positions book (page 2) and
+    the bags book (page 7): j/k, the wheel and PgUp/PgDn move the cursor
+    one row (or one step); None = not a selection key.
+
+    THE ARROWS ARE NOT HERE ANY MORE (owner ruling 2026-08-05). They used
+    to move this cursor, which is why ↑ could not return to page 1 from a
+    book — the book ate it before the page map ever saw it. ↑/↓/←/→ are
+    now page jumps on every page without exception, and row movement lives
+    on the keys that already did the same job beside them.
 
     The cursor CLAMPS at both ends instead of wrapping, and the viewport
     follows it at render time (position_window keeps the selected row
     inside the window) — standard list-follow behavior."""
-    deltas = {"\x1b[A": -1, "k": -1, "K": -1,
-              "\x1b[B": 1, "j": 1, "J": 1,
+    deltas = {"k": -1, "K": -1, "j": 1, "J": 1,
               "\x1b[5~": -page_step, "\x1b[6~": page_step}
     wheel = _mouse_wheel_delta(key)
     if wheel is not None:
@@ -1328,7 +1330,7 @@ def recent_signals(cfg, trader, limit: int = 4) -> list[dict]:
     """The loud stuff, newest first, for the page-1 SIGNALS strip:
     🌕 mooner flags · ⚡ pile-in entries · 💎 convergence entries.
     Works in the daemon AND the passive viewer (files + cached rows only).
-    5s TTL — page-2 profiling showed per-frame reparses at 5.7% CPU."""
+    5s TTL — page-3 profiling showed per-frame reparses at 5.7% CPU."""
     now_t = time.time()
     if now_t - _signals_cache["t"] < 5.0:
         return _signals_cache["rows"][:limit]
@@ -1476,7 +1478,7 @@ class App:
                 self.rpc, ttl_s=float(getattr(fcfg, "cache_s", 30)))
         self.loglines: deque[str] = deque(maxlen=30)
         self.launchlane = None          # set in watch() when the lane runs
-        # page-2 growth board: mint -> today's-move tracker, persisted so a
+        # page-3 growth board: mint -> today's-move tracker, persisted so a
         # restart doesn't reset the board. {mint: {symbol, birth_mcap, birth_t,
         # peak_mcap, last_mcap, last_t, day_base_mcap, day_base_t, chg24,
         # age_min, approx}}  approx = we did NOT catch its on-launchpad birth
@@ -1637,7 +1639,7 @@ class App:
         # same two-engines-one-book rule the flags above protect
         self.trader.ghost.enabled = False
         # the daemon is the sole DB-retention enforcer: a viewer sweeping
-        # caps too burned 14%+ CPU and raced the daemon (page-2 profile)
+        # caps too burned 14%+ CPU and raced the daemon (page-3 profile)
         db = getattr(self.audit, "_db", None)
         if db is not None:
             db.enforce_retention = False
@@ -1774,7 +1776,7 @@ class App:
         """Paper-safe dashboard action: sell a fraction of a specific mint.
 
         Every outcome — the fill or the refusal reason — goes back to the
-        viewer on ui_replies.jsonl so the owner SEES it on page 3 instead
+        viewer on ui_replies.jsonl so the owner SEES it on page 2 instead
         of hunting watch.log."""
         def reply(ok: bool, msg: str) -> bool:
             self.log(("🖐 " if ok else "⛔ ") + f"manual SELL {label}: {msg}")
@@ -1820,7 +1822,7 @@ class App:
 
     async def manual_buy_mint(self, mint: str, sol: float | None = None,
                               force: bool = False) -> bool:
-        """Operator "put money" from the page-3 search: paper open with
+        """Operator "put money" from the page-2 search: paper open with
         reason `manual`, era-2 jup pricing through the normal open() path.
 
         Safety still judges. HARD gates refuse even the force form:
@@ -2036,7 +2038,7 @@ class App:
                    self.scanner.last_scan_s, top_series,
                    ws_mb=round(ws_mb, 1))
         # publish the growth board so the passive `top` viewer can render
-        # page 2 without an engine (same pattern as radar.json)
+        # page 3 without an engine (same pattern as radar.json)
         self._update_growth()
         try:
             rows = self.growth_board()
@@ -3384,14 +3386,18 @@ async def cmd_top(app: App):
     wallets_scroll = 0
     position_cursor = 0
     position_scroll = 0
-    # page-3 book selection: its own cursor + scroll (the page-1 pair
+    # page-2 book selection: its own cursor + scroll (the page-1 pair
     # above orders by pnl %, the book orders by open dollars — sharing a
     # cursor across two orderings would select different coins per page).
     # The viewport FOLLOWS the cursor: book_state_for() below keeps the
     # selected row inside the rendered window.
     book_cursor = 0
     book_scroll = 0
-    # page-3 coin search: the viewer stays passive — lookups and money
+    # page-7 bags book: its own cursor + scroll for the same reason — the
+    # tails are ranked by value at mark, an ordering no other page shares.
+    bag_cursor = 0
+    bag_scroll = 0
+    # page-2 coin search: the viewer stays passive — lookups and money
     # orders go out on ui_commands.jsonl, the daemon answers on
     # ui_replies.jsonl and this state renders whatever came back
     search = {"active": False, "text": "", "status": "", "card": None,
@@ -3429,7 +3435,7 @@ async def cmd_top(app: App):
                             search["status"] = ""
                     elif row.get("kind") in ("buy_reply", "sell_reply",
                                              "hold_reply"):
-                        # fills and refusals land on the page-3 status
+                        # fills and refusals land on the page-2 status
                         # line verbatim — the owner sees the outcome
                         # without hunting watch.log
                         search["status"] = str(row.get("msg") or "")
@@ -3583,7 +3589,7 @@ async def cmd_top(app: App):
             t.positions, prices)]
 
     def book_state_for(t) -> str | None:
-        """Selected mint on the page-3 book, with the viewport following
+        """Selected mint on the page-2 book, with the viewport following
         the cursor (list-follow: the window only shifts when the cursor
         walks past an edge). Shares positions_book_max_rows with build()
         so the keyboard's window never drifts from the rendered one."""
@@ -3607,6 +3613,28 @@ async def cmd_top(app: App):
         elif book_cursor >= book_scroll + max_rows:
             book_scroll = book_cursor - max_rows + 1
         return mints[book_cursor]
+
+    def bag_mints(t) -> list[str]:
+        return [r["mint"] for r in ui.micro_bag_rows(t, prices)]
+
+    def bag_state_for(t) -> str | None:
+        """Selected mint on the page-7 bags book — the same list-follow
+        rule as the positions book, sharing bags_book_max_rows with
+        build() so the keyboard and the render agree on the window."""
+        nonlocal bag_cursor, bag_scroll
+        mints = bag_mints(t)
+        if not mints:
+            bag_cursor = 0
+            bag_scroll = 0
+            return None
+        bag_cursor = max(0, min(bag_cursor, len(mints) - 1))
+        max_rows = ui.bags_book_max_rows(console.height)
+        bag_scroll = max(0, min(bag_scroll, max(0, len(mints) - max_rows)))
+        if bag_cursor < bag_scroll:
+            bag_scroll = bag_cursor
+        elif bag_cursor >= bag_scroll + max_rows:
+            bag_scroll = bag_cursor - max_rows + 1
+        return mints[bag_cursor]
 
     # ledger closes only change when the ledger file does — cache the parsed
     # rows on its (mtime_ns, size) instead of re-reading ~1 MB every tick
@@ -3654,6 +3682,8 @@ async def cmd_top(app: App):
         selected_mint = selected_mint_for(t)
         on_book = ui.page_key(app.page) == "positions"
         book_mint = book_state_for(t) if on_book else None
+        bag_mint = (bag_state_for(t)
+                    if ui.page_key(app.page) == "bags" else None)
         ranked, meta = load_radar(os.path.join(data, RADAR_FILE))
         try:
             tail_n = _top_tail_line_count(app.page, feed_scroll,
@@ -3704,6 +3734,8 @@ async def cmd_top(app: App):
             search=search,
             book_selected_mint=book_mint,
             book_scroll=book_scroll,
+            bag_selected_mint=bag_mint,
+            bag_scroll=bag_scroll,
         )
 
     await refresh_prices()
@@ -3766,14 +3798,26 @@ async def cmd_top(app: App):
                             key = keys.read_key()
                             continue
                         if on_positions:
-                            # ↑/↓ (j/k, wheel, PgUp/PgDn) move the book
-                            # selection; the viewport follows the cursor
-                            # at render. ←/→ and the numbers change pages.
+                            # j/k, the wheel and PgUp/PgDn move the book
+                            # selection; the viewport follows the cursor at
+                            # render. All four ARROWS change pages now, on
+                            # this page like every other (2026-08-05).
                             nxt = _book_cursor_after_key(
                                 book_cursor, key,
                                 len(trader_cache.get().positions))
                             if nxt is not None:
                                 book_cursor = nxt
+                                key = keys.read_key()
+                                continue
+                        if ui.page_key(app.page) == "bags":
+                            # the tails book moves on the same keys as the
+                            # positions book — two books, one set of reflexes
+                            nxt = _book_cursor_after_key(
+                                bag_cursor, key,
+                                len(getattr(trader_cache.get(),
+                                            "micro_bags", None) or {}))
+                            if nxt is not None:
+                                bag_cursor = nxt
                                 key = keys.read_key()
                                 continue
                         if key in ("r", "R"):
@@ -4431,14 +4475,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--headless", action="store_true",
                    help="log lines instead of the dashboard")
     p.add_argument("--page", default="trade",
-                   choices=("1", "2", "3", "4", "5", "6", "7", "trade",
-                            "intel", "intelligence", "signals", "gmgn",
-                            "positions", "pos", "open", "flow",
-                            "feed", "wallets", "overview", "diag",
+                   choices=("1", "2", "3", "4", "5", "6", "7", "8",
+                            "trade", "intel", "intelligence", "signals",
+                            "gmgn", "ops", "positions", "pos", "open",
+                            "flow", "feed", "wallets", "overview", "diag",
                             "diagnostics", "doctor", "health", "pulse",
-                            "ledger", "trades", "book"),
-                   help="dashboard page: 1/trade, 2/intel, 3/positions, "
-                        "4/diag, 5/pulse, 6/trades, 7/flow")
+                            "ledger", "trades", "book", "bags", "bag",
+                            "tails", "remainders"),
+                   help="dashboard page: 1/trade, 2/positions, 3/ops, "
+                        "4/diag, 5/pulse, 6/trades, 7/bags, 8/flow")
     sub.add_parser("report", help="PnL + shadow-ledger signal quality")
     sub.add_parser("brief", help="write data/briefs/<date>.md morning brief")
     p = sub.add_parser("hold", help="toggle operator-HOLD on an open position"
@@ -4466,14 +4511,15 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("top", help="live dashboard attached to the watch daemon "
                                    "(read-only, Ctrl-C to detach)")
     p.add_argument("--page", default="trade",
-                   choices=("1", "2", "3", "4", "5", "6", "7", "trade",
-                            "intel", "intelligence", "signals", "gmgn",
-                            "positions", "pos", "open", "flow",
-                            "feed", "wallets", "overview", "diag",
+                   choices=("1", "2", "3", "4", "5", "6", "7", "8",
+                            "trade", "intel", "intelligence", "signals",
+                            "gmgn", "ops", "positions", "pos", "open",
+                            "flow", "feed", "wallets", "overview", "diag",
                             "diagnostics", "doctor", "health", "pulse",
-                            "ledger", "trades", "book"),
-                   help="dashboard page: 1/trade, 2/intel, 3/positions, "
-                        "4/diag, 5/pulse, 6/trades, 7/flow")
+                            "ledger", "trades", "book", "bags", "bag",
+                            "tails", "remainders"),
+                   help="dashboard page: 1/trade, 2/positions, 3/ops, "
+                        "4/diag, 5/pulse, 6/trades, 7/bags, 8/flow")
     _add_wallet_control_parser(sub)
     return ap
 

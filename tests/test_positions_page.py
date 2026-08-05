@@ -62,15 +62,21 @@ def _render(trader, prices, width=170, height=34, page="positions",
 
 # ------------------------------------------------------- keys and labels
 
-def test_page_three_is_positions_and_flow_moved_to_seven():
-    assert ui.page_key("3") == "positions"
+def test_positions_moved_to_key_two_and_flow_to_eight():
+    """2026-08-05: the book the owner works most took the near key.
+    positions 3->2, ops 2->3, bags NEW on 7, flow 7->8."""
+    assert ui.page_key("2") == "positions"
     assert ui.page_key("positions") == "positions"
     assert ui.page_key("p") == "positions"
-    assert ui.page_label("3") == "page 3/7 positions"
-    assert ui.page_key("7") == "flow"
+    assert ui.page_label("2") == "page 2/8 positions"
+    assert ui.page_key("3") == "intel"
+    assert ui.page_label("3") == "page 3/8 ops"
+    assert ui.page_key("8") == "flow"
     assert ui.page_key("feed") == "flow"
     assert ui.page_key("wallets") == "flow"
-    assert ui.page_label("7") == "page 7/7 flow"
+    assert ui.page_label("8") == "page 8/8 flow"
+    assert ui.page_key("7") == "bags"
+    assert ui.page_label("7") == "page 7/8 bags"
     # page 6 keeps its aliases — "book" stays the trades ledger
     assert ui.page_key("book") == "ledger"
 
@@ -91,23 +97,23 @@ def test_positions_page_no_longer_rides_the_ledger_offset():
 
 def test_book_cursor_moves_and_clamps_at_both_edges():
     from memehound.app import _book_cursor_after_key
-    # ↑/↓ and j/k move one row; the cursor clamps, never wraps
-    assert _book_cursor_after_key(0, "\x1b[B", 5) == 1
+    # j/k move one row; the cursor clamps, never wraps. The ARROWS left
+    # this handler on 2026-08-05 — they are page jumps on every page now.
     assert _book_cursor_after_key(1, "j", 5) == 2
-    assert _book_cursor_after_key(2, "\x1b[A", 5) == 1
     assert _book_cursor_after_key(1, "k", 5) == 0
-    assert _book_cursor_after_key(0, "\x1b[A", 5) == 0     # top edge
-    assert _book_cursor_after_key(4, "\x1b[B", 5) == 4     # bottom edge
+    assert _book_cursor_after_key(0, "k", 5) == 0     # top edge
+    assert _book_cursor_after_key(4, "j", 5) == 4     # bottom edge
     # PgUp/PgDn step; the wheel moves the selection too
     assert _book_cursor_after_key(0, "\x1b[6~", 30) == 10
     assert _book_cursor_after_key(10, "\x1b[5~", 30) == 0
     assert _book_cursor_after_key(3, "\x1b[<64;5;5M", 30) == 2   # wheel up
     assert _book_cursor_after_key(3, "\x1b[<65;5;5M", 30) == 4   # wheel down
     # not a selection key → None (falls through to page keys)
-    assert _book_cursor_after_key(3, "\x1b[C", 30) is None
+    for arrow in ("\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D"):
+        assert _book_cursor_after_key(3, arrow, 30) is None
     assert _book_cursor_after_key(3, "5", 30) is None
     # empty book pins to 0
-    assert _book_cursor_after_key(7, "\x1b[B", 0) == 0
+    assert _book_cursor_after_key(7, "j", 0) == 0
 
 
 def test_book_viewport_follows_the_selection():
@@ -222,7 +228,7 @@ def _book(n_extra=0):
 def test_positions_page_full_rows_money_strip_and_bags():
     t, prices = _book()
     out = _render(t, prices, width=170)
-    assert "page 3/7 positions" in out
+    assert "page 2/8 positions" in out
     assert "MONEY" in out                        # money strip identical
     assert "POSITIONS" in out and "biggest open profit first" in out
     for sym in ("DOGWIF", "CATE", "PONKE"):

@@ -29,7 +29,7 @@ from .models import evidence_card, leader_badge
 SUB = "₀₁₂₃₄₅₆₇₈₉"
 WIDE_AT = 118          # columns needed for the two-pane layout + full table
 INTEL_CONTEXT_AT = 140  # columns needed for dense intel + source context
-INTEL_VERBOSE_AT = 202  # columns needed for page-2 source-context columns
+INTEL_VERBOSE_AT = 202  # columns needed for page-3 source-context columns
 LANES_AT = 140         # columns needed for the page-1 LANES side panel
 LANES_W = 52           # side panel width; positions keep >= the tested 88 cols
 LINE_RE = re.compile(r"^(\d\d:\d\d:\d\d)\s+(.*)$")
@@ -244,34 +244,50 @@ def move_cell(value) -> Text:
 
 
 def page_key(page: str | int | None) -> str:
+    # THE MAP (owner ruling 2026-08-05, eight pages): the two books the
+    # owner actually works — positions and bags — get the near keys, and
+    # the boards move out of their way. positions 3→2, ops 2→3 (a straight
+    # swap), bags is NEW on 7, flow 7→8. Letters follow their page, so
+    # `p` still means positions and `f` still means flow wherever they land.
+    # Every letter the KEYBOARD accepts resolves here too, so `--page f`
+    # and pressing `f` land on the same page. `f` and `d` and `i` were
+    # missing before and silently fell through to page 1.
     p = str(page or "trade").lower()
-    if p in {"7", "flow", "feed", "wallets", "overview"}:
+    if p in {"8", "flow", "feed", "wallets", "overview", "f"}:
         return "flow"
+    if p in {"7", "bags", "bag", "tails", "remainders", "g"}:
+        return "bags"
     if p in {"6", "ledger", "trades", "book", "s"}:
         return "ledger"
     if p in {"5", "pulse", "brain", "mission"}:
         return "pulse"
-    if p in {"4", "diag", "diagnostics", "doctor", "health"}:
+    if p in {"4", "diag", "diagnostics", "doctor", "health", "d"}:
         return "diag"
-    if p in {"3", "positions", "pos", "open", "p"}:
-        return "positions"
-    if p in {"2", "intel", "intelligence", "signals", "gmgn"}:
+    if p in {"3", "intel", "intelligence", "signals", "gmgn", "ops", "i"}:
         return "intel"
+    if p in {"2", "positions", "pos", "open", "p"}:
+        return "positions"
     return "trade"
 
 
 def page_label(page: str | int | None) -> str:
-    # page 3 became the full-length POSITIONS page (2026-08-05); the old
-    # page-3 flow board moved to key 7 — its behavior rides page_key("flow")
-    # so nothing else had to learn the new number
     page = page_key(page)
-    labels = {"flow": "page 7/7 flow",
-              "ledger": "page 6/7 trades",
-              "pulse": "page 5/7 pulse",
-              "diag": "page 4/7 diag",
-              "positions": "page 3/7 positions",
-              "intel": "page 2/7 ops"}
-    return labels.get(page, "page 1/7 trade")
+    labels = {"flow": "page 8/8 flow",
+              "bags": "page 7/8 bags",
+              "ledger": "page 6/8 trades",
+              "pulse": "page 5/8 pulse",
+              "diag": "page 4/8 diag",
+              "intel": "page 3/8 ops",
+              "positions": "page 2/8 positions"}
+    return labels.get(page, "page 1/8 trade")
+
+
+# The arrow map, in words, for the header hint and the books' command bar.
+# Arrows are DESTINATIONS, not a cycle (owner 2026-08-05: "up arrow on
+# page 3 didn't return to page 1"). A cycling arrow means the same key
+# lands somewhere different depending on where you stand — that is the
+# confusion being removed. Each arrow now has exactly one address.
+NAV_HINT = "↑ page 1 · ← bags · → positions · 1-8 pages"
 
 
 def gmgn_cell(tok, compact: bool = False) -> Text:
@@ -829,6 +845,14 @@ def selected_position_for_panel(positions, selected_mint: str | None,
     return rows[0] if rows else None
 
 
+def _row_mint(row) -> str:
+    """Mint of a book row — positions are objects, bag rows are dicts, and
+    both books share one viewport-follow rule."""
+    if isinstance(row, dict):
+        return str(row.get("mint") or "")
+    return str(getattr(row, "mint", "") or "")
+
+
 def position_window(rows: list, selected_mint: str | None,
                     max_rows: int | None = None,
                     scroll: int = 0) -> tuple[list, int, int]:
@@ -839,7 +863,7 @@ def position_window(rows: list, selected_mint: str | None,
     scroll = max(0, min(int(scroll or 0), total - max_rows))
     if selected_mint:
         for i, pos in enumerate(rows):
-            if pos.mint == selected_mint:
+            if _row_mint(pos) == selected_mint:
                 if i < scroll:
                     scroll = i
                 elif i >= scroll + max_rows:
@@ -1336,7 +1360,7 @@ def positions_panel(trader, prices: dict, now: float | None = None,
         total=total_positions, badge=sel_badge), t, *card)
 
 
-# ---------------------------------------------- page 3: the open book
+# ---------------------------------------------- page 2: the open book
 # The full-length POSITIONS page: every open position, one row each, no
 # corner-panel truncation. Money columns are fixed and never crop; the
 # via column flexes; optional columns join in priority order only while
@@ -1448,7 +1472,7 @@ _BOOK_ORDER = ("token", "via", "contract", "conv", "roster+watch", "mcap",
 
 
 def positions_book_cols(width: int) -> list[tuple[str, str, int]]:
-    """(name, justify, width) columns for the page-3 book at this width.
+    """(name, justify, width) columns for the page-2 book at this width.
 
     Two slack cells stay unspent on purpose: when the fixed widths sum
     to exactly the panel interior, rich's expand distribution shaves a
@@ -1471,7 +1495,7 @@ def positions_book_table(trader, prices: dict, *, roster=None,
                          width: int = 0, max_rows: int | None = None,
                          scroll: int = 0, now: float | None = None,
                          selected_mint: str | None = None):
-    """Every open position, one row each — the page-3 table.
+    """Every open position, one row each — the page-2 table.
 
     `selected_mint` marks the arrow-key selection: the row gets a `>`
     on the token cell and a background tint, and the window follows it
@@ -1545,30 +1569,317 @@ def positions_book_table(trader, prices: dict, *, roster=None,
 
 
 def micro_bag_rows(trader, prices: dict) -> list[dict]:
-    """Kept remainders ranked by what they are worth at mark right now."""
+    """Kept remainders ranked by what they are worth at mark right now.
+
+    WHERE THE MARK COMES FROM (checked 2026-08-05, not assumed): the
+    attach viewer's `prices` dict is primed for OPEN POSITIONS ONLY —
+    `refresh_prices()` fetches `trader.positions` and nothing else — so it
+    does not price bag mints and cannot be the source here. The DAEMON
+    does price them: `_price_fill_mints()` puts every micro_bag mint on
+    the scan's fill list, and `_sweep_micro_bags()` writes the result back
+    to each bag as `last_px` + `last_px_t` before saving state. So
+    `last_px` is a daemon-maintained live mark with a timestamp, not a
+    stale entry print — measured on the live book: 249 of 277 bags priced
+    inside the hour, 24 in the 6-24h band, none past 24h (the sweep books
+    a 24h-silent bag at ZERO, so nothing can sit there).
+
+    `prices` still wins when it happens to hold the mint (a bag whose coin
+    is also open), and every row carries `px_age_s` so the page can show
+    which marks are old instead of implying they are all live."""
     out = []
+    now = time.time()
     for mint, b in (getattr(trader, "micro_bags", None) or {}).items():
         try:
             qty = float(b.get("qty") or 0.0)
             keep = float(b.get("keep_px") or 0.0)
-            px = float((prices or {}).get(mint) or b.get("last_px") or 0.0)
+            live = float((prices or {}).get(mint) or 0.0)
+            last = float(b.get("last_px") or 0.0)
+            px = live or last
+            peak = float(b.get("peak") or 0.0)
+            kept_at = float(b.get("t") or 0.0)
+            px_t = float(b.get("last_px_t") or 0.0)
         except (TypeError, ValueError, AttributeError):
             continue
         out.append({"mint": mint,
                     "symbol": str(b.get("symbol") or mint[:6]),
                     "kind": str(b.get("kind") or "micro"),
+                    "qty": qty,
+                    "px": px,
+                    "keep_px": keep,
+                    "peak": peak,
                     "mark": qty * px,
                     "mult": (px / keep) if keep > 0 else None,
+                    "peak_mult": (peak / keep) if keep > 0 else None,
+                    # live feed or the daemon's stamp — the page says which
+                    "px_live": bool(live),
+                    "px_age_s": (0.0 if live
+                                 else (now - px_t) if px_t else None),
+                    "arm": str(b.get("whale_arm") or ""),
+                    "whale_key": str(b.get("whale_key") or ""),
                     "from": str(b.get("from") or ""),
-                    "kept_at": float(b.get("t") or 0.0)})
+                    "kept_at": kept_at})
     out.sort(key=lambda r: r["mark"], reverse=True)
     return out
 
 
+def bag_trail_pct(trader) -> float:
+    """The trail every bag rides, off its post-keep peak (trader
+    `_sweep_micro_bags`). One knob, read from the live config."""
+    exits = getattr(getattr(trader, "cfg", None), "exits", None)
+    try:
+        return float(getattr(exits, "micro_bag_trail_pct", 40) or 40)
+    except (TypeError, ValueError):
+        return 40.0
+
+
+BAG_DEAD_AFTER_H = 24      # trader books a bag with no print for 24h at ZERO
+
+
+def bag_next_action_text(row: dict, trail_pct: float) -> Text:
+    """What happens to this bag next, in words — the trail line it rides
+    and how far the price may fall before the sweep sells it.
+
+    Two clocks run on a bag and the nearer one is the truth: the trail
+    (sell at `peak × (1 - trail)`) and the dead-route rule (no price print
+    for 24h books it at ZERO). When the silence clock is the binding one,
+    it is the one that shows — a bag about to be written off must not
+    render a comfortable-looking cushion."""
+    age_s = row.get("px_age_s")
+    if age_s is not None and age_s >= (BAG_DEAD_AFTER_H - 4) * 3600:
+        left_h = BAG_DEAD_AFTER_H - age_s / 3600.0
+        if left_h <= 0:
+            return Text("no print · books zero", style="bold red")
+        return Text(f"no print · zero in {left_h:.0f}h", style="bold red")
+    peak, px = row.get("peak") or 0.0, row.get("px") or 0.0
+    if peak <= 0 or px <= 0:
+        return Text("·", style="bright_black")
+    line = peak * (1 - trail_pct / 100.0)
+    if px <= line:
+        return Text(f"trail {trail_pct:.0f}% · selling", style="bold yellow")
+    room = (px / line - 1.0) * 100.0
+    return Text(f"trail {trail_pct:.0f}% · {room:.0f}% left",
+                style="cyan" if room >= 10 else "yellow")
+
+
+def bag_lane_text(row: dict) -> Text:
+    """Source lane, only where one was actually recorded. Bags carry the
+    two-contract arm and the key that opened the door; most of the book
+    predates those fields and renders an honest dot rather than a guess."""
+    arm = str(row.get("arm") or "").upper()
+    key = str(row.get("whale_key") or "")
+    if not arm and not key:
+        return Text("·", style="bright_black")
+    out = Text()
+    if key:
+        out.append(f"whale {key}", style="bright_black")
+    if arm:
+        if out.plain:
+            out.append(" ")
+        out.append(arm, style="magenta")
+    return out
+
+
+def bag_mark_age_text(row: dict) -> Text:
+    """How old this bag's price print is — the honesty column. A live
+    feed hit reads `live`; everything else shows the daemon stamp's age."""
+    if row.get("px_live"):
+        return Text("live", style="green")
+    age_s = row.get("px_age_s")
+    if age_s is None:
+        return Text("?", style="bright_black")
+    hours = age_s / 3600.0
+    return Text(fmt_age(age_s / 60.0),
+                style="bright_black" if hours < 6
+                else "yellow" if hours < BAG_DEAD_AFTER_H - 4 else "red")
+
+
+def fmt_bag_worth(mark: float) -> str:
+    """A bag's value at mark. Compacts past $10k instead of letting the
+    column crop the cents off a big number — today's biggest tail is $77,
+    but a cropped `$771,400.19` reads as `$771,400.` and a money figure
+    must never be shortened silently."""
+    try:
+        m = float(mark)
+    except (TypeError, ValueError):
+        return "·"
+    if abs(m) >= 10_000:
+        return f"${m / 1000:,.1f}k"
+    return f"${m:,.2f}"
+
+
+def fmt_qty(qty: float) -> str:
+    """Token counts run from 55 to 80,000 on the same page — compact them
+    so the column never crops a magnitude off the front."""
+    try:
+        q = float(qty)
+    except (TypeError, ValueError):
+        return "·"
+    if q >= 1_000_000:
+        return f"{q / 1_000_000:.1f}M"
+    if q >= 1_000:
+        return f"{q / 1_000:.1f}k"
+    if q >= 1:
+        return f"{q:.0f}"
+    return f"{q:.2f}"
+
+
+# The floor is MEASURED against the live book, not guessed: the longest
+# kept-on reason in it is `conviction-collapse` (19) and the longest
+# symbol is `Repair kitten` (13, 14 with the selection caret), so those
+# two columns are sized to hold them whole. A reason cropped to
+# `momentum-fad` was the first render of this page and is exactly the
+# half-word the house rule forbids.
+_BAGS_KEPT_MIN, _BAGS_KEPT_MAX = 20, 26
+_BAGS_TOKEN_W = 15
+# Widths carry their own gap (padding is zero, exactly as the positions
+# book does it) — with per-column padding the width arithmetic below
+# would understate the real cost by 2 cells a column and rich would shave
+# the difference back out of the text. Render-verified: padding plus a
+# full budget mid-chopped `vs kept` to `vs ke` and `7h28m` to `7h2` at
+# 120 cols. "kept on" width 0 = flex placeholder.
+# `next` is 22 for a 21-cell longest string (`no print · zero in 3h`):
+# a left-justified column renders one cell short of its declared width,
+# render-verified at 100 cols where 21 dropped the trailing `h`.
+_BAGS_CORE = (("token", "left", _BAGS_TOKEN_W), ("kept on", "left", 0),
+              ("age", "right", 6), ("worth", "right", 10),
+              ("vs kept", "right", 8), ("next", "left", 22))
+# priority order: each joins only while the width still pays for it.
+# At the 100-col floor whole COLUMNS drop (peak survives, qty does not) —
+# the alternative was cropping the reason, and a dropped column is honest
+# where half a word is not.
+_BAGS_OPTIONAL = (("peak", "right", 8), ("qty", "right", 8),
+                  ("mark", "right", 7), ("lane", "left", 12),
+                  ("kept at", "right", 11), ("now", "right", 11))
+_BAGS_ORDER = ("token", "kept on", "lane", "age", "qty", "kept at", "now",
+               "vs kept", "peak", "worth", "mark", "next")
+# never spend the last two cells of the panel interior — see below
+_BAGS_SLACK = 2
+
+
+def bags_book_cols(width: int) -> list[tuple[str, str, int]]:
+    """(name, justify, width) columns for the page-7 bags book.
+
+    Same drop-ladder discipline as the positions book: the money and the
+    multiples never crop, the reason column flexes, and the extras join
+    only while the terminal pays for them.
+
+    Two slack cells stay unspent on purpose, the same guard the positions
+    book carries: when the widths sum to exactly the panel interior,
+    rich's expand distribution takes the shortfall back out of a column
+    and mid-chops a word. Under budget it only pads, which is safe — so
+    the budget is the interior MINUS the slack, and every rung of the
+    ladder is checked against it."""
+    usable = max(60, int(width or 0) - 6)
+    budget = usable - _BAGS_SLACK
+    picked = {name: (just, w) for name, just, w in _BAGS_CORE}
+    spent = sum(w for _, _, w in _BAGS_CORE) + _BAGS_KEPT_MIN
+    for name, just, w in _BAGS_OPTIONAL:
+        if spent + w <= budget:
+            picked[name] = (just, w)
+            spent += w
+    kept_w = min(_BAGS_KEPT_MAX, budget - (spent - _BAGS_KEPT_MIN))
+    picked["kept on"] = ("left", max(_BAGS_KEPT_MIN, kept_w))
+    return [(name, *picked[name]) for name in _BAGS_ORDER if name in picked]
+
+
+def bags_book_max_rows(height: int) -> int:
+    """Bag rows the page-7 book can show at this height. One formula
+    shared by build() and the viewer's selection-follow, so the keyboard's
+    idea of the window never drifts from the rendered one: header 3 +
+    panel borders 2 + table header 3 + the total line 1 + command bar 1."""
+    return max(3, int(height or 0) - 10)
+
+
+def bags_total_line(rows: list[dict], trail_pct: float) -> Text:
+    """The bottom line of the bags book: how many tails are riding, what
+    they are worth at mark, and how much of that mark is old news."""
+    out = Text()
+    if not rows:
+        out.append(" no bags riding", style="dim")
+        return out
+    total = sum(r["mark"] for r in rows)
+    out.append(f" {len(rows)} riding", style="bold")
+    out.append(" · ", style="bright_black")
+    out.append(f"${total:,.2f} at mark",
+               style="bold green" if total > 0 else "bright_black")
+    stale = sum(1 for r in rows
+                if not r.get("px_live")
+                and (r.get("px_age_s") or 0) >= 6 * 3600)
+    if stale:
+        out.append(" · ", style="bright_black")
+        out.append(f"{stale} priced over 6h ago", style="yellow")
+    out.append(" · ", style="bright_black")
+    out.append(f"all trail {trail_pct:.0f}% off peak", style="bright_black")
+    return out
+
+
+def bags_book_table(trader, prices: dict, *, width: int = 0,
+                    max_rows: int | None = None, scroll: int = 0,
+                    now: float | None = None,
+                    selected_mint: str | None = None):
+    """Every kept remainder, one row each — the page-7 book.
+
+    Biggest value at mark first: the tail worth the most is the one worth
+    a decision. `selected_mint` marks the arrow/j-k selection exactly as
+    the positions book does, and the window follows the cursor through
+    the shared position_window.
+
+    Full-width (expand=True) with zero padding, exactly as the positions
+    book renders: the two books sit under the same header and must not
+    look like two different programs. bags_book_cols keeps the widths
+    under budget so expand only ever pads, never shaves.
+
+    Returns (table, shown, total, clamped_scroll)."""
+    cols = bags_book_cols(width)
+    names = [c[0] for c in cols]
+    t = Table(box=box.SIMPLE_HEAD, expand=True, pad_edge=False,
+              padding=(0, 0), header_style="bold bright_black")
+    for name, just, w in cols:
+        t.add_column(name, justify=just, no_wrap=True, width=w,
+                     overflow="crop")
+    ts = time.time() if now is None else now
+    trail_pct = bag_trail_pct(trader)
+    rows = micro_bag_rows(trader, prices)
+    visible, scroll, total = position_window(rows, selected_mint, max_rows,
+                                             scroll)
+    for r in visible:
+        selected = selected_mint is not None and r["mint"] == selected_mint
+        mult, peak_mult = r["mult"], r["peak_mult"]
+        symbol = (">" if selected else "") + r["symbol"]
+        cells = {
+            "token": Text(symbol[:_BAGS_TOKEN_W - 1], style="bold"),
+            "kept on": Text(r["from"] or "·", style="bright_black"),
+            "lane": bag_lane_text(r),
+            "age": Text(fmt_age((ts - r["kept_at"]) / 60
+                                if r["kept_at"] else None)),
+            "qty": Text(fmt_qty(r["qty"])),
+            "kept at": fmt_price(r["keep_px"]),
+            "now": fmt_price(r["px"]),
+            "vs kept": Text(f"{mult:.2f}x" if mult is not None else "·",
+                            style="green" if (mult or 0) >= 1 else "red"),
+            "peak": Text(f"{peak_mult:.2f}x" if peak_mult is not None
+                         else "·", style="bright_black"),
+            "worth": Text(fmt_bag_worth(r["mark"]),
+                          style="green" if r["mark"] > 0
+                          else "bright_black"),
+            "mark": bag_mark_age_text(r),
+            "next": bag_next_action_text(r, trail_pct),
+        }
+        t.add_row(*[cells[n] for n in names],
+                  style="on grey19" if selected else None)
+    if not rows:
+        empty = {n: Text("", style="dim") for n in names}
+        empty["token"] = Text("no bags", style="dim")
+        empty["kept on"] = Text("nothing riding", style="dim")
+        t.add_row(*[empty[n] for n in names])
+    return t, len(visible), total, scroll
+
+
 def bags_panel_table(trader, prices: dict, max_rows: int = 4,
                      now: float | None = None) -> Table:
-    """Bags are positions too: the page-3 second section keeps the kept
-    remainders on screen — top bags by mark value, compact."""
+    """Bags are positions too: the page-2 second section keeps the kept
+    remainders on screen — top bags by mark value, compact. The WHOLE
+    book of them is page 7; this panel is only the head of it."""
     ts = time.time() if now is None else now
     # left-packed (expand would strand the six short columns across an
     # ultrawide panel with cavernous gaps — same ruling as the growth board)
@@ -1597,7 +1908,7 @@ def bags_panel_table(trader, prices: dict, max_rows: int = 4,
 
 
 def search_input_text(text: str, active: bool, status: str = "") -> Text:
-    """The page-3 coin-search line: input while typing, reply after."""
+    """The page-2 coin-search line: input while typing, reply after."""
     out = Text()
     out.append(" find ", style="bold black on cyan")
     out.append(" ")
@@ -1613,16 +1924,33 @@ def search_input_text(text: str, active: bool, status: str = "") -> Text:
 
 
 def positions_command_bar(width: int) -> Text:
-    """Page-3 persistent command bar: every verb the page answers to,
+    """Page-2 persistent command bar: every verb the page answers to,
     spelled out in words, always on screen at the bottom of the page.
 
     The base line is 94 cells and clears the 100-col floor of the width
-    ladder; the enter hint joins only when the terminal pays for it."""
+    ladder; the enter hint and the row-movement keys join only when the
+    terminal pays for them. The movement keys are spelled out here on
+    purpose: the arrows stopped moving the selection on 2026-08-05 (they
+    became page jumps), so the page has to say what took their place
+    rather than leave the owner pressing a key that now leaves the page."""
     parts = ["/ find coin", "buy <mint|ticker> [sol]",
              "sell <ticker> [25|50|100%]", "hold <ticker>"]
     if int(width or 0) >= 132:
         parts.append("enter starts sell on selected")
     parts.append("esc close")
+    if int(width or 0) >= 168:
+        parts.append("j/k or wheel moves the row")
+    return Text(" " + " · ".join(parts), style="bright_black",
+                no_wrap=True, overflow="crop")
+
+
+def bags_command_bar(width: int) -> Text:
+    """Page-7 bottom line. The bags book is read-only — a bag is governed
+    by its trail, not by hand — so this bar teaches movement and the map
+    instead of offering verbs the page does not answer to."""
+    parts = ["j/k or wheel moves the row", "PgUp/PgDn jumps"]
+    if int(width or 0) >= 120:
+        parts.append(NAV_HINT)
     return Text(" " + " · ".join(parts), style="bright_black",
                 no_wrap=True, overflow="crop")
 
@@ -1630,7 +1958,7 @@ def positions_command_bar(width: int) -> Text:
 def positions_book_max_rows(height: int, *, search_line: bool = False,
                             card: bool = False, card_status: bool = False,
                             bags_n: int = 0) -> int:
-    """Position rows the page-3 book can show at this height.
+    """Position rows the page-2 book can show at this height.
 
     One formula shared by build() and the viewer's selection-follow
     (cmd_top) so the keyboard's idea of the window never drifts from
@@ -2131,7 +2459,7 @@ def smart_wallet_trade_lines(lines: list[str]) -> list[str]:
     return [ln for ln in lines if SMART_WALLET_TRADE_RE.search(ln)]
 
 
-# page-2 (ops) event split: launch births go to their own panel; the rest of
+# page-3 (ops) event split: launch births go to their own panel; the rest of
 # the interesting tape — our trades, exits, regime/lane events, insider flags,
 # probes — becomes HAPPENINGS. The wallet-feed heartbeat (🛰), scan noise
 # (📡/🐢) and raw launch spam (🚀, its own panel) are dropped from HAPPENINGS.
@@ -2150,7 +2478,7 @@ def launch_feed_lines(lines) -> list[str]:
 
 
 def happenings_lines(lines) -> list[str]:
-    """The interesting tape for page 2: trades, exits, lane/regime events,
+    """The interesting tape for page 3: trades, exits, lane/regime events,
     insider flags, probes — minus launch spam and the wallet/scan heartbeat."""
     out = []
     for ln in (lines or []):
@@ -2647,8 +2975,12 @@ def money_strip(*, in_play_usd: float, open_pnl_usd: float, day_usd: float,
                 live: bool, has_open: bool) -> Text:
     """One line in plain words for the operator: money on the table now,
     how it's doing, and profit locked today. 'made today' is realized
-    (ledger-true); the up/down segment is the paper move on whatever is
-    still open (incl. micro-bags at mark). Lifetime pnl lives elsewhere
+    (ledger-true); the up/down segment is the paper move on open
+    positions only. Micro-bags stay OUT of it (owner ruling 2026-08-05):
+    a bag's mark is full market value, not a gain, so adding it inflated
+    the number — bags have their own display: the page-7 BAGS book, and
+    the summary panel under the page-2 positions book.
+    Lifetime pnl lives elsewhere
     (header `pnl` number; page-6 carries the prior-book line). A
     turnover/'spent today' figure
     was tried and removed — recycled-stake totals read as money lost
@@ -2694,11 +3026,13 @@ def header_bar(*, mode, daemon, ws_live, pushes, sol, scan_n, scan_age,
     concept gets one number on screen. Removed 2026-07-28 (operator: "why
     do we have 'day pnl' AND 'made today'?"): 'day pnl' was literally the
     same variable as the strip's 'made today'; 'unrl pnl' was the strip's
-    up/down minus micro-bags (two similar-but-unequal numbers); 'invested'
+    up/down minus micro-bags (two similar-but-unequal numbers — moot since
+    2026-08-05: the strip's up/down is positions-only too); 'invested'
     was lifetime recycled turnover, misread as money committed — the same
     trap that killed the strip's 'spent today' (a0226db)."""
     def assemble(show_clock: bool, show_db: bool,
-                 show_radar: bool = True, show_watch: bool = True) -> Text:
+                 show_radar: bool = True, show_watch: bool = True,
+                 show_nav: bool = True) -> Text:
         h = Text()
         h.append(" memehound ", style="bold white on dark_green")
         if mode:
@@ -2724,6 +3058,10 @@ def header_bar(*, mode, daemon, ws_live, pushes, sol, scan_n, scan_age,
         if scan_age is not None:
             h.append(f" {scan_age:.0f}s", style="bright_black")
         h.append(f" | {page_label(page)}", style="cyan")
+        if show_nav and not compact:
+            # the map lives where the page number already is, so the answer
+            # to "what does this key do" sits next to "where am I"
+            h.append(f" | {NAV_HINT}", style="bright_black")
         if compact:
             h.append(f" | radar {n_radar}", style="white")
         else:
@@ -2767,14 +3105,19 @@ def header_bar(*, mode, daemon, ws_live, pushes, sol, scan_n, scan_age,
         return h
 
     # money numbers must never fall off the right edge: drop the least
-    # important segments (clock, then sensors, then the watch count, then
-    # the radar count — watch sheds before roster, which never sheds)
-    # until the bar fits
+    # important segments (the nav hint, then the clock, then sensors, then
+    # the watch count, then the radar count — watch sheds before roster,
+    # which never sheds) until the bar fits.
+    # The nav hint sheds FIRST: it is a teaching aid, and every rung below
+    # it is a number. Shedding it first also leaves the four older rungs
+    # byte-identical to what they rendered before the hint existed.
     h = assemble(True, True)
     if width:
-        for flags in ((False, True, True, True), (False, False, True, True),
-                      (False, False, True, False),
-                      (False, False, False, False)):
+        for flags in ((True, True, True, True, False),
+                      (False, True, True, True, False),
+                      (False, False, True, True, False),
+                      (False, False, True, False, False),
+                      (False, False, False, False, False)):
             if h.cell_len <= width - 2:
                 break
             h = assemble(*flags)
@@ -2882,7 +3225,9 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
           launch_pipeline: list | None = None,
           search: dict | None = None,
           book_selected_mint: str | None = None,
-          book_scroll: int | None = None) -> Layout:
+          book_scroll: int | None = None,
+          bag_selected_mint: str | None = None,
+          bag_scroll: int = 0) -> Layout:
     page = page_key(page)
     # mcap for open bags is read from the in-memory token board only; when the
     # caller has no dedicated registry, index the ranked tokens we already hold.
@@ -2905,8 +3250,12 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
     total_pnl = s.get("total_pnl_usd", realized_pnl + unrealized_pnl)
     day_pnl = s.get("day_realized_usd", 0.0)
     # MONEY strip inputs — all from state already in RAM, nothing re-parsed.
-    # "in play" = cost basis of the open book; micro-bags have no basis left
-    # (free remainders) so they ride the up/down number at mark instead.
+    # "in play" = cost basis of the open book; up/down = open POSITIONS
+    # ONLY (owner ruling 2026-08-05). The old `+ bag_mark` term blended a
+    # bag's FULL market value (not a gain) into a pnl number — and the
+    # viewer's sparse `prices` dict rarely priced bag mints anyway, so the
+    # figure meant three different things. Bags render on their own
+    # (the page-7 BAGS book, marks from micro_bag_rows).
     positions = getattr(trader, "positions", None) or {}
     in_play = 0.0
     for p in positions.values():
@@ -2915,17 +3264,10 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
             usd = (float(getattr(p, "qty", 0.0) or 0.0)
                    * float(getattr(p, "entry_price", 0.0) or 0.0))
         in_play += usd
-    bag_mark = 0.0
-    for m, b in (getattr(trader, "micro_bags", None) or {}).items():
-        try:
-            bag_mark += (float(b.get("qty") or 0.0)
-                         * float((prices or {}).get(m) or 0.0))
-        except (TypeError, ValueError):
-            pass
     money = money_strip(
-        in_play_usd=in_play, open_pnl_usd=unrealized_pnl + bag_mark,
+        in_play_usd=in_play, open_pnl_usd=unrealized_pnl,
         day_usd=day_pnl, live=(mode == "LIVE"),
-        has_open=bool(positions) or bag_mark > 0)
+        has_open=bool(positions))
     # honest-pricing era split (2026-08-05 cut): read once per frame,
     # mtime-cached inside eras — the header and page 6 must never headline
     # a lifetime figure that blends inflated pre-cut marks into it
@@ -2944,7 +3286,7 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
                       Layout(name="body"))
     body = root["body"]
     radar_rows = max(5, min(12, height - 18))
-    # page 3 (positions) lays out the same at every width: one full-length
+    # page 2 (positions) lays out the same at every width: one full-length
     # book table + the bags section (or the search card while one is open)
     search_supported = search is not None    # viewer wired the search keys
     search = search or {}
@@ -2964,6 +3306,16 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
         # the page's verbs stay on screen instead of hiding behind `/`
         rows.append(Layout(name="cmdbar", size=1))
         body.split_column(*rows)
+        feed_rows = max(5, height - 7)
+        lower_rows = feed_rows
+    elif page == "bags":
+        # page 7 (key g): the tails book. Same shape at every width as the
+        # positions book — one full-length table, a total line, and the
+        # nav bar — because they are the two pages the owner scrolls and
+        # they must not need two different sets of reflexes.
+        body.split_column(Layout(name="bagbook"),
+                          Layout(name="bagtotal", size=1),
+                          Layout(name="cmdbar", size=1))
         feed_rows = max(5, height - 7)
         lower_rows = feed_rows
     elif wide:
@@ -3045,7 +3397,7 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
         total_pnl_usd=total_pnl,
         regime=regime, db=db, page=page, compact=not wide,
         width=console.width, money=money, era=era))
-    if page not in ("flow", "intel", "ledger", "positions"):
+    if page not in ("flow", "intel", "ledger", "positions", "bags"):
         # on-page legend for the wallet column: plain words, no decoding
         # needed (owner: no cryptic letters)
         smart_legend = (" · roster+watch = our wallets in the coin"
@@ -3062,7 +3414,7 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
             title=radar_title,
             title_align="left", box=box.ROUNDED, border_style="bright_black"))
     if page == "intel":
-        # page 2 is the GROWTH BOARD, full height — nothing else competes. The
+        # page 3 is the GROWTH BOARD, full height — nothing else competes. The
         # table is left-anchored and capped ~140 so an ultrawide terminal
         # doesn't leave a cavernous blank right side inside a full-width panel.
         grows = max(8, feed_rows)
@@ -3117,7 +3469,7 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
             subtitle_align="right",
             title_align="left", box=box.ROUNDED, border_style="red"))
     if page == "positions":
-        # page 3 (key p): the whole open book, one row per position,
+        # page 2 (key p): the whole open book, one row per position,
         # biggest open profit first. Scroll shares the ledger page's
         # offset (wheel / PgUp / PgDn). Header + MONEY strip above are
         # the same panel every page gets.
@@ -3165,9 +3517,32 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
                 bags_panel_table(trader, prices,
                                  max_rows=min(4, max(1, bags_n))),
                 title=f"[bold]BAGS[/] [bright_black]kept remainders · "
-                      f"{bags_n} riding · worth ${bag_total:,.2f} at mark[/]",
+                      f"{bags_n} riding · worth ${bag_total:,.2f} at mark · "
+                      f"the whole book on page 7[/]",
                 title_align="left", box=box.ROUNDED,
                 border_style="bright_black"))
+    if page == "bags":
+        # page 7 (key g): every kept remainder, one row each, biggest value
+        # at mark first. This is where the tails get inspected — the page-2
+        # BAGS panel only ever showed the top four.
+        bag_rows_max = bags_book_max_rows(height)
+        bag_scroll = max(0, int(bag_scroll or 0))
+        table, shown, total_bags, bag_scroll = bags_book_table(
+            trader, prices, width=console.width, max_rows=bag_rows_max,
+            scroll=bag_scroll, selected_mint=bag_selected_mint)
+        scroll_tag = f" · ↑{bag_scroll}" if bag_scroll else ""
+        window_tag = (f" · showing {bag_scroll + 1}-{bag_scroll + shown}"
+                      f"{scroll_tag}" if total_bags > shown else "")
+        body["bagbook"].update(Panel(
+            table,
+            title=f"[bold]BAGS[/] [bright_black]kept remainders · "
+                  f"{total_bags} riding · biggest at mark first"
+                  f"{window_tag}[/]",
+            title_align="left", box=box.ROUNDED,
+            border_style="bright_black"))
+        body["bagtotal"].update(bags_total_line(
+            micro_bag_rows(trader, prices), bag_trail_pct(trader)))
+        body["cmdbar"].update(bags_command_bar(console.width))
     feed_w = ((console.width * 3 // 5 if page == "flow" and wide
                else console.width // 2 if page == "intel" and wide
                else console.width * 2 // 5 if wide

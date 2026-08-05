@@ -284,7 +284,7 @@ def test_s_key_opens_trades_page_off_page1():
     assert A._watch_trade_action_after_key("trade", False, "s") == (
         None, True, True)
     assert ui.page_key("s") == "ledger"
-    assert ui.page_label("ledger") == "page 6/7 trades"
+    assert ui.page_label("ledger") == "page 6/8 trades"
 
 
 def test_ops_page_narrow_renders():
@@ -308,8 +308,8 @@ def test_page1_trade_untouched():
 
 
 def test_page_label_reads_ops():
-    assert ui.page_label("intel") == "page 2/7 ops"
-    assert ui.page_label("ledger") == "page 6/7 trades"
+    assert ui.page_label("intel") == "page 3/8 ops"
+    assert ui.page_label("ledger") == "page 6/8 trades"
 
 
 # ---- pure growth_rows builder
