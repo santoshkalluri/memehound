@@ -2238,7 +2238,8 @@ def header_bar(*, mode, daemon, ws_live, pushes, sol, scan_n, scan_age,
     up/down minus micro-bags (two similar-but-unequal numbers); 'invested'
     was lifetime recycled turnover, misread as money committed — the same
     trap that killed the strip's 'spent today' (a0226db)."""
-    def assemble(show_clock: bool, show_db: bool) -> Text:
+    def assemble(show_clock: bool, show_db: bool,
+                 show_radar: bool = True) -> Text:
         h = Text()
         h.append(" memehound ", style="bold white on dark_green")
         if mode:
@@ -2265,14 +2266,22 @@ def header_bar(*, mode, daemon, ws_live, pushes, sol, scan_n, scan_age,
             h.append(f" {scan_age:.0f}s", style="bright_black")
         h.append(f" | {page_label(page)}", style="cyan")
         if compact:
-            h.append(f" | r{n_radar}", style="white")
+            h.append(f" | radar {n_radar}", style="white")
         else:
-            # c = the COPY ROSTER (tracked.json), the number the operator
-            # tracks against the 1,000 cap. It silently drifted to "every
-            # streamed wallet" (roster + 600 watch tier + sensors + slow,
-            # ~744) when the watch tier landed — callers now pass the
-            # roster count here (2026-08-05 owner flag: "c 744").
-            h.append(f" | r{n_radar} | c{n_wallets}", style="white")
+            # roster = the COPY ROSTER (tracked.json), the number the
+            # operator tracks against the 1,000 cap. It silently drifted to
+            # "every streamed wallet" (roster + 600 watch tier + sensors +
+            # slow, ~744) when the watch tier landed — callers now pass the
+            # roster count here (2026-08-05 owner flag: "c 744"). Labels are
+            # WORDS, not letters: `r43 | c36` was misread twice (r-as-roster,
+            # 2026-08-04 owner flag) — short words cost ~11 cells, so the
+            # drop ladder gained a rung: at 100 cols the radar count goes
+            # before the money does; roster (the capped number) stays.
+            if show_radar:
+                h.append(f" | radar {n_radar} · roster {n_wallets}",
+                         style="white")
+            else:
+                h.append(f" | roster {n_wallets}", style="white")
         if not compact:
             if era is not None:
                 # ONE pnl number (owner ruling, final): the era-2 running
@@ -2297,10 +2306,12 @@ def header_bar(*, mode, daemon, ws_live, pushes, sol, scan_n, scan_age,
         return h
 
     # money numbers must never fall off the right edge: drop the least
-    # important segments (clock, then sensors) until the bar fits
+    # important segments (clock, then sensors, then the radar count)
+    # until the bar fits
     h = assemble(True, True)
     if width:
-        for flags in ((False, True), (False, False)):
+        for flags in ((False, True, True), (False, False, True),
+                      (False, False, False)):
             if h.cell_len <= width - 2:
                 break
             h = assemble(*flags)

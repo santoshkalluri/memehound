@@ -29,6 +29,26 @@ def test_header_money_never_falls_off_the_right_edge():
     assert "sensors 103✓ 216≈ of 2545" in out
 
 
+def test_header_counts_wear_words_not_letters():
+    # `r43 | c36` was misread twice by the owner (r-as-roster) — the
+    # header speaks short words now: `radar 43 · roster 36`, and the bar
+    # never wraps: the drop ladder sheds clock → sensors → radar count
+    for width in (208, 170, 120, 100):
+        out = _header_text(width)
+        assert "roster 36" in out, width
+        assert "r43" not in out and "c36" not in out, width
+        assert "total pnl $-64.02" in out, width  # money still on screen
+        # panel renders as exactly border/content/border — no wrap
+        assert len(out.rstrip("\n").split("\n")) == 3, width
+        if width >= 120:
+            assert "radar 43" in out, width
+    # 100 cols: the radar count is the sacrifice, never the money
+    assert "radar" not in _header_text(100)
+    # compact bar keeps the radar count, worded
+    out = _header_text(120, compact=True)
+    assert "radar 43" in out and "r43" not in out
+
+
 def test_header_carries_only_the_lifetime_money_number():
     # one concept = one number on screen (operator 2026-07-28): day pnl was
     # the strip's 'made today' twice, unrl was the strip's up/down minus

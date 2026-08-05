@@ -776,8 +776,17 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
         return g
 
     grades = list(await asyncio.gather(*(grade_one(w) for w in cands)))
+    # per-cycle adoption ceiling (0 = no ceiling — the legacy code never
+    # counted adoptions either; the old 1-2/cycle pace was the loop shape,
+    # not a number). One budget spans both adoption sweeps.
+    per_cycle = int(getattr(scfg, "adopt_per_cycle", 0) or 0)
+    seats = per_cycle if per_cycle > 0 else None
     adopted = adopt_import_passers(store, scfg, say=say, audit=audit,
-                                   screen=screener)
+                                   screen=screener, limit=seats)
+    if seats is not None:
+        seats = max(0, seats - adopted)
+    adopt_graded_passers(store, scfg, say=say, audit=audit, screen=screener,
+                         limit=seats)
     adopt_slow_passers(store, scfg, say=say, audit=audit, screen=screener)
     sweep_roster_insiders(store, scfg, say=say, audit=audit, screen=screener)
     store.save()
@@ -935,15 +944,19 @@ def _screen_for_adopt(store: Store, w: str, row: dict, screen, audit,
 
 
 def adopt_import_passers(store: Store, scfg, say=None, audit=None,
-                         screen=None) -> int:
+                         screen=None, limit: int | None = None) -> int:
     """Import-channel passers with an A-tier-or-better record earn roster
     spots through the SAME Store.add path as discovery passers - same cap,
     same 6h revalidation, same demotion (approved 2026-07-11). Runs inside
-    the daemon's scout loop, so there is no CLI-vs-daemon state race."""
+    the daemon's scout loop, so there is no CLI-vs-daemon state race.
+    `limit` caps adoptions this run (scout.adopt_per_cycle; None = no cap,
+    the legacy behavior)."""
     say = say or (lambda *_: None)
     audit = audit or NullAudit()
     adopted = 0
     for w, row in list(getattr(store, "graded", {}).items()):
+        if limit is not None and adopted >= limit:
+            break
         if (not row.get("passed") or not _is_import_via(row)
                 or w in store.wallets):
             continue
@@ -987,6 +1000,72 @@ def adopt_import_passers(store: Store, scfg, say=None, audit=None,
                     evidence=wallet_grade_snapshot(g))
         say(f"import passer {w[:6]} joins the roster "
             f"({label_for(g, 'import')})")
+    return adopted
+
+
+def adopt_graded_passers(store: Store, scfg, say=None, audit=None,
+                         screen=None, limit: int | None = None) -> int:
+    """Discovery-channel passers stranded in the graded book earn their
+    roster spot every cycle, not only in the run that graded them.
+
+    THIS loop shape was the roster throttle (2026-08-04 owner flag: +1-2
+    wallets/cycle against a 1,000 cap): Store.add fired for a discovery
+    passer (winner / gmgn / launchwin / hot-pair) only inside grade_one,
+    in the one run that graded it. A passer cap-evicted in the 40/80/500
+    era — or graded while the roster was full — sat in graded.json as
+    passed=True forever with no path back in. This sweep re-seats every
+    such wallet each cycle under the UNCHANGED bars: the stored chain
+    grader verdict (`passed`), the insider screen, and the full-roster
+    floor skip from the 2026-07-14 churn lesson. Import-channel rows keep
+    their stricter A-bar in adopt_import_passers; slow-roster leaders are
+    skipped (the slow lane already copies them — re-seating one here would
+    strip it from slow-tracked.json on save and put day-scale exits on a
+    6h clock). `limit` is the shared scout.adopt_per_cycle remainder."""
+    say = say or (lambda *_: None)
+    audit = audit or NullAudit()
+    adopted = 0
+    # strongest record first: when a ceiling applies, it buys the best
+    cands = sorted(
+        ((w, row) for w, row in getattr(store, "graded", {}).items()
+         if row.get("passed") and not _is_import_via(row)
+         and w not in store.wallets and w not in store.slow),
+        key=lambda kv: store._rank(kv[1]), reverse=True)
+    for w, row in cands:
+        if limit is not None and adopted >= limit:
+            break
+        if len(store.wallets) >= int(scfg.max_wallets):
+            # full-roster floor skip: an at-or-below-floor candidate would
+            # be adopted and instantly cap-evicted, every cycle, forever
+            floor = min((store._rank(v)
+                         for v in store.wallets.values()), default=0.0)
+            if store._rank(row) <= floor:
+                continue
+        verdict = _screen_for_adopt(store, w, row, screen, audit, say,
+                                    "graded")
+        if insider.is_reject(verdict):
+            continue
+        g = WalletGrade(wallet=w,
+                        closed_trades=int(row.get("closed_trades") or 0),
+                        wins=int(row.get("wins") or 0),
+                        net_sol=float(row.get("net_sol") or 0.0),
+                        best_multiple=float(row.get("best_multiple") or 0.0),
+                        median_hold_min=float(row.get("median_hold_min")
+                                              or 0.0),
+                        bags_held=int(row.get("bags_held") or 0),
+                        oldest_bag_h=float(row.get("oldest_bag_h") or 0.0),
+                        entry_mcap_med=row.get("entry_mcap_med"),
+                        swaps_seen=int(row.get("swaps_seen") or 0))
+        if insider.is_sensor_only(verdict):
+            # sniper: an informative eye we can never fill behind
+            store.add_sensor(g, scfg.max_sensors, row.get("via", ""))
+            continue
+        store.add(g, scfg.max_wallets, row.get("via", ""))
+        adopted += 1
+        audit.write("scout", "adopt-graded", wallet=w, decision="track",
+                    reason="stranded-passer",
+                    evidence=wallet_grade_snapshot(g))
+        say(f"graded passer {w[:6]} joins the roster "
+            f"({label_for(g, row.get('via', ''))})")
     return adopted
 
 

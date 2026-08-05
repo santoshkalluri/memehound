@@ -153,6 +153,8 @@ scout:                     # smart-wallet auto-discovery
   ear_grade_per_run: 0     # ear-arrival grading batch (0 = off): never-judged
                            # TG/Cielo wallets from data/v2/ear-ungraded.txt
   ear_grade_every_min: 60  # ear grading cadence
+  adopt_per_cycle: 0       # roster adoptions per scout cycle across both
+                           # adoption sweeps (0 = unlimited)
   regrade_after_h: 24      # never re-grade the same wallet sooner than this
   revalidate_after_h: 6    # tracked wallets must RE-EARN their spot this often
   demote_strikes: 2        # failed revalidations before demotion (bleeding = instant)

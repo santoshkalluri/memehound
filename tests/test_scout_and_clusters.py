@@ -472,3 +472,99 @@ def test_adopt_import_passers_accepts_dune_batch_vias(cfg, tmp_path):
     assert "DUNEREGRADED" in store.wallets
     assert "DUNEWEAK" not in store.wallets
     assert "SCOUTFIND" not in store.wallets
+
+
+def test_adopt_graded_passers_seats_every_qualifier_in_one_cycle(cfg,
+                                                                 tmp_path):
+    """The 1-2 wallets/cycle roster crawl (owner flag 2026-08-04) was loop
+    shape: discovery passers only ever seated inside grade_one, in the one
+    run that graded them. The backfill sweep seats EVERY stranded passer in
+    a single cycle — bars unchanged."""
+    from memehound.scout import Store, adopt_graded_passers
+
+    store = Store(str(tmp_path))
+    store.graded = {
+        f"PASSER{i:02d}": {"passed": True, "via": "winner",
+                           "closed_trades": 6, "wins": 4,
+                           "net_sol": 2.0 + i, "swaps_seen": 30}
+        for i in range(30)
+    }
+    store.graded["BELOWBAR"] = {"passed": False, "via": "winner",
+                                "closed_trades": 2, "wins": 2,
+                                "net_sol": 9.0}       # grader said no
+    store.graded["IMPORTROW"] = {"passed": True, "via": "import",
+                                 "closed_trades": 6, "wins": 4,
+                                 "net_sol": 9.0}      # import door's job
+    store.graded["SLOWSTAR"] = {"passed": True, "via": "winner",
+                                "closed_trades": 6, "wins": 4,
+                                "net_sol": 9.0}
+    store.slow["SLOWSTAR"] = {"net_sol": 9.0}         # slow lane owns it
+    n = adopt_graded_passers(store, cfg.scout)
+    assert n == 30                     # every qualifier, ONE cycle
+    assert all(f"PASSER{i:02d}" in store.wallets for i in range(30))
+    assert "BELOWBAR" not in store.wallets
+    assert "IMPORTROW" not in store.wallets
+    assert "SLOWSTAR" not in store.wallets
+
+
+def test_adopt_graded_passers_insider_screen_still_bars_the_door(cfg,
+                                                                 tmp_path):
+    from memehound.scout import Store, adopt_graded_passers
+
+    class RingScreen:
+        enabled = True
+
+        def verdict(self, w, **_):
+            return ("insider-ring" if w == "RINGED" else "clean"), {}
+
+    store = Store(str(tmp_path))
+    store.graded = {
+        "RINGED": {"passed": True, "via": "winner", "closed_trades": 8,
+                   "wins": 6, "net_sol": 12.0, "swaps_seen": 30},
+        "HONEST": {"passed": True, "via": "gmgn-smartmoney",
+                   "closed_trades": 8, "wins": 6, "net_sol": 4.0,
+                   "swaps_seen": 30},
+    }
+    n = adopt_graded_passers(store, cfg.scout, screen=RingScreen())
+    assert n == 1
+    assert "HONEST" in store.wallets
+    assert "RINGED" not in store.wallets
+
+
+def test_adopt_per_cycle_ceiling_spends_on_the_strongest(cfg, tmp_path):
+    """scout.adopt_per_cycle is the tunable ceiling (0/None = unlimited,
+    the code default). A finite budget goes to the best-ranked records."""
+    from memehound.scout import Store, adopt_graded_passers
+
+    store = Store(str(tmp_path))
+    store.graded = {
+        f"W{i}": {"passed": True, "via": "winner", "closed_trades": 6,
+                  "wins": 4, "net_sol": float(i), "swaps_seen": 30}
+        for i in range(1, 6)
+    }
+    n = adopt_graded_passers(store, cfg.scout, limit=2)
+    assert n == 2
+    assert set(store.wallets) == {"W5", "W4"}   # strongest first
+
+
+def test_adopt_graded_passers_full_roster_floor_skip(cfg, tmp_path):
+    """The 2026-07-14 churn lesson holds for the backfill too: at a full
+    roster, an at-or-below-floor candidate is never adopt-then-evicted."""
+    from memehound.scout import Store, adopt_graded_passers
+
+    cfg.as_dict()["scout"]["max_wallets"] = 2
+    store = Store(str(tmp_path))
+    store.wallets = {
+        "INCUMBENT1": {"net_sol": 5.0},
+        "INCUMBENT2": {"net_sol": 4.0},
+    }
+    store.graded = {
+        "BELOWFLOOR": {"passed": True, "via": "winner", "closed_trades": 6,
+                       "wins": 4, "net_sol": 3.0, "swaps_seen": 30},
+        "OUTRANKER": {"passed": True, "via": "winner", "closed_trades": 8,
+                      "wins": 6, "net_sol": 9.0, "swaps_seen": 30},
+    }
+    n = adopt_graded_passers(store, cfg.scout)
+    assert n == 1
+    assert "OUTRANKER" in store.wallets
+    assert "BELOWFLOOR" not in store.wallets

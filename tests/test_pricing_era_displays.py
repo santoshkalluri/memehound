@@ -110,10 +110,11 @@ def test_header_without_era_split_keeps_legacy_total():
     assert "total pnl $+999.00" in out
 
 
-def test_header_c_counts_the_copy_roster_not_every_streamed_wallet():
+def test_header_roster_counts_the_copy_roster_not_every_streamed_wallet():
     """`c 744` incident (owner 2026-08-05): len(tracker.wallets) includes
-    the 600-wallet watch tier + sensors + slow — the header's c must be
-    the copy roster (tracked.json) the operator measures against the cap."""
+    the 600-wallet watch tier + sensors + slow — the header's roster count
+    must be the copy roster (tracked.json) the operator measures against
+    the cap. Label is the word `roster` since 2026-08-04 (r/c misread)."""
 
     class Shadow:
         def recent_hit_rate(self):
@@ -141,7 +142,7 @@ def test_header_c_counts_the_copy_roster_not_every_streamed_wallet():
         trader=Trader(), prices={}, feed=[], n_wallets=744,
         roster=roster, breaker="", attach_mode=True, page="trade"))
     out = console.export_text()
-    assert "c103" in out and "c744" not in out
+    assert "roster 103" in out and "744" not in out
 
 
 def test_pulse_header_carries_the_era_split(tmp_path):

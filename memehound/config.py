@@ -189,6 +189,12 @@ DEFAULTS = {
                                     # judged TG/Cielo wallets from the bridge's
                                     # ear-ungraded export, graded on grade.rpc_url
         "ear_grade_every_min": 60,  # ear grading cadence
+        "adopt_per_cycle": 0,       # ceiling on roster adoptions per scout
+                                    # cycle across both adoption sweeps
+                                    # (import + stranded discovery passers);
+                                    # 0 = no ceiling — legacy-faithful: the
+                                    # old code never counted adoptions, its
+                                    # 1-2/cycle pace was the loop shape
         "regrade_after_h": 24,      # don't re-grade a wallet sooner than this
         "revalidate_after_h": 6,    # tracked wallets re-earn their spot this often
         "demote_strikes": 2,        # failed revalidations before demotion
