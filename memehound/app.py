@@ -394,30 +394,33 @@ def _top_page_after_key(page: str | int | None,
         return "bags", False
     if key in ("8", "f", "F"):
         return "flow", False
-    # THE ARROWS (owner ruling 2026-08-05, final): the HORIZONTAL pair is
-    # directional page navigation along the 1-8 row — → is next, ← is prev
-    # — and the VERTICAL pair keeps a fixed address each: ↑ home (page 1),
-    # ↓ the open book (page 2). So the two axes mean two different things
-    # and each says so in one word: walk, or jump.
+    # THE ARROWS (owner ruling 2026-08-05, FINAL — this supersedes the
+    # prev/next walk of 13b7741, which the owner ran and rejected). Every
+    # arrow is a FIXED DESTINATION and answers the same from all eight
+    # pages, in the orientation the owner named:
     #
-    # ←/→ CLAMP, they do not wrap: → on page 8 stays on page 8. Wrapping
-    # would put pages 8 and 1 under the same keypress depending on where
-    # you stood — the same "the same key lands somewhere else" surprise
-    # this whole arrow thread has been about. The header prints `page n/8`,
-    # so a key that does nothing at the end of the row is visibly the end
-    # of the row rather than a bug.
+    #   ←  the open positions book (page 2)
+    #   →  the bags (page 7)
+    #   ↑  home (page 1)
+    #   ↓  the open positions book too — the address it has always had
     #
-    # This replaces the previous "← always bags · → always positions"
-    # scheme (f80368f). Everything else from that commit stands: the
-    # escape-sequence reader, the handler guards, and the search line.
+    # So ← twice still leaves you on positions, and ← then → is positions
+    # then bags. A destination cannot depend on where you stood, which is
+    # the whole point: the surprise this arrow thread has been about was a
+    # key landing somewhere that varied. ↓ is KEPT rather than dropped
+    # (owner left the choice open): it has pointed at page 2 since the map
+    # was drawn, and a key that silently does nothing teaches worse than a
+    # key that repeats its neighbour. The number keys 1-8 remain the way
+    # to reach the other five pages directly.
+    #
+    # Everything else from f80368f/13b7741 stands: the escape-sequence
+    # reader, the handler guards below, and the search line.
     if key == "\x1b[A":
         return "trade", False               # up    → page 1, from anywhere
-    if key == "\x1b[B":
-        return "positions", False           # down  → the open book (page 2)
-    if key == "\x1b[D":
-        return ui.page_step(current, -1), False   # left  → previous page
+    if key in ("\x1b[D", "\x1b[B"):
+        return "positions", False           # left/down → the open book (2)
     if key == "\x1b[C":
-        return ui.page_step(current, +1), False   # right → next page
+        return "bags", False                # right → the bags (page 7)
     if key == "\t":
         # unchanged by the 08-05 move: tab still toggles trade ↔ ops, which
         # now reads 1 ↔ 3 instead of 1 ↔ 2

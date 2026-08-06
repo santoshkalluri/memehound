@@ -99,7 +99,7 @@ def test_positions_page_no_longer_rides_the_ledger_offset():
 def test_book_cursor_moves_and_clamps_at_both_edges():
     from memehound.app import _book_cursor_after_key
     # j/k move one row; the cursor clamps, never wraps. The ARROWS left
-    # this handler on 2026-08-05 — they are page jumps on every page now.
+    # this handler on 2026-08-05 — each one is a fixed page address now.
     assert _book_cursor_after_key(1, "j", 5) == 2
     assert _book_cursor_after_key(1, "k", 5) == 0
     assert _book_cursor_after_key(0, "k", 5) == 0     # top edge
@@ -255,15 +255,25 @@ BAG_WORDS = ("BAGS", "bags", "riding", "kept remainders", "YOTS",
              "third-strike", "kept on", "kept at", "vs kept", "no bags")
 
 
-def _assert_no_bag_content(out: str, where: str):
-    """Not one bag word anywhere on page 2 — not even in the header.
+def _lines_without_the_nav_legend(out: str) -> str:
+    """Everything but the two lines that print the arrow legend.
 
-    Until 2026-08-05 the nav legend read `← bags`, so the word had a
-    legitimate home up there and this check had to exempt that line. The
-    arrows became prev/next that day, the legend stopped naming pages,
-    and the exemption went with it: page 2 says nothing about bags."""
+    `→ bags` names a KEY's destination — the header carries it on every
+    page and the page-2 command bar repeats the short form. That is the
+    one place the word may appear on this page (owner ruling 2026-08-05
+    final: the arrows are fixed destinations again, so the legend names
+    the pages). Bag DATA may still appear nowhere on page 2."""
+    return "\n".join(line for line in out.splitlines()
+                     if "→ bags" not in line)
+
+
+def _assert_no_bag_content(out: str, where: str):
+    body = _lines_without_the_nav_legend(out)
     for word in BAG_WORDS:
-        assert word not in out, f"{where}: bag content {word!r} on page 2"
+        assert word not in body, f"{where}: bag content {word!r} on page 2"
+    # and the legend really is the only reason a bag word survives
+    if "bags" in out:
+        assert "→ bags" in out, where
 
 
 def test_positions_page_carries_no_bag_content_at_any_width():
@@ -575,9 +585,16 @@ def test_command_bar_stays_visible_across_the_width_ladder():
             # the arrows stopped moving the row on 2026-08-05, so the bar
             # has to name what took their place
             assert "j/k moves the row" in out, w
-        if w >= 168:
-            # ...and what they do instead, in words
-            assert "← prev" in out and "→ next" in out, w
+        if w >= 170:
+            # ...and where they go instead, by name (2026-08-05 final
+            # ruling: fixed destinations, so the legend can say the page).
+            # The rung is 170 because the full bar measures 170 cells: a
+            # cheaper rung would crop `bags` in half.
+            assert "← positions" in out and "→ bags" in out, w
+            assert "← prev" not in out and "→ next" not in out, w
+            assert ui.positions_command_bar(w).cell_len <= w, w
+        elif w >= 150:
+            assert "→ bags" not in out.splitlines()[-2], w
     # the bar survives the card and the search line too
     out = _render(t, prices, width=100,
                   search={"active": True, "text": "sell CA", "status": ""})

@@ -271,9 +271,8 @@ def page_key(page: str | int | None) -> str:
 
 
 # The eight pages in the order the number keys address them. This is the
-# ONE place the order lives: page_number, page_label and the left/right
-# arrows all read it, so a page can never sit at 7 for the keyboard and 6
-# for the header.
+# ONE place the order lives: page_number and page_label read it, so a page
+# can never sit at 7 for the keyboard and 6 for the header.
 PAGE_ORDER = ("trade", "positions", "intel", "diag", "pulse", "ledger",
               "bags", "flow")
 
@@ -281,22 +280,6 @@ PAGE_ORDER = ("trade", "positions", "intel", "diag", "pulse", "ledger",
 def page_number(page: str | int | None) -> int:
     """1-8, the number printed in the header and typed on the keyboard."""
     return PAGE_ORDER.index(page_key(page)) + 1
-
-
-def page_step(page: str | int | None, delta: int) -> str:
-    """The page one step left (-1) or right (+1), CLAMPED at both ends.
-
-    Owner ruling 2026-08-05 (final): the horizontal arrows are directional
-    PAGE NAVIGATION — → walks 1→2→…→8, ← walks 8→7→…→1 — not two fixed
-    addresses. They clamp rather than wrap: pressing → on page 8 leaves you
-    on page 8. Wrapping would make the same key land eleven pages apart
-    depending on where you stood, which is the surprise this whole arrow
-    thread has been about; a key that quietly does nothing at the end of
-    the row is the smaller cost, and the header already prints the page
-    number so the end of the row is visible.
-    """
-    i = PAGE_ORDER.index(page_key(page)) + int(delta)
-    return PAGE_ORDER[max(0, min(len(PAGE_ORDER) - 1, i))]
 
 
 # The word the header prints after the page number. Two pages are known by
@@ -313,16 +296,18 @@ def page_label(page: str | int | None) -> str:
 
 
 # The arrow map, IN WORDS, for the header hint and both books' command bar.
-# Owner ruling 2026-08-05 (final): ←/→ are directional page navigation, not
-# fixed destinations — prev and next along 1-8, clamped at both ends. ↑ is
-# still home (page 1) and ↓ is still the open book (page 2), so the vertical
-# pair jumps to the two pages worth a one-key address and the horizontal
-# pair walks. The legend has to say "prev"/"next" rather than name a page,
-# because with a walking arrow the destination depends on where you stand.
-NAV_HINT = "← prev · → next · ↑ page 1 · ↓ page 2 · 1-8 pages"
-# The same meaning at a third of the cells, for the page-2 command bar,
-# where four verbs and the row keys are already spending the line.
-NAV_HINT_SHORT = "← prev · → next"
+# Owner ruling 2026-08-05 (final, replacing the prev/next walk): every arrow
+# is a FIXED DESTINATION, the same from all eight pages — ← the open book
+# (page 2), → the bags (page 7), ↑ home (page 1). ↓ keeps the address it has
+# always had, page 2, which is now the same page as ←. Because the address
+# never depends on where you stand, the legend can NAME the page each key
+# goes to, which is what a walking key could not do.
+NAV_HINT = "←/↓ positions · → bags · ↑ page 1 · 1-8 pages"
+# The same map at half the cells, for the page-2 command bar, where four
+# verbs and the row keys are already spending the line. ↑ and the number
+# keys drop before the two the owner named; the header still carries all of
+# them one line up.
+NAV_HINT_SHORT = "← positions · → bags"
 
 
 def gmgn_cell(tok, compact: bool = False) -> Text:
@@ -1959,9 +1944,9 @@ def positions_command_bar(width: int) -> Text:
     spelled out here on purpose: the arrows stopped moving the selection
     on 2026-08-05 (they became page navigation), so the page has to say
     what took their place rather than leave the owner pressing a key that
-    now leaves the page. The arrow legend says prev/next rather than
-    naming a page, because ←/→ walk the 1-8 row and so their destination
-    depends on where you stand."""
+    now leaves the page. The arrow legend NAMES the two pages ←/→ address
+    (2026-08-05 final ruling: fixed destinations, not a walk), so it reads
+    the same here as it does in the header."""
     parts = ["/ find coin", "buy <mint|ticker> [sol]",
              "sell <ticker> [25|50|100%]", "hold <ticker>"]
     if int(width or 0) >= 132:
@@ -1969,7 +1954,12 @@ def positions_command_bar(width: int) -> Text:
     parts.append("esc close")
     if int(width or 0) >= 150:
         parts.append("j/k moves the row")
-    if int(width or 0) >= 168:
+    if int(width or 0) >= 170:
+        # 170, not the 168 the prev/next wording bought: naming the two
+        # pages costs 5 more cells, and the full bar measures 170 exactly.
+        # A rung it does not fit under would crop the last word off the
+        # legend, which is worse than showing it one rung later — the
+        # header carries the same map anyway.
         parts.append(NAV_HINT_SHORT)
     return Text(" " + " · ".join(parts), style="bright_black",
                 no_wrap=True, overflow="crop")

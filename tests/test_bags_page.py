@@ -86,16 +86,19 @@ def test_bags_page_is_key_seven_and_flow_moved_to_eight():
     assert ui.page_label("8") == "page 8/8 flow"
 
 
-def test_bags_is_one_step_left_of_flow_and_one_right_of_trades():
-    """The bags page keeps its own key (`7`/`g`) from anywhere; the arrows
-    reach it by walking, since 2026-08-05 they step rather than address."""
+def test_bags_answers_to_key_seven_and_to_the_right_arrow_from_anywhere():
+    """The bags page keeps its own keys (`7`/`g`), and since the final
+    2026-08-05 ruling → is its second address: one keypress from any page,
+    including from the bags page itself, where it simply stays."""
     from memehound.app import _top_page_after_key
     for page in ("trade", "positions", "intel", "diag", "pulse", "ledger",
                  "bags", "flow"):
         assert _top_page_after_key(page, "7") == ("bags", False)
         assert _top_page_after_key(page, "g") == ("bags", False)
-    assert _top_page_after_key("flow", "\x1b[D") == ("bags", False)
-    assert _top_page_after_key("ledger", "\x1b[C") == ("bags", False)
+        assert _top_page_after_key(page, "\x1b[C") == ("bags", False), page
+    # ← never lands here, from either neighbour: it addresses page 2
+    assert _top_page_after_key("flow", "\x1b[D") == ("positions", False)
+    assert _top_page_after_key("ledger", "\x1b[D") == ("positions", False)
 
 
 # ------------------------------------------------------ the mark, honestly
@@ -236,11 +239,14 @@ def test_bags_page_renders_every_column_in_words():
 
 
 def test_bags_page_states_the_arrow_map_on_screen():
-    """In WORDS, and in the words the arrows now mean: ←/→ walk the pages,
-    ↑/↓ jump. Naming a destination would be a lie for a walking key."""
+    """In WORDS, and naming the page each arrow goes to — which is exactly
+    what the 2026-08-05 final ruling made possible: the destinations are
+    fixed, so the legend can print them instead of saying prev/next."""
     out = _render(_trader(_bag()))
-    assert "← prev" in out and "→ next" in out
-    assert "↑ page 1" in out and "↓ page 2" in out
+    assert "←/↓ positions" in out and "→ bags" in out
+    assert "↑ page 1" in out and "1-8 pages" in out
+    # the words of the rejected walk are gone from the screen
+    assert "← prev" not in out and "→ next" not in out
 
 
 def test_bags_page_empty_book_says_so():

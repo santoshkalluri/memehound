@@ -161,38 +161,77 @@ def test_top_keyboard_page_actions():
     assert _top_page_after_key("intel", "q") == ("intel", True)
 
 
-def test_arrows_walk_the_pages_left_and_right_and_clamp_at_the_ends():
-    """Owner ruling 2026-08-05 (final): ←/→ are DIRECTIONAL page
-    navigation — → walks 1→2→…→8 and ← walks 8→7→…→1 — and they CLAMP at
-    both ends rather than wrapping. ↑/↓ keep one fixed address each."""
+# The whole arrow map, as the owner ruled it on 2026-08-05 (final): four
+# FIXED DESTINATIONS, the same answer from every one of the eight pages.
+# Every arrow test in this file reads this one dict, so the map cannot be
+# right in one test and stale in the next.
+ARROW_DESTINATIONS = {
+    "\x1b[D": "positions",   # left  → the open positions book (page 2)
+    "\x1b[C": "bags",        # right → the bags (page 7)
+    "\x1b[A": "trade",       # up    → home (page 1)
+    "\x1b[B": "positions",   # down  → kept on the open book, same as left
+}
+
+
+def test_every_arrow_is_one_fixed_destination_from_every_page():
+    """Owner ruling 2026-08-05 (FINAL, replacing the prev/next walk that
+    shipped in 13b7741 and was rejected on use): ← is always the open
+    positions page, → is always the bags page, ↑ is always page 1, and ↓
+    keeps pointing at the open positions page. Where you stood before the
+    keypress must make NO difference — that is the whole ruling."""
     from memehound.app import _top_page_after_key
 
-    for i, page in enumerate(ALL_PAGES):
-        nxt = ALL_PAGES[min(i + 1, len(ALL_PAGES) - 1)]
-        prev = ALL_PAGES[max(i - 1, 0)]
-        assert _top_page_after_key(page, "\x1b[C") == (nxt, False), page
-        assert _top_page_after_key(page, "\x1b[D") == (prev, False), page
-        # the vertical pair is a jump, and answers the same from anywhere
-        assert _top_page_after_key(page, "\x1b[A") == ("trade", False), page
-        assert _top_page_after_key(page, "\x1b[B") == ("positions", False)
-    # the ends hold: no wrap-around in either direction
-    assert _top_page_after_key("flow", "\x1b[C") == ("flow", False)
-    assert _top_page_after_key("trade", "\x1b[D") == ("trade", False)
+    for page in ALL_PAGES:
+        for key, dest in ARROW_DESTINATIONS.items():
+            assert _top_page_after_key(page, key) == (dest, False), (page, key)
 
 
-def test_right_then_left_walks_the_whole_row_and_comes_back():
-    """The owner's own test, as a sequence rather than eight single keys:
-    from page 1, four rights land on 2,3,4,5 and four lefts walk back to
-    4,3,2,1. A destination map cannot pass this."""
+def test_left_twice_stays_and_left_then_right_is_positions_then_bags():
+    """The owner's own sequence, spelled out: ← twice is still positions
+    (a walking ← would have moved on), ← then → is positions then bags,
+    and ↑ lands home from wherever the pair left you. A prev/next walk
+    cannot pass this, which is the point of pinning it as a sequence."""
     from memehound import ui
     from memehound.app import _top_page_after_key
 
-    page = "trade"
-    walk = []
-    for key in ("\x1b[C",) * 4 + ("\x1b[D",) * 4:
+    left, right, up = "\x1b[D", "\x1b[C", "\x1b[A"
+    page, seen = "trade", []
+    for key in (left, left, right, left, right, right, up):
         page, _quit = _top_page_after_key(page, key)
-        walk.append(ui.page_number(page))
-    assert walk == [2, 3, 4, 5, 4, 3, 2, 1]
+        seen.append(ui.page_number(page))
+    assert seen == [2, 2, 7, 2, 7, 7, 1]
+    # and the same sequence from every other starting page ends the same
+    for start in ALL_PAGES:
+        page = start
+        for key in (left, right, left):
+            page, _quit = _top_page_after_key(page, key)
+        assert ui.page_number(page) == 2, start
+
+
+def test_the_legend_names_the_page_each_arrow_actually_goes_to():
+    """The words on screen and the map in the code are pinned to each
+    other. A legend that says one page while the key opens another is the
+    failure this whole arrow thread has been about, so the test derives
+    the expected words from the map rather than repeating them."""
+    from memehound import ui
+    from memehound.app import _top_page_after_key
+
+    for key, dest in ARROW_DESTINATIONS.items():
+        assert _top_page_after_key("diag", key) == (dest, False)
+    # ← and ↓ share page 2, so the legend prints them together; → names
+    # the bags page; ↑ names page 1 by NUMBER, since "trade" is page 1
+    assert ui.PAGE_TITLES["positions"] in ui.NAV_HINT
+    assert ui.PAGE_TITLES["bags"] in ui.NAV_HINT
+    assert f"page {ui.page_number('trade')}" in ui.NAV_HINT
+    assert "1-8 pages" in ui.NAV_HINT
+    for arrow in ("←", "→", "↑", "↓"):
+        assert arrow in ui.NAV_HINT, arrow
+    # the short form the page-2 bar prints is the same map, fewer cells
+    assert "← positions" in ui.NAV_HINT_SHORT
+    assert "→ bags" in ui.NAV_HINT_SHORT
+    # the rejected walk's words are nowhere
+    for word in ("prev", "next"):
+        assert word not in ui.NAV_HINT and word not in ui.NAV_HINT_SHORT
 
 
 def test_books_no_longer_swallow_the_arrow_keys():
@@ -311,12 +350,12 @@ def test_escape_sequences_are_never_delivered_in_pieces():
         os.close(w)
 
 
-def test_the_walk_is_the_same_in_every_state_the_viewer_can_be_in():
+def test_the_destinations_are_the_same_in_every_state_the_viewer_can_be_in():
     """Arrow determinism, pinned against the four states that have each
     broken the arrows at least once: bytes arriving split, a book cursor
     active, the `/` search line open, and a real Esc just before.
 
-    In all of them the SAME sequence must produce the same walk, because
+    In all of them the SAME sequence must land on the same pages, because
     the guard hands arrows to the page map before any state is consulted.
     """
     import os
@@ -327,21 +366,22 @@ def test_the_walk_is_the_same_in_every_state_the_viewer_can_be_in():
                                _book_cursor_after_key, _is_arrow,
                                _top_page_after_key)
 
-    def walk(keys, start="trade"):
+    def trip(keys, start="trade"):
         page, seen = start, []
         for key in keys:
             page, _q = _top_page_after_key(page, key)
             seen.append(ui.page_number(page))
         return seen
 
-    right, left = "\x1b[C", "\x1b[D"
-    expected = [2, 3, 4, 5, 4, 3, 2, 1]
-    sequence = [right] * 4 + [left] * 4
+    right, left, up = "\x1b[C", "\x1b[D", "\x1b[A"
+    # the owner's sequence: ←, →, ← again, ↑
+    sequence = [left, right, left, up]
+    expected = [2, 7, 2, 1]
 
-    # 1. the plain walk, from page 1
-    assert walk(sequence) == expected
+    # 1. the plain trip, from page 1
+    assert trip(sequence) == expected
 
-    # 2. the same walk with every arrow delivered a byte at a time, a full
+    # 2. the same trip with every arrow delivered a byte at a time, a full
     #    poll apart — the split that used to turn ← into 'D' (page 4)
     r, w = os.pipe()
     try:
@@ -359,7 +399,7 @@ def test_the_walk_is_the_same_in_every_state_the_viewer_can_be_in():
         assert seen == expected
 
         # 4. a lone Esc first: it arrives as Esc after the hold, and the
-        #    arrows behind it still walk exactly the same
+        #    arrows behind it land on exactly the same pages
         os.write(w, b"\x1b")
         assert kb.read_key() == ""
         time.sleep(ESC_HOLD_SECONDS + 0.02)
@@ -377,10 +417,12 @@ def test_the_walk_is_the_same_in_every_state_the_viewer_can_be_in():
         os.close(w)
 
     # 3. a book cursor is active: the arrow never reaches the cursor, and
-    #    the walk is untouched by where the cursor sits
+    #    a fixed destination does not care where the cursor sits — starting
+    #    from the far end of the row gives the identical page numbers
     for arrow in sequence:
         assert _book_cursor_after_key(7, arrow, 40) is None, arrow
-    assert walk(sequence, start="bags") == [8, 8, 8, 8, 7, 6, 5, 4]
+    assert trip(sequence, start="bags") == expected
+    assert trip(sequence, start="flow") == expected
 
     # 5. the `/` search line is open: its branch drops every key that is
     #    not printable, so an arrow that ever reached it would vanish.
