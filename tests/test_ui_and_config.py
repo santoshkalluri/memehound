@@ -161,18 +161,38 @@ def test_top_keyboard_page_actions():
     assert _top_page_after_key("intel", "q") == ("intel", True)
 
 
-def test_arrows_are_destinations_not_a_cycle_from_every_page():
-    """The owner's complaint, pinned: "up arrow on page 3 didn't return to
-    page 1". Each arrow now has ONE address and gives the same answer from
-    all eight pages — including the two books, which used to eat up/down
-    for their row selection."""
+def test_arrows_walk_the_pages_left_and_right_and_clamp_at_the_ends():
+    """Owner ruling 2026-08-05 (final): ←/→ are DIRECTIONAL page
+    navigation — → walks 1→2→…→8 and ← walks 8→7→…→1 — and they CLAMP at
+    both ends rather than wrapping. ↑/↓ keep one fixed address each."""
     from memehound.app import _top_page_after_key
 
-    for page in ALL_PAGES:
-        assert _top_page_after_key(page, "\x1b[A") == ("trade", False)
+    for i, page in enumerate(ALL_PAGES):
+        nxt = ALL_PAGES[min(i + 1, len(ALL_PAGES) - 1)]
+        prev = ALL_PAGES[max(i - 1, 0)]
+        assert _top_page_after_key(page, "\x1b[C") == (nxt, False), page
+        assert _top_page_after_key(page, "\x1b[D") == (prev, False), page
+        # the vertical pair is a jump, and answers the same from anywhere
+        assert _top_page_after_key(page, "\x1b[A") == ("trade", False), page
         assert _top_page_after_key(page, "\x1b[B") == ("positions", False)
-        assert _top_page_after_key(page, "\x1b[D") == ("bags", False)
-        assert _top_page_after_key(page, "\x1b[C") == ("positions", False)
+    # the ends hold: no wrap-around in either direction
+    assert _top_page_after_key("flow", "\x1b[C") == ("flow", False)
+    assert _top_page_after_key("trade", "\x1b[D") == ("trade", False)
+
+
+def test_right_then_left_walks_the_whole_row_and_comes_back():
+    """The owner's own test, as a sequence rather than eight single keys:
+    from page 1, four rights land on 2,3,4,5 and four lefts walk back to
+    4,3,2,1. A destination map cannot pass this."""
+    from memehound import ui
+    from memehound.app import _top_page_after_key
+
+    page = "trade"
+    walk = []
+    for key in ("\x1b[C",) * 4 + ("\x1b[D",) * 4:
+        page, _quit = _top_page_after_key(page, key)
+        walk.append(ui.page_number(page))
+    assert walk == [2, 3, 4, 5, 4, 3, 2, 1]
 
 
 def test_books_no_longer_swallow_the_arrow_keys():
@@ -289,6 +309,84 @@ def test_escape_sequences_are_never_delivered_in_pieces():
     finally:
         os.close(r)
         os.close(w)
+
+
+def test_the_walk_is_the_same_in_every_state_the_viewer_can_be_in():
+    """Arrow determinism, pinned against the four states that have each
+    broken the arrows at least once: bytes arriving split, a book cursor
+    active, the `/` search line open, and a real Esc just before.
+
+    In all of them the SAME sequence must produce the same walk, because
+    the guard hands arrows to the page map before any state is consulted.
+    """
+    import os
+    import time
+
+    from memehound import ui
+    from memehound.app import (ESC_HOLD_SECONDS, _TopKeyboard,
+                               _book_cursor_after_key, _is_arrow,
+                               _top_page_after_key)
+
+    def walk(keys, start="trade"):
+        page, seen = start, []
+        for key in keys:
+            page, _q = _top_page_after_key(page, key)
+            seen.append(ui.page_number(page))
+        return seen
+
+    right, left = "\x1b[C", "\x1b[D"
+    expected = [2, 3, 4, 5, 4, 3, 2, 1]
+    sequence = [right] * 4 + [left] * 4
+
+    # 1. the plain walk, from page 1
+    assert walk(sequence) == expected
+
+    # 2. the same walk with every arrow delivered a byte at a time, a full
+    #    poll apart — the split that used to turn ← into 'D' (page 4)
+    r, w = os.pipe()
+    try:
+        kb = _TopKeyboard()
+        kb.fd = r
+        page, seen = "trade", []
+        for arrow in sequence:
+            got = ""
+            for byte in arrow.encode():
+                os.write(w, bytes([byte]))
+                got = kb.read_key()
+            assert got == arrow, (arrow, got)
+            page, _q = _top_page_after_key(page, got)
+            seen.append(ui.page_number(page))
+        assert seen == expected
+
+        # 4. a lone Esc first: it arrives as Esc after the hold, and the
+        #    arrows behind it still walk exactly the same
+        os.write(w, b"\x1b")
+        assert kb.read_key() == ""
+        time.sleep(ESC_HOLD_SECONDS + 0.02)
+        assert kb.read_key() == "\x1b"
+        assert not _is_arrow("\x1b")
+        assert _top_page_after_key("trade", "\x1b") == ("trade", False)
+        page, seen = "trade", []
+        for arrow in sequence:
+            os.write(w, arrow.encode())
+            page, _q = _top_page_after_key(page, kb.read_key())
+            seen.append(ui.page_number(page))
+        assert seen == expected
+    finally:
+        os.close(r)
+        os.close(w)
+
+    # 3. a book cursor is active: the arrow never reaches the cursor, and
+    #    the walk is untouched by where the cursor sits
+    for arrow in sequence:
+        assert _book_cursor_after_key(7, arrow, 40) is None, arrow
+    assert walk(sequence, start="bags") == [8, 8, 8, 8, 7, 6, 5, 4]
+
+    # 5. the `/` search line is open: its branch drops every key that is
+    #    not printable, so an arrow that ever reached it would vanish.
+    #    That is why the guard runs first — pinned here as the reason.
+    for arrow in sequence:
+        assert len(arrow) > 1 and not arrow.isprintable(), arrow
 
 
 def test_watch_trade_action_keys_parse_buy_and_fractional_sells():

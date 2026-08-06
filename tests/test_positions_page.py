@@ -255,20 +255,15 @@ BAG_WORDS = ("BAGS", "bags", "riding", "kept remainders", "YOTS",
              "third-strike", "kept on", "kept at", "vs kept", "no bags")
 
 
-def _body_without_nav(out: str) -> str:
-    """Everything but the header's arrow legend.
-
-    `← bags` is the nav hint — it names a KEY's destination and belongs on
-    every page's shared header. It is the one place the word may appear;
-    bag DATA may not appear anywhere on page 2."""
-    return "\n".join(line for line in out.splitlines()
-                     if "← bags" not in line)
-
-
 def _assert_no_bag_content(out: str, where: str):
-    body = _body_without_nav(out)
+    """Not one bag word anywhere on page 2 — not even in the header.
+
+    Until 2026-08-05 the nav legend read `← bags`, so the word had a
+    legitimate home up there and this check had to exempt that line. The
+    arrows became prev/next that day, the legend stopped naming pages,
+    and the exemption went with it: page 2 says nothing about bags."""
     for word in BAG_WORDS:
-        assert word not in body, f"{where}: bag content {word!r} on page 2"
+        assert word not in out, f"{where}: bag content {word!r} on page 2"
 
 
 def test_positions_page_carries_no_bag_content_at_any_width():
@@ -576,6 +571,13 @@ def test_command_bar_stays_visible_across_the_width_ladder():
         assert "esc close" in out, w
         if w >= 132:
             assert "enter starts sell on selected" in out, w
+        if w >= 150:
+            # the arrows stopped moving the row on 2026-08-05, so the bar
+            # has to name what took their place
+            assert "j/k moves the row" in out, w
+        if w >= 168:
+            # ...and what they do instead, in words
+            assert "← prev" in out and "→ next" in out, w
     # the bar survives the card and the search line too
     out = _render(t, prices, width=100,
                   search={"active": True, "text": "sell CA", "status": ""})

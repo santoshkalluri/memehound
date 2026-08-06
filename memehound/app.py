@@ -394,20 +394,30 @@ def _top_page_after_key(page: str | int | None,
         return "bags", False
     if key in ("8", "f", "F"):
         return "flow", False
-    # ARROWS ARE DESTINATIONS, NOT A CYCLE (owner 2026-08-05: "up arrow on
-    # page 3 didn't return to page 1"). A cycling arrow puts a different
-    # page under the same key depending on where you already stand, which
-    # is precisely the confusion being removed. Each arrow has one address
-    # and gives the same answer from all eight pages — including the two
-    # books, where row movement now lives on j/k, PgUp/PgDn and the wheel.
+    # THE ARROWS (owner ruling 2026-08-05, final): the HORIZONTAL pair is
+    # directional page navigation along the 1-8 row — → is next, ← is prev
+    # — and the VERTICAL pair keeps a fixed address each: ↑ home (page 1),
+    # ↓ the open book (page 2). So the two axes mean two different things
+    # and each says so in one word: walk, or jump.
+    #
+    # ←/→ CLAMP, they do not wrap: → on page 8 stays on page 8. Wrapping
+    # would put pages 8 and 1 under the same keypress depending on where
+    # you stood — the same "the same key lands somewhere else" surprise
+    # this whole arrow thread has been about. The header prints `page n/8`,
+    # so a key that does nothing at the end of the row is visibly the end
+    # of the row rather than a bug.
+    #
+    # This replaces the previous "← always bags · → always positions"
+    # scheme (f80368f). Everything else from that commit stands: the
+    # escape-sequence reader, the handler guards, and the search line.
     if key == "\x1b[A":
-        return "trade", False           # up    → page 1, from anywhere
+        return "trade", False               # up    → page 1, from anywhere
     if key == "\x1b[B":
-        return "positions", False       # down  → open the book (page 2)
+        return "positions", False           # down  → the open book (page 2)
     if key == "\x1b[D":
-        return "bags", False            # left  → the tails (page 7)
+        return ui.page_step(current, -1), False   # left  → previous page
     if key == "\x1b[C":
-        return "positions", False       # right → the book (page 2)
+        return ui.page_step(current, +1), False   # right → next page
     if key == "\t":
         # unchanged by the 08-05 move: tab still toggles trade ↔ ops, which
         # now reads 1 ↔ 3 instead of 1 ↔ 2
@@ -415,7 +425,7 @@ def _top_page_after_key(page: str | int | None,
     return current, False
 
 
-# The four arrows, and nothing else, are absolute destinations. They are
+# The four arrows, and nothing else, are page navigation. They are
 # dispatched BEFORE every page-specific handler in both key loops (owner
 # ruling 2026-08-05, re-affirmed after the pty trace below), so no page,
 # book, command line or scroll offset can ever see them first:
@@ -3508,8 +3518,8 @@ class App:
                         key = keys.read_key()
                         while key:
                             if _is_arrow(key):
-                                # same rule as the viewer: an arrow is a
-                                # destination and reaches the page map
+                                # same rule as the viewer: an arrow is page
+                                # navigation and reaches the page map
                                 # before any page-specific handler
                                 self.page, _q = _top_page_after_key(
                                     self.page, key)
@@ -4081,7 +4091,8 @@ async def cmd_top(app: App):
                             # THE ARROWS GO FIRST, ALWAYS. Nothing on any
                             # page gets to look at them: not the books,
                             # not the `/` command line, not page 6's
-                            # scroll. One arrow, one address, every state.
+                            # scroll. ←/→ step one page, ↑/↓ jump — and
+                            # they answer the same in every state.
                             app.page, _q = _top_page_after_key(app.page, key)
                             feed_scroll = trades_scroll = 0
                             memehound_scroll = wallets_scroll = 0

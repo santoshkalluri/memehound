@@ -270,24 +270,59 @@ def page_key(page: str | int | None) -> str:
     return "trade"
 
 
+# The eight pages in the order the number keys address them. This is the
+# ONE place the order lives: page_number, page_label and the left/right
+# arrows all read it, so a page can never sit at 7 for the keyboard and 6
+# for the header.
+PAGE_ORDER = ("trade", "positions", "intel", "diag", "pulse", "ledger",
+              "bags", "flow")
+
+
+def page_number(page: str | int | None) -> int:
+    """1-8, the number printed in the header and typed on the keyboard."""
+    return PAGE_ORDER.index(page_key(page)) + 1
+
+
+def page_step(page: str | int | None, delta: int) -> str:
+    """The page one step left (-1) or right (+1), CLAMPED at both ends.
+
+    Owner ruling 2026-08-05 (final): the horizontal arrows are directional
+    PAGE NAVIGATION — → walks 1→2→…→8, ← walks 8→7→…→1 — not two fixed
+    addresses. They clamp rather than wrap: pressing → on page 8 leaves you
+    on page 8. Wrapping would make the same key land eleven pages apart
+    depending on where you stood, which is the surprise this whole arrow
+    thread has been about; a key that quietly does nothing at the end of
+    the row is the smaller cost, and the header already prints the page
+    number so the end of the row is visible.
+    """
+    i = PAGE_ORDER.index(page_key(page)) + int(delta)
+    return PAGE_ORDER[max(0, min(len(PAGE_ORDER) - 1, i))]
+
+
+# The word the header prints after the page number. Two pages are known by
+# a name that is not their internal key: `intel` is "ops" and `ledger` is
+# "trades", both the owner's words for them.
+PAGE_TITLES = {"trade": "trade", "positions": "positions", "intel": "ops",
+               "diag": "diag", "pulse": "pulse", "ledger": "trades",
+               "bags": "bags", "flow": "flow"}
+
+
 def page_label(page: str | int | None) -> str:
     page = page_key(page)
-    labels = {"flow": "page 8/8 flow",
-              "bags": "page 7/8 bags",
-              "ledger": "page 6/8 trades",
-              "pulse": "page 5/8 pulse",
-              "diag": "page 4/8 diag",
-              "intel": "page 3/8 ops",
-              "positions": "page 2/8 positions"}
-    return labels.get(page, "page 1/8 trade")
+    return f"page {page_number(page)}/{len(PAGE_ORDER)} {PAGE_TITLES[page]}"
 
 
-# The arrow map, in words, for the header hint and the books' command bar.
-# Arrows are DESTINATIONS, not a cycle (owner 2026-08-05: "up arrow on
-# page 3 didn't return to page 1"). A cycling arrow means the same key
-# lands somewhere different depending on where you stand — that is the
-# confusion being removed. Each arrow now has exactly one address.
-NAV_HINT = "↑ page 1 · ← bags · → positions · 1-8 pages"
+# The arrow map, IN WORDS, for the header hint and both books' command bar.
+# Owner ruling 2026-08-05 (final): ←/→ are directional page navigation, not
+# fixed destinations — prev and next along 1-8, clamped at both ends. ↑ is
+# still home (page 1) and ↓ is still the open book (page 2), so the vertical
+# pair jumps to the two pages worth a one-key address and the horizontal
+# pair walks. The legend has to say "prev"/"next" rather than name a page,
+# because with a walking arrow the destination depends on where you stand.
+NAV_HINT = "← prev · → next · ↑ page 1 · ↓ page 2 · 1-8 pages"
+# The same meaning at a third of the cells, for the page-2 command bar,
+# where four verbs and the row keys are already spending the line.
+NAV_HINT_SHORT = "← prev · → next"
 
 
 def gmgn_cell(tok, compact: bool = False) -> Text:
@@ -1919,18 +1954,23 @@ def positions_command_bar(width: int) -> Text:
     spelled out in words, always on screen at the bottom of the page.
 
     The base line is 94 cells and clears the 100-col floor of the width
-    ladder; the enter hint and the row-movement keys join only when the
-    terminal pays for them. The movement keys are spelled out here on
-    purpose: the arrows stopped moving the selection on 2026-08-05 (they
-    became page jumps), so the page has to say what took their place
-    rather than leave the owner pressing a key that now leaves the page."""
+    ladder; the enter hint, the row-movement keys and the arrow legend
+    join only when the terminal pays for them. The movement keys are
+    spelled out here on purpose: the arrows stopped moving the selection
+    on 2026-08-05 (they became page navigation), so the page has to say
+    what took their place rather than leave the owner pressing a key that
+    now leaves the page. The arrow legend says prev/next rather than
+    naming a page, because ←/→ walk the 1-8 row and so their destination
+    depends on where you stand."""
     parts = ["/ find coin", "buy <mint|ticker> [sol]",
              "sell <ticker> [25|50|100%]", "hold <ticker>"]
     if int(width or 0) >= 132:
         parts.append("enter starts sell on selected")
     parts.append("esc close")
+    if int(width or 0) >= 150:
+        parts.append("j/k moves the row")
     if int(width or 0) >= 168:
-        parts.append("j/k or wheel moves the row")
+        parts.append(NAV_HINT_SHORT)
     return Text(" " + " · ".join(parts), style="bright_black",
                 no_wrap=True, overflow="crop")
 
