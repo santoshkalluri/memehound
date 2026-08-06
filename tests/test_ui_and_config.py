@@ -188,6 +188,109 @@ def test_books_no_longer_swallow_the_arrow_keys():
     assert _book_cursor_after_key(5, "\x1b[5~", 40) == 0
 
 
+def test_no_handler_anywhere_claims_an_arrow_key():
+    """Sweep every keyboard handler on every page: an arrow must fall
+    through all of them unhandled so the page map is the only thing that
+    ever sees it.
+
+    The gap this pins was real and pty-proven: page 6 (trades) routed
+    ↑/↓ into _top_scroll_delta_after_key without the arrow guard its
+    neighbours had, so ↑ scrolled the LOSSES column instead of returning
+    to page 1."""
+    from memehound.app import (ARROW_KEYS, _book_cursor_after_key,
+                               _top_feed_scroll_after_key,
+                               _top_flow_scrolls_after_key,
+                               _top_scroll_delta_after_key,
+                               _watch_trade_action_after_key)
+
+    for arrow in ARROW_KEYS:
+        assert _top_scroll_delta_after_key(arrow) is None, arrow
+        assert _book_cursor_after_key(5, arrow, 40) is None, arrow
+        for page in ALL_PAGES:
+            assert _top_feed_scroll_after_key(page, 4, arrow) == (4, False)
+            assert _top_flow_scrolls_after_key(
+                page, (1, 2, 3, 4), arrow, 208, 52) == ((1, 2, 3, 4), False)
+            _a, _p, handled = _watch_trade_action_after_key(
+                page, False, arrow)
+            assert handled is False, (page, arrow)
+    # the keys that DO scroll are untouched
+    assert _top_scroll_delta_after_key("k") == 1
+    assert _top_scroll_delta_after_key("j") == -1
+    assert _top_flow_scrolls_after_key(
+        "ledger", (0, 0, 0, 0), "k", 208, 52)[1] is True
+
+
+def test_both_key_loops_dispatch_arrows_before_anything_else():
+    """Ordering, not just arithmetic. The page map can be perfect and the
+    arrows still broken if a page-specific handler runs first — which is
+    exactly what the `/` command line did on page 2: it owned the keyboard
+    while open, dropped every non-printable key, and ←/→/↑ did nothing at
+    all until Esc. Every drain loop must hand an arrow straight to the
+    page map."""
+    import inspect
+    import re
+
+    from memehound import app
+
+    src = inspect.getsource(app).splitlines()
+    loops = [i for i, line in enumerate(src) if line.strip() == "while key:"]
+    assert len(loops) == 2, f"expected the watch + viewer loops, got {loops}"
+    for i in loops:
+        guard = src[i + 1].strip()
+        assert re.fullmatch(r"if _is_arrow\(key\):", guard), \
+            f"line {i + 2} must guard arrows first, found {guard!r}"
+
+
+def test_escape_sequences_are_never_delivered_in_pieces():
+    """THE root cause of "if I go left and again press right I go to some
+    other page" (owner, 2026-08-05), pinned at the byte level.
+
+    A terminal may hand over ESC, '[' and 'D' in three separate reads.
+    The old reader gave up after one 10 ms poll and returned them as three
+    keys — and 'D' is the hotkey for page 4, so a LEFT that arrived a beat
+    late landed on diag while the next RIGHT appeared to do nothing. A
+    fragment must never leave read_key as a key."""
+    import os
+    import time
+
+    from memehound.app import ESC_HOLD_SECONDS, _TopKeyboard, _esc_state
+
+    assert _esc_state(b"\x1b") == "more"
+    assert _esc_state(b"\x1b[") == "more"
+    assert _esc_state(b"\x1b[D") == "done"
+    assert _esc_state(b"\x1b[<64;20;10") == "more"
+    assert _esc_state(b"\x1b[<64;20;10M") == "done"
+    assert _esc_state(b"\x1b[5~") == "done"
+    assert _esc_state(b"a") == "done"
+
+    r, w = os.pipe()
+    try:
+        kb = _TopKeyboard()
+        kb.fd = r
+        for arrow in ("\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D"):
+            # byte-at-a-time delivery, each byte a full poll apart
+            for i, byte in enumerate(arrow.encode()):
+                os.write(w, bytes([byte]))
+                got = kb.read_key()
+                if i < len(arrow) - 1:
+                    assert got == "", (arrow, i, got)
+            assert got == arrow, (arrow, got)
+        # application-cursor-key spelling folds onto the same key
+        os.write(w, b"\x1bOD")
+        assert kb.read_key() == "\x1b[D"
+        # a real, lone Esc still arrives — after the hold, not before
+        os.write(w, b"\x1b")
+        assert kb.read_key() == ""
+        time.sleep(ESC_HOLD_SECONDS + 0.02)
+        assert kb.read_key() == "\x1b"
+        # ordinary keys are untouched and never held
+        os.write(w, b"7")
+        assert kb.read_key() == "7"
+    finally:
+        os.close(r)
+        os.close(w)
+
+
 def test_watch_trade_action_keys_parse_buy_and_fractional_sells():
     from memehound.app import _watch_trade_action_after_key
 

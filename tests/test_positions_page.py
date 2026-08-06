@@ -1,8 +1,9 @@
-"""Page 3 — the full-length POSITIONS page (2026-08-05).
+"""Page 2 — the full-length POSITIONS page (2026-08-05).
 
 Every open position gets one full row (the page-1 corner panel stays as
-it was); the old page-3 flow board moved to key 7. Bags render as the
-compact second section — bags are positions too. The page carries the
+it was). OPEN POSITIONS ONLY: the BAGS summary section this page used to
+carry was removed on the owner's ruling — bags are page 7 and nowhere
+else. The page carries the
 coin search (`/`) and the operator money order (`buy <mint> [sol]`,
 `buy!` for the soft gates) through the existing viewer→daemon command
 file; the daemon answers on ui_replies.jsonl.
@@ -225,7 +226,7 @@ def _book(n_extra=0):
     return _Trader(positions, bags), prices
 
 
-def test_positions_page_full_rows_money_strip_and_bags():
+def test_positions_page_full_rows_and_money_strip():
     t, prices = _book()
     out = _render(t, prices, width=170)
     assert "page 2/8 positions" in out
@@ -240,12 +241,56 @@ def test_positions_page_full_rows_money_strip_and_bags():
     assert "whale W" in out
     assert "trail 55%" in out and "floor entry" in out and "rug only" in out
     assert "golden" in out and "manual" in out and "held" in out
-    # bags are positions too — the compact second section
-    assert "BAGS" in out and "1 riding" in out
-    assert "YOTS" in out and "third-strike" in out
     # banned-on-screen words stay off this page as well
     for banned in ("honest", "era", "inflated", "fake"):
         assert banned not in out.lower(), banned
+
+
+# --------------------------------------- page 2 = open positions ONLY
+# Owner ruling 2026-08-05: the positions page carries open positions and
+# nothing else; bags live on page 7 and only there. The BAGS summary panel
+# that used to sit under this book is gone, at every width.
+
+BAG_WORDS = ("BAGS", "bags", "riding", "kept remainders", "YOTS",
+             "third-strike", "kept on", "kept at", "vs kept", "no bags")
+
+
+def _body_without_nav(out: str) -> str:
+    """Everything but the header's arrow legend.
+
+    `← bags` is the nav hint — it names a KEY's destination and belongs on
+    every page's shared header. It is the one place the word may appear;
+    bag DATA may not appear anywhere on page 2."""
+    return "\n".join(line for line in out.splitlines()
+                     if "← bags" not in line)
+
+
+def _assert_no_bag_content(out: str, where: str):
+    body = _body_without_nav(out)
+    for word in BAG_WORDS:
+        assert word not in body, f"{where}: bag content {word!r} on page 2"
+
+
+def test_positions_page_carries_no_bag_content_at_any_width():
+    t, prices = _book()
+    for width in (208, 170, 120, 100):
+        _assert_no_bag_content(_render(t, prices, width=width), f"w{width}")
+
+
+def test_positions_page_has_no_bag_content_when_empty_or_searching():
+    _assert_no_bag_content(_render(_Trader(), {}, width=208), "empty book")
+    t, prices = _book()
+    _assert_no_bag_content(
+        _render(t, prices, width=208,
+                search={"active": True, "text": "wif", "status": ""}),
+        "search line open")
+
+
+def test_the_bags_page_still_owns_every_bag():
+    t, prices = _book()
+    out = _render(t, prices, width=208, page="bags")
+    assert "BAGS" in out and "kept remainders" in out
+    assert "YOTS" in out
 
 
 def test_positions_page_drop_ladder_narrow_widths():
@@ -276,7 +321,7 @@ def test_positions_page_scrolls_and_reports_the_window():
 
 def test_positions_page_empty_book_says_so():
     out = _render(_Trader(), {}, width=170)
-    assert "no open" in out and "no bags" in out
+    assert "no open" in out
 
 
 def test_positions_page_search_line_and_card():
@@ -567,27 +612,29 @@ def test_selected_row_marker_and_window_follow_in_the_render():
     t, prices = _book(n_extra=20)
     rows = ui.ordered_positions_by_open_pnl(t.positions, prices)
     sel = rows[15]
-    # 18-row terminal → 3 book rows; selection deep below the stored
-    # window pulls the viewport down to it
+    # 18-row terminal → 9 book rows (the bags block used to eat six of
+    # them); selection deep below the stored window pulls the viewport
+    # down to it
     out = _render(t, prices, width=170, height=18,
                   book_selected_mint=sel.mint, book_scroll=0)
     assert f">{sel.symbol}" in out
-    assert "showing 14-16" in out
+    assert "showing 8-16" in out
     # and walking back to the top pulls the viewport back up
     top = rows[0]
     out = _render(t, prices, width=170, height=18,
                   book_selected_mint=top.mint, book_scroll=13)
-    assert f">{top.symbol}" in out and "showing 1-3" in out
+    assert f">{top.symbol}" in out and "showing 1-9" in out
 
 
 def test_book_max_rows_formula():
-    # header 3 + borders 2 + table header 3 + command bar 1 + bags 6 = 15
-    assert ui.positions_book_max_rows(18, bags_n=1) == 3
-    assert ui.positions_book_max_rows(34, bags_n=1) == 19
-    assert ui.positions_book_max_rows(34, search_line=True, bags_n=1) == 18
+    # header 3 + borders 2 + table header 3 + command bar 1 = 9. No bags
+    # term any more (2026-08-05): the book keeps those rows.
+    assert ui.positions_book_max_rows(18) == 9
+    assert ui.positions_book_max_rows(34) == 25
+    assert ui.positions_book_max_rows(34, search_line=True) == 24
     assert ui.positions_book_max_rows(34, card=True) == 18
     assert ui.positions_book_max_rows(34, card=True, card_status=True) == 17
-    assert ui.positions_book_max_rows(8, bags_n=4) == 3     # floor
+    assert ui.positions_book_max_rows(8) == 3     # floor
 
 
 # --------------------------------------- sell/hold from the command line

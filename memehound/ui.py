@@ -1898,38 +1898,6 @@ def bags_book_table(trader, prices: dict, *, width: int = 0,
     return t, len(visible), total, scroll
 
 
-def bags_panel_table(trader, prices: dict, max_rows: int = 4,
-                     now: float | None = None) -> Table:
-    """Bags are positions too: the page-2 second section keeps the kept
-    remainders on screen — top bags by mark value, compact. The WHOLE
-    book of them is page 7; this panel is only the head of it."""
-    ts = time.time() if now is None else now
-    # left-packed (expand would strand the six short columns across an
-    # ultrawide panel with cavernous gaps — same ruling as the growth board)
-    t = Table(box=box.SIMPLE_HEAD, expand=False, pad_edge=False,
-              padding=(0, 1), header_style="bold bright_black")
-    for name, just, w in (("token", "left", 10), ("kind", "left", 12),
-                          ("worth", "right", 8), ("vs kept", "right", 8),
-                          ("kept on", "left", 20), ("age", "right", 6)):
-        t.add_column(name, justify=just, no_wrap=True, width=w,
-                     overflow="crop")
-    rows = micro_bag_rows(trader, prices)
-    for r in rows[:max(1, int(max_rows or 1))]:
-        mult = r["mult"]
-        t.add_row(Text(r["symbol"][:10], style="bold"),
-                  Text(r["kind"], style="magenta"),
-                  Text(f"${r['mark']:,.2f}",
-                       style="green" if r["mark"] > 0 else "bright_black"),
-                  Text(f"{mult:.2f}x" if mult is not None else "·",
-                       style="green" if (mult or 0) >= 1 else "red"),
-                  Text(r["from"][:19], style="bright_black"),
-                  fmt_age((ts - r["kept_at"]) / 60 if r["kept_at"] else None))
-    if not rows:
-        t.add_row(Text("no bags", style="dim"),
-                  Text("riding", style="dim"), "", "", "", "")
-    return t
-
-
 def search_input_text(text: str, active: bool, status: str = "") -> Text:
     """The page-2 coin-search line: input while typing, reply after."""
     out = Text()
@@ -1979,18 +1947,21 @@ def bags_command_bar(width: int) -> Text:
 
 
 def positions_book_max_rows(height: int, *, search_line: bool = False,
-                            card: bool = False, card_status: bool = False,
-                            bags_n: int = 0) -> int:
+                            card: bool = False,
+                            card_status: bool = False) -> int:
     """Position rows the page-2 book can show at this height.
 
     One formula shared by build() and the viewer's selection-follow
     (cmd_top) so the keyboard's idea of the window never drifts from
     the rendered one: header 3 + panel borders 2 + table header 3 +
-    the command bar 1 + the search line when up + the lower section
-    (coin card, or the bags block)."""
+    the command bar 1 + the search line when up + the coin card when
+    one is open.
+
+    The `bags_n` term is gone (owner ruling 2026-08-05): page 2 shows
+    open positions only, so the book now keeps the five-plus rows the
+    old BAGS summary used to take."""
     overhead = 3 + 5 + 1 + (1 if search_line else 0) \
-        + ((8 if card_status else 7) if card
-           else min(4, max(1, int(bags_n or 0))) + 5)
+        + ((8 if card_status else 7) if card else 0)
     return max(3, int(height or 0) - overhead)
 
 
@@ -3001,8 +2972,8 @@ def money_strip(*, in_play_usd: float, open_pnl_usd: float, day_usd: float,
     (ledger-true); the up/down segment is the paper move on open
     positions only. Micro-bags stay OUT of it (owner ruling 2026-08-05):
     a bag's mark is full market value, not a gain, so adding it inflated
-    the number — bags have their own display: the page-7 BAGS book, and
-    the summary panel under the page-2 positions book.
+    the number — bags have their own display, and exactly one: the page-7
+    BAGS book. Page 2 is open positions only, MONEY strip included.
     Lifetime pnl lives elsewhere
     (header `pnl` number; page-6 carries the prior-book line). A
     turnover/'spent today' figure
@@ -3277,8 +3248,8 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
     # ONLY (owner ruling 2026-08-05). The old `+ bag_mark` term blended a
     # bag's FULL market value (not a gain) into a pnl number — and the
     # viewer's sparse `prices` dict rarely priced bag mints anyway, so the
-    # figure meant three different things. Bags render on their own
-    # (the page-7 BAGS book, marks from micro_bag_rows).
+    # figure meant three different things. Bags render on page 7 and
+    # nowhere else (marks from micro_bag_rows).
     positions = getattr(trader, "positions", None) or {}
     in_play = 0.0
     for p in positions.values():
@@ -3310,21 +3281,22 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
     body = root["body"]
     radar_rows = max(5, min(12, height - 18))
     # page 2 (positions) lays out the same at every width: one full-length
-    # book table + the bags section (or the search card while one is open)
+    # book table, and nothing else but the search card while one is open.
+    # NO BAGS HERE (owner ruling 2026-08-05): page 2 is open positions
+    # only, page 7 is bags only. The BAGS summary panel that used to sit
+    # under this book is gone — it cost four rows of the open book on
+    # every frame to repeat what page 7 already says in full.
     search_supported = search is not None    # viewer wired the search keys
     search = search or {}
     card = search.get("card") if page == "positions" else None
     search_line = bool(page == "positions"
                        and (search.get("active") or search.get("status")))
-    bags_n = len(getattr(trader, "micro_bags", None) or {})
     if page == "positions":
-        bag_shown = min(4, max(1, bags_n))
-        bag_size = bag_shown + 5          # borders 2 + header 3
         card_size = 7 if not search.get("status") else 8
         rows = ([Layout(name="search", size=1)] if search_line else [])
         rows.append(Layout(name="book"))
-        rows.append(Layout(name="card", size=card_size) if card
-                    else Layout(name="bags", size=bag_size))
+        if card:
+            rows.append(Layout(name="card", size=card_size))
         # the persistent command bar: one dim line, always the last row —
         # the page's verbs stay on screen instead of hiding behind `/`
         rows.append(Layout(name="cmdbar", size=1))
@@ -3505,7 +3477,7 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
         # follow so the keyboard and the render agree on the window
         book_rows = positions_book_max_rows(
             height, search_line=search_line, card=bool(card),
-            card_status=bool(card and search.get("status")), bags_n=bags_n)
+            card_status=bool(card and search.get("status")))
         book_scroll = max(0, int((trades_scroll if book_scroll is None
                                   else book_scroll) or 0))
         table, shown, total_open, book_scroll = positions_book_table(
@@ -3533,21 +3505,10 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
                 coin_card_panel(card, str(search.get("status") or "")),
                 title="[bold]COIN[/] [bright_black]searched · esc closes[/]",
                 title_align="left", box=box.ROUNDED, border_style="cyan"))
-        else:
-            bag_total = sum(r["mark"] for r in micro_bag_rows(trader,
-                                                              prices))
-            body["bags"].update(Panel(
-                bags_panel_table(trader, prices,
-                                 max_rows=min(4, max(1, bags_n))),
-                title=f"[bold]BAGS[/] [bright_black]kept remainders · "
-                      f"{bags_n} riding · worth ${bag_total:,.2f} at mark · "
-                      f"the whole book on page 7[/]",
-                title_align="left", box=box.ROUNDED,
-                border_style="bright_black"))
     if page == "bags":
         # page 7 (key g): every kept remainder, one row each, biggest value
-        # at mark first. This is where the tails get inspected — the page-2
-        # BAGS panel only ever showed the top four.
+        # at mark first. This is the ONLY place bags render — page 2 used
+        # to carry a four-row summary of them and no longer does.
         bag_rows_max = bags_book_max_rows(height)
         bag_scroll = max(0, int(bag_scroll or 0))
         table, shown, total_bags, bag_scroll = bags_book_table(

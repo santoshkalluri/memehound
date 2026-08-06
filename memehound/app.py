@@ -415,6 +415,25 @@ def _top_page_after_key(page: str | int | None,
     return current, False
 
 
+# The four arrows, and nothing else, are absolute destinations. They are
+# dispatched BEFORE every page-specific handler in both key loops (owner
+# ruling 2026-08-05, re-affirmed after the pty trace below), so no page,
+# book, command line or scroll offset can ever see them first:
+#
+#   page 2 with `/` open   ← → ↑ did nothing at all — the search line ate
+#                            every key that was not printable
+#   page 6 (trades)        ↑ and ↓ scrolled the columns instead of leaving
+#   page 2 after enter     the sell prefill opened the search line, same
+#                            swallow as `/`
+#
+# Row movement lives on j/k, PgUp/PgDn and the wheel — never on an arrow.
+ARROW_KEYS = ("\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D")
+
+
+def _is_arrow(key: str) -> bool:
+    return key in ARROW_KEYS
+
+
 def _watch_trade_action_after_key(page: str | int | None, sell_pending: bool,
                                   key: str):
     """Return ((action, fraction, label), pending, handled) for trade controls.
@@ -549,14 +568,20 @@ def _top_flow_scrolls_after_key(page: str | int | None, scrolls, key: str,
 
 
 def _top_scroll_delta_after_key(key: str) -> int | None:
+    """Scroll movement: the wheel, k/j, PgUp/PgDn — never an arrow.
+
+    ↑/↓ used to scroll here, and page 6 (trades) called this without the
+    arrow guard its neighbours had, so ↑ scrolled the column instead of
+    returning to page 1. Arrows are page addresses; every scroller in the
+    viewer moves on these keys instead."""
     wheel = _mouse_wheel_delta(key)
     if wheel == 1:
         return 1
     if wheel == -1:
         return -1
-    if key in ("\x1b[A", "k", "K"):
+    if key in ("k", "K"):
         return 1
-    if key in ("\x1b[B", "j", "J"):
+    if key in ("j", "J"):
         return -1
     if key == "\x1b[5~":
         return FEED_SCROLL_PAGE
@@ -924,6 +949,53 @@ class _ReloadRequested(Exception):
     cmd_top exclusively — the watch daemon never sees it."""
 
 
+ESC_BYTE_WAIT = 0.05        # per-byte grace while an escape sequence assembles
+ESC_HOLD_SECONDS = 0.30     # how long a lone ESC is held before it counts as Esc
+ESC_ORPHAN_SECONDS = 1.50   # after a flushed ESC, a '[' or 'O' is still its tail
+
+
+def _esc_state(data: bytes) -> str:
+    """Classify a run of input bytes: 'done' | 'more'.
+
+    'more' means the bytes so far are the PREFIX of an escape sequence and
+    the rest has not landed yet. Getting this wrong is what broke the
+    arrows in practice (owner 2026-08-05: "if I go left and again press
+    right I go to some other page"): a terminal is free to deliver
+    ESC, '[' and 'D' in three separate reads, and the old reader gave up
+    after one 10 ms poll and handed the caller three keys — ESC, then '[',
+    then 'D'. 'D' is the hotkey for page 4, so a LEFT that arrived a beat
+    late landed on diag. A fragment must never escape this class as a key.
+    """
+    if not data.startswith(b"\x1b"):
+        return "done"
+    if len(data) == 1:
+        return "more"
+    intro = data[1:2]
+    if intro == b"O":                     # application cursor keys: ESC O A
+        return "done" if len(data) >= 3 else "more"
+    if intro != b"[":
+        return "done"                     # ESC + ordinary char = alt-<char>
+    if len(data) == 2:
+        return "more"
+    if data.startswith(b"\x1b[<"):        # SGR mouse: ...M / ...m
+        return "done" if data[-1:] in (b"M", b"m") else "more"
+    last = data[-1]
+    if 0x40 <= last <= 0x7E:              # CSI final byte
+        return "done"
+    return "more"                         # parameter/intermediate bytes
+
+
+def _normalize_key(data: bytes) -> str:
+    """Decode one assembled key, folding ESC O x cursor keys onto ESC [ x.
+
+    Terminals in application-cursor-key mode send ESC O A for ↑. The whole
+    viewer speaks ESC [ A, so the two spellings are unified here rather
+    than doubling every comparison downstream."""
+    if len(data) == 3 and data.startswith(b"\x1bO") and data[2:3] in b"ABCD":
+        data = b"\x1b[" + data[2:3]
+    return data.decode("utf-8", "ignore")
+
+
 class _TopKeyboard:
     """Best-effort nonblocking single-key reader for the read-only viewer."""
 
@@ -933,6 +1005,9 @@ class _TopKeyboard:
         self._output = None
         self._old_attrs = None
         self._mouse_enabled = False
+        self._partial = b""        # escape sequence still arriving
+        self._partial_at = 0.0     # when the first byte of it landed
+        self._orphan_esc_at = 0.0  # when a lone ESC was last flushed as Esc
 
     def __enter__(self):
         import sys
@@ -971,37 +1046,72 @@ class _TopKeyboard:
 
         Lets the viewer's tick sleep wake early on a keypress instead of
         holding it until the next scheduled render — worst-case key-to-screen
-        latency drops from a full tick to one poll interval."""
+        latency drops from a full tick to one poll interval.
+
+        A held escape fragment counts as pending once its hold has expired,
+        so a lone Esc still lands within a poll interval instead of waiting
+        out the tick."""
         if self.fd is None:
             return False
         import select
 
         ready, _, _ = select.select([self.fd], [], [], 0)
-        return bool(ready)
+        if ready:
+            return True
+        return bool(self._partial) and (
+            time.monotonic() - self._partial_at >= ESC_HOLD_SECONDS)
 
     def read_key(self) -> str:
+        """One complete key, or "" when nothing complete is available.
+
+        A half-arrived escape sequence is KEPT (never returned in pieces)
+        and finished on a later call — see `_esc_state`. A lone ESC is
+        held ESC_HOLD_SECONDS before it counts as the Esc key, which is
+        the standard way to tell "the user pressed Esc" from "the rest of
+        an arrow is still in flight"; a longer fragment that never
+        completes is dropped rather than sprayed out as stray letters.
+
+        If a lone ESC is flushed as Esc and the rest of the sequence turns
+        up later anyway, the tail is ADOPTED (ESC_ORPHAN_SECONDS) instead
+        of being read as fresh keys — worst case the owner gets a stray
+        Esc plus the arrow they pressed, never a jump to the page whose
+        hotkey happens to be the sequence's last letter.
+        """
         if self.fd is None:
             return ""
         import select
 
-        ready, _, _ = select.select([self.fd], [], [], 0)
-        if not ready:
+        data = self._partial
+        self._partial = b""
+        if data:
+            started = self._partial_at
+        else:
+            ready, _, _ = select.select([self.fd], [], [], 0)
+            if not ready:
+                return ""
+            data = os.read(self.fd, 1)
+            started = time.monotonic()
+            if (data in (b"[", b"O")
+                    and started - self._orphan_esc_at < ESC_ORPHAN_SECONDS):
+                data = b"\x1b" + data      # the tail of the ESC just flushed
+            self._orphan_esc_at = 0.0
+        while len(data) < 64 and _esc_state(data) == "more":
+            ready, _, _ = select.select([self.fd], [], [], ESC_BYTE_WAIT)
+            if not ready:
+                break
+            data += os.read(self.fd, 1)
+        if _esc_state(data) == "done":
+            return _normalize_key(data)
+        if time.monotonic() - started < ESC_HOLD_SECONDS:
+            self._partial, self._partial_at = data, started
             return ""
-        data = os.read(self.fd, 1)
+        # the sequence never completed: a lone ESC is a real Esc press
+        # (and stays adoptable), anything longer is debris and is thrown
+        # away rather than dispatched as stray letters
         if data == b"\x1b":
-            for _ in range(31):
-                ready, _, _ = select.select([self.fd], [], [], 0.01)
-                if not ready:
-                    break
-                nxt = os.read(self.fd, 1)
-                data += nxt
-                if data.startswith(b"\x1b[<") and nxt in (b"M", b"m"):
-                    break
-                if data.startswith(b"\x1b[") and nxt in b"ABCD~":
-                    break
-                if len(data) >= 2 and not data.startswith(b"\x1b["):
-                    break
-        return data.decode("utf-8", "ignore")
+            self._orphan_esc_at = time.monotonic()
+            return "\x1b"
+        return ""
 
 
 def _jsonl_since(path: str, since: float):
@@ -3397,6 +3507,15 @@ class App:
                             break
                         key = keys.read_key()
                         while key:
+                            if _is_arrow(key):
+                                # same rule as the viewer: an arrow is a
+                                # destination and reaches the page map
+                                # before any page-specific handler
+                                self.page, _q = _top_page_after_key(
+                                    self.page, key)
+                                sell_pending = False
+                                key = keys.read_key()
+                                continue
                             max_pos_rows = ui.trade_position_max_rows(
                                 console.width, console.height)
                             action, handled = _trade_mouse_action_after_key(
@@ -3806,8 +3925,7 @@ async def cmd_top(app: App):
             console.height,
             search_line=bool(search.get("active") or search.get("status")),
             card=bool(search.get("card")),
-            card_status=bool(search.get("card") and search.get("status")),
-            bags_n=len(getattr(t, "micro_bags", None) or {}))
+            card_status=bool(search.get("card") and search.get("status")))
         book_scroll = max(0, min(book_scroll,
                                  max(0, len(mints) - max_rows)))
         if book_cursor < book_scroll:
@@ -3959,6 +4077,18 @@ async def cmd_top(app: App):
                     diag_force = False
                     key = keys.read_key()
                     while key:
+                        if _is_arrow(key):
+                            # THE ARROWS GO FIRST, ALWAYS. Nothing on any
+                            # page gets to look at them: not the books,
+                            # not the `/` command line, not page 6's
+                            # scroll. One arrow, one address, every state.
+                            app.page, _q = _top_page_after_key(app.page, key)
+                            feed_scroll = trades_scroll = 0
+                            memehound_scroll = wallets_scroll = 0
+                            search.update(active=False, text="", status="",
+                                          card=None, pending="")
+                            key = keys.read_key()
+                            continue
                         on_positions = ui.page_key(app.page) == "positions"
                         if on_positions and search["active"]:
                             # the search line owns the keyboard while it
