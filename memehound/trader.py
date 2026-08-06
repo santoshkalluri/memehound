@@ -34,6 +34,13 @@ STATE = "trader_state.json"
 # booked aggregator prints 7-13% below routable on fresh coins).
 PRICING_ERA = 2
 SHADOW_MAX = 1000
+# Bag route-probe (money-path fix, 2026-08-05 — Jupiter `/price/v3` does not
+# index most micro-caps, so an absent price was being read as a dead coin and
+# booking live bags at ZERO). The probe asks the ROUTER instead, in a slice
+# small enough for a thin pool to answer.
+BAG_PROBE_FRACS = (1.0, 1 / 8, 1 / 64, 1 / 512)   # stack fractions to try
+BAG_VERDICT_TTL_S = 2 * 3600   # a no-route verdict older than this cannot
+                               # zero a bag on its own (outage protection)
 REENTRY_COOLDOWN_S = 3600      # never rebuy a mint within an hour of closing it
 # fade-churn breaker: N losing momentum-fade closes on ONE mint inside this
 # window = the experiment lanes stop entering that mint until the window
@@ -2978,6 +2985,11 @@ class Trader:
                     "entry_price": pos.entry_price, "keep_px": fill,
                     "peak": fill, "last_px": fill, "last_px_t": now_t,
                     "t": now_t, "from": why, "kind": kind,
+                    # the route probe quotes in raw units — it needs the
+                    # same decimals the position sold at (legacy bags with
+                    # no stamp fall back to 6, the pump.fun standard)
+                    "decimals": int(getattr(pos, "decimals", 6) or 6),
+                    "route": "alive", "probe_t": 0.0,
                     # two-contract A/B: the bag is the position's money —
                     # it inherits the arm (and the key that opened the
                     # door) so its close row splits W-vs-C and A-vs-B
@@ -3715,14 +3727,142 @@ class Trader:
         self.last_price_at[mint] = now
         await self._exit_ladder(mint, pos, tok, price, sol_price, now)
 
+    async def _bag_route_price(self, b: dict,
+                               sol_price: float) -> tuple[str, float]:
+        """Price ONE bag off the routing layer. Returns:
+
+        ("alive", $/token)  — Jupiter routes a sell, here is the price
+        ("dead", 0)         — Jupiter reachable, no route at any size
+        ("unknown", 0)      — Jupiter itself unreachable: never a verdict
+
+        WHY A LADDER (measured 2026-08-05, not assumed): a single quote at
+        one size cannot tell "no route" from "not this much". Full stack
+        alone calls a live coin dead whenever the pool is too thin to eat
+        the whole bag; one small slice alone goes to DUST on a collapsed
+        coin and quotes zero for the same wrong reason. So the probe walks
+        DOWN from the full stack and takes the first size that answers —
+        the largest fill the pool will actually give, which is also the
+        most honest price. On the 26 dark bags: 23 answered at full size,
+        3 answered at no size at all, 1.35 quotes each on average.
+
+        The rungs are FRACTIONS of the stack, never a notional derived
+        from `last_px` — on exactly these bags `last_px` was the stale
+        number under investigation, and sizing the probe by it turned a
+        99%-collapsed coin's slice into dust and mislabelled 20 live
+        coins `no-route`. The probe must not lean on the figure it exists
+        to replace."""
+        qty = float(b.get("qty") or 0.0)
+        dec = int(b.get("decimals") or 6)
+        if qty <= 0:
+            return "dead", 0.0
+        for frac in BAG_PROBE_FRACS:
+            slice_qty = qty * frac
+            raw = int(slice_qty * 10 ** dec)
+            if raw <= 0:
+                continue
+            quote = await S.jup_quote(b["mint"], SOL_MINT, raw,
+                                      self.cfg.copy.slippage_bps)
+            out = float((quote or {}).get("outAmount") or 0) / 1e9
+            if out > 0 and sol_price and slice_qty > 0:
+                return "alive", out * sol_price / slice_qty
+        # control probe on a guaranteed-routable pair separates "no route for
+        # this token" from "Jupiter/network is down" — same rule the position
+        # reaper uses, because the same -100% is on the table
+        control = await S.jup_quote(SOL_MINT, USDC_MINT, 10 ** 9)
+        if not (control or {}).get("outAmount"):
+            return "unknown", 0.0
+        return "dead", 0.0
+
+    async def _fill_bag_prices(self, prices: dict, sol_price: float) -> dict:
+        """Every bag the feeds missed gets a ROUTE price attempt.
+
+        Jupiter's `/price/v3` only carries tokens it indexes, and it drops
+        low-liquidity memecoins — measured 2026-08-05 on the live book, it
+        returned NOTHING for all 26 bags whose marks had gone dark, while
+        `jup_quote` routed a sell for every one of them. Price-API silence
+        was being read as "the coin is gone", which is how a live bag ends
+        up booked at ZERO. So the sweep no longer trusts silence: it asks
+        the router, which is the layer that actually knows.
+
+        Rationed, because quotes are per-mint where prices are batched: a
+        bag is re-probed at most every `bag_probe_interval_min`, and at most
+        `bag_probe_max_per_scan` bags are probed per cycle, oldest-probe
+        first so no bag can starve. Returns a NEW dict — the caller's
+        `prices` is never mutated (other lanes read it)."""
+        bags = getattr(self, "micro_bags", None) or {}
+        if not bags:
+            return prices
+        e = self.cfg.exits
+        try:
+            every = float(getattr(e, "bag_probe_interval_min", 10)) * 60.0
+        except (TypeError, ValueError):
+            every = 600.0
+        try:
+            budget = int(getattr(e, "bag_probe_max_per_scan", 25))
+        except (TypeError, ValueError):
+            budget = 25
+        now = time.time()
+        due = [m for m, b in bags.items()
+               if not prices.get(m)
+               and now - float(b.get("probe_t") or 0.0) >= every]
+        if not due or budget <= 0:
+            return prices
+        due.sort(key=lambda m: float(bags[m].get("probe_t") or 0.0))
+        out = dict(prices)
+        probed = alive = no_route = 0
+        for mint in due[:budget]:
+            b = bags.get(mint)
+            if b is None:                 # closed mid-loop by another lane
+                continue
+            try:
+                verdict, px = await self._bag_route_price(b, sol_price)
+            except Exception:
+                continue                  # a probe must never break the sweep
+            probed += 1
+            b["probe_t"] = time.time()
+            if verdict == "alive" and px > 0:
+                alive += 1
+                b.pop("no_route_since", None)
+                b["route"] = "alive"
+                out[mint] = px
+            elif verdict == "dead":
+                no_route += 1
+                b["route"] = "dead"
+                # the clock starts at the FIRST verified no-route and keeps
+                # running while the verdict holds
+                b.setdefault("no_route_since", b["probe_t"])
+            else:
+                b["route"] = "unknown"    # outage: verdict withheld, clock
+                b.pop("no_route_since", None)   # cannot run on our blindness
+        if probed:
+            self.audit.write(
+                "runtime", "bag-price-probe", decision="probe",
+                reason="feeds-missed-bags",
+                evidence={"bags": len(bags), "due": len(due),
+                          "probed": probed, "alive": alive,
+                          "no_route": no_route, "budget": budget})
+        return out
+
     def _sweep_micro_bags(self, prices: dict, sol_price: float):
         """Trail the kept remainders: sell a bag when it falls
-        micro_bag_trail_pct off its post-keep peak; a bag with no price
-        print for 24h is dead-route — books at ZERO (never rides blind,
-        never books a rugged coin at its stale pre-rug print)."""
+        micro_bag_trail_pct off its post-keep peak; a bag whose SELL ROUTE
+        has been verifiably gone for 24h books at ZERO (never rides blind,
+        never books a rugged coin at its stale pre-rug print).
+
+        The dead clock keys on a VERIFIED no-route, never on an absent
+        price. Those are different facts and conflating them cost real
+        money: `/price/v3` simply does not index most micro-caps, so
+        "we have no price" was firing the -100% rule on coins that still
+        routed a sell. `_fill_bag_prices` asks the router before this runs;
+        only a bag the router itself refuses starts the clock, and a
+        Jupiter outage ("unknown") clears it rather than advancing it."""
         e = self.cfg.exits
         trail = float(getattr(e, "micro_bag_trail_pct", 40)) / 100.0
         haircut = self.cfg.copy.sim_haircut_pct / 100.0
+        try:
+            dead_s = float(getattr(e, "bag_dead_after_h", 24)) * 3600.0
+        except (TypeError, ValueError):
+            dead_s = 24 * 3600.0
         now = time.time()
         for mint in list(self.micro_bags):
             b = self.micro_bags[mint]
@@ -3730,11 +3870,19 @@ class Trader:
             if px > 0:
                 b["peak"] = max(b["peak"], px)
                 b["last_px"], b["last_px_t"] = px, now
+                b["route"] = "alive"
+                b.pop("no_route_since", None)
                 if px <= b["peak"] * (1 - trail):
                     self._close_micro_bag(mint, px, "micro-bag-trail",
                                           haircut)
-            elif now - b.get("last_px_t", b["t"]) > 24 * 3600:
-                # 24h without a print = the route is dead — book at ZERO
+            elif (b.get("route") == "dead"
+                  and b.get("no_route_since")
+                  and now - float(b["no_route_since"]) > dead_s
+                  # the verdict must also be FRESH: a stale "dead" stamp from
+                  # before a long outage may never be the thing that zeroes a
+                  # bag on its own
+                  and now - float(b.get("probe_t") or 0.0) <= BAG_VERDICT_TTL_S):
+                # 24h of VERIFIED no route = the exit is gone — book at ZERO
                 # (reaper semantics), never at the last print: a bag whose
                 # coin rugged must not book its stale pre-rug price
                 self._close_micro_bag(mint, 0.0, "micro-bag-dead", haircut)
@@ -3780,7 +3928,10 @@ class Trader:
         """Run the exit ladder over every open position."""
         e = self.cfg.exits
         now = time.time()
-        self._sweep_micro_bags(prices, sol_price)
+        # bags the feeds missed get a ROUTE price before the sweep judges
+        # them — the sweep must never read our own blindness as a dead coin
+        self._sweep_micro_bags(await self._fill_bag_prices(prices, sol_price),
+                               sol_price)
         for mint in list(self.positions):
             pos = self.positions.get(mint)
             if pos is None:     # closed mid-sweep by tick/warden/manual —

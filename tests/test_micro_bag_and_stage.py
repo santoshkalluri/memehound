@@ -68,15 +68,19 @@ def test_no_bag_on_rug_exits_or_big_pools(cfg):
     assert m2 not in t.micro_bags                   # big pool: old behavior
 
 
-def test_priceless_24h_bag_books_dead_at_zero(cfg):
-    """A bag with no print for 24h is a dead route: book at 0 (reaper
-    semantics), never at the last print — a rugged coin's stale pre-rug
-    price must not become its exit fill."""
+def test_verified_no_route_for_24h_books_dead_at_zero(cfg):
+    """A bag whose SELL ROUTE has been verifiably gone for 24h is dead:
+    book at 0 (reaper semantics), never at the last print — a rugged
+    coin's stale pre-rug price must not become its exit fill."""
     t = Trader(arm(cfg), cfg.data_dir)
     run(t.open(micro_tok(), 0.1, "copy:LEAD", "LEAD", 80.0))
     run(t.close(MINT, 2.0, "trailing-stop", 80.0))
     bag = t.micro_bags[MINT]
-    bag["last_px_t"] = time.time() - 25 * 3600      # priceless for 25h
+    now = time.time()
+    bag["last_px_t"] = now - 25 * 3600              # priceless for 25h
+    bag["route"] = "dead"                           # and the ROUTER agrees:
+    bag["no_route_since"] = now - 25 * 3600         # no route that whole time
+    bag["probe_t"] = now - 60                       # verdict checked a min ago
     day0 = t.day_realized_usd
     t._sweep_micro_bags({}, 80.0)                   # no print this pass either
     assert MINT not in t.micro_bags
@@ -201,3 +205,237 @@ def test_ghost_stage_stop_and_rungs(cfg, tmp_path):
     g.on_price("S2", 2.9)                           # 42% off bag peak
     assert p["state"] == "closed"
     assert p["banked"] > 10.0                       # whole ride was green
+
+
+# ------------------------------------------------- bag route-probe (money)
+# The 2026-08-05 money-path bug: Jupiter's batch `/price/v3` does not index
+# most micro-caps, so bags went dark and the 24h rule booked LIVE, sellable
+# coins at ZERO. Measured on the book that day: price/v3 returned nothing
+# for all 26 dark bags ($242 of $433 at mark) while jup_quote routed a sell
+# for every one. 50 of 89 already-zeroed bags still routed a sell.
+
+SOL = 80.0
+
+
+def _lamports(usd_px: float, raw: int, dec: int = 6) -> str:
+    """What a router would quote for `raw` units of a token worth usd_px."""
+    return str(int(usd_px * (raw / 10 ** dec) / SOL * 1e9))
+
+
+class _Quotes:
+    """Stand-in Jupiter router: mint -> USD price, or absent for no route."""
+
+    def __init__(self, table, control=True):
+        self.table, self.control, self.calls = table, control, []
+
+    async def __call__(self, in_mint, out_mint, raw, slippage_bps=250):
+        if in_mint.startswith("So1111"):            # the control probe
+            return {"outAmount": "1"} if self.control else None
+        self.calls.append((in_mint, raw))
+        px = self.table.get(in_mint)
+        return {"outAmount": _lamports(px, raw)} if px else None
+
+
+def _routed(monkeypatch, table, control=True):
+    q = _Quotes(table, control)
+    monkeypatch.setattr("memehound.trader.S.jup_quote", q)
+    return q
+
+
+def _bagged(cfg):
+    t = Trader(arm(cfg), cfg.data_dir)
+    run(t.open(micro_tok(), 0.1, "copy:LEAD", "LEAD", 80.0))
+    run(t.close(MINT, 2.0, "trailing-stop", 80.0))
+    return t
+
+
+def test_every_bag_the_feeds_missed_gets_a_price_attempt(cfg, monkeypatch):
+    """The whole bug in one line: the batch price API skipped these mints,
+    so nobody ever asked whether the coin was alive."""
+    t = _bagged(cfg)
+    mints = [MINT]
+    for i in range(4):                              # five bags, none priced
+        m = f"Q{i}" + MINT[2:]
+        run(t.open(micro_tok(mint=m), 0.1, "copy:LEAD", "LEAD", 80.0))
+        run(t.close(m, 2.0, "trailing-stop", 80.0))
+        mints.append(m)
+    q = _routed(monkeypatch, {m: 2.0 for m in mints})
+    out = run(t._fill_bag_prices({}, SOL))
+    assert set(out) == set(mints)                   # every bag got a price
+    assert all(out[m] > 0 for m in mints)
+    assert {m for m, _raw in q.calls} == set(mints)
+
+
+def test_a_bag_the_router_still_quotes_is_never_zeroed(cfg, monkeypatch):
+    """AFAO on the live book: $77 at mark, 21h without a price print, and
+    Jupiter routed a sell the whole time. The old rule was 3h from booking
+    it at -100%."""
+    t = _bagged(cfg)
+    bag = t.micro_bags[MINT]
+    now = time.time()
+    bag["last_px_t"] = now - 30 * 3600              # silent for 30h
+    _routed(monkeypatch, {MINT: 2.0})               # but the route is fine
+    run(t.refresh({}, {}, SOL))
+    assert MINT in t.micro_bags                     # not written off
+    assert t.micro_bags[MINT]["route"] == "alive"
+    assert t.micro_bags[MINT]["last_px_t"] >= now   # and freshly marked
+    assert "no_route_since" not in t.micro_bags[MINT]
+
+
+def test_a_price_absent_bag_needs_a_verified_no_route_before_the_clock_runs(
+        cfg, monkeypatch):
+    t = _bagged(cfg)
+    t.micro_bags[MINT]["last_px_t"] = time.time() - 40 * 3600
+    _routed(monkeypatch, {})                        # no route, Jupiter up
+    run(t.refresh({}, {}, SOL))
+    bag = t.micro_bags[MINT]
+    assert MINT in t.micro_bags                     # clock STARTS, not fires
+    assert bag["route"] == "dead" and bag["no_route_since"] > 0
+    # 24h of verified no-route later, it books at zero
+    bag["no_route_since"] -= 25 * 3600
+    day0 = t.day_realized_usd
+    t._sweep_micro_bags({}, SOL)
+    assert MINT not in t.micro_bags
+    assert t.day_realized_usd < day0                # booked the full basis
+
+
+def test_a_jupiter_outage_never_advances_the_write_off_clock(
+        cfg, monkeypatch):
+    """"unknown" is not "dead". A feed outage must never book -100%."""
+    t = _bagged(cfg)
+    now = time.time()
+    t.micro_bags[MINT].update(route="dead", no_route_since=now - 40 * 3600,
+                              probe_t=0.0)
+    _routed(monkeypatch, {}, control=False)         # Jupiter itself is down
+    run(t.refresh({}, {}, SOL))
+    assert MINT in t.micro_bags
+    assert t.micro_bags[MINT]["route"] == "unknown"
+    assert "no_route_since" not in t.micro_bags[MINT]   # clock reset, honest
+
+
+def test_a_stale_no_route_verdict_cannot_zero_a_bag_by_itself(cfg):
+    """The verdict must be FRESH as well as old: a `dead` stamp from before
+    a long outage is not evidence about today."""
+    t = _bagged(cfg)
+    now = time.time()
+    t.micro_bags[MINT].update(route="dead", no_route_since=now - 40 * 3600,
+                              probe_t=now - 10 * 3600)   # checked 10h ago
+    t._sweep_micro_bags({}, SOL)
+    assert MINT in t.micro_bags
+
+
+def test_the_probe_steps_down_until_a_thin_pool_can_answer(cfg, monkeypatch):
+    """A pool too thin to eat the whole bag is not a dead coin. The probe
+    walks down the stack instead of taking the first "no" as a verdict."""
+    t = _bagged(cfg)
+    bag = t.micro_bags[MINT]
+    full = int(bag["qty"] * 10 ** 6)
+    calls = []
+
+    async def thin(in_mint, out_mint, raw, slippage_bps=250):
+        if in_mint.startswith("So1111"):
+            return {"outAmount": "1"}
+        calls.append(raw)
+        if raw >= full:                             # the pool cannot take it
+            return None
+        return {"outAmount": _lamports(2.0, raw)}
+
+    monkeypatch.setattr("memehound.trader.S.jup_quote", thin)
+    verdict, px = run(t._bag_route_price(bag, SOL))
+    assert verdict == "alive" and 1.9 < px < 2.1
+    assert calls[0] == full and calls[-1] < full    # tried full first
+
+
+def test_the_probe_takes_the_largest_size_that_routes(cfg, monkeypatch):
+    """The first rung that answers wins, so the mark is the biggest fill
+    the pool will really give — not a dust-slice price that overstates."""
+    t = _bagged(cfg)
+    q = _routed(monkeypatch, {MINT: 2.0})
+    verdict, px = run(t._bag_route_price(t.micro_bags[MINT], SOL))
+    assert verdict == "alive" and 1.9 < px < 2.1
+    assert len(q.calls) == 1                        # full stack answered
+
+
+def test_the_probe_never_sizes_itself_by_the_stale_price_it_replaces(
+        cfg, monkeypatch):
+    """The 2026-08-05 near-miss: sizing the slice by `last_px` turned a
+    99%-collapsed coin's probe into dust, and 20 live coins came back
+    `no-route` — the probe leaning on the very number it exists to
+    replace. Rungs are fractions of the STACK; a wildly stale last_px
+    must not change a single quote."""
+    t = _bagged(cfg)
+    bag = t.micro_bags[MINT]
+    q = _routed(monkeypatch, {MINT: 0.001})         # coin collapsed 99.9%
+    bag["last_px"] = 5_000.0                        # mark is absurdly stale
+    run(t._bag_route_price(bag, SOL))
+    sized_by_stale = [raw for _m, raw in q.calls]
+    q.calls.clear()
+    bag["last_px"] = 0.0                            # no mark at all
+    run(t._bag_route_price(bag, SOL))
+    assert [raw for _m, raw in q.calls] == sized_by_stale
+    assert sized_by_stale[0] == int(bag["qty"] * 10 ** 6)
+
+
+def test_the_probe_is_rationed_and_rotates_so_no_bag_starves(
+        cfg, monkeypatch):
+    t = Trader(arm(cfg), cfg.data_dir)
+    mints = []
+    for i in range(6):
+        m = f"S{i}" + MINT[2:]
+        run(t.open(micro_tok(mint=m), 0.1, "copy:LEAD", "LEAD", 80.0))
+        run(t.close(m, 2.0, "trailing-stop", 80.0))
+        mints.append(m)
+    cfg._d["exits"]["bag_probe_max_per_scan"] = 2
+    q = _routed(monkeypatch, {m: 2.0 for m in mints})
+    seen = set()
+    for _ in range(3):                              # three cycles, 2 each
+        run(t._fill_bag_prices({}, SOL))
+        seen |= {m for m, _raw in q.calls}
+    assert seen == set(mints)                       # everyone got a turn
+    # and a bag just probed is not re-probed inside the interval
+    n = len(q.calls)
+    run(t._fill_bag_prices({}, SOL))
+    assert len(q.calls) == n
+
+
+def test_the_probe_skips_bags_the_feeds_already_priced(cfg, monkeypatch):
+    """No new API cost where a batch price already exists."""
+    t = _bagged(cfg)
+    q = _routed(monkeypatch, {MINT: 2.0})
+    out = run(t._fill_bag_prices({MINT: 3.0}, SOL))
+    assert q.calls == [] and out[MINT] == 3.0
+
+
+def test_a_routed_price_still_rides_the_trail(cfg, monkeypatch):
+    """The recovered price is a real mark: it feeds the trail rule, so a
+    bag that fell 40% off its peak while dark gets SOLD, not held blind."""
+    t = _bagged(cfg)
+    t.micro_bags[MINT]["peak"] = 10.0               # rode up, then went dark
+    _routed(monkeypatch, {MINT: 2.0})               # 80% off peak
+    day0 = t.day_realized_usd
+    run(t.refresh({}, {}, SOL))
+    assert MINT not in t.micro_bags                 # trail-closed on the mark
+    rows = [r for r in t.recent_close_rows()
+            if r.get("reason") == "micro-bag-trail"]
+    assert rows and rows[-1]["price"] > 0           # banked, not zeroed
+    assert t.day_realized_usd != day0
+
+
+def test_bag_prices_reach_the_file_the_viewer_polls(cfg, monkeypatch):
+    """Plumbing: the viewer's bags page reads trader_state.json (see
+    app._PassiveTraderCache._FILES). The daemon's sweep writes the routed
+    mark onto the bag and saves, so no extra file or fetch is needed."""
+    import json
+    import os
+
+    t = _bagged(cfg)
+    t.micro_bags[MINT]["last_px_t"] = time.time() - 30 * 3600
+    _routed(monkeypatch, {MINT: 2.0})
+    run(t.refresh({}, {}, SOL))
+    t.save()
+    with open(os.path.join(cfg.data_dir, "trader_state.json"),
+              encoding="utf-8") as f:
+        bag = json.load(f)["micro_bags"][MINT]
+    assert bag["last_px"] > 0
+    assert time.time() - bag["last_px_t"] < 60      # a LIVE mark, not stale
+    assert bag["route"] == "alive"

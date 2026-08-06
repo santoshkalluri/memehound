@@ -311,6 +311,12 @@ exits:
   micro_bag_liq_max: 25000  # micro-cap full exits keep a trailed remainder (backtest +28%)
   micro_bag_frac: 0.12
   micro_bag_trail_pct: 40
+  # bag route-probe: Jupiter's batch price API drops most micro-caps, so a
+  # bag can go dark while its coin still routes a sell. Bags the feeds miss
+  # get a router quote; only a VERIFIED no-route starts the dead clock.
+  bag_probe_interval_min: 10   # re-probe one bag at most this often
+  bag_probe_max_per_scan: 25   # per-cycle quote budget (0 = probe off)
+  bag_dead_after_h: 24         # verified no-route this long books at ZERO
   # third-strike bag: a mint opened >= min_opens times in 7 days keeps
   # bag_frac on every normal full exit regardless of pool size (0/0 = off).
   # OFF by default: the 2026-08-04 full-population backtest was net-negative

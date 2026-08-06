@@ -410,6 +410,13 @@ DEFAULTS = {
         "micro_bag_liq_max": 0,
         "micro_bag_frac": 0.12,
         "micro_bag_trail_pct": 40,
+        # bag route-probe (2026-08-05): Jupiter's batch price API does not
+        # index most micro-caps, so bags went dark and the 24h rule zeroed
+        # LIVE coins. Missed bags get a router quote instead — rationed,
+        # because quotes are per-mint where prices are batched.
+        "bag_probe_interval_min": 10,   # re-probe one bag at most this often
+        "bag_probe_max_per_scan": 25,   # per-cycle quote budget (0 = off)
+        "bag_dead_after_h": 24,         # VERIFIED no-route for this long = $0
         # third-strike bag (CATE/YOTS 2026-08-04): a mint opened >=N times
         # in 7 days keeps a bag on every normal full exit, any pool size.
         # 0/0.0 = feature dark (deploy 4 / 0.30).

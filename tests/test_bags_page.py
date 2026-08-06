@@ -145,13 +145,41 @@ def test_next_action_says_selling_when_the_trail_is_already_breached():
 
 
 def test_dead_route_clock_wins_over_a_comfortable_looking_cushion():
-    """A bag 21h silent books at ZERO in 3h. That must not render as a
-    roomy trail cushion just because the last print was high."""
+    """A bag whose SELL ROUTE has been gone 21h books at ZERO in 3h. That
+    must not render as a roomy trail cushion just because the last print
+    was high."""
+    now = time.time()
+    row = ui.micro_bag_rows(
+        _trader(_bag(peak=0.004, last=0.004, px_ago_h=21.0, route="dead",
+                     no_route_since=now - 21 * 3600)), {})[0]
+    out = ui.bag_next_action_text(row, 40).plain
+    assert "no route" in out and "zero in 3h" in out
+    assert "left" not in out
+
+
+def test_a_stale_mark_alone_never_cries_write_off():
+    """The write-off warning keys on the ROUTER, not on price age.
+
+    Jupiter's batch price API does not index most micro-caps, so a stale
+    mark is usually our own blind spot — 26 live bags carried one on the
+    day this was measured. Warning on price age would have called every
+    one of them a write-off. With no no-route verdict, the row shows its
+    ordinary trail cushion and the px_age column carries the staleness."""
     row = ui.micro_bag_rows(
         _trader(_bag(peak=0.004, last=0.004, px_ago_h=21.0)), {})[0]
     out = ui.bag_next_action_text(row, 40).plain
-    assert "no print" in out and "zero in 3h" in out
-    assert "left" not in out
+    assert "zero" not in out and "trail 40%" in out
+    assert row["route"] == "" and row["no_route_s"] is None
+    # the staleness column still tells the truth about the mark
+    assert 20.9 * 3600 < row["px_age_s"] < 21.1 * 3600
+
+
+def test_bag_rows_carry_the_routers_verdict_for_the_page():
+    now = time.time()
+    row = ui.micro_bag_rows(
+        _trader(_bag(route="dead", no_route_since=now - 2 * 3600)), {})[0]
+    assert row["route"] == "dead"
+    assert 1.9 * 3600 < row["no_route_s"] < 2.1 * 3600
 
 
 def test_lane_renders_a_dot_when_no_lane_was_recorded():

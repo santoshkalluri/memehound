@@ -1576,16 +1576,24 @@ def micro_bag_rows(trader, prices: dict) -> list[dict]:
     `refresh_prices()` fetches `trader.positions` and nothing else — so it
     does not price bag mints and cannot be the source here. The DAEMON
     does price them: `_price_fill_mints()` puts every micro_bag mint on
-    the scan's fill list, and `_sweep_micro_bags()` writes the result back
-    to each bag as `last_px` + `last_px_t` before saving state. So
-    `last_px` is a daemon-maintained live mark with a timestamp, not a
-    stale entry print — measured on the live book: 249 of 277 bags priced
-    inside the hour, 24 in the 6-24h band, none past 24h (the sweep books
-    a 24h-silent bag at ZERO, so nothing can sit there).
+    the scan's batch-price list, `Trader._fill_bag_prices()` then asks the
+    ROUTER for every bag the batch missed, and `_sweep_micro_bags()`
+    writes the result back to each bag as `last_px` + `last_px_t` before
+    `trader.save()` publishes it. That state file is exactly what this
+    page already polls, so the marks here are the daemon's live ones.
+
+    The router step is why the marks are live at all. Measured 2026-08-05
+    on the book: Jupiter's batch `/price/v3` returned NOTHING for the 26
+    bags whose marks had gone dark ($242 of $433 at mark, the top bag 21h
+    stale) while `jup_quote` routed a sell for every one of them — the
+    price API simply does not index most micro-caps. Those bags were on
+    the 24h clock to a false $0.
 
     `prices` still wins when it happens to hold the mint (a bag whose coin
-    is also open), and every row carries `px_age_s` so the page can show
-    which marks are old instead of implying they are all live."""
+    is also open), and every row carries `px_age_s` plus the router's
+    verdict (`route`, `no_route_s`) so the page can show which marks are
+    old, and which bags are actually near a write-off, instead of
+    implying they are all live."""
     out = []
     now = time.time()
     for mint, b in (getattr(trader, "micro_bags", None) or {}).items():
@@ -1598,8 +1606,10 @@ def micro_bag_rows(trader, prices: dict) -> list[dict]:
             peak = float(b.get("peak") or 0.0)
             kept_at = float(b.get("t") or 0.0)
             px_t = float(b.get("last_px_t") or 0.0)
+            no_route_since = float(b.get("no_route_since") or 0.0)
         except (TypeError, ValueError, AttributeError):
             continue
+        route = str(b.get("route") or "")
         out.append({"mint": mint,
                     "symbol": str(b.get("symbol") or mint[:6]),
                     "kind": str(b.get("kind") or "micro"),
@@ -1614,6 +1624,11 @@ def micro_bag_rows(trader, prices: dict) -> list[dict]:
                     "px_live": bool(live),
                     "px_age_s": (0.0 if live
                                  else (now - px_t) if px_t else None),
+                    # the router's last word, and how long it has been "no
+                    # route" — the ONLY clock that can zero a bag
+                    "route": route,
+                    "no_route_s": ((now - no_route_since)
+                                   if no_route_since else None),
                     "arm": str(b.get("whale_arm") or ""),
                     "whale_key": str(b.get("whale_key") or ""),
                     "from": str(b.get("from") or ""),
@@ -1640,16 +1655,24 @@ def bag_next_action_text(row: dict, trail_pct: float) -> Text:
     and how far the price may fall before the sweep sells it.
 
     Two clocks run on a bag and the nearer one is the truth: the trail
-    (sell at `peak × (1 - trail)`) and the dead-route rule (no price print
-    for 24h books it at ZERO). When the silence clock is the binding one,
-    it is the one that shows — a bag about to be written off must not
-    render a comfortable-looking cushion."""
-    age_s = row.get("px_age_s")
-    if age_s is not None and age_s >= (BAG_DEAD_AFTER_H - 4) * 3600:
-        left_h = BAG_DEAD_AFTER_H - age_s / 3600.0
+    (sell at `peak × (1 - trail)`) and the dead-route rule (24h of
+    VERIFIED no route books it at ZERO). When the write-off clock is the
+    binding one, it is the one that shows — a bag about to be written off
+    must not render a comfortable-looking cushion.
+
+    The write-off clock reads `no_route_s`, NOT price age (fixed
+    2026-08-05). Those are different facts: the daemon's batch price API
+    drops most micro-caps, so a stale mark is usually our own blind spot
+    and no longer zeroes anything. Warning on price age would have cried
+    wolf on 26 live bags. A stale mark still says so, quietly, through the
+    px_age column beside this one."""
+    no_route_s = row.get("no_route_s")
+    if (row.get("route") == "dead" and no_route_s is not None
+            and no_route_s >= (BAG_DEAD_AFTER_H - 4) * 3600):
+        left_h = BAG_DEAD_AFTER_H - no_route_s / 3600.0
         if left_h <= 0:
-            return Text("no print · books zero", style="bold red")
-        return Text(f"no print · zero in {left_h:.0f}h", style="bold red")
+            return Text("no route · books zero", style="bold red")
+        return Text(f"no route · zero in {left_h:.0f}h", style="bold red")
     peak, px = row.get("peak") or 0.0, row.get("px") or 0.0
     if peak <= 0 or px <= 0:
         return Text("·", style="bright_black")
