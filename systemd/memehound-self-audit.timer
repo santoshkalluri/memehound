@@ -1,0 +1,9 @@
+[Unit]
+Description=Run the memehound self-audit nightly at 04:40 (after the 02:05-03:10 nightlies, well before the 08:35 brief that reads its verdict)
+
+[Timer]
+OnCalendar=*-*-* 04:40:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

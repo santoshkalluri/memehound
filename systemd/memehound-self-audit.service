@@ -1,0 +1,9 @@
+[Unit]
+Description=memehound nightly self-audit (our numbers vs outside reality, read-only)
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/user/f2/memehound
+ExecStart=/home/user/f2/memehound/.venv/bin/python -m memehound.selfaudit --data data
+TimeoutStartSec=1800

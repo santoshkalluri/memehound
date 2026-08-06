@@ -473,6 +473,22 @@ def grading_line(cfg, now: float | None = None) -> str:
             f"graded pool {len(graded)}")
 
 
+def self_audit_line(cfg, now: float | None = None) -> str:
+    """One line: did last night's self-audit find our numbers disagreeing
+    with the outside world? `OK`, or the alarms with their numbers.
+
+    The two worst bugs of 2026 (the month-long entry-pricing bug and the
+    bag-staleness bug) both survived because nothing compared our numbers to
+    an independent source. `memehound.selfaudit` runs that comparison nightly
+    at 04:40; this line is where it shouts. A missing or stale report reads as
+    'no report' / 'STALE', never as a pass."""
+    try:
+        from .selfaudit import brief_line
+        return brief_line(cfg.data_dir, now)
+    except Exception:
+        return "**self-audit**: no report"
+
+
 def render_brief(cfg, today: str | None = None) -> str:
     today = today or date.today().isoformat()
     data_dir = cfg.data_dir
@@ -491,6 +507,7 @@ def render_brief(cfg, today: str | None = None) -> str:
     lines = [f"# memehound brief — {today}", ""]
     lines += [grading_line(cfg), ""]
     lines += [experiments_line(cfg), ""]
+    lines += [self_audit_line(cfg), ""]
     from . import moonernet
     _mn = moonernet.brief_lines(cfg)
     if _mn:
