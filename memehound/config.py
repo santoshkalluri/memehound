@@ -417,6 +417,19 @@ DEFAULTS = {
         "bag_probe_interval_min": 10,   # re-probe one bag at most this often
         "bag_probe_max_per_scan": 25,   # per-cycle quote budget (0 = off)
         "bag_dead_after_h": 24,         # VERIFIED no-route for this long = $0
+        # bag fast feed (2026-08-05): bags above this USD value join the
+        # POSITION-grade price path — pool WSS subscription, tick-loop
+        # re-price, trail evaluated on the fresh print in the same pass.
+        # Below it a bag keeps the cheap periodic sweep. Value-weighted
+        # attention: a dust bag that appreciates past the line is promoted
+        # automatically on the next scan. 0 = off (legacy; deploy 2.0).
+        # Measured cost 2026-08-05 on the live node: a BAG pool sub streams
+        # 0.0-1.1 MB/day (26 bag pools, 7 min: 42 kB total) against 91.1
+        # MB/day for a POSITION pool sub — the tier is ~1/90th the bytes.
+        "bag_fast_feed_min_usd": 0.0,
+        "bag_fast_feed_max_subs": 24,   # hard slot cap for the bag tier
+        "bag_fast_route_min_s": 60,     # per-mint throttle on the tick-path
+                                        # router quote for unindexed bags
         # third-strike bag (CATE/YOTS 2026-08-04): a mint opened >=N times
         # in 7 days keeps a bag on every normal full exit, any pool size.
         # 0/0.0 = feature dark (deploy 4 / 0.30).

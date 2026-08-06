@@ -271,9 +271,15 @@ class PoolFeedGovernor:
         return self.mb_per_day * min(1.0, (utc_s + 3600) / 86400.0)
 
     def sync(self, want: dict[str, str], critical: set[str],
-             now: float | None = None):
+             now: float | None = None,
+             priority: dict[str, int] | None = None):
         """Reconcile subscriptions to `want` (pair -> mint); over budget,
-        only the critical pairs (real open positions) stay subscribed."""
+        only the critical pairs (real open positions) stay subscribed.
+
+        `priority` (pair -> rank, lower wins) is handed straight to the feed,
+        which subscribes the best `max_subs` of what it wants. It is how the
+        position tier outranks the bag tier INSIDE the feed as well as here:
+        if the slots ever run short, the shortage lands on bags."""
         allowed = self.allowed_mb(now)
         if self.shedding:
             allowed *= self.REARM_FRAC
@@ -292,7 +298,8 @@ class PoolFeedGovernor:
             if pair not in keep:
                 self.feed.unwant(pair)
         for pair in keep:
-            self.feed.want(pair)
+            self.feed.want(pair, **({"priority": priority[pair]}
+                                    if priority and pair in priority else {}))
 
 
 class TapeFleet:

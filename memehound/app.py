@@ -54,6 +54,13 @@ UI_COMMANDS_FILE = "ui_commands.jsonl"
 UI_REPLIES_FILE = "ui_replies.jsonl"    # daemon → viewer answers (search
                                         # cards, buy refusal reasons)
 
+# Pool-WSS slots reserved for OPEN POSITIONS. The bag fast tier is added on
+# top of this number, never carved out of it — measured 2026-08-05, a
+# position pool sub streams 91.1 MB/day against 0.0-1.1 MB/day for a bag
+# pool, so the position tier is both the money and essentially the whole
+# byte bill; it is never the thing that gives way.
+POOL_POSITION_SUBS = 12
+
 
 def _launch_involved(trader, prices) -> dict:
     """mint -> our action string for the launch pipeline (holding / exited)."""
@@ -1496,6 +1503,8 @@ class App:
         self.pair_to_mint: dict[str, str] = {}
         self.poolq: asyncio.Queue = asyncio.Queue(maxsize=200)
         self._pool_last: dict[str, float] = {}
+        self._bag_subs: dict[str, str] = {}      # bag fast tier: pair -> mint
+        self._bag_pair_try: dict[str, float] = {}   # mint -> last lookup ts
         self._alerted: set[str] = set()
         self._inflow_alerted: set[str] = set()
         # per-coin ledger of OUR streamed wallets' flows (display only —
@@ -1671,9 +1680,14 @@ class App:
 
     def _on_pool_activity(self, pair: str, _sig: str):
         """A swap just happened in a pool we hold — schedule a fast re-price
-        (throttled per mint so a busy pool doesn't melt the price API)."""
+        (throttled per mint so a busy pool doesn't melt the price API).
+
+        "Hold" means a position OR a fast-tier bag: a bag is held size with a
+        live trail on it, and it earns the same seconds-old price."""
         mint = self.pair_to_mint.get(pair)
-        if not mint or mint not in self.trader.positions:
+        if not mint or (mint not in self.trader.positions
+                        and mint not in getattr(self.trader,
+                                                "micro_bags", {})):
             return
         now = time.monotonic()
         if now - self._pool_last.get(mint, 0.0) < 2.5:
@@ -1684,23 +1698,208 @@ class App:
         except asyncio.QueueFull:
             pass
 
+    def _bag_pair(self, mint: str, b: dict) -> str:
+        """The pool address a bag can be subscribed on ('' = not known yet).
+
+        Bags kept before 2026-08-05 carry no stamp, so the scanner's book is
+        asked once and the answer is written onto the bag — most bag mints
+        have long left the radar, and `_resolve_bag_pairs` fetches those."""
+        pair = str(b.get("pair_address") or "")
+        if pair:
+            return pair
+        tok = self.scanner.tokens.get(mint)
+        pair = str(getattr(tok, "pair_address", "") or "") if tok else ""
+        if pair:
+            b["pair_address"] = pair
+        return pair
+
+    def bag_fast_tier(self) -> list[tuple[str, str]]:
+        """The bags that earn the position-grade feed, richest first.
+
+        VALUE-WEIGHTED ATTENTION, and it is re-decided on every scan: the
+        line is `exits.bag_fast_feed_min_usd`, the size is today's size
+        (freshest print × quantity), so a dust bag that 10x's is PROMOTED
+        onto the fast feed within one scan — which is the only case that
+        ever mattered. Route-dead bags are excluded on purpose: they have no
+        pool worth a subscription and they belong on the honest no-route
+        clock, not on a price feed.
+
+        Returns [(pair, mint)] capped at `exits.bag_fast_feed_max_subs`."""
+        e = self.cfg.exits
+        try:
+            min_usd = float(getattr(e, "bag_fast_feed_min_usd", 0) or 0)
+            cap = int(getattr(e, "bag_fast_feed_max_subs", 24) or 0)
+        except (TypeError, ValueError):
+            return []
+        if min_usd <= 0 or cap <= 0:
+            return []                 # knob off: bags keep the legacy sweep
+        ranked: list[tuple[float, str, str]] = []
+        for mint, b in (getattr(self.trader, "micro_bags", None) or {}).items():
+            if b.get("route") == "dead":
+                continue
+            pair = self._bag_pair(mint, b)
+            if not pair:
+                continue
+            px = float(self.prices.get(mint) or b.get("last_px") or 0.0)
+            usd = px * float(b.get("qty") or 0.0)
+            if usd >= min_usd:
+                ranked.append((usd, pair, mint))
+        ranked.sort(reverse=True)
+        return [(pair, mint) for _, pair, mint in ranked[:cap]]
+
+    async def _pool_tick(self, mint: str) -> bool:
+        """One pool-activity trigger: fetch a fresh price and run the exit
+        rule on it, for a position OR a fast-tier bag.
+
+        The bag half is why this exists as its own method: the trail must be
+        judged on the price this tick just fetched, in this same pass. Marking
+        now and judging on the next sweep is exactly the behaviour that let a
+        40%-off-peak trail watch an hour-old print.
+
+        Returns True if a fresh price was found and applied."""
+        held = mint in self.trader.positions
+        bags = getattr(self.trader, "micro_bags", None) or {}
+        if not held and mint not in bags:
+            return False
+        px = (await S.jup_prices([mint])).get(mint)
+        if not held:
+            if not px:
+                # the batch price API does not index most bag coins — but the
+                # pool just told us this one TRADED, so ask the router that
+                # does know (throttled per mint: quotes are per-mint where
+                # prices are batched)
+                px = await self.trader.bag_route_price(
+                    mint, await S.sol_price(),
+                    float(getattr(self.cfg.exits, "bag_fast_route_min_s", 60)
+                          or 0))
+            if px:
+                self.prices[mint] = px
+            self.trader.bag_tick(mint, px or 0.0)
+            return bool(px)
+        if not px:
+            return False
+        self.prices[mint] = px
+        await self.trader.tick(mint, px, self.scanner.tokens.get(mint),
+                               await S.sol_price())
+        return True
+
+    async def _resolve_bag_pairs(self, limit: int = 20) -> int:
+        """Find pool addresses for fast-tier-eligible bags that have none.
+
+        Bags kept before 2026-08-05 carry no pair stamp and their coins left
+        the radar long ago, so the address comes from ONE batched DexScreener
+        call (20 mints per request, the same lookup the scanner uses).
+        Rationed hard because most of these coins are dying: only bags that
+        would clear the value line are asked, never route-dead ones, and a
+        mint is re-asked at most hourly — a coin with no indexed pair at all
+        (measured: over half of them) must not be re-queried every scan.
+
+        Returns the number of pairs newly stamped."""
+        e = self.cfg.exits
+        try:
+            min_usd = float(getattr(e, "bag_fast_feed_min_usd", 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+        if min_usd <= 0:
+            return 0
+        now = time.time()
+        due = []
+        for mint, b in (getattr(self.trader, "micro_bags", None) or {}).items():
+            if b.get("route") == "dead" or self._bag_pair(mint, b):
+                continue
+            if now - self._bag_pair_try.get(mint, 0.0) < 3600:
+                continue
+            px = float(self.prices.get(mint) or b.get("last_px") or 0.0)
+            usd = px * float(b.get("qty") or 0.0)
+            if usd >= min_usd:
+                due.append((usd, mint))
+        if not due:
+            return 0
+        due.sort(reverse=True)
+        mints = [m for _, m in due[:limit]]
+        for mint in mints:
+            self._bag_pair_try[mint] = now
+        try:
+            found = await S.dex_token_pairs(mints)
+        except Exception:
+            return 0                  # a lookup must never break the scan
+        stamped = 0
+        for mint in mints:
+            pair = str((found.get(mint) or {}).get("pair_address") or "")
+            b = (getattr(self.trader, "micro_bags", None) or {}).get(mint)
+            if pair and b is not None:
+                b["pair_address"] = pair
+                stamped += 1
+        if stamped:
+            self.log(f"🎒 bag pools resolved: {stamped}/{len(mints)} "
+                     f"(the rest have no indexed pair)")
+        return stamped
+
+    def _position_pool_pairs(self) -> dict[str, str]:
+        """The position tier: pair -> mint for the biggest open positions.
+
+        The feed has POOL_POSITION_SUBS slots and the book is routinely
+        wider than that, so somebody must choose. It used to be the feed,
+        sorting by (default priority, pair ADDRESS) — the 12 tick-priced
+        positions were effectively the alphabetically-first ones. They are
+        now the twelve biggest, which is the same rule the bag tier uses:
+        the fast price goes where the money is."""
+        ranked = []
+        for mint, p in self.trader.positions.items():
+            if not p.pair_address:
+                continue
+            px = float(self.prices.get(mint) or getattr(p, "peak_price", 0)
+                       or p.entry_price or 0.0)
+            ranked.append((px * float(p.qty or 0.0), p.pair_address, mint))
+        ranked.sort(reverse=True)
+        return {pair: mint for _, pair, mint in ranked[:POOL_POSITION_SUBS]}
+
     def _sync_pool_subs(self):
-        """Keep the pool feed subscribed to exactly the held positions."""
+        """Keep the pool feed subscribed to the held positions AND the bags
+        big enough to deserve a position-grade price.
+
+        TIERS, NOT A FREE-FOR-ALL. Positions hold `POOL_POSITION_SUBS` slots
+        that bags can never touch; the bag tier is slots ADDED on top, so the
+        arrival of 259 bags cannot cost one position its ticks. Bags are also
+        priority 50 against the positions' 0, which is the same ordering one
+        layer down inside the feed, and they are the first thing dropped when
+        the byte governor sheds."""
         if self.poolfeed is None:
             return
-        want = {p.pair_address: m for m, p in self.trader.positions.items()
-                if p.pair_address}
+        pos_pairs = self._position_pool_pairs()
+        shedding = bool(getattr(self.poolgov, "shedding", False))
+        bag_pairs = {} if shedding else {
+            pair: mint for pair, mint in self.bag_fast_tier()
+            if pair not in pos_pairs}
+        want = dict(pos_pairs)
+        want.update(bag_pairs)
+        # every held mint stays in the map (a pair we no longer subscribe
+        # still resolves if a stray notification lands)
         self.pair_to_mint = want
+        priority = {pair: (0 if pair in pos_pairs else 50) for pair in want}
+        # the feed's window is the position tier plus whatever the bag tier
+        # actually got — never a shared pot the two tiers compete over
+        self.poolfeed.max_subs = POOL_POSITION_SUBS + len(bag_pairs)
+        if bag_pairs != self._bag_subs:
+            joined = set(bag_pairs) - set(self._bag_subs)
+            left = set(self._bag_subs) - set(bag_pairs)
+            self._bag_subs = dict(bag_pairs)
+            if joined or left:
+                self.log(f"🎒 bag fast feed: {len(bag_pairs)} subscribed "
+                         f"(+{len(joined)}/-{len(left)}, "
+                         f"≥${float(getattr(self.cfg.exits, 'bag_fast_feed_min_usd', 0) or 0):.2f})")
         if self.poolgov is not None:
             # over budget the governor sheds paper pairs; REAL (live
             # executor) positions are critical and never lose their ticks —
-            # paper exits fall back to the scan-loop re-price cadence
-            critical = (set(want) if self.trader.executor is not None
+            # paper exits fall back to the scan-loop re-price cadence.
+            # Bags are NEVER critical: their tier is dropped above the
+            # moment the governor sheds, one rung before any position.
+            critical = (set(pos_pairs) if self.trader.executor is not None
                         else set())
-            self.poolgov.sync(want, critical)
+            self.poolgov.sync(want, critical, priority=priority)
             return
         for pair in want:
-            self.poolfeed.want(pair)
+            self.poolfeed.want(pair, priority=priority[pair])
         for pair in list(self.poolfeed.wanted):
             if pair not in want:
                 self.poolfeed.unwant(pair)
@@ -2447,6 +2646,10 @@ class App:
         self._scan_stage_done("position-refresh", stage_t)
         self.trader.save()
         self._publish_radar()
+        # bag tiers are re-decided on every scan (promotion is the point):
+        # unknown pools for value-worthy bags are looked up first, then the
+        # subscription set is rebuilt off today's prices
+        await self._resolve_bag_pairs()
         self._sync_pool_subs()
 
     # ---- dashboard
@@ -2506,7 +2709,8 @@ class App:
                              self.log, self.cfg.tracker.ws_max_subs,
                              name="wallet feed")
             self.poolfeed = WsFeed(self.cfg.rpc_url, self._on_pool_activity,
-                                   lambda *_: None, max_subs=12,
+                                   lambda *_: None,
+                                   max_subs=POOL_POSITION_SUBS,
                                    name="pool feed")
             # parallel money-feed lane: a second provider mirrors the wallet
             # and pool subscriptions so one provider's WS flap never costs
@@ -2519,7 +2723,8 @@ class App:
                     self.cfg.tracker.ws_max_subs, name="wallet feed (mirror)"))
                 self.poolfeed = MirrorFeed(self.poolfeed, WsFeed(
                     mirror_url, self._on_pool_activity, lambda *_: None,
-                    max_subs=12, name="pool feed (mirror)"))
+                    max_subs=POOL_POSITION_SUBS,
+                    name="pool feed (mirror)"))
             self.tracker.ws = self.ws
             for w in self.tracker.wallets:
                 self.ws.want(w, priority=self.tracker.priorities.get(w, 100))
@@ -2686,21 +2891,18 @@ class App:
             self.log("🚀 launch lane armed (paper): watching pump.fun creates")
 
         async def tick_loop():
-            """Consume pool-activity triggers: fresh price + exit check in ~2s."""
+            """Consume pool-activity triggers: fresh price + exit check in ~2s.
+
+            Positions and fast-tier bags share this lane, because they are the
+            same thing — held size with a live exit rule — and the bag half
+            was the half being judged on hour-old prices."""
             while not stop.is_set():
                 try:
                     mint = await asyncio.wait_for(self.poolq.get(), timeout=1.0)
                 except asyncio.TimeoutError:
                     continue
-                if mint not in self.trader.positions:
-                    continue
                 try:
-                    px = (await S.jup_prices([mint])).get(mint)
-                    if px:
-                        self.prices[mint] = px
-                        await self.trader.tick(mint, px,
-                                               self.scanner.tokens.get(mint),
-                                               await S.sol_price())
+                    await self._pool_tick(mint)
                 except Exception as exc:
                     # the 45s sweep backstops a failed tick, but a silent
                     # swallow hid persistent breakage with zero telemetry —

@@ -187,6 +187,17 @@ class MirrorFeed:
         self._primary.unwant(wallet)
         self._mirror.unwant(wallet)
 
+    @property
+    def max_subs(self) -> int:
+        return self._primary.max_subs
+
+    @max_subs.setter
+    def max_subs(self, value: int):
+        """Both legs resize together. Without this setter the assignment
+        would land on the wrapper and the two real feeds would silently keep
+        their old window — the mirror exists to watch the SAME set."""
+        self._primary.max_subs = self._mirror.max_subs = int(value)
+
     async def run(self, stop):
         import asyncio
         await asyncio.gather(self._primary.run(stop), self._mirror.run(stop))

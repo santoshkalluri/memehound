@@ -2989,6 +2989,10 @@ class Trader:
                     # same decimals the position sold at (legacy bags with
                     # no stamp fall back to 6, the pump.fun standard)
                     "decimals": int(getattr(pos, "decimals", 6) or 6),
+                    # the pool address the position was tick-priced on: the
+                    # bag inherits it, so a bag that earns the fast feed
+                    # subscribes instantly instead of waiting on a lookup
+                    "pair_address": getattr(pos, "pair_address", "") or "",
                     "route": "alive", "probe_t": 0.0,
                     # two-contract A/B: the bag is the position's money —
                     # it inherits the arm (and the key that opened the
@@ -3819,21 +3823,12 @@ class Trader:
             except Exception:
                 continue                  # a probe must never break the sweep
             probed += 1
-            b["probe_t"] = time.time()
+            self._record_route_verdict(b, verdict, px)
             if verdict == "alive" and px > 0:
                 alive += 1
-                b.pop("no_route_since", None)
-                b["route"] = "alive"
                 out[mint] = px
             elif verdict == "dead":
                 no_route += 1
-                b["route"] = "dead"
-                # the clock starts at the FIRST verified no-route and keeps
-                # running while the verdict holds
-                b.setdefault("no_route_since", b["probe_t"])
-            else:
-                b["route"] = "unknown"    # outage: verdict withheld, clock
-                b.pop("no_route_since", None)   # cannot run on our blindness
         if probed:
             self.audit.write(
                 "runtime", "bag-price-probe", decision="probe",
@@ -3856,6 +3851,13 @@ class Trader:
         routed a sell. `_fill_bag_prices` asks the router before this runs;
         only a bag the router itself refuses starts the clock, and a
         Jupiter outage ("unknown") clears it rather than advancing it."""
+        now = time.time()
+        for mint in list(self.micro_bags):
+            self._mark_bag(mint, prices.get(mint) or 0.0, now)
+
+    def _bag_rules(self) -> tuple[float, float, float]:
+        """(trail fraction, sim haircut, dead-clock seconds) — read once so
+        the sweep and the pool-tick path judge on identical numbers."""
         e = self.cfg.exits
         trail = float(getattr(e, "micro_bag_trail_pct", 40)) / 100.0
         haircut = self.cfg.copy.sim_haircut_pct / 100.0
@@ -3863,29 +3865,106 @@ class Trader:
             dead_s = float(getattr(e, "bag_dead_after_h", 24)) * 3600.0
         except (TypeError, ValueError):
             dead_s = 24 * 3600.0
+        return trail, haircut, dead_s
+
+    def _mark_bag(self, mint: str, px: float, now: float) -> bool:
+        """Mark ONE bag on ONE price and run its trail / dead rule.
+
+        This is the single copy of the bag verdict. The periodic sweep loops
+        it over every bag; the pool-tick fast path (`bag_tick`) calls it with
+        a seconds-old price the moment the coin trades. One body, so the two
+        cadences can never drift into two different exit rules — the whole
+        point of the fast feed is a trail that fires on the FRESH price in
+        the same pass, not a second opinion about when to sell.
+
+        Returns True if the bag closed on this mark."""
+        b = self.micro_bags.get(mint)
+        if b is None:
+            return False
+        trail, haircut, dead_s = self._bag_rules()
+        px = float(px or 0.0)
+        if px > 0:
+            b["peak"] = max(b["peak"], px)
+            b["last_px"], b["last_px_t"] = px, now
+            b["route"] = "alive"
+            b.pop("no_route_since", None)
+            if px <= b["peak"] * (1 - trail):
+                self._close_micro_bag(mint, px, "micro-bag-trail", haircut)
+                return True
+        elif (b.get("route") == "dead"
+              and b.get("no_route_since")
+              and now - float(b["no_route_since"]) > dead_s
+              # the verdict must also be FRESH: a stale "dead" stamp from
+              # before a long outage may never be the thing that zeroes a
+              # bag on its own
+              and now - float(b.get("probe_t") or 0.0) <= BAG_VERDICT_TTL_S):
+            # 24h of VERIFIED no route = the exit is gone — book at ZERO
+            # (reaper semantics), never at the last print: a bag whose
+            # coin rugged must not book its stale pre-rug price
+            self._close_micro_bag(mint, 0.0, "micro-bag-dead", haircut)
+            return True
+        return False
+
+    def bag_tick(self, mint: str, price: float) -> bool:
+        """Fast-path bag mark, fired by on-chain pool activity within seconds
+        — the bag half of `tick()`.
+
+        A bag is the position's own money with the position's exit rule still
+        running on it, but until 2026-08-05 it was the only held size priced
+        by sweep alone: the 45s scan when Jupiter's batch API indexed the
+        coin, the 10-minute route probe when it did not. A 40%-off-peak trail
+        on a 10-minute price is not a trail. Bags above
+        `exits.bag_fast_feed_min_usd` now ride the same pool subscription the
+        positions ride, and this is where that tick lands.
+
+        Returns True if the bag closed on this tick."""
+        if mint not in self.micro_bags:
+            return False
+        return self._mark_bag(mint, price, time.time())
+
+    def _record_route_verdict(self, b: dict, verdict: str, px: float) -> None:
+        """File one router verdict on a bag (probe stamp, route, dead clock).
+
+        Shared by the rationed sweep probe and the fast-path probe so the
+        no-route clock is written in exactly one place — it is the field
+        that can book a bag at ZERO."""
+        b["probe_t"] = time.time()
+        if verdict == "alive" and px > 0:
+            b.pop("no_route_since", None)
+            b["route"] = "alive"
+        elif verdict == "dead":
+            b["route"] = "dead"
+            # the clock starts at the FIRST verified no-route and keeps
+            # running while the verdict holds
+            b.setdefault("no_route_since", b["probe_t"])
+        else:
+            b["route"] = "unknown"        # outage: verdict withheld, clock
+            b.pop("no_route_since", None)   # cannot run on our blindness
+
+    async def bag_route_price(self, mint: str, sol_price: float,
+                              min_interval_s: float) -> float:
+        """Fast-path price for a bag the batch price API does not index.
+
+        The pool told us the coin just traded; Jupiter's `/price/v3` has no
+        row for it (that is the normal state for a micro-cap bag). Asking the
+        ROUTER is the only way to turn that event into a number, so the fast
+        lane may spend one quote — throttled per mint by `min_interval_s`,
+        because quotes are per-mint where prices are batched, and a coin that
+        just started trading is exactly the coin whose pool fires often.
+
+        Returns 0.0 when throttled, un-priceable, or route-dead."""
+        b = self.micro_bags.get(mint)
+        if b is None or min_interval_s < 0:
+            return 0.0
         now = time.time()
-        for mint in list(self.micro_bags):
-            b = self.micro_bags[mint]
-            px = prices.get(mint) or 0.0
-            if px > 0:
-                b["peak"] = max(b["peak"], px)
-                b["last_px"], b["last_px_t"] = px, now
-                b["route"] = "alive"
-                b.pop("no_route_since", None)
-                if px <= b["peak"] * (1 - trail):
-                    self._close_micro_bag(mint, px, "micro-bag-trail",
-                                          haircut)
-            elif (b.get("route") == "dead"
-                  and b.get("no_route_since")
-                  and now - float(b["no_route_since"]) > dead_s
-                  # the verdict must also be FRESH: a stale "dead" stamp from
-                  # before a long outage may never be the thing that zeroes a
-                  # bag on its own
-                  and now - float(b.get("probe_t") or 0.0) <= BAG_VERDICT_TTL_S):
-                # 24h of VERIFIED no route = the exit is gone — book at ZERO
-                # (reaper semantics), never at the last print: a bag whose
-                # coin rugged must not book its stale pre-rug price
-                self._close_micro_bag(mint, 0.0, "micro-bag-dead", haircut)
+        if now - float(b.get("probe_t") or 0.0) < min_interval_s:
+            return 0.0
+        try:
+            verdict, px = await self._bag_route_price(b, sol_price)
+        except Exception:
+            return 0.0                # a probe must never break the tick
+        self._record_route_verdict(b, verdict, px)
+        return px if (verdict == "alive" and px > 0) else 0.0
 
     def _close_micro_bag(self, mint: str, px: float, why: str,
                          haircut: float):
