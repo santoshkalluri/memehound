@@ -121,6 +121,78 @@ def test_sensor_only_mark_freezes_wallet_roles_and_clusters(cfg):
     assert {key: row["f"][key] for key in expected} == expected
 
 
+def test_sensor_only_mark_snapshots_before_token_resolution(cfg):
+    cfg.as_dict()["copy"]["sensor_quorum"] = True
+
+    class FakeClusters:
+        def __init__(self):
+            self.roots = {"W1": "C1", "C1": "C1",
+                          "W2": "C2", "C2": "C2"}
+
+        def add_buy(self, *_args):
+            return None
+
+        def independent_count(self, wallets):
+            return len({self.roots[w] for w in wallets})
+
+        def cluster_of(self, wallet):
+            root = self.roots[wallet]
+            return [w for w, value in self.roots.items() if value == root]
+
+    class Audit:
+        def __init__(self):
+            self.rows = []
+
+        def write(self, stage, action, **fields):
+            self.rows.append((stage, action, fields))
+
+    async def scenario():
+        resolve_started = asyncio.Event()
+        resolve_release = asyncio.Event()
+
+        async def resolve(_mint):
+            resolve_started.set()
+            await resolve_release.wait()
+            return make_tok(mint=_mint)
+
+        clusters = FakeClusters()
+        t = Trader(cfg, cfg.data_dir, resolve_token=resolve)
+        t.clusters = clusters
+        t.audit = Audit()
+        now = time.time()
+        await t.on_wallet_event(
+            buy("W1", now - 60), 80.0, copy_allowed=False,
+            observed_role="watcher")
+        marking = asyncio.create_task(t.on_wallet_event(
+            buy("W2", now), 80.0, copy_allowed=False,
+            observed_role="sensor"))
+        await asyncio.wait_for(resolve_started.wait(), timeout=1.0)
+
+        # Simulate another worker changing live evidence while token resolution
+        # is in flight. The pending mark must retain the quorum that triggered it.
+        t.sensor_roles["CONV"]["W1"] = "sensor"
+        clusters.roots["W2"] = "C1"
+        resolve_release.set()
+        await marking
+        return t
+
+    t = run(scenario())
+    expected = {
+        "quorum_wallets": ["W1", "W2"],
+        "quorum_roles": {"W1": "watcher", "W2": "sensor"},
+        "quorum_clusters": {"W1": "C1", "W2": "C2"},
+        "independent_count": 2,
+        "convergence_window_s": 1800,
+    }
+    row = next(m for m in t.shadow.marks
+               if m["kind"] == "convergence-sensor-only")
+    assert {key: row["f"][key] for key in expected} == expected
+    audit = next(fields for stage, action, fields in t.audit.rows
+                 if (stage, action) == ("strategy",
+                                        "convergence-sensor-only"))
+    assert {key: audit["evidence"][key] for key in expected} == expected
+
+
 def test_sensor_roles_mirror_event_time_prune(cfg):
     cfg.as_dict()["copy"]["sensor_quorum"] = True
     t = make_trader(cfg)

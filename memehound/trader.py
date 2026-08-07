@@ -2504,9 +2504,6 @@ class Trader:
         self._sensor_only_marked[ev.mint] = now
         if self.resolve_token is None:
             return
-        tok = await self.resolve_token(ev.mint)
-        if tok is None:
-            return
         wallets = sorted(wallets)
         roles = self.sensor_roles.get(ev.mint, {})
         cluster_ids = {}
@@ -2522,6 +2519,9 @@ class Trader:
             "independent_count": len(set(cluster_ids.values())),
             "convergence_window_s": int(window),
         }
+        tok = await self.resolve_token(ev.mint)
+        if tok is None:
+            return
         mark = self.shadow.mark(
             "convergence-sensor-only", tok, extra=evidence)
         if mark is not None:
