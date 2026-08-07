@@ -101,7 +101,8 @@ def test_dead_scored_marks_count_as_misses_not_missing(cfg):
         if p60 == 0.0:
             m["outcomes"] = {"p60": {"status": "dead",
                                         "source": "jupiter-route",
-                                        "observed_at": now}}
+                                        "observed_at": now,
+                                        "reason": "verified-no-route"}}
         t.shadow.marks.append(m)
     rate, n = t.shadow.recent_hit_rate(kinds=("fresh-green",))
     assert n == 4                        # truthiness used to hide the dead

@@ -2834,6 +2834,43 @@ def test_price_fill_prioritizes_positions_and_caps_due_shadow(cfg, monkeypatch):
     assert "FRESH" not in app.trader.prices
 
 
+def test_shadow_due_excludes_terminal_unknown_but_includes_pending():
+    import time
+
+    from memehound.app import App
+
+    now = time.time()
+
+    class Shadow:
+        marks = [
+            {"mint": "UNKNOWN", "t0": now - 3600, "p15": None,
+             "p60": None, "p240": None, "outcomes": {
+                 "p15": {"status": "unknown", "source": "scanner",
+                         "observed_at": now},
+                 "p60": {"status": "unknown", "source": "scanner",
+                         "observed_at": now},
+                 "p240": {"status": "unknown", "source": "scanner",
+                          "observed_at": now},
+             }},
+            {"mint": "PENDING", "t0": now - 3600, "p15": None,
+             "p60": None, "p240": None, "outcomes": {
+                 "p15": {"status": "pending", "source": "",
+                         "observed_at": 0.0},
+                 "p60": {"status": "pending", "source": "",
+                         "observed_at": 0.0},
+                 "p240": {"status": "pending", "source": "",
+                          "observed_at": 0.0},
+             }},
+        ]
+
+    class Trader:
+        shadow = Shadow()
+
+    app = App.__new__(App)
+    app.trader = Trader()
+    assert app._shadow_mints_due_for_price({}, now) == ["PENDING"]
+
+
 def test_price_fill_revalidates_ranked_open_position(cfg, monkeypatch):
     import asyncio
     import time

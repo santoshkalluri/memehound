@@ -1,6 +1,8 @@
 import json
 import time
 
+import pytest
+
 from memehound.models import Token
 from memehound.trader import Shadow
 from memehound.shadow_outcomes import (
@@ -41,12 +43,33 @@ def test_explicit_verified_dead_survives_normalization():
     assert row["p60"] == 0.0
 
 
+def test_invalid_restored_dead_metadata_is_unknown():
+    row = mark(p60=0.0, outcomes={
+        "p60": {"status": DEAD, "source": "not-a-route-verdict",
+                "observed_at": 200.0, "reason": "verified-no-route"}})
+    normalize_mark(row)
+    assert outcome_status(row, "p60") == UNKNOWN
+    assert row["p60"] is None
+    assert row["outcomes"]["p60"]["reason"] == "unverified-dead"
+
+
+def test_dead_outcome_requires_exact_router_provenance():
+    row = normalize_mark(mark())
+    with pytest.raises(ValueError):
+        set_outcome(row, "p60", DEAD, source="not-a-route-verdict",
+                    observed_at=3700.0, reason="verified-no-route")
+    with pytest.raises(ValueError):
+        set_outcome(row, "p60", DEAD, source="jupiter-route",
+                    observed_at=3700.0)
+
+
 def test_terminal_mark_allows_unknown_but_not_pending():
     row = normalize_mark(mark())
     set_outcome(row, "p15", PRICED, price=1.2, source="price-v3",
                 observed_at=1000.0)
     set_outcome(row, "p60", DEAD, source="jupiter-route",
                 observed_at=3700.0, reason="verified-no-route")
+    assert not mark_terminal(row)
     set_outcome(row, "p240", UNKNOWN, source="gmgn-kline",
                 observed_at=14500.0, reason="no-nearby-candle")
     assert mark_terminal(row)
@@ -73,6 +96,18 @@ def test_verified_router_no_route_is_a_real_zero(tmp_path):
     row = read(tmp_path / "shadow-scored.jsonl")[0]
     assert row["p240"] == 0.0
     assert row["outcomes"]["p240"]["status"] == "dead"
+
+
+def test_invalid_fill_dead_source_rejects_before_mutating_mark(tmp_path):
+    sh = Shadow(str(tmp_path / "shadow-scored.jsonl"))
+    sh.mark("fresh-green", tok("DEAD"))
+    observed_at = time.time()
+    sh.marks[0]["t0"] = observed_at - 4 * 3600
+    with pytest.raises(ValueError):
+        sh.fill({}, dead_mints={"DEAD"}, source="not-a-route-verdict",
+                observed_at=observed_at)
+    assert all(outcome_status(sh.marks[0], key) == "pending"
+               for key in ("p15", "p60", "p240"))
 
 
 def test_unattempted_provider_outage_stays_pending(tmp_path):

@@ -34,6 +34,7 @@ from .tracker import Tracker, wallet_history
 from .trader import Trader, trade_label
 from .ws import WsFeed
 
+from .shadow_outcomes import PENDING, outcome_status
 console = Console()
 
 # lines with these prefixes are pushed to the webhook (if configured)
@@ -2574,7 +2575,8 @@ class App:
                 due_at = None
                 for delay, key in ((900, "p15"), (3600, "p60"),
                                    (14400, "p240")):
-                    if mark.get(key) is None and now >= t0 + delay:
+                    if (outcome_status(mark, key) == PENDING
+                            and now >= t0 + delay):
                         due_at = t0 + delay
                         break
                 if due_at is None:

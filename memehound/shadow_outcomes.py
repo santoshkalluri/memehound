@@ -14,6 +14,10 @@ UNKNOWN = "unknown"
 TERMINAL = {PRICED, DEAD, UNKNOWN}
 
 
+def valid_dead_provenance(source, reason) -> bool:
+    return source == "jupiter-route" and reason == "verified-no-route"
+
+
 def valid_price(value) -> float | None:
     try:
         value = float(value)
@@ -28,7 +32,17 @@ def normalize_mark(mark: dict) -> dict:
         meta = outcomes.get(key)
         if isinstance(meta, dict) and meta.get("status") in TERMINAL | {PENDING}:
             if meta["status"] == DEAD:
-                mark[key] = 0.0
+                if valid_dead_provenance(meta.get("source"),
+                                         meta.get("reason")):
+                    mark[key] = 0.0
+                else:
+                    outcomes[key] = {
+                        "status": UNKNOWN,
+                        "source": meta.get("source") or "legacy",
+                        "observed_at": meta.get("observed_at", 0.0),
+                        "reason": "unverified-dead",
+                    }
+                    mark[key] = None
             elif meta["status"] == PRICED:
                 price = valid_price(mark.get(key))
                 if price is None:
@@ -73,8 +87,8 @@ def set_outcome(mark: dict, key: str, status: str, *, price=None,
             raise ValueError("priced outcome requires a positive finite price")
         mark[key] = value
     elif status == DEAD:
-        if "route" not in source:
-            raise ValueError("dead outcome requires routing-aware provenance")
+        if not valid_dead_provenance(source, reason):
+            raise ValueError("dead outcome requires verified router provenance")
         mark[key] = 0.0
     else:
         mark[key] = None

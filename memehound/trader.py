@@ -23,7 +23,8 @@ from .models import (Position, SOL_MINT, Token, USDC_MINT, WalletEvent,
                      hands_for_row, is_curve_dex, wallet_tier)
 from .shadow_outcomes import (CHECKPOINTS, DEAD, LIVE_MAX_LATE_S, PENDING,
                               PRICED, UNKNOWN, mark_terminal, normalize_mark,
-                              outcome_status, set_outcome, valid_price)
+                              outcome_status, set_outcome,
+                              valid_dead_provenance, valid_price)
 from .v2gate import BlockedGate
 
 LEDGER = "ledger.jsonl"
@@ -316,6 +317,8 @@ class Shadow:
         now = time.time() if observed_at is None else float(observed_at)
         attempted = set(prices if attempted_mints is None else attempted_mints)
         dead = set(dead_mints or ())
+        if dead and not valid_dead_provenance(source, "verified-no-route"):
+            raise ValueError("dead outcomes require verified router provenance")
         changed = 0
         for m in self.marks:
             normalize_mark(m)
@@ -337,7 +340,7 @@ class Shadow:
                                 source=source, observed_at=now)
                     changed += 1
                 elif mint in dead:
-                    set_outcome(m, key, DEAD, source="jupiter-route",
+                    set_outcome(m, key, DEAD, source=source,
                                 observed_at=now, reason="verified-no-route")
                     changed += 1
             if mark_terminal(m) and not m.get("_saved"):
