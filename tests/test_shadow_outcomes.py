@@ -34,6 +34,19 @@ def test_legacy_positive_is_priced_and_legacy_zero_is_unknown():
     assert row["p60"] is None
 
 
+def test_non_dict_outcomes_is_replaced_before_normalizing():
+    row = normalize_mark(mark(p60=2.0, outcomes=[]))
+    assert isinstance(row["outcomes"], dict)
+    assert outcome_status(row, "p60") == PRICED
+
+
+def test_legacy_numeric_string_zero_is_unknown():
+    row = normalize_mark(mark(p60="0"))
+    assert outcome_status(row, "p60") == UNKNOWN
+    assert row["p60"] is None
+    assert row["outcomes"]["p60"]["reason"] == "unverified-zero"
+
+
 def test_explicit_verified_dead_survives_normalization():
     row = mark(p60=0.0, outcomes={
         "p60": {"status": DEAD, "source": "jupiter-route",

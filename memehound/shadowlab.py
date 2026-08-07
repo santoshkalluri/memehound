@@ -284,9 +284,6 @@ def cost_table(marks: list[dict],
     rows = []
     for k in sorted({m["kind"] for m in marks}):
         grosses = [gross60(m) for m in marks if m["kind"] == k]
-        grosses = [gross for gross in grosses if gross <= 50]
-        if not grosses:
-            continue
         rets = [gross - 1.0 for gross in grosses]
         row = {"kind": k, "n": len(rets), "dies_at_bps": None}
         capped = {}
@@ -340,6 +337,18 @@ def calibration_oos(marks: list[dict], folds: list[tuple[list, list]],
 
 def report(marks: list[dict], n_folds: int = N_FOLDS, gap_s: float = GAP_S,
            grid_bps=COST_GRID_BPS, coverage_counts: dict | None = None) -> dict:
+    source_marks = marks
+    if coverage_counts is None:
+        coverage_counts = {
+            "total": len(source_marks), "resolved": len(source_marks),
+            "priced": sum(outcome_status(m, "p60") == PRICED
+                          for m in source_marks),
+            "dead": sum(outcome_status(m, "p60") == DEAD
+                        for m in source_marks),
+            "unknown": 0, "pending": 0,
+        }
+    marks = [m for m in source_marks if gross60(m) <= 50]
+    n_corrupt_excluded = len(source_marks) - len(marks)
     folds = walk_forward(marks, n_folds, gap_s)
     kinds = kind_table(marks, folds)
     costs = cost_table(marks, grid_bps)
@@ -367,14 +376,8 @@ def report(marks: list[dict], n_folds: int = N_FOLDS, gap_s: float = GAP_S,
             verdict.append(
                 f"{r['kind']}: mean edge dies at {r['dies_at_bps']:g} bps "
                 f"round-trip")
-    if coverage_counts is None:
-        coverage_counts = {"total": len(marks), "resolved": len(marks),
-                           "priced": sum(outcome_status(m, "p60") == PRICED
-                                         for m in marks),
-                           "dead": sum(outcome_status(m, "p60") == DEAD
-                                       for m in marks),
-                           "unknown": 0, "pending": 0}
     return {"generated_at": time.time(), "n_marks": len(marks),
+            "n_corrupt_excluded": n_corrupt_excluded,
             "n_folds": len(folds), "kinds": kinds, "costs": costs,
             "hours": hour_table(marks), "calibration": cal,
             "coverage": coverage_counts, "verdict": verdict}
@@ -388,7 +391,9 @@ def render_md(rep: dict) -> str:
         L += ["## Coverage", "",
               f"- total={c['total']}, resolved={c['resolved']} "
               f"(priced={c['priced']}, dead={c['dead']}), "
-              f"unknown={c['unknown']}, pending={c['pending']}", ""]
+              f"unknown={c['unknown']}, pending={c['pending']}",
+              f"- analysis cohort={rep['n_marks']}, excluded "
+              f"{rep.get('n_corrupt_excluded', 0)} corrupt >50x rows", ""]
     L += ["## Kinds (pooled + per-fold hit60)", "",
           "| kind | n | hit60 | med60% | folds |", "|---|---|---|---|---|"]
     for r in rep["kinds"]:

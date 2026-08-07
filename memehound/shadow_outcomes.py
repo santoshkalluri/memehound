@@ -18,16 +18,24 @@ def valid_dead_provenance(source, reason) -> bool:
     return source == "jupiter-route" and reason == "verified-no-route"
 
 
-def valid_price(value) -> float | None:
+def finite_number(value) -> float | None:
     try:
         value = float(value)
     except (TypeError, ValueError):
         return None
-    return value if value > 0 and math.isfinite(value) else None
+    return value if math.isfinite(value) else None
+
+
+def valid_price(value) -> float | None:
+    value = finite_number(value)
+    return value if value is not None and value > 0 else None
 
 
 def normalize_mark(mark: dict) -> dict:
-    outcomes = mark.setdefault("outcomes", {})
+    outcomes = mark.get("outcomes")
+    if not isinstance(outcomes, dict):
+        outcomes = {}
+        mark["outcomes"] = outcomes
     for key in CHECKPOINTS:
         meta = outcomes.get(key)
         if isinstance(meta, dict) and meta.get("status") in TERMINAL | {PENDING}:
@@ -58,7 +66,7 @@ def normalize_mark(mark: dict) -> dict:
             outcomes[key] = {"status": PRICED, "source": "legacy",
                              "observed_at": 0.0}
             mark[key] = price
-        elif mark.get(key) == 0.0:
+        elif finite_number(mark.get(key)) == 0.0:
             outcomes[key] = {"status": UNKNOWN, "source": "legacy",
                              "observed_at": 0.0,
                              "reason": "unverified-zero"}

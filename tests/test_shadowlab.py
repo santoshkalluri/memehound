@@ -168,3 +168,38 @@ def test_loader_skips_non_object_rows_and_canonicalizes_numeric_inputs(tmp_path)
     assert len(rows) == 1
     assert rows[0]["p0"] == 1.0 and rows[0]["t0"] == 4.0
     assert rows[0]["p60"] == 2.0
+
+
+def test_malformed_outcomes_does_not_stop_coverage_or_loading(tmp_path):
+    malformed = _mark(1, p60="0")
+    malformed["outcomes"] = []
+    priced = _mark(2, p60=2.0)
+    path = tmp_path / "marks.jsonl"
+    path.write_text("\n".join(map(json.dumps, [malformed, priced])) + "\n")
+    assert [row["t0"] for row in load_marks(str(path))] == [2.0]
+    assert coverage(str(path)) == {
+        "total": 2, "resolved": 1, "priced": 1,
+        "dead": 0, "unknown": 1, "pending": 0}
+
+
+def test_report_excludes_corrupt_gross_before_every_analysis():
+    marks = _marks(200)
+    clean = report(marks, n_folds=3, gap_s=600)
+    corrupt = _mark(marks[-1]["t0"] + 60, kind="corrupt-only",
+                    p60=51.0, score=100.0)
+    guarded = report(marks + [corrupt], n_folds=3, gap_s=600)
+    assert guarded["n_marks"] == clean["n_marks"] == 200
+    assert guarded["n_corrupt_excluded"] == 1
+    assert guarded["coverage"]["total"] == 201
+    assert guarded["coverage"]["resolved"] == 201
+    assert guarded["n_folds"] == clean["n_folds"]
+    assert guarded["kinds"] == clean["kinds"]
+    assert guarded["calibration"] == clean["calibration"]
+    assert "corrupt-only" not in {row["kind"] for row in guarded["costs"]}
+    assert "excluded 1 corrupt >50x" in render_md(guarded)
+
+
+def test_capped_return_limits_included_ten_x_winner_to_300_percent():
+    rep = report([_mark(1, p60=10.0)], grid_bps=(0.0, 300.0))
+    capped = rep["costs"][0]["capped_mean_300pct"]
+    assert capped == {0.0: 3.0, 300.0: 3.0}
