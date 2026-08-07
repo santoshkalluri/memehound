@@ -1,13 +1,19 @@
 """Watcher-ledger attribution and fixed-rule walk-forward tests."""
 import copy
+import json
+import os
 import sqlite3
+
+import pytest
 
 from memehound.watcherledger import (
     AnalysisRow,
     Attribution,
+    RULES,
     associate_wallets,
     cohort_breakdown,
     evaluate_rule,
+    main,
 )
 
 
@@ -59,6 +65,22 @@ def unknown_row(index):
     return AnalysisRow(mark=mark, attribution=row.attribution)
 
 
+def authoritative_row(index=1, *, features=None, kind="convergence-sensor-only"):
+    row = resolved_row(index, 1.20)
+    mark = copy.deepcopy(row.mark)
+    mark["kind"] = kind
+    mark["f"] = features if features is not None else {
+        "score": 80, "safety": 85, "liq": 20_000}
+    attribution = Attribution(
+        wallets=("W1", "W2"),
+        roles={"W1": "watcher", "W2": "sensor"},
+        cluster_ids=("C1", "C2"), independent_count=2,
+        minimum_independent_count=2, threshold_verified=True,
+        nonroster_verified=True, roles_verified=True,
+        clusters_verified=True, source="frozen-mark")
+    return AnalysisRow(mark=mark, attribution=attribution)
+
+
 def test_frozen_attribution_wins_over_database_reconstruction():
     con = events_db()
     add_buy(con, 900.0, "M", "DB_ONLY")
@@ -94,6 +116,84 @@ def test_reconstruction_is_bounded_distinct_and_explicitly_unverified():
     assert got.threshold_verified and got.nonroster_verified
     assert not got.roles_verified and not got.clusters_verified
     assert got.source == "reconstructed-events"
+
+
+@pytest.mark.parametrize("mutation", [
+    {"quorum_wallets": ["W1"],
+     "quorum_roles": {"W1": "watcher"},
+     "quorum_clusters": {"W1": "C1"}, "independent_count": 3},
+    {"quorum_wallets": ["W1", "W2"],
+     "quorum_roles": {"W1": "watcher", "W2": "roster"},
+     "quorum_clusters": {"W1": "C1", "W2": "C2"},
+     "independent_count": 2},
+    {"quorum_wallets": ["W1", "W2"],
+     "quorum_roles": {"W1": "watcher"},
+     "quorum_clusters": {"W1": "C1", "W2": "C2"},
+     "independent_count": 2},
+    {"quorum_wallets": ["W1", "W2"],
+     "quorum_roles": {"W1": "watcher", "W2": "sensor"},
+     "quorum_clusters": {"W1": "C1"}, "independent_count": 2},
+    {"quorum_wallets": ["W1", "W2"],
+     "quorum_roles": {"W1": "watcher", "W2": "sensor"},
+     "quorum_clusters": {"W1": "C1", "W2": "C1"},
+     "independent_count": 2},
+])
+def test_malformed_frozen_attribution_never_authorizes(mutation):
+    mark = {"kind": "convergence-sensor-only", "mint": "M", "t0": 1000.0,
+            "f": mutation}
+    attribution = associate_wallets(mark, events_db())
+    row = authoritative_row()
+    row = AnalysisRow(mark={**row.mark, "f": mutation},
+                      attribution=attribution)
+    assert not attribution.threshold_verified or not attribution.nonroster_verified
+    assert not RULES["two-independent"](row)
+    assert not RULES["three-independent"](row)
+    result = evaluate_rule([row] * 300, lambda _row: True,
+                           folds=1, gap_s=0)
+    assert "unverified-threshold-attribution" in result["failures"]
+    assert not result["passed"]
+
+
+@pytest.mark.parametrize("kind", [None, "green", "convergence"])
+def test_wrong_or_missing_mark_context_never_selects_or_passes(kind):
+    row = authoritative_row(kind=kind)
+    assert not RULES["two-independent"](row)
+    assert not RULES["three-independent"](row)
+    assert not RULES["quality-two"](row)
+    result = evaluate_rule([row] * 300, lambda _row: True,
+                           folds=1, gap_s=0)
+    assert "unverified-threshold-attribution" in result["failures"]
+    assert not result["passed"]
+
+
+def test_legitimate_frozen_and_reconstructed_two_opinion_rows_still_select():
+    frozen = authoritative_row()
+    assert RULES["two-independent"](frozen)
+    assert RULES["quality-two"](frozen)
+
+    mark = copy.deepcopy(frozen.mark)
+    mark["f"] = {"score": 80, "safety": 85, "liq": 20_000}
+    reconstructed = associate_wallets(mark, events_db())
+    historical = AnalysisRow(mark=mark, attribution=reconstructed)
+    assert RULES["two-independent"](historical)
+    assert RULES["quality-two"](historical)
+    assert not RULES["three-independent"](historical)
+
+
+@pytest.mark.parametrize("features", [
+    None,
+    [],
+    {},
+    {"score": "bad", "safety": 85, "liq": 20_000},
+    {"score": float("nan"), "safety": 85, "liq": 20_000},
+    {"score": 80, "safety": float("inf"), "liq": 20_000},
+    {"score": 80, "safety": 85, "liq": "-inf"},
+])
+def test_quality_rule_safely_rejects_malformed_features(features):
+    row = authoritative_row(features=features)
+    if features is None:
+        row.mark["f"] = None
+    assert RULES["quality-two"](row) is False
 
 
 def test_rule_cannot_pass_on_wallet_profit_concentration():
@@ -188,3 +288,57 @@ def test_cohort_breakdown_reports_only_thirty_observation_wallets_and_pairs():
     got = cohort_breakdown(rows)
     assert set(got) == {"wallet:A", "wallet:B", "pair:A+B"}
     assert all(item["n"] == 30 for item in got.values())
+
+
+def test_cohort_drawdown_is_chronological_not_input_order():
+    returns = [2.03, 0.53, 2.03, 0.53] + [1.03] * 26
+    rows = [resolved_row(i, gross, wallet="A")
+            for i, gross in enumerate(returns)]
+    shuffled = [rows[1], rows[3], rows[0], rows[2], *rows[4:]]
+    got = cohort_breakdown(shuffled)
+    assert got["wallet:A"]["max_drawdown"] == pytest.approx(0.5)
+
+
+def _cli_inputs(tmp_path):
+    marks = tmp_path / "marks.jsonl"
+    mark = authoritative_row().mark
+    marks.write_text(json.dumps(mark) + "\n", encoding="utf-8")
+    database = tmp_path / "events.db"
+    con = sqlite3.connect(database)
+    con.execute("""create table events (
+        id integer primary key autoincrement, t real not null,
+        stage text not null, action text not null, decision text,
+        reason text, mint text, symbol text, wallet text, side text,
+        mode text, payload_json text not null)""")
+    con.commit()
+    con.close()
+    return marks, database
+
+
+@pytest.mark.parametrize("target_name,alias_kind", [
+    ("marks", "equal"), ("database", "equal"),
+    ("marks", "normalized"), ("database", "normalized"),
+    ("marks", "symlink"), ("database", "symlink"),
+    ("marks", "hardlink"), ("database", "hardlink"),
+])
+def test_cli_refuses_output_alias_before_touching_either_input(
+        tmp_path, target_name, alias_kind):
+    marks, database = _cli_inputs(tmp_path)
+    target = marks if target_name == "marks" else database
+    if alias_kind == "equal":
+        output = target
+    elif alias_kind == "normalized":
+        output = target.parent / "missing" / ".." / target.name
+    elif alias_kind == "symlink":
+        output = tmp_path / f"{target_name}.symlink"
+        output.symlink_to(target)
+    else:
+        output = tmp_path / f"{target_name}.hardlink"
+        os.link(target, output)
+    marks_before = marks.read_bytes()
+    database_before = database.read_bytes()
+    with pytest.raises(ValueError, match="--md"):
+        main(["--marks", str(marks), "--events-db", str(database),
+              "--md", str(output)])
+    assert marks.read_bytes() == marks_before
+    assert database.read_bytes() == database_before

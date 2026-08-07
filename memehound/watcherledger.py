@@ -47,17 +47,45 @@ class AnalysisRow:
     attribution: Attribution
 
 
+def _finite(value) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _threshold_authorized(row: AnalysisRow) -> bool:
+    attribution = row.attribution
+    return (
+        row.mark.get("kind") == "convergence-sensor-only"
+        and attribution.threshold_verified
+        and attribution.nonroster_verified
+        and attribution.minimum_independent_count >= 2
+    )
+
+
+def _quality_at_least(row: AnalysisRow, key: str, minimum: float) -> bool:
+    features = row.mark.get("f")
+    if not isinstance(features, dict):
+        return False
+    value = _finite(features.get(key))
+    return value is not None and value >= minimum
+
+
 RULES = {
-    "two-independent": lambda row: (
-        row.attribution.minimum_independent_count >= 2),
+    "two-independent": _threshold_authorized,
     "three-independent": lambda row: (
-        row.attribution.independent_count is not None
+        _threshold_authorized(row)
+        and row.attribution.roles_verified
+        and row.attribution.clusters_verified
+        and row.attribution.independent_count is not None
         and row.attribution.independent_count >= 3),
     "quality-two": lambda row: (
-        row.attribution.minimum_independent_count >= 2
-        and float(row.mark["f"].get("score") or 0) >= 75
-        and float(row.mark["f"].get("safety") or 0) >= 80
-        and float(row.mark["f"].get("liq") or 0) >= 15000),
+        _threshold_authorized(row)
+        and _quality_at_least(row, "score", 75)
+        and _quality_at_least(row, "safety", 80)
+        and _quality_at_least(row, "liq", 15000)),
 }
 
 RULE_REQUIRES_EXACT_ATTRIBUTION = {
@@ -65,14 +93,6 @@ RULE_REQUIRES_EXACT_ATTRIBUTION = {
     "three-independent": True,
     "quality-two": False,
 }
-
-
-def _finite(value) -> float | None:
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return None
-    return number if math.isfinite(number) else None
 
 
 def _nonempty_strings(values) -> tuple[str, ...]:
@@ -116,14 +136,20 @@ def associate_wallets(
         nonroster = (roles_verified
                      and all(role in {"watcher", "sensor"}
                              for role in roles.values()))
-        minimum = independent if independent is not None else 0
+        count_consistent = (
+            independent is not None
+            and clusters_verified
+            and independent == len(clusters)
+            and independent <= len(wallets)
+        )
+        minimum = independent if count_consistent else 0
         return Attribution(
             wallets=wallets,
             roles=roles,
             cluster_ids=clusters,
             independent_count=independent,
             minimum_independent_count=minimum,
-            threshold_verified=independent is not None and independent >= 2,
+            threshold_verified=count_consistent and independent >= 2,
             nonroster_verified=nonroster,
             roles_verified=roles_verified,
             clusters_verified=clusters_verified,
@@ -324,6 +350,8 @@ def evaluate_rule(
         not row.attribution.roles_verified
         or not row.attribution.clusters_verified
         for row in selected)
+    threshold_missing = any(not _threshold_authorized(row)
+                            for row in selected)
 
     n_resolved = len(returns)
     n_unknown = unresolved["unknown"] + unresolved["pending"]
@@ -347,6 +375,8 @@ def evaluate_rule(
         _append_once(failures, "unverified-wallet-profit-concentration")
     if require_exact_attribution and exact_missing:
         _append_once(failures, "unverified-historical-attribution")
+    if threshold_missing:
+        _append_once(failures, "unverified-threshold-attribution")
     if lower is not None and lower <= 0 < upper:
         _append_once(failures, "unknown-coverage-reverses-sign")
     if n_resolved < MIN_RESOLVED:
@@ -382,7 +412,7 @@ def evaluate_rule(
 def cohort_breakdown(rows: Iterable[AnalysisRow]) -> dict[str, dict]:
     """Descriptive wallet and wallet-pair results for cohorts with n >= 30."""
     buckets: dict[str, list[float]] = defaultdict(list)
-    for row in rows:
+    for row in sorted(rows, key=lambda item: float(item.mark["t0"])):
         value, corrupt = _return(row, 0.03)
         if corrupt or value is None:
             continue
@@ -535,8 +565,21 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _paths_alias(left: Path, right: Path) -> bool:
+    if left.expanduser().resolve(strict=False) == right.expanduser().resolve(
+            strict=False):
+        return True
+    try:
+        return left.samefile(right)
+    except FileNotFoundError:
+        return False
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    for source in (args.marks, args.events_db):
+        if _paths_alias(args.md, source):
+            raise ValueError("--md must not alias --marks or --events-db")
     source_bytes = args.marks.read_bytes()
     source_sha = hashlib.sha256(source_bytes).hexdigest()
     uri = f"file:{args.events_db.resolve()}?mode=ro"
