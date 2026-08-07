@@ -95,10 +95,14 @@ def test_dead_scored_marks_count_as_misses_not_missing(cfg):
     t = Trader(cfg, cfg.data_dir)
     now = time.time()
     for i, p60 in enumerate((2.0, 0.0, 0.0, 0.0)):   # 0.0 = scored dead
-        t.shadow.marks.append({"mint": f"D{i}", "symbol": "D",
-                               "kind": "fresh-green", "t0": now - 30000 - i,
-                               "p0": 1.0, "p15": None, "p60": p60,
-                               "p240": None, "f": {}})
+        m = {"mint": f"D{i}", "symbol": "D", "kind": "fresh-green",
+             "t0": now - 30000 - i, "p0": 1.0, "p15": None,
+             "p60": p60, "p240": None, "f": {}}
+        if p60 == 0.0:
+            m["outcomes"] = {"p60": {"status": "dead",
+                                        "source": "jupiter-route",
+                                        "observed_at": now}}
+        t.shadow.marks.append(m)
     rate, n = t.shadow.recent_hit_rate(kinds=("fresh-green",))
     assert n == 4                        # truthiness used to hide the dead
     assert rate == 0.25

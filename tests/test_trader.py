@@ -410,7 +410,10 @@ def test_shadow_evicts_scored_before_pending(cfg):
     try:
         for i in range(3):
             sh.mark("green", make_tok(mint=f"M{i}", price=1.0))
-        sh.marks[1]["p240"] = 2.0                 # only M1 fully scored
+        from memehound.shadow_outcomes import PRICED, set_outcome
+        for key in ("p15", "p60", "p240"):
+            set_outcome(sh.marks[1], key, PRICED, price=2.0,
+                        source="test", observed_at=time.time())
         sh.mark("green", make_tok(mint="M3", price=1.0))
         mints = [m["mint"] for m in sh.marks]
         assert "M1" not in mints                  # scored one evicted…
@@ -424,10 +427,13 @@ def test_shadow_scores_dead_tokens_as_zero(cfg):
     import memehound.trader as T
     sh = T.Shadow()
     sh.mark("launch", make_tok(mint="DEAD", price=0.001))
-    sh.marks[0]["t0"] = _t.time() - 3 * 3600      # 3h old, never routable
-    sh.fill({"OTHER": 1.0})       # feed alive, this mint routes nowhere
+    observed_at = _t.time()
+    sh.marks[0]["t0"] = observed_at - 3600
+    sh.fill({}, dead_mints={"DEAD"}, source="jupiter-route",
+            observed_at=observed_at)
     m = sh.marks[0]
-    assert m["p15"] == 0.0 and m["p60"] == 0.0    # dead = miss, not missing
+    assert m["p15"] is None                        # late values are unknown
+    assert m["p60"] == 0.0                         # verified death = a miss
     assert m["p240"] is None                      # 4h checkpoint not due yet
 
 

@@ -20,12 +20,13 @@ def test_fully_scored_mark_is_banked_once(tmp_path):
     path = tmp_path / "shadow-scored.jsonl"
     sh = Shadow(str(path))
     sh.mark("green", tok())
-    sh.marks[0]["t0"] = time.time() - 5 * 3600      # past the +4h checkpoint
-    sh.fill({"M1": 2.0})
+    observed_at = time.time()
+    sh.marks[0]["t0"] = observed_at - 4 * 3600
+    sh.fill({"M1": 2.0}, observed_at=observed_at)
     rows = read(path)
     assert len(rows) == 1 and rows[0]["kind"] == "green"
     assert rows[0]["p240"] == 2.0
-    sh.fill({"M1": 3.0})                             # re-fill: no second write
+    sh.fill({"M1": 3.0}, observed_at=observed_at)     # re-fill: no second write
     assert len(read(path)) == 1
 
 
@@ -33,8 +34,10 @@ def test_dead_token_zero_score_is_banked(tmp_path):
     path = tmp_path / "shadow-scored.jsonl"
     sh = Shadow(str(path))
     sh.mark("copy-taken", tok("DEAD"))
-    sh.marks[0]["t0"] = time.time() - 14400 * 1.5 - 1000   # long past +4h
-    sh.fill({"OTHER": 1.0})     # feed alive, no route for DEAD -> scored 0.0
+    observed_at = time.time()
+    sh.marks[0]["t0"] = observed_at - 14400
+    sh.fill({}, dead_mints={"DEAD"}, source="jupiter-route",
+            observed_at=observed_at)
     rows = read(path)
     assert rows[0]["p240"] == 0.0
 
@@ -57,8 +60,9 @@ def test_overflow_evicted_unscored_mark_is_banked(tmp_path):
 def test_no_persist_path_stays_silent(tmp_path):
     sh = Shadow()                                    # default: no file
     sh.mark("green", tok())
-    sh.marks[0]["t0"] = time.time() - 5 * 3600
-    sh.fill({"M1": 2.0})                             # must not raise
+    observed_at = time.time()
+    sh.marks[0]["t0"] = observed_at - 4 * 3600
+    sh.fill({"M1": 2.0}, observed_at=observed_at)     # must not raise
     assert sh.marks[0]["p240"] == 2.0
 
 
@@ -80,22 +84,21 @@ def test_monster_conditions_strict_and_veto():
     assert monster_conditions(pos, tok, "spam")[1] is True
 
 
-def test_feed_outage_defers_dead_scoring(tmp_path):
-    # empty sweep = the price feed is down: pending marks must NOT be
-    # written off as permanent 0.0 misses (that poisons the regime gates)
+def test_unattempted_late_mark_is_unknown_not_dead(tmp_path):
     sh = Shadow(str(tmp_path / "shadow-scored.jsonl"))
     sh.mark("fresh-green", tok())
-    sh.marks[0]["t0"] = time.time() - 14400 * 1.5 - 1000   # past every deadline
-    sh.fill({})                                      # outage sweep
+    sh.marks[0]["t0"] = time.time() - 5 * 3600
+    sh.fill({})
     assert sh.marks[0]["p60"] is None and sh.marks[0]["p240"] is None
-    sh.fill({"OTHER": 1.0})                          # feed back, M1 unroutable
-    assert sh.marks == [] or sh.marks[0]["p240"] is not None  # scored+banked
+    assert sh.marks[0]["outcomes"]["p240"]["status"] == "unknown"
 
 
-def test_dead_token_still_scores_zero_when_feed_alive(tmp_path):
+def test_verified_dead_token_still_scores_zero(tmp_path):
     path = tmp_path / "shadow-scored.jsonl"
     sh = Shadow(str(path))
     sh.mark("fresh-green", tok())
-    sh.marks[0]["t0"] = time.time() - 14400 * 1.5 - 1000
-    sh.fill({"OTHER": 1.0})                          # alive feed, no route M1
+    observed_at = time.time()
+    sh.marks[0]["t0"] = observed_at - 14400
+    sh.fill({}, dead_mints={"M1"}, source="jupiter-route",
+            observed_at=observed_at)
     assert read(path)[0]["p240"] == 0.0              # survivor-bias kill kept

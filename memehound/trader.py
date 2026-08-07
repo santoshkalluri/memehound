@@ -21,6 +21,9 @@ from .conviction import LIQ_RUG_RATIO, ConvictionEngine
 from .ghost import BLOWOFF_BR, BLOWOFF_TREND, BLOWOFF_VOL5, FEAT_FRESH_S
 from .models import (Position, SOL_MINT, Token, USDC_MINT, WalletEvent,
                      hands_for_row, is_curve_dex, wallet_tier)
+from .shadow_outcomes import (CHECKPOINTS, DEAD, LIVE_MAX_LATE_S, PENDING,
+                              PRICED, UNKNOWN, mark_terminal, normalize_mark,
+                              outcome_status, set_outcome, valid_price)
 from .v2gate import BlockedGate
 
 LEDGER = "ledger.jsonl"
@@ -244,6 +247,7 @@ class Shadow:
                  "kind": kind, "t0": now, "p0": tok.price_usd,
                  "p15": None, "p60": None, "p240": None,
                  "f": f}
+            normalize_mark(m)
             self.marks.append(m)
             self._evict_if_full()
             return m
@@ -265,6 +269,7 @@ class Shadow:
              "t0": now, "p0": price,
              "p15": None, "p60": None, "p240": None,
              "f": dict(extra or {})}
+        normalize_mark(m)
         self.marks.append(m)
         self._evict_if_full()
         return m
@@ -294,7 +299,7 @@ class Shadow:
             # evict fully-scored oldest first — an unscored mark is the
             # ledger's future evidence and must reach +4h before dropping
             done = [i for i, m in enumerate(self.marks)
-                    if m["p240"] is not None]
+                    if mark_terminal(m)]
             if done:
                 del self.marks[done[0]]
             else:
@@ -303,31 +308,41 @@ class Shadow:
 
     def pending_mints(self) -> set[str]:
         return {m["mint"] for m in self.marks
-                if None in (m["p15"], m["p60"], m["p240"])}
+                if any(outcome_status(m, key) == PENDING
+                       for key in CHECKPOINTS)}
 
-    def fill(self, prices: dict[str, float]):
-        now = time.time()
-        # an empty sweep = the price feed itself is down (the sweep prices
-        # the whole radar, not just positions). Scoring "dead" then would
-        # write permanent 0.0 misses across every pending mark and poison
-        # the regime gates — the reaper got outage-awareness (3-way verdict),
-        # the shadow scorer needs the same restraint. Deads score on the
-        # next sweep that prices anything at all.
-        feed_alive = bool(prices)
+    def fill(self, prices: dict[str, float], *, attempted_mints=None,
+             dead_mints=None, source="scanner", observed_at=None) -> int:
+        now = time.time() if observed_at is None else float(observed_at)
+        attempted = set(prices if attempted_mints is None else attempted_mints)
+        dead = set(dead_mints or ())
+        changed = 0
         for m in self.marks:
-            p = prices.get(m["mint"])
-            for delay, key in ((900, "p15"), (3600, "p60"), (14400, "p240")):
-                if m[key] is not None:
+            normalize_mark(m)
+            mint = m["mint"]
+            for key, delay in CHECKPOINTS.items():
+                target = m["t0"] + delay
+                if outcome_status(m, key) != PENDING or now < target:
                     continue
-                if p and now >= m["t0"] + delay:
-                    m[key] = p
-                elif not p and feed_alive and now >= m["t0"] + delay * 1.5 + 900:
-                    # no route this long past the checkpoint = the token is
-                    # dead. Scoring it 0 instead of skipping kills the
-                    # survivor bias that inflated every hit-rate readout.
-                    m[key] = 0.0
-                if key == "p240" and m[key] is not None:
-                    self._persist(m)    # fully scored — evidence banked
+                price = valid_price(prices.get(mint))
+                late = now > target + LIVE_MAX_LATE_S
+                if late:
+                    set_outcome(
+                        m, key, UNKNOWN, source=source, observed_at=now,
+                        reason=("provider-missing" if mint in attempted
+                                else "fill-backlog"))
+                    changed += 1
+                elif price is not None:
+                    set_outcome(m, key, PRICED, price=price,
+                                source=source, observed_at=now)
+                    changed += 1
+                elif mint in dead:
+                    set_outcome(m, key, DEAD, source="jupiter-route",
+                                observed_at=now, reason="verified-no-route")
+                    changed += 1
+            if mark_terminal(m) and not m.get("_saved"):
+                self._persist(m)
+        return changed
 
     def recent_hit_rate(self, kinds=("green", "fresh-green"),
                         lookback: int = 12,
@@ -335,16 +350,17 @@ class Shadow:
         """Hit rate over the most recent `lookback` scored signals — the live
         market-regime reading. Returns (rate, sample_count).
 
-        p60 of 0.0 means "scored dead" — that is a MISS, not a missing row
-        (truthiness silently excluded them: survivor bias in the gate).
+        A verified dead p60 is a MISS; unknown outcomes stay out of the gate.
 
         path_aware: a hit needs p60 AND p240 above entry. A p60 point-sample
         lands on the spike of a spike-then-dump and held the fresh-green gate
         open at "75%" through the 2026-07-12 relaunch bleed; requiring the 4h
         checkpoint too costs sample lag but reads the path, not the instant."""
         rows = sorted((m for m in self.marks
-                       if m["kind"] in kinds and m["p60"] is not None
-                       and (not path_aware or m["p240"] is not None)),
+                       if m["kind"] in kinds
+                       and outcome_status(m, "p60") in (PRICED, DEAD)
+                       and (not path_aware or outcome_status(m, "p240")
+                            in (PRICED, DEAD))),
                       key=lambda m: m["t0"])[-lookback:]
         if not rows:
             return 0.5, 0
@@ -358,7 +374,9 @@ class Shadow:
     def stats(self) -> dict:
         out = {}
         for kind in sorted({m["kind"] for m in self.marks}):
-            rows = [m for m in self.marks if m["kind"] == kind and m["p60"]]
+            rows = [m for m in self.marks
+                    if m["kind"] == kind
+                    and outcome_status(m, "p60") in (PRICED, DEAD)]
             if not rows:
                 out[kind] = {"n": 0}
                 continue
@@ -652,7 +670,8 @@ class Trader:
                 pass
             self.log(f"⚠️ {bad} unreadable row(s) in trader state — backed up "
                      f"to {STATE}.bak")
-        self.shadow.marks = st.get("shadow", []) or []
+        self.shadow.marks = [normalize_mark(m)
+                             for m in st.get("shadow", []) or []]
         self.equity = st.get("equity", []) or []
         self.conv_scores = st.get("conv", {}) or {}
         if st.get("day") == str(date.today()):

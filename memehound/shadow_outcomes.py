@@ -1,0 +1,90 @@
+"""Explicit checkpoint outcomes for the shadow evidence ledger."""
+from __future__ import annotations
+
+import math
+import time
+
+
+CHECKPOINTS = {"p15": 900.0, "p60": 3600.0, "p240": 14400.0}
+LIVE_MAX_LATE_S = 180.0
+PENDING = "pending"
+PRICED = "priced"
+DEAD = "dead"
+UNKNOWN = "unknown"
+TERMINAL = {PRICED, DEAD, UNKNOWN}
+
+
+def valid_price(value) -> float | None:
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 and math.isfinite(value) else None
+
+
+def normalize_mark(mark: dict) -> dict:
+    outcomes = mark.setdefault("outcomes", {})
+    for key in CHECKPOINTS:
+        meta = outcomes.get(key)
+        if isinstance(meta, dict) and meta.get("status") in TERMINAL | {PENDING}:
+            if meta["status"] == DEAD:
+                mark[key] = 0.0
+            elif meta["status"] == PRICED:
+                price = valid_price(mark.get(key))
+                if price is None:
+                    outcomes[key] = {"status": UNKNOWN, "source": "legacy",
+                                     "observed_at": 0.0,
+                                     "reason": "priced-without-valid-price"}
+                    mark[key] = None
+            else:
+                mark[key] = None
+            continue
+        price = valid_price(mark.get(key))
+        if price is not None:
+            outcomes[key] = {"status": PRICED, "source": "legacy",
+                             "observed_at": 0.0}
+            mark[key] = price
+        elif mark.get(key) == 0.0:
+            outcomes[key] = {"status": UNKNOWN, "source": "legacy",
+                             "observed_at": 0.0,
+                             "reason": "unverified-zero"}
+            mark[key] = None
+        else:
+            outcomes[key] = {"status": PENDING, "source": "",
+                             "observed_at": 0.0}
+            mark[key] = None
+    return mark
+
+
+def outcome_status(mark: dict, key: str) -> str:
+    normalize_mark(mark)
+    return mark["outcomes"][key]["status"]
+
+
+def set_outcome(mark: dict, key: str, status: str, *, price=None,
+                source: str, observed_at: float | None = None,
+                reason: str = "") -> None:
+    if key not in CHECKPOINTS or status not in TERMINAL:
+        raise ValueError("invalid shadow checkpoint outcome")
+    normalize_mark(mark)
+    if status == PRICED:
+        value = valid_price(price)
+        if value is None:
+            raise ValueError("priced outcome requires a positive finite price")
+        mark[key] = value
+    elif status == DEAD:
+        if "route" not in source:
+            raise ValueError("dead outcome requires routing-aware provenance")
+        mark[key] = 0.0
+    else:
+        mark[key] = None
+    meta = {"status": status, "source": source,
+            "observed_at": time.time() if observed_at is None else observed_at}
+    if reason:
+        meta["reason"] = reason
+    mark["outcomes"][key] = meta
+
+
+def mark_terminal(mark: dict) -> bool:
+    normalize_mark(mark)
+    return all(outcome_status(mark, key) in TERMINAL for key in CHECKPOINTS)
