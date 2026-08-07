@@ -21,10 +21,14 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import copy
 import json
+import math
 import os
 import statistics
 import time
+
+from .shadow_outcomes import DEAD, PRICED, normalize_mark, outcome_status
 
 BASELINE_KIND = "green"          # every kind is judged against this bar
 MIN_KIND_N = 30                  # below this a kind has no record, just luck
@@ -37,27 +41,59 @@ CLIP = 1e-3                      # calibrated probs stay honest, never 0/1
 
 # ------------------------------------------------------------------ data
 
-def load_marks(path: str) -> list[dict]:
-    """Scored marks only (p0 and p60 present), time-ordered."""
-    out = []
+def _normalized_rows(path: str):
+    """Yield valid ledger rows normalized without mutating their source."""
     try:
         fh = open(path, encoding="utf-8")
     except OSError:
-        return out
+        return
     with fh:
         for line in fh:
             try:
-                m = json.loads(line)
-            except ValueError:
+                row = json.loads(line)
+                if not isinstance(row, dict):
+                    continue
+                p0 = float(row.get("p0"))
+                t0 = float(row.get("t0"))
+            except (TypeError, ValueError, json.JSONDecodeError):
                 continue
-            if m.get("p0") and m.get("p60") and m.get("t0"):
-                out.append(m)
+            if not (p0 > 0 and math.isfinite(p0) and math.isfinite(t0)):
+                continue
+            normalized = copy.deepcopy(row)
+            normalized["p0"] = p0
+            normalized["t0"] = t0
+            yield normalize_mark(normalized)
+
+
+def load_marks(path: str) -> list[dict]:
+    """Resolved p60 marks only, time-ordered."""
+    out = [row for row in _normalized_rows(path)
+           if outcome_status(row, "p60") in {PRICED, DEAD}]
     out.sort(key=lambda m: m["t0"])
     return out
 
 
+def coverage(path: str) -> dict:
+    """Count p60 outcome states across valid ledger rows."""
+    counts = {"total": 0, "resolved": 0, "priced": 0,
+              "dead": 0, "unknown": 0, "pending": 0}
+    for row in _normalized_rows(path):
+        status = outcome_status(row, "p60")
+        counts["total"] += 1
+        counts[status] += 1
+        counts["resolved"] += status in {PRICED, DEAD}
+    return counts
+
+
 def ret60(m: dict) -> float:
-    return m["p60"] / m["p0"] - 1.0
+    return gross60(m) - 1.0
+
+
+def gross60(m: dict) -> float:
+    """p60 multiple, treating a verified death as a genuine zero."""
+    if outcome_status(m, "p60") == DEAD:
+        return 0.0
+    return m["p60"] / m["p0"]
 
 
 def hit60(m: dict) -> bool:
@@ -247,16 +283,25 @@ def cost_table(marks: list[dict],
     """Net median/mean ret60 per kind under each round-trip cost."""
     rows = []
     for k in sorted({m["kind"] for m in marks}):
-        rets = [ret60(m) for m in marks if m["kind"] == k]
+        grosses = [gross60(m) for m in marks if m["kind"] == k]
+        grosses = [gross for gross in grosses if gross <= 50]
+        if not grosses:
+            continue
+        rets = [gross - 1.0 for gross in grosses]
         row = {"kind": k, "n": len(rets), "dies_at_bps": None}
+        capped = {}
         for bps in grid_bps:
             net = sorted(r - bps / 1e4 for r in rets)
             med = net[len(net) // 2]
             row[f"med_{bps:g}bps_pct"] = round(med * 100, 1)
             row[f"mean_{bps:g}bps_pct"] = round(
                 sum(net) / len(net) * 100, 1)
+            capped[bps] = round(sum(
+                min(3.0, max(-1.0, gross - 1.0 - bps / 1e4))
+                for gross in grosses) / len(grosses), 6)
             if row["dies_at_bps"] is None and sum(net) / len(net) <= 0:
                 row["dies_at_bps"] = bps
+        row["capped_mean_300pct"] = capped
         rows.append(row)
     return rows
 
@@ -294,7 +339,7 @@ def calibration_oos(marks: list[dict], folds: list[tuple[list, list]],
 
 
 def report(marks: list[dict], n_folds: int = N_FOLDS, gap_s: float = GAP_S,
-           grid_bps=COST_GRID_BPS) -> dict:
+           grid_bps=COST_GRID_BPS, coverage_counts: dict | None = None) -> dict:
     folds = walk_forward(marks, n_folds, gap_s)
     kinds = kind_table(marks, folds)
     costs = cost_table(marks, grid_bps)
@@ -322,15 +367,28 @@ def report(marks: list[dict], n_folds: int = N_FOLDS, gap_s: float = GAP_S,
             verdict.append(
                 f"{r['kind']}: mean edge dies at {r['dies_at_bps']:g} bps "
                 f"round-trip")
+    if coverage_counts is None:
+        coverage_counts = {"total": len(marks), "resolved": len(marks),
+                           "priced": sum(outcome_status(m, "p60") == PRICED
+                                         for m in marks),
+                           "dead": sum(outcome_status(m, "p60") == DEAD
+                                       for m in marks),
+                           "unknown": 0, "pending": 0}
     return {"generated_at": time.time(), "n_marks": len(marks),
             "n_folds": len(folds), "kinds": kinds, "costs": costs,
             "hours": hour_table(marks), "calibration": cal,
-            "verdict": verdict}
+            "coverage": coverage_counts, "verdict": verdict}
 
 
 def render_md(rep: dict) -> str:
     L = [f"# Shadow lab — {rep['n_marks']} scored marks, "
          f"{rep['n_folds']} walk-forward folds", ""]
+    if rep.get("coverage"):
+        c = rep["coverage"]
+        L += ["## Coverage", "",
+              f"- total={c['total']}, resolved={c['resolved']} "
+              f"(priced={c['priced']}, dead={c['dead']}), "
+              f"unknown={c['unknown']}, pending={c['pending']}", ""]
     L += ["## Kinds (pooled + per-fold hit60)", "",
           "| kind | n | hit60 | med60% | folds |", "|---|---|---|---|---|"]
     for r in rep["kinds"]:
@@ -351,6 +409,16 @@ def render_md(rep: dict) -> str:
         d = ("-" if r["dies_at_bps"] is None
              else f"{r['dies_at_bps']:g} bps")
         L.append(f"| {r['kind']} | {r['n']} | {cells} | {d} |")
+    if rep["costs"]:
+        L += ["", "## Capped returns (mean %, gross <=50x)", "",
+              "| kind | n | " + " | ".join(f"{b} bps" for b in bps)
+              + " |",
+              "|---|---|" + "---|" * len(bps)]
+        for r in rep["costs"]:
+            cells = " | ".join(
+                f"{r['capped_mean_300pct'][float(b)] * 100:+.1f}"
+                for b in bps)
+            L.append(f"| {r['kind']} | {r['n']} | {cells} |")
     if rep.get("hours"):
         L += ["", "## Local hour blocks (UTC%+d)" % LOCAL_UTC_OFFSET_H, "",
               "| block | n | hit60 | med60% |", "|---|---|---|---|"]
@@ -382,7 +450,8 @@ def main(argv=None) -> int:
         print(f"no scored marks at {a.path}")
         return 1
     rep = report(marks, a.folds, a.gap_h * 3600,
-                 tuple(float(c) for c in a.costs.split(",")))
+                 tuple(float(c) for c in a.costs.split(",")),
+                 coverage_counts=coverage(a.path))
     md = render_md(rep)
     print(md)
     if a.md:

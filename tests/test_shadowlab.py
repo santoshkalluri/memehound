@@ -5,7 +5,7 @@ import random
 
 from memehound.shadowlab import (Calibrator, auc, calibration_oos,
                                  cost_table, hour_table, kind_table,
-                                 load_marks, pava, render_md, report,
+                                 coverage, load_marks, pava, render_md, report,
                                  walk_forward)
 
 
@@ -122,3 +122,49 @@ def test_report_and_render(tmp_path):
     loaded = load_marks(str(p))
     assert len(loaded) == 50                     # junk + unpriced skipped
     assert loaded == sorted(loaded, key=lambda m: m["t0"])
+
+
+def test_loader_keeps_verified_dead_and_excludes_legacy_unknown(tmp_path):
+    priced = _mark(1, p60=2.0)
+    dead = _mark(2, p60=0.0)
+    dead["outcomes"] = {"p60": {"status": "dead",
+                                "source": "jupiter-route",
+                                "observed_at": 2.0,
+                                "reason": "verified-no-route"}}
+    unknown = _mark(3, p60=0.0)
+    path = tmp_path / "marks.jsonl"
+    path.write_text("\n".join(map(json.dumps, [priced, dead, unknown])) + "\n")
+    rows = load_marks(str(path))
+    assert [m["t0"] for m in rows] == [1, 2]
+    assert rows[1]["p60"] == 0.0
+    assert coverage(str(path)) == {
+        "total": 3, "resolved": 2, "priced": 1,
+        "dead": 1, "unknown": 1, "pending": 0}
+
+
+def test_report_counts_coverage_and_caps_resolved_returns():
+    winner = _mark(1, p60=2.0)
+    dead = _mark(2, p60=0.0)
+    dead["outcomes"] = {"p60": {"status": "dead",
+                                "source": "jupiter-route",
+                                "observed_at": 2.0,
+                                "reason": "verified-no-route"}}
+    outlier = _mark(3, p60=100.0)
+    marks = [winner, dead, outlier]
+    rep = report(marks, grid_bps=(0.0, 300.0), coverage_counts={
+        "total": 4, "resolved": 3, "priced": 2, "dead": 1,
+        "unknown": 1, "pending": 0})
+    assert rep["coverage"]["unknown"] == 1
+    row = rep["costs"][0]
+    assert row["capped_mean_300pct"] == {0.0: 0.0, 300.0: -0.015}
+    assert "## Capped returns" in render_md(rep)
+
+
+def test_loader_skips_non_object_rows_and_canonicalizes_numeric_inputs(tmp_path):
+    mark = _mark("4", p0="1", p60="2")
+    path = tmp_path / "marks.jsonl"
+    path.write_text("\n".join(map(json.dumps, [[], mark])) + "\n")
+    rows = load_marks(str(path))
+    assert len(rows) == 1
+    assert rows[0]["p0"] == 1.0 and rows[0]["t0"] == 4.0
+    assert rows[0]["p60"] == 2.0
