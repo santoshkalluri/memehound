@@ -79,6 +79,7 @@ DEFAULTS = {
         "sol_cache_ttl_s": 60,
         "sol_failure_retry_s": 15,     # don't let wallet bursts hammer SOL price
         "max_fill_mints_per_scan": 40, # open positions first, then due shadow marks
+        "shadow_fill_mints_per_scan": 10, # extra legacy shadow allowance
     },
     "radar": {
         "min_liquidity_usd": 8000,

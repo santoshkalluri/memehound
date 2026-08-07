@@ -2590,6 +2590,7 @@ def test_config_defaults_and_env(tmp_path, monkeypatch):
     assert c.pricing.sol_cache_ttl_s == 60
     assert c.pricing.sol_failure_retry_s == 15
     assert c.pricing.max_fill_mints_per_scan == 40
+    assert c.pricing.shadow_fill_mints_per_scan == 10
     assert c.launch.min_regime_samples == 10
     assert c.launch.tape_when_parked is False
     assert c.exits.follow_leader_sell == "soft"
@@ -2762,6 +2763,7 @@ def test_price_fill_prioritizes_positions_and_caps_due_shadow(cfg, monkeypatch):
     from memehound.audit import NullAudit
 
     cfg._d.setdefault("pricing", {})["max_fill_mints_per_scan"] = 2
+    cfg._d["pricing"]["shadow_fill_mints_per_scan"] = 1
     seen = []
 
     async def sol_price():
@@ -2832,6 +2834,38 @@ def test_price_fill_prioritizes_positions_and_caps_due_shadow(cfg, monkeypatch):
     assert "S1" in app.trader.prices
     assert "S2" not in app.trader.prices
     assert "FRESH" not in app.trader.prices
+
+
+def test_legacy_scan_reserves_shadow_allowance_when_open_book_exceeds_limit(cfg):
+    from types import SimpleNamespace
+
+    from memehound.app import App
+
+    cfg._d.setdefault("pricing", {})["max_fill_mints_per_scan"] = 40
+    cfg._d["pricing"]["shadow_fill_mints_per_scan"] = 10
+    app = App.__new__(App)
+    app.cfg = cfg
+    audit_rows = []
+    app.audit = SimpleNamespace(
+        write=lambda *_args, **kwargs: audit_rows.append(kwargs["evidence"]))
+    app.trader = SimpleNamespace(
+        positions={f"P{i:03d}": object() for i in range(100)},
+        micro_bags={}, ghost=None,
+        shadow=SimpleNamespace(marks=[
+            {"mint": f"S{i:03d}", "t0": 1.0,
+             "p15": None, "p60": None, "p240": None}
+            for i in range(25)
+        ]),
+    )
+
+    got = app._price_fill_mints({}, now=10_000.0)
+
+    assert len([mint for mint in got if mint.startswith("P")]) == 100
+    assert len([mint for mint in got if mint.startswith("S")]) == 10
+    assert audit_rows == [{
+        "open": 100, "shadow_due": 25, "requested": 110, "skipped": 15,
+        "shadow_allowance": 10, "shadow_requested": 10,
+    }]
 
 
 def test_shadow_due_excludes_terminal_unknown_but_includes_pending():

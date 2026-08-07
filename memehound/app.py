@@ -2609,11 +2609,11 @@ class App:
                       if m not in set(open_need)]
         pcfg = getattr(self.cfg, "pricing", object())
         try:
-            limit = int(getattr(pcfg, "max_fill_mints_per_scan", 40))
+            shadow_cap = max(0, int(getattr(
+                pcfg, "shadow_fill_mints_per_scan", 10)))
         except (TypeError, ValueError):
-            limit = 40
-        shadow_slots = max(0, limit - len(open_need))
-        shadow_take = shadow_due[:shadow_slots]
+            shadow_cap = 10
+        shadow_take = shadow_due[:shadow_cap]
         skipped = len(shadow_due) - len(shadow_take)
         if skipped > 0:
             self.audit.write(
@@ -2622,7 +2622,9 @@ class App:
                 reason="shadow-backlog",
                 evidence={"open": len(open_need), "shadow_due": len(shadow_due),
                           "requested": len(open_need) + len(shadow_take),
-                          "skipped": skipped, "limit": limit},
+                          "skipped": skipped,
+                          "shadow_allowance": shadow_cap,
+                          "shadow_requested": len(shadow_take)},
             )
         return open_need + shadow_take
 
