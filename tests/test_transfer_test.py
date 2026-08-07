@@ -93,14 +93,19 @@ def test_leader_history_keeps_a_week_not_eight_rows(cfg):
 
 
 def test_watch_tier_wallets_never_lead_a_copy(cfg):
-    """App routes watch-tier events with copy_allowed=False."""
+    """App routes sensor/watch roles while slow wallets keep their own lane."""
     from memehound.app import App
 
     sent = []
+    slow = []
 
     class T:
-        async def on_wallet_event(self, ev, solp, copy_allowed=True):
-            sent.append(copy_allowed)
+        async def on_wallet_event(self, ev, solp, copy_allowed=True,
+                                  observed_role=None):
+            sent.append((copy_allowed, observed_role))
+
+        async def on_slow_event(self, ev, solp):
+            slow.append(ev.wallet)
 
     class Tracker:
         wallets = {}
@@ -115,9 +120,9 @@ def test_watch_tier_wallets_never_lead_a_copy(cfg):
     app.trader = T()
     app.tracker = Tracker()
     app.scanner = Scanner()
-    app.sensor_wallets = set()
-    app.slow_wallets = set()
-    app.watch_wallets = {"WATCHY"}
+    app.sensor_wallets = {"SENSORY"}
+    app.slow_wallets = {"SLOWLY"}
+    app.watch_wallets = {"WATCHY", "SENSORY"}
     app._sync_pool_subs = lambda: None
 
     class MF:
@@ -127,8 +132,11 @@ def test_watch_tier_wallets_never_lead_a_copy(cfg):
     app.moonerflag = MF()
 
     run(app.on_event(buy("WATCHY")))
+    run(app.on_event(buy("SENSORY")))
     run(app.on_event(buy("ROSTERGUY")))
-    assert sent == [False, True]
+    run(app.on_event(buy("SLOWLY")))
+    assert sent == [(False, "watcher"), (False, "sensor"), (True, "roster")]
+    assert slow == ["SLOWLY"]
 
 
 def test_solo_copies_ride_at_reduced_stake(cfg):

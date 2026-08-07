@@ -2644,13 +2644,15 @@ class App:
             # slow roster routes to its own lane — never the fast copy path
             await self.trader.on_slow_event(ev, await S.sol_price())
         else:
+            if ev.wallet in self.sensor_wallets:
+                role = "sensor"
+            elif ev.wallet in self.watch_wallets:
+                role = "watcher"
+            else:
+                role = "roster"
             await self.trader.on_wallet_event(
-                ev, await S.sol_price(),
-                # watch-tier wallets never earned the roster — like sensors
-                # they may SECOND a signal but must never trigger a solo
-                # copy (AGpLGB: failed its grade, copied anyway, -$104)
-                copy_allowed=(ev.wallet not in self.sensor_wallets
-                              and ev.wallet not in self.watch_wallets))
+                ev, await S.sol_price(), copy_allowed=(role == "roster"),
+                observed_role=role)
         self._sync_pool_subs()
 
     async def scan_cycle(self):

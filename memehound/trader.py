@@ -481,6 +481,7 @@ class Trader:
         # COMPLETE a convergence pair alongside a roster leader, but never
         # trigger a solo copy (copy.sensor_quorum). mint -> wallet -> (ts, sol)
         self.sensor_buys: dict[str, dict[str, tuple[float, float]]] = {}
+        self.sensor_roles: dict[str, dict[str, str]] = {}
         # throttle the sensor-only-quorum shadow mark to once per mint/window
         self._sensor_only_marked: dict[str, float] = {}
         # wide-window convergence bookkeeping (measurement only, feature-flag
@@ -1629,7 +1630,8 @@ class Trader:
             )
 
     async def on_wallet_event(self, ev: WalletEvent, sol_price: float,
-                              copy_allowed: bool = True):
+                              copy_allowed: bool = True,
+                              observed_role: str | None = None):
         c = self.cfg.copy
         self.audit.write(
             "wallet", "event",
@@ -1726,6 +1728,10 @@ class Trader:
         dest = (self.recent_buys if copy_allowed
                 else self.sensor_buys).setdefault(ev.mint, {})
         dest[ev.wallet] = (ev.ts or now, float(ev.sol_amount or 0.0))
+        if not copy_allowed:
+            role = (observed_role if observed_role in {"watcher", "sensor"}
+                    else "sensor")
+            self.sensor_roles.setdefault(ev.mint, {})[ev.wallet] = role
         self._conviction_note_buy(ev.mint, ev.wallet, ev.ts or now,
                                   copy_allowed)
         roster = {w: rec for w, rec in self.recent_buys.get(ev.mint, {}).items()
@@ -1740,6 +1746,12 @@ class Trader:
             self.sensor_buys[ev.mint] = sensors
         elif ev.mint in self.sensor_buys:
             del self.sensor_buys[ev.mint]
+        if sensors:
+            roles = self.sensor_roles.get(ev.mint, {})
+            self.sensor_roles[ev.mint] = {
+                wallet: roles.get(wallet, "sensor") for wallet in sensors}
+        else:
+            self.sensor_roles.pop(ev.mint, None)
         if self.clusters is not None:
             linked = self.clusters.add_buy(ev.wallet, ev.mint, ev.ts)
             if linked:
@@ -1787,7 +1799,7 @@ class Trader:
                 conviction_used.append("sensor-watch-only")
             else:
                 if independent >= 2 and not roster_present:
-                    await self._mark_sensor_only(ev)
+                    await self._mark_sensor_only(ev, sensors)
                 self.audit.write("copy", "skip", wallet=ev.wallet,
                                  mint=ev.mint, decision="skip",
                                  reason="sensor-watch-only")
@@ -2480,7 +2492,7 @@ class Trader:
         self.log(f"➕ third buyer on {pos.symbol or ev.mint[:6]}: "
                  f"{ev.wallet[:6]}… ({len(pos.extra_buyers)} extra)")
 
-    async def _mark_sensor_only(self, ev) -> None:
+    async def _mark_sensor_only(self, ev, wallets) -> None:
         """Two independent sensors converged with NO roster leader — we
         decline (a sensor is never the whole thesis) but shadow-mark what we
         passed on, throttled to once per mint per window, so we learn whether
@@ -2495,10 +2507,28 @@ class Trader:
         tok = await self.resolve_token(ev.mint)
         if tok is None:
             return
-        self.shadow.mark("convergence-sensor-only", tok)
-        self.audit.write("strategy", "convergence-sensor-only", mint=ev.mint,
-                         decision="record", reason="two-sensors-no-leader",
-                         evidence={"token": token_snapshot(tok)})
+        wallets = sorted(wallets)
+        roles = self.sensor_roles.get(ev.mint, {})
+        cluster_ids = {}
+        for wallet in wallets:
+            members = (self.clusters.cluster_of(wallet)
+                       if self.clusters is not None else [wallet])
+            cluster_ids[wallet] = min(members or [wallet])
+        evidence = {
+            "quorum_wallets": wallets,
+            "quorum_roles": {wallet: roles.get(wallet, "sensor")
+                             for wallet in wallets},
+            "quorum_clusters": cluster_ids,
+            "independent_count": len(set(cluster_ids.values())),
+            "convergence_window_s": int(window),
+        }
+        mark = self.shadow.mark(
+            "convergence-sensor-only", tok, extra=evidence)
+        if mark is not None:
+            self.audit.write(
+                "strategy", "convergence-sensor-only", mint=ev.mint,
+                decision="record", reason="two-sensors-no-leader",
+                evidence={**evidence, "token": token_snapshot(tok)})
 
     def _note_leader_flow(self, mint: str, wallet: str, side: str,
                           tokens: float) -> None:
@@ -4091,8 +4121,12 @@ class Trader:
                     if rec[0] >= cutoff}
             if live:
                 self.sensor_buys[m] = live
+                roles = self.sensor_roles.get(m, {})
+                self.sensor_roles[m] = {
+                    wallet: roles.get(wallet, "sensor") for wallet in live}
             else:
                 del self.sensor_buys[m]
+                self.sensor_roles.pop(m, None)
         self._sensor_only_marked = {m: t for m, t
                                     in self._sensor_only_marked.items()
                                     if t >= cutoff}

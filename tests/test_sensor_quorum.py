@@ -65,6 +65,134 @@ def test_two_sensors_record_but_never_enter(cfg):
     assert "convergence-sensor-only" in {m["kind"] for m in t.shadow.marks}
 
 
+def test_sensor_only_mark_freezes_wallet_roles_and_clusters(cfg):
+    cfg.as_dict()["copy"]["sensor_quorum"] = True
+
+    class FakeClusters:
+        def __init__(self, roots):
+            self.roots = roots
+
+        def add_buy(self, *_args):
+            return None
+
+        def independent_count(self, wallets):
+            return len({self.roots[w] for w in wallets})
+
+        def cluster_of(self, wallet):
+            root = self.roots[wallet]
+            return [w for w, value in self.roots.items() if value == root]
+
+    class Audit:
+        def __init__(self):
+            self.rows = []
+
+        def write(self, stage, action, **fields):
+            self.rows.append((stage, action, fields))
+
+    # C1/C2 are existing members whose names remain stable even if union-find
+    # later chooses a different internal root or returns members out of order.
+    clusters = FakeClusters({"W1": "C1", "C1": "C1",
+                             "W2": "C2", "C2": "C2"})
+    t = make_trader(cfg)
+    t.clusters = clusters
+    t.audit = Audit()
+    now = time.time()
+    run(t.on_wallet_event(buy("W1", now - 60), 80.0,
+                          copy_allowed=False, observed_role="watcher"))
+    run(t.on_wallet_event(buy("W2", now), 80.0,
+                          copy_allowed=False, observed_role="sensor"))
+
+    row = next(m for m in t.shadow.marks
+               if m["kind"] == "convergence-sensor-only")
+    expected = {
+        "quorum_wallets": ["W1", "W2"],
+        "quorum_roles": {"W1": "watcher", "W2": "sensor"},
+        "quorum_clusters": {"W1": "C1", "W2": "C2"},
+        "independent_count": 2,
+        "convergence_window_s": 1800,
+    }
+    assert {key: row["f"][key] for key in expected} == expected
+    audit = next(fields for stage, action, fields in t.audit.rows
+                 if (stage, action) == ("strategy",
+                                        "convergence-sensor-only"))
+    assert {key: audit["evidence"][key] for key in expected} == expected
+
+    clusters.roots["W2"] = "C1"
+    assert {key: row["f"][key] for key in expected} == expected
+
+
+def test_sensor_roles_mirror_event_time_prune(cfg):
+    cfg.as_dict()["copy"]["sensor_quorum"] = True
+    t = make_trader(cfg)
+    now = time.time()
+    t.sensor_buys["CONV"] = {"OLD": (now - 31 * 60, 1.0)}
+    t.sensor_roles["CONV"] = {"OLD": "watcher", "ORPHAN": "watcher"}
+
+    run(t.on_wallet_event(buy("NEW", now), 80.0,
+                          copy_allowed=False, observed_role="sensor"))
+
+    assert set(t.sensor_buys["CONV"]) == {"NEW"}
+    assert t.sensor_roles["CONV"] == {"NEW": "sensor"}
+
+
+def test_sensor_roles_mirror_periodic_prune(cfg):
+    cfg.as_dict()["copy"]["sensor_quorum"] = True
+    t = make_trader(cfg)
+    now = time.time()
+    t.sensor_buys["MIXED"] = {
+        "OLD": (now - 31 * 60, 1.0),
+        "LIVE": (now - 60, 1.0),
+    }
+    t.sensor_roles["MIXED"] = {
+        "OLD": "watcher", "LIVE": "sensor", "ORPHAN": "watcher"}
+    t.sensor_buys["GONE"] = {"OLD": (now - 31 * 60, 1.0)}
+    t.sensor_roles["GONE"] = {"OLD": "watcher"}
+
+    run(t.refresh({}, {}, 80.0))
+
+    assert set(t.sensor_buys["MIXED"]) == {"LIVE"}
+    assert t.sensor_roles["MIXED"] == {"LIVE": "sensor"}
+    assert "GONE" not in t.sensor_buys
+    assert "GONE" not in t.sensor_roles
+
+
+def test_sensor_only_audit_requires_successful_shadow_mark(cfg):
+    cfg.as_dict()["copy"]["sensor_quorum"] = True
+
+    class Audit:
+        def __init__(self):
+            self.rows = []
+
+        def write(self, stage, action, **fields):
+            self.rows.append((stage, action, fields))
+
+    t = make_trader(cfg)
+    t.audit = Audit()
+    now = time.time()
+    run(t.on_wallet_event(buy("W1", now - 60), 80.0,
+                          copy_allowed=False, observed_role="watcher"))
+    run(t.on_wallet_event(buy("W2", now), 80.0,
+                          copy_allowed=False, observed_role="sensor"))
+    rows = lambda: [r for r in t.audit.rows
+                    if r[:2] == ("strategy", "convergence-sensor-only")]
+    assert len(rows()) == 1
+
+    # Bypass Trader's shorter throttle to exercise Shadow's six-hour dedupe.
+    t._sensor_only_marked.clear()
+    run(t._mark_sensor_only(buy("W2", now), t.sensor_buys["CONV"]))
+    assert len(rows()) == 1
+
+    async def resolve_without_price(_mint):
+        tok = make_tok(mint=_mint)
+        tok.price_usd = 0.0
+        return tok
+
+    t.resolve_token = resolve_without_price
+    t._sensor_only_marked.clear()
+    run(t._mark_sensor_only(buy("X", now, mint="NO_PRICE"), {"X": (now, 1.0)}))
+    assert len(rows()) == 1
+
+
 def test_sensor_solo_never_copies_and_leaves_no_mark(cfg):
     cfg.as_dict()["copy"]["sensor_quorum"] = True
     t = make_trader(cfg)
