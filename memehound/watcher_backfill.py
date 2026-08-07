@@ -61,10 +61,6 @@ def closest_close(
             continue
         if timestamp > 10_000_000_000:
             timestamp /= 1000.0
-        elif abs(timestamp / 1000.0 - target) < abs(timestamp - target):
-            # Preserve the documented epoch threshold while supporting the
-            # compact synthetic Unix millisecond values used by old fixtures.
-            timestamp /= 1000.0
         distance = abs(timestamp - target)
         if distance > distance_limit:
             continue
@@ -143,10 +139,32 @@ def _load_next_index(state: Path) -> int:
     try:
         payload = json.loads(state.read_text(encoding="utf-8"))
         value = payload.get("next_index") if isinstance(payload, dict) else 0
-        index = int(value)
-    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError):
         return 0
-    return max(0, index)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
+
+
+def _validate_distinct_paths(source: Path, output: Path, state: Path) -> None:
+    named_paths = (("source", source), ("output", output), ("state", state))
+    normalized = {
+        name: path.expanduser().resolve(strict=False)
+        for name, path in named_paths
+    }
+    for index, (left_name, left) in enumerate(named_paths):
+        for right_name, right in named_paths[index + 1:]:
+            aliases = normalized[left_name] == normalized[right_name]
+            if not aliases:
+                try:
+                    aliases = left.samefile(right)
+                except FileNotFoundError:
+                    aliases = False
+            if aliases:
+                raise ValueError(
+                    "source, output, and state paths must be distinct: "
+                    f"{left_name} aliases {right_name}"
+                )
 
 
 def _load_existing_ids(output: Path) -> set[str]:
@@ -233,6 +251,7 @@ async def run_backfill(
     source = Path(source)
     output = Path(output)
     state = Path(state)
+    _validate_distinct_paths(source, output, state)
     source_lines = source.read_text(encoding="utf-8").splitlines()
     existing_ids = _load_existing_ids(output)
     next_index = _load_next_index(state)
