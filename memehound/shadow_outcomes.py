@@ -80,6 +80,8 @@ def set_outcome(mark: dict, key: str, status: str, *, price=None,
                 reason: str = "") -> None:
     if key not in CHECKPOINTS or status not in TERMINAL:
         raise ValueError("invalid shadow checkpoint outcome")
+    if status == DEAD and not valid_dead_provenance(source, reason):
+        raise ValueError("dead outcome requires verified router provenance")
     normalize_mark(mark)
     if status == PRICED:
         value = valid_price(price)
@@ -87,8 +89,6 @@ def set_outcome(mark: dict, key: str, status: str, *, price=None,
             raise ValueError("priced outcome requires a positive finite price")
         mark[key] = value
     elif status == DEAD:
-        if not valid_dead_provenance(source, reason):
-            raise ValueError("dead outcome requires verified router provenance")
         mark[key] = 0.0
     else:
         mark[key] = None

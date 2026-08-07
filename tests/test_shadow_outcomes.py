@@ -54,13 +54,16 @@ def test_invalid_restored_dead_metadata_is_unknown():
 
 
 def test_dead_outcome_requires_exact_router_provenance():
-    row = normalize_mark(mark())
+    row = mark(p15=2.0, p60=0.0)
+    before = json.loads(json.dumps(row))
     with pytest.raises(ValueError):
         set_outcome(row, "p60", DEAD, source="not-a-route-verdict",
                     observed_at=3700.0, reason="verified-no-route")
+    assert row == before
     with pytest.raises(ValueError):
         set_outcome(row, "p60", DEAD, source="jupiter-route",
                     observed_at=3700.0)
+    assert row == before
 
 
 def test_terminal_mark_allows_unknown_but_not_pending():
