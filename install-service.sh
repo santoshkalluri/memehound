@@ -4,9 +4,7 @@
 set -e
 cd "$(dirname "$0")"
 ./stop.sh 2>/dev/null || true
-mkdir -p ~/.config/systemd/user
-cp memehound.service ~/.config/systemd/user/
-systemctl --user daemon-reload
+./.venv/bin/python scripts/systemd-units.py deploy --unit memehound.service
 systemctl --user enable --now memehound
 sleep 2
 systemctl --user --no-pager status memehound | head -5

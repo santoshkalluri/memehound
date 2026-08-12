@@ -710,16 +710,13 @@ def _trade_mouse_action_after_key(page: str | int | None, key: str,
 
 def _service_scroll_after_key(scroll: int, key: str, total: int,
                               visible: int) -> tuple[int, bool]:
-    wheel = _mouse_wheel_delta(key)
-    delta = (1 if key in ("j", "J") else
-             -1 if key in ("k", "K") else
-             FEED_SCROLL_PAGE if key == "\x1b[6~" else
-             -FEED_SCROLL_PAGE if key == "\x1b[5~" else
-             -wheel if wheel is not None else None)
+    delta = _top_scroll_delta_after_key(key)
     if delta is None:
         return scroll, False
     maximum = max(0, int(total) - max(1, int(visible)))
-    return max(0, min(maximum, int(scroll) + delta)), True
+    # Shared feed scrolling uses positive deltas for moving toward newer rows;
+    # this table is ordered top-to-bottom, so j/wheel-down advances the offset.
+    return max(0, min(maximum, int(scroll) - delta)), True
 
 
 def _normalize_ui_command(command) -> dict | None:
