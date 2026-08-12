@@ -919,17 +919,25 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
     _wide_url = getattr(_alch, "grader_url", "") or ""
     wide_n = int(getattr(scfg, "wide_per_run", 0) or 0) if _wide_url else 0
     budget = scfg.grade_per_run + wide_n
+    # C2 (scout.grade_on_spares): discovery grading walks ride the
+    # reval-pool spare keys (free Helius — the gTFA fast path still
+    # applies) with the Alchemy grader key as overflow (classic walk).
+    # The paid key is NEVER routine for discovery work: pool dry and no
+    # overflow = the wallet sheds instead. Off = today's routing exactly.
+    spares = bool(getattr(scfg, "grade_on_spares", False))
+    spare_pool = revalpool.for_cfg(cfg) if spares else None
     # 2026-07-31: metered for VISIBILITY — this rode grader_url uncounted
     # before (day_call_budget defaulted to 0). Alchemy bills CU, not calls;
     # budget is deliberately generous (see config.yaml alchemy: comment) so
     # it never binds and pushes wide-grading traffic onto the public RPC.
+    # C2 builds it even at wide_per_run 0: it is the spares' overflow rung.
     wide_rpc = Rpc(
         _wide_url,
         day_call_budget=int(getattr(
             _alch, "grader_wide_day_call_budget", 0) or 0),
         persist_path=os.path.join(getattr(cfg, "data_dir", "data"),
                                   "alchemy-grader-wide-spent.json"),
-    ) if wide_n else None
+    ) if (wide_n or (spares and _wide_url)) else None
     if winners:
         say(f"hunting profit-takers on {len(winners)} recent winner(s): "
             + ", ".join(t.symbol for t in winners))
@@ -1032,6 +1040,20 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
             # hyperactive bots — patient traders' round-trips simply didn't
             # exist on it (2026-07-11 false-negative experiment)
             grpc = wide_rpc if w in wide_set else rpc
+            if spares:
+                # C2: spare rung first, alchemy overflow second, the paid
+                # key NEVER — discovery is not roster-priority work, so a
+                # dry pool sheds the wallet (plan §7 last-resort rule)
+                grpc = (spare_pool.pick() if spare_pool else None) or wide_rpc
+                if grpc is None:
+                    audit.write("scout", "nomination", wallet=w,
+                                decision="skip", reason="spare-pool-dry",
+                                evidence={"via": via.get(w, "")})
+                    done += 1
+                    say(f"[{done}/{len(cands)}] {w[:6]}… "
+                        f"({via.get(w, '?')}) shed — spare grading keys "
+                        f"dry, the paid key is never routine")
+                    return None
             if gov is not None:
                 gov.spend(line)     # charged BEFORE the walk (house doctrine)
             events = await wallet_history(

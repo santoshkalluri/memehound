@@ -258,6 +258,21 @@ scout:                     # smart-wallet auto-discovery
                            # research/hunt-band-backtest-2026-08-12.md
                            # PASSED). Binds only while the master governor
                            # is armed. INTENDED DEPLOY VALUE: 0.15.
+  grade_on_spares: false   # C2 GRADING OFF THE PAID KEY (plan §7): every
+                           # grading walk — run_scout discovery,
+                           # grade_wallets imports/ears/dune/miner —
+                           # rides the reval-pool spare Helius keys
+                           # (grade.spare_keys; free keys, so the gTFA
+                           # fast path still applies) with the Alchemy
+                           # grader key (alchemy.grader_url) as overflow
+                           # for the classic walk. The paid "scare" key
+                           # becomes grading's LAST RESORT: only roster
+                           # revalidation may still fall back to it when
+                           # the pool is dry; all other lines shed and
+                           # resume when rations re-accrue. false =
+                           # today's routing exactly (discovery on the
+                           # app key, imports on grade.rpc_url).
+                           # INTENDED DEPLOY VALUE: true.
   ear_grade_per_run: 0     # ear-arrival grading batch (0 = off): never-judged
                            # TG/Cielo wallets from data/v2/ear-ungraded.txt
   ear_grade_every_min: 60  # ear grading cadence

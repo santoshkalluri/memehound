@@ -17,7 +17,7 @@ from rich.table import Table
 from rich.text import Text
 
 from . import (__version__, bench as bench_mod, brief, config, confluence,
-               diagnostics as diag_mod, gradegovernor,
+               diagnostics as diag_mod, gradegovernor, revalpool,
                scout as scout_mod, selfreload, sources as S, ui,
                wallet_control, walletcache)
 from .audit import AuditTrail, token_snapshot
@@ -4465,6 +4465,25 @@ async def grade_wallets(app, wallets: list[str], *, rpc=None, progress=None,
     # C1 (scout.master_grading_governor): one shared day budget across every
     # grading consumer; a refusal stops the batch (rerun safely resumes)
     gov = gradegovernor.for_cfg(app.cfg)
+    # C2 (scout.grade_on_spares): batch grading rides the reval-pool spare
+    # keys (free Helius, gTFA fast path intact) with the Alchemy grader key
+    # as overflow. The paid key (grade.rpc_url / app.rpc) stops being
+    # routine: imports/ears/dune/miner are not roster-priority work, so a
+    # dry pool sheds the remainder instead (plan §7 last-resort rule).
+    spares = bool(getattr(scfg, "grade_on_spares", False))
+    spare_pool = revalpool.for_cfg(app.cfg) if spares else None
+    overflow_rpc = None
+    if spares:
+        _alch = getattr(app.cfg, "alchemy", None)
+        _url = getattr(_alch, "grader_url", "") or ""
+        if _url:
+            overflow_rpc = Rpc(
+                _url,
+                day_call_budget=int(getattr(
+                    _alch, "grader_wide_day_call_budget", 0) or 0),
+                persist_path=os.path.join(
+                    getattr(app.cfg, "data_dir", "data"),
+                    "alchemy-grader-wide-spent.json"))
     # B3 (scout.preserve_entry_mcap): import/ear re-grades never compute an
     # entry profile — the record must merge, not wipe (audit -grading §8)
     app.store._keep_entry_mcap = bool(
@@ -4499,6 +4518,14 @@ async def grade_wallets(app, wallets: list[str], *, rpc=None, progress=None,
             say(f"  master grading governor out of ration ({line}) — "
                 f"{stats['shed']} wallet(s) wait; rerun safely resumes")
             break
+        grpc = rpc
+        if spares:
+            grpc = (spare_pool.pick() if spare_pool else None) or overflow_rpc
+            if grpc is None:
+                stats["shed"] = len(fresh) - i
+                say(f"  spare grading keys dry — {stats['shed']} wallet(s) "
+                    f"wait (the paid key is never routine); rerun resumes")
+                break
         depth = scfg.swaps_per_wallet * 2
         if gov is not None:
             gov.spend(line)     # charged BEFORE the walk (house doctrine)
@@ -4508,7 +4535,7 @@ async def grade_wallets(app, wallets: list[str], *, rpc=None, progress=None,
                 cap = timeout_s if attempt == 0 else retry_timeout_s
                 try:
                     events = await asyncio.wait_for(
-                        wallet_history(rpc, w, depth, max_tx=depth + 10,
+                        wallet_history(grpc, w, depth, max_tx=depth + 10,
                                        max_age_s=30 * 86400,
                                        tx_chunk_size=tx_chunk_size,
                                        cache=walletcache.for_cfg(app.cfg)),

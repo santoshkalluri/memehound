@@ -267,6 +267,17 @@ DEFAULTS = {
                                     # master governor's day (~50% -> 15%,
                                     # plan §5). Binds only with the master
                                     # governor armed.
+        "grade_on_spares": False,   # C2: grading walks (run_scout
+                                    # discovery, grade_wallets imports/
+                                    # ears/dune/miner) ride the reval-pool
+                                    # spare Helius keys (gTFA fast path
+                                    # intact) with the Alchemy grader key
+                                    # as overflow; the paid key becomes a
+                                    # LAST RESORT for roster-priority work
+                                    # only (revalidate keeps it as final
+                                    # fallback) — never routine. Pool +
+                                    # overflow dry = non-roster work sheds.
+                                    # False = today's routing exactly.
         "auto_every_min": 20,       # rerun scout inside `watch` this often (0 = off)
         "ear_grade_per_run": 0,     # ear-arrival grading batch (0 = off): never-
                                     # judged TG/Cielo wallets from the bridge's
