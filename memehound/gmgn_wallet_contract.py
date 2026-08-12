@@ -34,6 +34,22 @@ def finite_nonnegative_float(value: object) -> float | None:
     return amount
 
 
+def fresh_timestamp(
+    value: object, *, now: object, max_age_s: object,
+) -> float | None:
+    """Return a finite past timestamp inside the caller's freshness window."""
+    timestamp = finite_nonnegative_float(value)
+    observed_now = finite_nonnegative_float(now)
+    max_age = finite_nonnegative_float(max_age_s)
+    if (timestamp is None or timestamp <= 0 or observed_now is None
+            or max_age is None):
+        return None
+    age = observed_now - timestamp
+    if age < 0 or age > max_age:
+        return None
+    return timestamp
+
+
 def resolve_quote_address(row: Mapping[str, object]) -> str:
     """Use the promoted quote address, falling back only to valid raw JSON."""
     quote_address = row.get("quote_address")

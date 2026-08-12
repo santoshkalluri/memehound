@@ -3303,7 +3303,7 @@ class App:
             Collector: private_feeds/gmgn_wallet_collect.py. Off via
             config gmgn_wallet_feed_enabled=false."""
             import sqlite3
-            from .gmgn_wallet_contract import to_v1_wallet_trade
+            from .gmgn_wallet_contract import fresh_timestamp, to_v1_wallet_trade
             if not getattr(self.cfg, "gmgn_wallet_feed_enabled", True):
                 return
             db_path = getattr(self.cfg, "gmgn_wallet_db",
@@ -3361,8 +3361,9 @@ class App:
                         mint = row["token_address"]
                         sym = row["token_symbol"]
                         tamt = row["token_amount"]
-                        ts = row["timestamp"]
-                        if not (sig and mint and ts) or (now - ts) > fresh_s:
+                        ts = fresh_timestamp(
+                            row["timestamp"], now=now, max_age_s=fresh_s)
+                        if not (sig and mint and ts):
                             continue
                         trade = to_v1_wallet_trade(row)
                         if trade is None:
