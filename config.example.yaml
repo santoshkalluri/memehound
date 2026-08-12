@@ -151,6 +151,12 @@ scout:                     # smart-wallet auto-discovery
   slow_min_hold_min: 180   # slow candidate: median closed hold >= 3h...
   slow_min_bags: 2         # ...OR this many live moonbags (kept >=25%, 2h+)
   slow_max_wallets: 8      # slow roster cap (data/slow-tracked.json)
+  grade_live_sol_price: false  # entry-mcap math converts SOL→USD at the LIVE
+                           # price the app already tracks (sources.sol_price;
+                           # legacy $160 stands in until the first fetch). The
+                           # $50k/$150k earliness buckets stay FIXED dollar
+                           # thresholds — only the conversion rate goes live.
+                           # false = legacy behavior exactly.
   ear_grade_per_run: 0     # ear-arrival grading batch (0 = off): never-judged
                            # TG/Cielo wallets from data/v2/ear-ungraded.txt
   ear_grade_every_min: 60  # ear grading cadence

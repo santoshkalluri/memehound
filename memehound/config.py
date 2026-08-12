@@ -185,6 +185,11 @@ DEFAULTS = {
         "slow_min_hold_min": 180,   # slow candidate: median closed hold >= 3h…
         "slow_min_bags": 2,         # …OR this many live moonbags (kept >=25%, 2h+)
         "slow_max_wallets": 8,      # slow roster cap — separate from the fast 40
+        "grade_live_sol_price": False,  # entry-mcap SOL→USD at the LIVE price
+                                    # (sources.sol_price) instead of the legacy
+                                    # $160 constant; the $50k/$150k earliness
+                                    # buckets stay fixed dollar thresholds.
+                                    # False = today's behavior exactly.
         "auto_every_min": 20,       # rerun scout inside `watch` this often (0 = off)
         "ear_grade_per_run": 0,     # ear-arrival grading batch (0 = off): never-
                                     # judged TG/Cielo wallets from the bridge's

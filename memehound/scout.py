@@ -282,20 +282,31 @@ def grade(events: list[WalletEvent], wallet: str) -> WalletGrade:
 
 PUMP_SUPPLY = 1_000_000_000    # pump.fun family fixed supply → price × supply
 
-def early_entry_mcap(events: list[WalletEvent], screener) -> float | None:
+def early_entry_mcap(events: list[WalletEvent], screener,
+                     solp: float | None = None) -> float | None:
     """The wallet's typical entry market cap, from cached history only.
 
     For each mint the wallet bought, estimate the mcap at its FIRST buy
     (price there × the pump-family fixed supply) and take the median. None
     when fewer than 3 mints are resolvable — unknown, never zero, so an
-    unmeasurable wallet is ranked neutrally rather than penalized."""
+    unmeasurable wallet is ranked neutrally rather than penalized.
+
+    `solp` = SOL→USD for the estimate. The old inline 160.0 claimed "the
+    RANKING only needs relative size" — false: the number flows into
+    earliness_mult's ABSOLUTE $50k/$150k buckets, and at a real ~$74 the
+    fixed $160 misfiled ~1/3 of measurable wallets (audit 2026-08-10
+    -grading §3). Callers pass the live price when
+    scout.grade_live_sol_price is on; None/0 keeps the legacy constant
+    (flag off, or no price fetched yet). The bucket thresholds themselves
+    stay fixed dollar amounts."""
     first: dict[str, tuple] = {}
     for e in sorted(events, key=lambda e: e.ts):
         if (e.side or "").upper() != "BUY" or e.mint in first:
             continue
         if e.token_amount > 0 and e.sol_amount > 0:
             first[e.mint] = (e.sol_amount / e.token_amount, e.ts)
-    solp = 160.0        # a rough SOL→USD; the RANKING only needs relative size
+    if not solp:
+        solp = 160.0    # legacy constant: pre-flag behavior / cold-start
     mcaps = [px * PUMP_SUPPLY * solp for px, _ in first.values() if px > 0]
     if len(mcaps) < 3:
         return None
@@ -602,6 +613,12 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
     audit = audit or NullAudit()
     screener = insider.Screener(cfg)
     store._early_bonus = bool(getattr(scfg, "early_profile_bonus", True))
+    # flag-gated (scout.grade_live_sol_price): entry-mcap conversions use
+    # the live SOL/USD the app already maintains, one read per run — the
+    # daemon's price marks keep sources' cache warm. None = legacy $160.
+    live_solp: float | None = None
+    if bool(getattr(scfg, "grade_live_sol_price", False)):
+        live_solp = (await S.sol_price()) or None
     via: dict[str, str] = {}
     cands: list[str] = []
     # wide grader (alchemy key 4, approved 2026-07-11): overflow candidates
@@ -715,7 +732,7 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
                 cache=walletcache.for_cfg(cfg))
         g = grade(events, w)
         # early-entry profile: how cheap does this wallet typically get in?
-        g.entry_mcap_med = early_entry_mcap(events, screener)
+        g.entry_mcap_med = early_entry_mcap(events, screener, solp=live_solp)
         # position wallets are grade-only: their tiers feed the smart-money
         # signals, but the copy lane's 6h exits would scratch a day-scale
         # thesis every time — no roster spot until a position lane exists

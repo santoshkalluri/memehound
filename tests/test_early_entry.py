@@ -26,6 +26,34 @@ def test_median_entry_mcap_over_resolvable_mints():
     assert mc == 32000.0
 
 
+def test_live_solp_changes_the_conversion_not_the_mints():
+    """A1 grader overhaul (2026-08-11): the conversion rate goes live; the
+    resolvable-mint logic and the fixed dollar buckets do not move."""
+    now = time.time()
+    events = [buy("a", 1e-7, now), buy("b", 2e-7, now + 1),
+              buy("c", 3e-7, now + 2)]
+    # live $74: median 2e-7 * 1e9 * 74 = 14800 — same mints, real dollars
+    assert early_entry_mcap(events, None, solp=74.0) == 14800.0
+    # the buckets are unchanged absolute thresholds: at the live price this
+    # wallet is a sub-$50k early bird; at the stale $160 it read mid-bucket
+    assert earliness_mult(14800.0) == 1.5
+    assert earliness_mult(32000.0) == 1.5
+
+
+def test_missing_live_price_falls_back_to_legacy_constant():
+    """Flag off (None) and cold-start (0.0) both keep the $160 legacy math —
+    code default = today's behavior exactly."""
+    now = time.time()
+    events = [buy("a", 1e-7, now), buy("b", 2e-7, now + 1),
+              buy("c", 3e-7, now + 2)]
+    assert early_entry_mcap(events, None, solp=None) == 32000.0
+    assert early_entry_mcap(events, None, solp=0.0) == 32000.0
+
+
+def test_grade_live_sol_price_defaults_off(cfg):
+    assert cfg.scout.grade_live_sol_price is False
+
+
 def test_fewer_than_three_mints_is_unknown_not_zero():
     now = time.time()
     events = [buy("a", 1e-7, now), buy("b", 2e-7, now + 1)]
