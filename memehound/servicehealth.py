@@ -90,11 +90,6 @@ def evaluate_process(
     sub = unit.get("SubState")
     is_timer = (name or unit.get("Id", "")).endswith(".timer")
 
-    if expected == "disabled":
-        if active == "inactive":
-            return _row(expected, unit, "ok", "disabled", name)
-        return _row(expected, unit, "warn", "active but disabled", name)
-
     if drift_issues:
         return _row(expected, unit, "fail", ", ".join(drift_issues), name)
     if unit.get("UnitFileState") != expected:
@@ -115,6 +110,11 @@ def evaluate_process(
         return _row(expected, unit, "fail",
                     f"restarts grew from {previous_restarts} to {restarts}",
                     name)
+
+    if expected == "disabled":
+        if active == "inactive":
+            return _row(expected, unit, "ok", "disabled", name)
+        return _row(expected, unit, "warn", "active but disabled", name)
 
     if expected == "static":
         if active == "inactive" and sub == "dead" and (

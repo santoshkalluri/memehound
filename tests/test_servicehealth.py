@@ -64,6 +64,27 @@ def test_process_disabled_unit_warns_only_when_active():
     assert row.reason == "active but disabled"
 
 
+@pytest.mark.parametrize("unit,kwargs,reason", [
+    (_unit(UnitFileState="disabled"),
+     {"drift_issues": ("content-drift",)}, "content-drift"),
+    (_unit(UnitFileState="disabled", NeedDaemonReload="yes"), {},
+     "daemon-reload needed"),
+    (_unit(UnitFileState="disabled", ActiveState="failed",
+           SubState="failed"), {}, "failed"),
+    (_unit(UnitFileState="disabled", ActiveState="inactive",
+           SubState="dead", ExecMainStatus="1"), {}, "exit status 1"),
+    (_unit(UnitFileState="disabled", ActiveState="activating",
+           SubState="auto-restart"), {}, "crash-looping"),
+    (_unit(UnitFileState="disabled", NRestarts="3"),
+     {"previous_restarts": 2}, "restarts grew"),
+])
+def test_process_disabled_unit_does_not_hide_failures(unit, kwargs, reason):
+    row = evaluate_process("disabled", unit, **kwargs)
+
+    assert row.severity == "fail"
+    assert reason in row.reason
+
+
 def test_process_static_manual_unit_is_healthy_when_inactive_after_success():
     row = evaluate_process(
         "static", _unit(ActiveState="inactive", SubState="dead",
