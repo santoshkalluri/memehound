@@ -151,6 +151,19 @@ scout:                     # smart-wallet auto-discovery
   slow_min_hold_min: 180   # slow candidate: median closed hold >= 3h...
   slow_min_bags: 2         # ...OR this many live moonbags (kept >=25%, 2h+)
   slow_max_wallets: 8      # slow roster cap (data/slow-tracked.json)
+  slow_style_door: false   # slow-lane style door + save-path enforcement:
+                           # admission (and retention) requires genuinely slow
+                           # graded style — median closed hold >= slow_min_hold_min,
+                           # OR bags evidence WITH a median hold >=
+                           # slow_bag_min_hold_min (bags alone certified
+                           # sub-minute scalpers for 72h copy holds). Arming it
+                           # also makes Store.save prune the slow lane to
+                           # style + cap (the legacy save merge-read NEVER
+                           # pruned slow — how 22 wallets held an 8-cap lane;
+                           # the cleanup happens automatically on next save).
+                           # false = legacy admission and no save-path pruning.
+  slow_bag_min_hold_min: 30  # (style door only) bags count as patience only
+                           # when median closed hold >= this many minutes
   grade_live_sol_price: false  # entry-mcap math converts SOL→USD at the LIVE
                            # price the app already tracks (sources.sol_price;
                            # legacy $160 stands in until the first fetch). The

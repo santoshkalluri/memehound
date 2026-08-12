@@ -185,6 +185,17 @@ DEFAULTS = {
         "slow_min_hold_min": 180,   # slow candidate: median closed hold >= 3h…
         "slow_min_bags": 2,         # …OR this many live moonbags (kept >=25%, 2h+)
         "slow_max_wallets": 8,      # slow roster cap — separate from the fast 40
+        "slow_style_door": False,   # slow lane admits (and, via the save-path
+                                    # enforcement, KEEPS) only genuinely slow
+                                    # style: patient median hold, or bags AND
+                                    # a non-scalper closed record; also arms
+                                    # cap+style pruning in Store.save (the
+                                    # merge-read never pruned slow — 22 seats
+                                    # in an 8-cap lane). False = legacy: bags
+                                    # alone admit, save never prunes.
+        "slow_bag_min_hold_min": 30,  # style door only: bags evidence counts
+                                    # when median closed hold >= this (the
+                                    # kicked scalpers ran 0.3-4.1 min)
         "grade_live_sol_price": False,  # entry-mcap SOL→USD at the LIVE price
                                     # (sources.sol_price) instead of the legacy
                                     # $160 constant; the $50k/$150k earliness

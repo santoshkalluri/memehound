@@ -420,6 +420,10 @@ class Store:
         self.slow: dict[str, dict] = self._read(self.slow_path)
         self._sensor_cap: int | None = None
         self._early_bonus: bool = True     # roster ranking prefers earlier entries
+        # slow-lane save-path enforcement, armed by adopt_slow_passers when
+        # scout.slow_style_door is on (None/None = legacy: never pruned)
+        self._slow_cap: int | None = None
+        self._slow_gate = None             # row -> bool: may this seat stay?
 
     def _rank(self, row: dict) -> float:
         """Roster keep-priority: proven profit, tilted toward wallets that
@@ -467,6 +471,22 @@ class Store:
         for w in list(self.slow):
             if w in self.wallets:      # fast roster owns it: no double-copy
                 del self.slow[w]
+        # slow-lane enforcement (2026-08-11 overhaul A3): this merge-read
+        # loop restored `slow` from disk on EVERY save and nothing above or
+        # below ever pruned it (sensors and graded both get capped) — which
+        # is how 22 wallets sat in an 8-cap lane. When adopt_slow_passers
+        # arms the gate (scout.slow_style_door), every save re-applies the
+        # style door and the cap, so the current mismatches clean themselves
+        # up on the next save; unarmed = legacy no-prune, byte for byte.
+        if self._slow_gate is not None:
+            for w in [w for w, row in self.slow.items()
+                      if not self._slow_gate(row)]:
+                del self.slow[w]
+        if self._slow_cap is not None and len(self.slow) > self._slow_cap:
+            ranked = sorted(self.slow.items(),
+                            key=lambda kv: kv[1].get("net_sol", 0),
+                            reverse=True)
+            self.slow = dict(ranked[:self._slow_cap])
         if self._sensor_cap is not None and len(self.sensors) > self._sensor_cap:
             ranked = sorted(self.sensors.items(),
                             key=lambda kv: (kv[1].get("net_sol", 0),
@@ -906,6 +926,16 @@ def slow_candidate(row: dict, scfg) -> bool:
                >= float(getattr(scfg, "slow_min_hold_min", 180)))
     baggy = (int(row.get("bags_held") or 0)
              >= int(getattr(scfg, "slow_min_bags", 2)))
+    if bool(getattr(scfg, "slow_style_door", False)):
+        # style door (flag-gated, 2026-08-11 overhaul A3): bags evidence
+        # alone certified 24-second scalpers as day-scale traders — 14 of
+        # the lane's 22 seats, 8 with sub-5-minute median holds, copied on
+        # a 72h clock (audit 2026-08-10-grading §4). Bags still count as
+        # patience evidence, but only when the wallet's own CLOSED record
+        # isn't scalper-speed (existing fields; no new metric).
+        baggy = baggy and (float(row.get("median_hold_min") or 0.0)
+                           >= float(getattr(scfg, "slow_bag_min_hold_min",
+                                            30)))
     return patient or baggy
 
 
@@ -920,6 +950,12 @@ def adopt_slow_passers(store: Store, scfg, say=None, audit=None,
     say = say or (lambda *_: None)
     audit = audit or NullAudit()
     cap = int(getattr(scfg, "slow_max_wallets", 8))
+    if bool(getattr(scfg, "slow_style_door", False)):
+        # arm the save-path enforcement: from here on every Store.save()
+        # re-applies the style door + cap to the slow lane (the one-time
+        # cleanup of today's over-cap scalper seats rides the next save)
+        store._slow_cap = cap
+        store._slow_gate = lambda row: slow_candidate(row, scfg)
     adopted = 0
     for w, row in list(getattr(store, "graded", {}).items()):
         if w in store.wallets or w in store.slow:
