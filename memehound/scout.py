@@ -491,6 +491,12 @@ class Store:
         # of vanishing; a pass recorded anywhere is a comeback. None =
         # legacy drop-and-forget, byte for byte.
         self._bench: benchmod.Bench | None = None
+        # cohort seat stamps (C5, armed from scout.cohort_tagging by
+        # cfg-holding callers): seatings record seated_at + seat_origin
+        # and record() keeps the sticky was_near breadcrumb, so the copy
+        # ledger can stamp every leader's source cohort at write time.
+        # False = no stamps, byte-identical rows.
+        self._stamp_seats = False
 
     def _rank(self, row: dict) -> float:
         """Roster keep-priority: proven profit, tilted toward wallets that
@@ -617,6 +623,12 @@ class Store:
         if self._keep_entry_mcap and row.get("entry_mcap_med") is None \
                 and prev.get("entry_mcap_med") is not None:
             row["entry_mcap_med"] = prev["entry_mcap_med"]
+        # C5 sticky near-miss breadcrumb (scout.cohort_tagging): the grade
+        # that finally PASSES flips `near` off, but the seat stamp must
+        # still know the wallet came through the watch candidate pool —
+        # "newly-seated near-missers" are a plan cohort by definition.
+        if self._stamp_seats and (prev.get("near") or prev.get("was_near")):
+            row["was_near"] = True
         self.graded[g.wallet] = row
         # bench landings (B1): ANY pass fully re-enters — a comeback toward
         # the adoption path, wherever the grade came from. A near-miss lands
@@ -643,11 +655,30 @@ class Store:
             pass
 
     def add(self, g: WalletGrade, max_wallets: int, via: str = ""):
+        was_sensor = g.wallet in self.sensors
         self.sensors.pop(g.wallet, None)
+        was_benched = False
         if self._bench is not None:     # earning a seat is the bench's exit
-            self._bench.promote(g.wallet, "roster")
-        self.wallets[g.wallet] = {**g.as_dict(), "via": via,
-                                  "label": label_for(g, via)}
+            was_benched = self._bench.promote(g.wallet, "roster")
+        row = {**g.as_dict(), "via": via, "label": label_for(g, via)}
+        # C5 seat stamp (scout.cohort_tagging): record WHERE this seat came
+        # from at the only moment the facts exist — the bench row it popped,
+        # the via/first_via channel, the sticky was_near breadcrumb, or a
+        # sensor seat it upgraded from. A wallet already seated keeps its
+        # ORIGINAL stamp: re-adoption refreshes stats, not provenance.
+        if self._stamp_seats:
+            from . import cohort as cohort_mod
+            prev_seat = self.wallets.get(g.wallet) or {}
+            prevg = self.graded.get(g.wallet) or {}
+            if prev_seat.get("seated_at"):
+                row["seated_at"] = prev_seat["seated_at"]
+                row["seat_origin"] = prev_seat.get("seat_origin", "other")
+            else:
+                row["seated_at"] = time.time()
+                row["seat_origin"] = cohort_mod.seat_origin(
+                    via, prevg.get("first_via"), was_benched,
+                    was_sensor or bool(prevg.get("was_near")))
+        self.wallets[g.wallet] = row
         if len(self.wallets) > max_wallets:      # keep the best, drop the rest
             ranked = sorted(self.wallets.items(),
                             key=lambda kv: self._rank(kv[1]), reverse=True)
@@ -723,6 +754,8 @@ async def revalidate(cfg, rpc: Rpc, store: Store,
     audit = audit or NullAudit()
     # B3: revalidation is the wipe site the audit measured — arm the merge
     store._keep_entry_mcap = bool(getattr(scfg, "preserve_entry_mcap", False))
+    # C5: seatings record their provenance while cohort tagging is on
+    store._stamp_seats = bool(getattr(scfg, "cohort_tagging", False))
     # B1: demotions land on the bench (None when scout.bench_enabled is off)
     store._bench = benchmod.for_cfg(cfg)
     now = time.time()
@@ -828,6 +861,8 @@ async def bench_sweep(cfg, store: Store, progress=None, audit=None,
         return out
     store._bench = b
     store._keep_entry_mcap = bool(getattr(scfg, "preserve_entry_mcap", False))
+    # C5: seatings record their provenance while cohort tagging is on
+    store._stamp_seats = bool(getattr(scfg, "cohort_tagging", False))
     pool = revalpool.for_cfg(cfg)
     if pool is None:
         say("bench: no spare-key pool (grade.spare_keys=0) — sweep idles, "
@@ -917,6 +952,8 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
     # B3 (scout.preserve_entry_mcap): record() must not wipe a stored entry
     # profile when a path that never computes one re-grades the wallet
     store._keep_entry_mcap = bool(getattr(scfg, "preserve_entry_mcap", False))
+    # C5: seatings record their provenance while cohort tagging is on
+    store._stamp_seats = bool(getattr(scfg, "cohort_tagging", False))
     # B1 (scout.bench_enabled): judged-and-rejected wallets and tier
     # evictions keep a scheduled re-test instead of vanishing
     store._bench = benchmod.for_cfg(cfg)
@@ -1295,7 +1332,22 @@ def adopt_slow_passers(store: Store, scfg, say=None, audit=None,
                          for v in store.slow.values()), default=0.0)
             if net <= floor:
                 continue
-        store.slow[w] = {**row, "wallet": w, "at": time.time(),
+        # C5 seat stamp (scout.cohort_tagging): a slow-lane seat is a seat
+        # — same provenance rules as Store.add, original stamp preserved
+        _stamp = {}
+        if getattr(store, "_stamp_seats", False):
+            from . import cohort as cohort_mod
+            _prev_seat = store.slow.get(w) or {}
+            if _prev_seat.get("seated_at"):
+                _stamp = {"seated_at": _prev_seat["seated_at"],
+                          "seat_origin": _prev_seat.get("seat_origin",
+                                                        "other")}
+            else:
+                _stamp = {"seated_at": time.time(),
+                          "seat_origin": cohort_mod.seat_origin(
+                              row.get("via"), row.get("first_via"), False,
+                              bool(row.get("was_near")))}
+        store.slow[w] = {**row, **_stamp, "wallet": w, "at": time.time(),
                          "label": "slow:" + label_for(
                              WalletGrade(wallet=w,
                                          closed_trades=int(row.get("closed_trades") or 0),

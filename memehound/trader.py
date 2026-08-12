@@ -526,6 +526,12 @@ class Trader:
         # as hands_lookup) so lane_size_mult can read tier + hands; default
         # None -> every leader sizes 1x (no behavior change unwired).
         self._leader_row = None
+        # C5 cohort tagging (scout.cohort_tagging): app wires a leader ->
+        # cohort lookup ("incumbent"/"plan"/"other") over the live store +
+        # deploy marker; every copy open/close row then carries its
+        # leader's source cohort — the overhaul's pre-registered verdict
+        # instrument. None = unwired = no stamp, rows byte-identical.
+        self.cohort_lookup = None
         self._leader_buy_tokens: dict[tuple, tuple] = {}  # (mint,w) -> (qty,ts)
         self._inflight: set[str] = set()          # mints mid-open/close
         self._opening: set[str] = set()           # entries in flight (slot cap)
@@ -1021,6 +1027,19 @@ class Trader:
             return await asyncio.wait_for(self.fees.recommended(), timeout=2.5)
         except Exception:
             return None
+
+    def _cohort_stamp(self, leader: str) -> str:
+        """The leader's source cohort for the ledger row (C5), or "".
+
+        Never raises and never blocks a fill: the stamp is evidence, and
+        evidence must not cost trades. "" = tagging off / no leader /
+        lookup failed — the row simply carries no cohort field."""
+        if not leader or self.cohort_lookup is None:
+            return ""
+        try:
+            return str(self.cohort_lookup(leader) or "")
+        except Exception:
+            return ""
 
     def journal(self, kind: str, **fields):
         if not self.persist:
@@ -2884,6 +2903,7 @@ class Trader:
         # leader's observed token flow; zero seed = unobservable = the clock
         # is never suppressed (never hold blind).
         pos.leader_hands = leader_hands
+        pos.cohort = self._cohort_stamp(leader)
         pos.ldr_bought = float(seed[0] or 0.0)
         self.ghost.on_open(tok.mint, tok.symbol, entry, usd_in,
                            entry_liq=tok.liquidity_usd,
@@ -2907,6 +2927,11 @@ class Trader:
                                   # print, with how the booking was sourced
                                   feed_price=feed_price or 0.0,
                                   price_src=price_src,
+                                  # C5: the leader's source cohort rides
+                                  # every copy open row (verdict instrument)
+                                  **({"leader": leader,
+                                      "cohort": pos.cohort}
+                                     if pos.cohort else {}),
                                   mode=mode, fill_src=(fill or {}).get("src"),
                                   **({"relook_arm": arm} if arm else {}))
         self.save()
@@ -3164,6 +3189,11 @@ class Trader:
             # era-2 src stamp: how this close's price was sourced. "" =
             # caller-priced (the tick/sweep mark the exit ladder passed in)
             **({"price_src": price_src} if price_src else {}),
+            # C5: the cohort stamped at open rides every close row of
+            # the position — the $/copy split is a ledger filter, not
+            # archaeology (the plan's pre-registered verdict metric)
+            **({"leader": pos.leader, "cohort": pos.cohort}
+               if getattr(pos, "cohort", "") else {}),
             risk_flags=getattr(pos, "risk_flags", []) or [],
             # re-look exit A/B: the arm on every close row so the ledger
             # splits into control-vs-contract without position archaeology

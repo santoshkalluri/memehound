@@ -267,6 +267,18 @@ DEFAULTS = {
                                     # master governor's day (~50% -> 15%,
                                     # plan §5). Binds only with the master
                                     # governor armed.
+        "cohort_tagging": False,    # C5: every copy open/close row gets
+                                    # its leader's source cohort stamped
+                                    # ("incumbent" = seated before the
+                                    # overhaul deployed / "plan" = bench
+                                    # comeback, miner find, near-miss
+                                    # door / "other"), via a once-written
+                                    # deploy marker (data/plan-deploy-
+                                    # marker.json) + seat-time provenance
+                                    # stamps. The plan's pre-registered
+                                    # verdict instrument (checkpoint
+                                    # +14d, verdict +28d). False = no
+                                    # marker, no stamps, rows unchanged.
         "miner_drip": False,        # C4: the wallet-miner's collected
                                     # library (data/coin-winners.jsonl)
                                     # drips through the judge — deduped

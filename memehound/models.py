@@ -459,6 +459,14 @@ class Position:
                                  # qualified / experiment off. Stamped on
                                  # close rows, bag rows and marks so the
                                  # 08-18 verdict judges the keys separately.
+    cohort: str = ""             # leader's source cohort at entry (C5,
+                                 # scout.cohort_tagging): "incumbent" =
+                                 # seated before the overhaul deployed,
+                                 # "plan" = bench-comeback / miner-find /
+                                 # near-miss door, "other" = post-deploy
+                                 # legacy pipe; "" = tagging off / no
+                                 # leader. Stamped once at open, rides
+                                 # every close row of the position.
     closed: float = 0.0
     exit_price: float = 0.0
     exit_reason: str = ""

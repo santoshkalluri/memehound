@@ -258,6 +258,28 @@ scout:                     # smart-wallet auto-discovery
                            # research/hunt-band-backtest-2026-08-12.md
                            # PASSED). Binds only while the master governor
                            # is armed. INTENDED DEPLOY VALUE: 0.15.
+  cohort_tagging: false    # C5 COHORT TAGGING — the overhaul's
+                           # PRE-REGISTERED verdict instrument (plan
+                           # success metric, amended 08-11: same-period
+                           # cohort comparison, never before/after).
+                           # Armed: (1) data/plan-deploy-marker.json is
+                           # written ONCE at the first armed startup —
+                           # deploy timestamp + a snapshot of every
+                           # wallet then seated (fast + slow roster) =
+                           # the INCUMBENT cohort; (2) later seatings
+                           # stamp seated_at + seat_origin (miner find /
+                           # bench comeback / near-miss door = the PLAN
+                           # cohort; legacy pipes = "other", a third
+                           # bucket so neither column is polluted);
+                           # (3) every copy open/close ledger row carries
+                           # leader + cohort, stamped at write time; the
+                           # brief prints $/copy plan vs incumbent with
+                           # counts. Checkpoint deploy+14d (direction
+                           # only), verdict deploy+28d. false = no
+                           # marker, no stamps, ledger rows unchanged.
+                           # INTENDED DEPLOY VALUE: true (arming late
+                           # moves the deploy timestamp — arm AT the
+                           # coordinated restart, not after).
   miner_drip: false        # C4 MINER DRIP (plan §6): the wallet-miner's
                            # collected library (data/coin-winners.jsonl,
                            # collection side untouched) drips through the

@@ -16,7 +16,8 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from . import (__version__, bench as bench_mod, brief, config, confluence,
+from . import (__version__, bench as bench_mod, brief, cohort, config,
+               confluence,
                diagnostics as diag_mod, gradegovernor, minerdrip, revalpool,
                scout as scout_mod, selfreload, sources as S, ui,
                wallet_control, walletcache)
@@ -1771,6 +1772,17 @@ class App:
             return scout_mod.hands_for(row) if row else ""
         self.trader.hands_lookup = _hands
         self.trader._leader_row = _leader_row
+        # C5 (scout.cohort_tagging): the deploy marker is written ONCE on
+        # the first armed startup (deploy timestamp + incumbent roster
+        # snapshot); seatings start recording provenance; every copy
+        # open/close row gets its leader's source cohort stamped — the
+        # overhaul's pre-registered verdict instrument (plan success
+        # metric, checkpoint deploy+14d, verdict deploy+28d).
+        if cohort.enabled(cfg):
+            cohort.ensure_marker(cfg, self.store)
+            self.store._stamp_seats = True
+            self.trader.cohort_lookup = (
+                lambda w: cohort.cohort_for(cfg, w, self.store))
         self.tracker.listeners.append(self.on_event)
 
     def log(self, msg: str):
@@ -4520,6 +4532,8 @@ async def grade_wallets(app, wallets: list[str], *, rpc=None, progress=None,
     # entry profile — the record must merge, not wipe (audit -grading §8)
     app.store._keep_entry_mcap = bool(
         getattr(scfg, "preserve_entry_mcap", False))
+    # C5: seatings record their provenance while cohort tagging is on
+    app.store._stamp_seats = bool(getattr(scfg, "cohort_tagging", False))
     gcfg = getattr(app.cfg, "grade", object())
     timeout_s = max(0.001, float(getattr(gcfg, "wallet_timeout_s", 75)))
     retry_timeout_s = max(timeout_s, float(

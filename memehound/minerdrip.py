@@ -246,6 +246,8 @@ async def sweep(cfg, store, progress=None, audit=None,
     # keeps record() uniform across every grading entry point)
     store._keep_entry_mcap = bool(getattr(scfg, "preserve_entry_mcap",
                                           False))
+    # C5: seatings record their provenance while cohort tagging is on
+    store._stamp_seats = bool(getattr(scfg, "cohort_tagging", False))
     cache = walletcache.for_cfg(cfg)
     from . import scout as scout_mod
     for w, after in picks:
