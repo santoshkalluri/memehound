@@ -4240,29 +4240,29 @@ async def cmd_top(app: App):
                                 app.page, key, console.width, console.height,
                                 len(top_trader.positions),
                                 position_scroll=position_scroll,
-                            panel_width=console.width
-                            - ui.trade_lanes_width(console.width),
-                            health_rows=1)
+                                panel_width=console.width
+                                - ui.trade_lanes_width(console.width),
+                                health_rows=1)
                             if mouse_handled:
                                 if action and action[0] == "select":
                                     position_cursor = int(action[1])
                                     selected_mint_for(top_trader)
-                        elif pk == "pulse":
-                            from .pulse import service_viewport_rows
-                            health = health_monitor.get()
-                            service_scroll, handled = _service_scroll_after_key(
-                                service_scroll, key, len(health.rows),
-                                service_viewport_rows(console.height))
-                            if handled:
-                                key = keys.read_key()
-                                continue
-                        else:
+                                else:
                                     command = _ui_command_for_trade_action(
                                         action, selected_mint_for(top_trader))
                                     if command and daemon_alive():
                                         append_ui_command(data, command)
                                 key = keys.read_key()
                                 continue
+                            if pk == "pulse":
+                                from .pulse import service_viewport_rows
+                                health = health_monitor.get()
+                                service_scroll, handled = _service_scroll_after_key(
+                                    service_scroll, key, len(health.rows),
+                                    service_viewport_rows(console.height))
+                                if handled:
+                                    key = keys.read_key()
+                                    continue
                             wheel = _mouse_wheel_delta(key)
                             if (ui.page_key(app.page) == "trade"
                                     and wheel is not None):
@@ -4289,8 +4289,8 @@ async def cmd_top(app: App):
                                     feed_scroll = 0
                                     trades_scroll = 0
                                     memehound_scroll = 0
-                            wallets_scroll = 0
-                            service_scroll = 0
+                                    wallets_scroll = 0
+                                    service_scroll = 0
                                     search.update(active=False, text="",
                                                   status="", card=None,
                                                   pending="")
