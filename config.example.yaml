@@ -258,6 +258,26 @@ scout:                     # smart-wallet auto-discovery
                            # research/hunt-band-backtest-2026-08-12.md
                            # PASSED). Binds only while the master governor
                            # is armed. INTENDED DEPLOY VALUE: 0.15.
+  miner_drip: false        # C4 MINER DRIP (plan §6): the wallet-miner's
+                           # collected library (data/coin-winners.jsonl,
+                           # collection side untouched) drips through the
+                           # judge at ~2,000-2,500 wallets/day. Deduped
+                           # against graded.json + the PERMANENT grade
+                           # history before a single call (a miner reject
+                           # never costs a second call, ever); rides only
+                           # the reval-pool spare keys (+ alchemy
+                           # overflow), never the paid key; sheds FIRST
+                           # under the C1 master governor; every grade
+                           # records via="miner" so provenance and the C5
+                           # cohort stamp can find them. Expectation ~2%
+                           # pass — volume ore, unique wallets. false =
+                           # the library stays unread.
+                           # INTENDED DEPLOY VALUE: true.
+  miner_grades_per_day: 2250  # the drip's OWN daily ration — a governor
+                           # whose counter (data/miner-drip-spent.json)
+                           # survives restarts (house rule). The plan's
+                           # 2,000-2,500 band, middle value.
+                           # INTENDED DEPLOY VALUE: 2250.
   hunt_reaim: false        # C3(b) HUNT RE-AIM (gate PASSED —
                            # research/hunt-band-backtest-2026-08-12.md):
                            # the winner channel stops fishing the

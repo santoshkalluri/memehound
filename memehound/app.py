@@ -17,7 +17,7 @@ from rich.table import Table
 from rich.text import Text
 
 from . import (__version__, bench as bench_mod, brief, config, confluence,
-               diagnostics as diag_mod, gradegovernor, revalpool,
+               diagnostics as diag_mod, gradegovernor, minerdrip, revalpool,
                scout as scout_mod, selfreload, sources as S, ui,
                wallet_control, walletcache)
 from .audit import AuditTrail, token_snapshot
@@ -3228,6 +3228,37 @@ class App:
                 except Exception as e:
                     self.log(f"bench sweep error: {e!r}")
 
+        async def miner_drip_loop():
+            """C4 (plan-grader-overhaul §6): the wallet-miner's collected
+            library (data/coin-winners.jsonl) drips through the judge at
+            ~2,000-2,500 wallets/day — deduped against graded.json + the
+            permanent grade history BEFORE any call, under its OWN
+            persisted daily ration (scout.miner_grades_per_day) AND the
+            C1 master governor's LOWEST-priority line (sheds first,
+            always), on spare keys only. Collection side untouched.
+            Inert unless scout.miner_drip."""
+            if not bool(getattr(self.cfg.scout, "miner_drip", False)):
+                return
+            every = 15 * 60     # the rations pace the volume; this only
+                                # bounds pickup latency
+            while not stop.is_set():
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=every)
+                    return
+                except asyncio.TimeoutError:
+                    pass
+                try:
+                    res = await minerdrip.sweep(
+                        self.cfg, self.store, progress=self.log,
+                        audit=self.audit)
+                    if res.get("checked"):
+                        self.log(f"⛏ miner drip: {res['checked']} judged "
+                                 f"— {res['passed']} to the adoption "
+                                 f"path, {res['near']} to the watch pool, "
+                                 f"{res['deduped']} deduped free")
+                except Exception as e:
+                    self.log(f"miner drip error: {e!r}")
+
         async def ear_grader_loop():
             """Ear arrivals (GMGN TG / Cielo → v2 Wallet Book) flow into the
             grading queue via the bridge's ear-ungraded export. The ears were
@@ -3558,6 +3589,7 @@ class App:
                  asyncio.create_task(scout_loop()),
                  asyncio.create_task(ear_grader_loop()),
                  asyncio.create_task(bench_loop()),
+                 asyncio.create_task(miner_drip_loop()),
                  asyncio.create_task(tick_loop()),
                  asyncio.create_task(ui_command_loop())]
         # position warden (warden.enabled + alchemy.warden_url): re-verifies

@@ -267,6 +267,20 @@ DEFAULTS = {
                                     # master governor's day (~50% -> 15%,
                                     # plan §5). Binds only with the master
                                     # governor armed.
+        "miner_drip": False,        # C4: the wallet-miner's collected
+                                    # library (data/coin-winners.jsonl)
+                                    # drips through the judge — deduped
+                                    # against graded.json + the permanent
+                                    # grade history BEFORE any call, on
+                                    # spare keys only, at the master
+                                    # governor's LOWEST priority (sheds
+                                    # first). via="miner" provenance on
+                                    # every record. Collection untouched.
+                                    # False = the library stays unread.
+        "miner_grades_per_day": 2250,  # the drip's OWN persisted daily
+                                    # ration (data/miner-drip-spent.json,
+                                    # survives restarts — house rule);
+                                    # the 2,000-2,500/day band's middle.
         "hunt_reaim": False,        # C3(b) — gate PASSED (hunt-band-
                                     # backtest-2026-08-12): the winner
                                     # channel samples coins gaining
