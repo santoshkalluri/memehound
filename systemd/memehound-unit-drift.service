@@ -1,0 +1,7 @@
+[Unit]
+Description=memehound systemd unit drift check
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/user/f2/memehound
+ExecStart=/home/user/f2/memehound/.venv/bin/python scripts/systemd-units.py check --alert
