@@ -6,6 +6,7 @@ import math
 import sqlite3
 import stat as stat_module
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -349,15 +350,26 @@ def probe_gmgn_x_bridge_status(path: str | Path, *,
     if scanned <= 0:
         return WorkProbeResult(
             freshness.last_output_at, "fail", "bridge no sources scanned")
+    history = []
+    try:
+        historical_errors = int(status.get("errors") or 0)
+    except (TypeError, ValueError, OverflowError):
+        historical_errors = 0
+    if historical_errors > 0:
+        history.append(f"{historical_errors} historical errors")
     if status.get("last_error"):
-        return WorkProbeResult(
-            freshness.last_output_at, "fail",
-            f"bridge last error: {status['last_error']}")
-    return WorkProbeResult(
-        freshness.last_output_at, "ok",
+        history.append(f"last error: {status['last_error']}")
+    detail = (
         f"bridge status "
         f"{_age_text(_age_s(freshness.last_output_at, now))} old; "
-        f"{scanned} sources scanned")
+        f"{scanned} sources scanned"
+    )
+    if history:
+        return WorkProbeResult(
+            freshness.last_output_at, "warn",
+            f"{detail}; {'; '.join(history)}")
+    return WorkProbeResult(
+        freshness.last_output_at, "ok", detail)
 
 
 def probe_dynamic_export(path: str | Path, *,
@@ -590,7 +602,9 @@ class ServiceHealthMonitor:
                  unit_dir: str | Path | None = None,
                  runner: Callable = subprocess.run,
                  work_probes: Mapping[str, WorkProbe] = WORK_PROBES,
-                 clock: Callable[[], float] = time.time) -> None:
+                 clock: Callable[[], float] = time.time,
+                 ttl_s: float = 10.0,
+                 monotonic_clock: Callable[[], float] = time.monotonic) -> None:
         self.repo_root = Path(repo_root or Path(__file__).resolve().parent.parent)
         self.manifest_path = Path(
             manifest_path or self.repo_root / "systemd/units-manifest.json")
@@ -598,13 +612,42 @@ class ServiceHealthMonitor:
         self.runner = runner
         self.work_probes = work_probes
         self.clock = clock
+        self.ttl_s = max(0.0, float(ttl_s))
+        self.monotonic_clock = monotonic_clock
         self._previous_restarts: dict[str, int] = {}
+        self._cache_lock = threading.Lock()
+        self._cached_snapshot: HealthSnapshot | None = None
+        self._cached_at: float | None = None
 
     def get(self, now: float | None = None) -> HealthSnapshot:
+        with self._cache_lock:
+            cache_now = self.monotonic_clock()
+            if self._cached_snapshot is not None and self._cached_at is not None:
+                age = cache_now - self._cached_at
+                if 0 <= age < self.ttl_s:
+                    return self._cached_snapshot
+            snapshot = self._refresh(now)
+            self._cached_snapshot = snapshot
+            self._cached_at = self.monotonic_clock()
+            return snapshot
+
+    def _refresh(self, now: float | None) -> HealthSnapshot:
         specs = load_manifest(self.manifest_path, self.repo_root)
         command = ["systemctl", "--user", "show",
                    *(spec.name for spec in specs), _SHOW_PROPERTY]
-        checked = self.runner(command, capture_output=True, text=True)
+        try:
+            checked = self.runner(command, capture_output=True, text=True)
+        except Exception as exc:
+            checked_at = self.clock() if now is None else now
+            return self._query_failure(
+                specs, checked_at, f"systemctl query failed: {type(exc).__name__}")
+        if getattr(checked, "returncode", 0) != 0:
+            checked_at = self.clock() if now is None else now
+            error = (getattr(checked, "stderr", "") or
+                     getattr(checked, "stdout", "") or "unknown error").strip()
+            return self._query_failure(
+                specs, checked_at,
+                f"systemctl query failed ({checked.returncode}): {error}")
         runtime = _parse_show(getattr(checked, "stdout", ""))
         drift = compare_files(specs, self.repo_root, self.unit_dir)
         # Systemd and drift reads may block. Observe freshness only after both
@@ -637,3 +680,19 @@ class ServiceHealthMonitor:
             if unit is not None:
                 self._previous_restarts[spec.name] = row.restarts
         return HealthSnapshot(checked_at, tuple(rows))
+
+    @staticmethod
+    def _query_failure(specs, checked_at: float,
+                       reason: str) -> HealthSnapshot:
+        return HealthSnapshot(checked_at, tuple(
+            ServiceRow(
+                name=spec.name,
+                expected=spec.expected_state,
+                actual="unavailable",
+                severity="fail",
+                restarts=0,
+                last_output_at=None,
+                reason=reason,
+            )
+            for spec in specs
+        ))

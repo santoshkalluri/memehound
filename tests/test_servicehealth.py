@@ -5,6 +5,7 @@ import json
 import os
 import sqlite3
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
@@ -416,8 +417,6 @@ def test_touched_empty_ag_heartbeat_remains_a_valid_mtime_contract(tmp_path):
      "current scan errors 1"),
     ({"last_scan": {"errors": 0, "scanned_dbs": 0}, "last_error": None},
      "no sources scanned"),
-    ({"last_scan": {"errors": 0, "scanned_dbs": 2},
-      "last_error": "database is locked"}, "database is locked"),
 ])
 def test_gmgn_x_bridge_status_fails_on_semantic_error(tmp_path, status, reason):
     path = tmp_path / "status.json"
@@ -430,10 +429,28 @@ def test_gmgn_x_bridge_status_fails_on_semantic_error(tmp_path, status, reason):
     assert reason in result.reason
 
 
+def test_gmgn_x_bridge_status_warns_for_retained_error_history(tmp_path):
+    path = tmp_path / "status.json"
+    path.write_text(json.dumps({
+        "last_scan": {"errors": 0, "scanned_dbs": 2},
+        "errors": 7,
+        "last_error": "database is locked",
+    }))
+    os.utime(path, (NOW - 2, NOW - 2))
+
+    result = probe_gmgn_x_bridge_status(path, now=NOW)
+
+    assert result.severity == "warn"
+    assert "2 sources scanned" in result.reason
+    assert "7 historical errors" in result.reason
+    assert "database is locked" in result.reason
+
+
 def test_gmgn_x_bridge_status_is_green_only_for_fresh_successful_scan(tmp_path):
     path = tmp_path / "status.json"
     path.write_text(json.dumps({
         "last_scan": {"errors": 0, "scanned_dbs": 2},
+        "errors": 0,
         "last_error": None,
     }))
     os.utime(path, (NOW - 2, NOW - 2))
@@ -610,7 +627,7 @@ def test_monitor_marks_restart_growth_on_second_read(tmp_path):
         _show_output(_unit(Id="worker.service", NRestarts="3")),
     )
     monitor = ServiceHealthMonitor(repo_root=root, unit_dir=installed,
-                                   runner=runner)
+                                   runner=runner, ttl_s=0)
 
     assert monitor.get(now=1).ok is True
     row = monitor.get(now=2).rows[0]
@@ -719,3 +736,118 @@ def test_monitor_keeps_process_failure_when_work_probe_is_fresh(tmp_path):
 
     assert row.severity == "fail"
     assert row.reason == "inactive (expected running); heartbeat 0s old"
+
+
+def _cache_monitor(tmp_path, runner, monotonic_clock, *, ttl_s=10):
+    root = tmp_path / "repo"
+    root.mkdir()
+    _write_manifest(root, [{
+        "name": "worker.service",
+        "source": "systemd/worker.service",
+        "expected_state": "enabled",
+    }])
+    installed = tmp_path / "installed"
+    installed.mkdir()
+    (installed / "worker.service").write_text(
+        "[Service]\nExecStart=/bin/true\n")
+    return ServiceHealthMonitor(
+        repo_root=root, unit_dir=installed, runner=runner,
+        work_probes={}, ttl_s=ttl_s, monotonic_clock=monotonic_clock,
+    )
+
+
+def test_monitor_cache_reuses_snapshot_for_ten_monotonic_seconds(tmp_path):
+    monotonic = {"now": 100.0}
+    runner = _Runner(
+        _show_output(_unit()),
+        _show_output(_unit()),
+    )
+    monitor = _cache_monitor(
+        tmp_path, runner, lambda: monotonic["now"])
+
+    first = monitor.get(now=1_000.0)
+    monotonic["now"] = 109.9
+    assert monitor.get(now=9_000.0) is first
+    monotonic["now"] = 110.1
+    assert monitor.get(now=9_000.0) is not first
+
+    assert len(runner.calls) == 2
+
+
+def test_monitor_cache_lock_coalesces_concurrent_refreshes(tmp_path):
+    entered = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def blocking_runner(argv, **kwargs):
+        calls.append(tuple(argv))
+        entered.set()
+        assert release.wait(timeout=2)
+        return subprocess.CompletedProcess(
+            argv, 0, _show_output(_unit()), "")
+
+    monitor = _cache_monitor(tmp_path, blocking_runner, lambda: 100.0)
+    results = []
+
+    def read_snapshot(started=None):
+        if started is not None:
+            started.set()
+        results.append(monitor.get(now=NOW))
+
+    first = threading.Thread(target=read_snapshot)
+    second_started = threading.Event()
+    second = threading.Thread(target=read_snapshot, args=(second_started,))
+    first.start()
+    assert entered.wait(timeout=2)
+    second.start()
+    assert second_started.wait(timeout=2)
+    release.set()
+    first.join(timeout=2)
+    second.join(timeout=2)
+
+    assert not first.is_alive() and not second.is_alive()
+    assert len(calls) == 1
+    assert len(results) == 2 and results[0] is results[1]
+
+
+def test_expired_cache_query_failure_replaces_green_snapshot(tmp_path):
+    monotonic = {"now": 100.0}
+
+    class FailingSecondRunner:
+        def __init__(self):
+            self.calls = []
+
+        def __call__(self, argv, **kwargs):
+            self.calls.append(tuple(argv))
+            if len(self.calls) == 1:
+                return subprocess.CompletedProcess(
+                    argv, 0, _show_output(_unit()), "")
+            return subprocess.CompletedProcess(
+                argv, 1, "", "systemd unavailable")
+
+    runner = FailingSecondRunner()
+    monitor = _cache_monitor(
+        tmp_path, runner, lambda: monotonic["now"])
+
+    green = monitor.get(now=NOW)
+    monotonic["now"] = 111.0
+    failed = monitor.get(now=NOW + 11)
+
+    assert green.ok is True
+    assert failed is not green and failed.ok is False
+    assert failed.checked_at == NOW + 11
+    assert failed.rows[0].reason == (
+        "systemctl query failed (1): systemd unavailable")
+    assert len(runner.calls) == 2
+
+
+def test_monitor_never_invokes_mutating_systemctl(tmp_path):
+    runner = _Runner(_show_output(_unit()))
+    monitor = _cache_monitor(tmp_path, runner, lambda: 100.0)
+
+    monitor.get(now=NOW)
+
+    mutating = {
+        "restart", "start", "stop", "enable", "disable", "daemon-reload",
+    }
+    assert not any(mutating.intersection(call) for call in runner.calls)
