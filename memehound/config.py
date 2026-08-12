@@ -190,6 +190,13 @@ DEFAULTS = {
                                     # $160 constant; the $50k/$150k earliness
                                     # buckets stay fixed dollar thresholds.
                                     # False = today's behavior exactly.
+        "grade_real_supply": False,  # entry-mcap uses each mint's REAL supply
+                                    # (data/mint-supply.json, harvested from
+                                    # radar snapshots); pump.fun's 1e9 ONLY
+                                    # for …pump mints; unknown supply → the
+                                    # mint resolves nothing, <3 resolvable →
+                                    # entry_mcap_med None (ranked neutral).
+                                    # False = blanket 1e9, today's behavior.
         "auto_every_min": 20,       # rerun scout inside `watch` this often (0 = off)
         "ear_grade_per_run": 0,     # ear-arrival grading batch (0 = off): never-
                                     # judged TG/Cielo wallets from the bridge's

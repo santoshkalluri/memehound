@@ -157,6 +157,15 @@ scout:                     # smart-wallet auto-discovery
                            # $50k/$150k earliness buckets stay FIXED dollar
                            # thresholds — only the conversion rate goes live.
                            # false = legacy behavior exactly.
+  grade_real_supply: false # entry-mcap math uses each mint's REAL supply from
+                           # data already on disk (data/mint-supply.json, kept
+                           # fresh from radar.json price+fdv — no extra API
+                           # calls). pump.fun's fixed 1e9 applies ONLY to
+                           # …pump mints; a mint with unknown supply resolves
+                           # nothing and a wallet with <3 resolvable mints
+                           # grades entry_mcap_med = null (unknown is never
+                           # fabricated; null ranks neutrally). false = the
+                           # legacy blanket-1e9 behavior exactly.
   ear_grade_per_run: 0     # ear-arrival grading batch (0 = off): never-judged
                            # TG/Cielo wallets from data/v2/ear-ungraded.txt
   ear_grade_every_min: 60  # ear grading cadence

@@ -28,6 +28,7 @@ from .models import (Token, WalletEvent, WalletGrade, hands_for_row,
                      wallet_tier)
 from .rpc import Rpc, parse_swaps
 from .tracker import transactions_for_signatures, wallet_history
+from . import supplybook
 from . import walletcache
 from .marketstructure import wallet_class
 
@@ -283,7 +284,8 @@ def grade(events: list[WalletEvent], wallet: str) -> WalletGrade:
 PUMP_SUPPLY = 1_000_000_000    # pump.fun family fixed supply → price × supply
 
 def early_entry_mcap(events: list[WalletEvent], screener,
-                     solp: float | None = None) -> float | None:
+                     solp: float | None = None,
+                     supply_of=None) -> float | None:
     """The wallet's typical entry market cap, from cached history only.
 
     For each mint the wallet bought, estimate the mcap at its FIRST buy
@@ -298,7 +300,16 @@ def early_entry_mcap(events: list[WalletEvent], screener,
     -grading §3). Callers pass the live price when
     scout.grade_live_sol_price is on; None/0 keeps the legacy constant
     (flag off, or no price fetched yet). The bucket thresholds themselves
-    stay fixed dollar amounts."""
+    stay fixed dollar amounts.
+
+    `supply_of` (mint -> supply | None) replaces the blanket pump.fun 1e9:
+    ~half the graded events are on non-pump mints whose real supplies span
+    998M to 88.9T, which fabricated entry mcaps up to $58.8B and destroyed
+    rank order (audit §2). With scout.grade_real_supply on, callers pass
+    supplybook.supply_for — real supply where the repo knows it, 1e9 ONLY
+    for …pump mints, None otherwise. A mint with unknown supply resolves
+    nothing (unknown is never fabricated); a wallet left with <3 resolvable
+    mints reads None, and every consumer already ranks None neutrally."""
     first: dict[str, tuple] = {}
     for e in sorted(events, key=lambda e: e.ts):
         if (e.side or "").upper() != "BUY" or e.mint in first:
@@ -307,7 +318,16 @@ def early_entry_mcap(events: list[WalletEvent], screener,
             first[e.mint] = (e.sol_amount / e.token_amount, e.ts)
     if not solp:
         solp = 160.0    # legacy constant: pre-flag behavior / cold-start
-    mcaps = [px * PUMP_SUPPLY * solp for px, _ in first.values() if px > 0]
+    if supply_of is None:               # legacy: 1e9 assumed for every mint
+        mcaps = [px * PUMP_SUPPLY * solp for px, _ in first.values() if px > 0]
+    else:
+        mcaps = []
+        for mint, (px, _) in first.items():
+            if px <= 0:
+                continue
+            sup = supply_of(mint)
+            if sup:
+                mcaps.append(px * sup * solp)
     if len(mcaps) < 3:
         return None
     return round(statistics.median(mcaps), 0)
@@ -619,6 +639,17 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
     live_solp: float | None = None
     if bool(getattr(scfg, "grade_live_sol_price", False)):
         live_solp = (await S.sol_price()) or None
+    # flag-gated (scout.grade_real_supply): entry-mcap uses each mint's
+    # REAL supply where the disk already knows it (supply book, harvested
+    # from radar snapshots); pump.fun's 1e9 only for …pump mints; unknown
+    # supply resolves nothing. None = legacy blanket 1e9.
+    supply_of = None
+    if bool(getattr(scfg, "grade_real_supply", False)):
+        book = supplybook.for_dir(getattr(cfg, "data_dir", "data"))
+        book.harvest_radar(os.path.join(getattr(cfg, "data_dir", "data"),
+                                        "radar.json"))
+        book.save()
+        supply_of = book.supply_for
     via: dict[str, str] = {}
     cands: list[str] = []
     # wide grader (alchemy key 4, approved 2026-07-11): overflow candidates
@@ -732,7 +763,8 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
                 cache=walletcache.for_cfg(cfg))
         g = grade(events, w)
         # early-entry profile: how cheap does this wallet typically get in?
-        g.entry_mcap_med = early_entry_mcap(events, screener, solp=live_solp)
+        g.entry_mcap_med = early_entry_mcap(events, screener, solp=live_solp,
+                                            supply_of=supply_of)
         # position wallets are grade-only: their tiers feed the smart-money
         # signals, but the copy lane's 6h exits would scratch a day-scale
         # thesis every time — no roster spot until a position lane exists
