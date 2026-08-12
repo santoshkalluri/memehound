@@ -1684,12 +1684,21 @@ class App:
         if n_watch > 0:
             active_days = float(getattr(cfg.tracker,
                                         "watch_tier_active_days", 0) or 0)
+            # near-miss door (2026-08-11 overhaul A4, scout.watch_near_miss
+            # _only): seats go only to graded near-missers (the existing
+            # 2-of-3-bars `near` verdict) — everyone below is not watched,
+            # not streamed. Ranking key unchanged (owner ruling 08-11);
+            # eviction only past the anti-churn margin.
+            near_only = bool(getattr(cfg.scout, "watch_near_miss_only",
+                                     False))
             active_map = None
             incumbents: list[str] = []
             wt_path = os.path.join(cfg.data_dir, "watch-tier.json")
             if active_days > 0:
                 cache = walletcache.for_cfg(cfg)
                 active_map = cache.newest_ts_map() if cache else {}
+            if active_days > 0 or near_only:
+                # the anti-churn margin needs the previous seats either way
                 try:
                     with open(wt_path, encoding="utf-8") as fh:
                         incumbents = [str(w) for w in json.load(fh)["watch"]]
@@ -1702,7 +1711,10 @@ class App:
                                          "watch_tier_trial_days", 7) or 7),
                 max_churn=int(getattr(cfg.tracker,
                                       "watch_tier_max_churn", 0) or 0),
-                incumbents=incumbents)
+                incumbents=incumbents,
+                near_only=near_only,
+                evict_margin=float(getattr(cfg.scout, "watch_evict_margin",
+                                           0.25) or 0.25))
             n_active = 0
             horizon = time.time() - active_days * 86400.0
             for w, meta in chosen:
@@ -1713,6 +1725,7 @@ class App:
             self.log(f"👁 watch-tier: streaming {len(self.watch_wallets)} "
                      f"extra graded wallets (of {len(self.store.graded)} "
                      f"graded"
+                     + (", near-miss door" if near_only else "")
                      + (f", {n_active} active<={active_days:g}d"
                         if active_days > 0 else "") + ")")
             # export the ACTUAL picks: v2's Cielo allocator prefers this file

@@ -179,6 +179,18 @@ scout:                     # smart-wallet auto-discovery
                            # grades entry_mcap_med = null (unknown is never
                            # fabricated; null ranks neutrally). false = the
                            # legacy blanket-1e9 behavior exactly.
+  watch_near_miss_only: false  # watch-tier admission door: seats go only to
+                           # graded NEAR-MISSERS (the existing 2-of-3-bars
+                           # `near` verdict on grade records); wallets below
+                           # near-miss are not watched, not streamed. Seats =
+                           # best near-missers by the EXISTING ranking number
+                           # (net_sol — unchanged by owner ruling 08-11), under
+                           # the same tracker.watch_tier_max cap. false =
+                           # legacy: every profitable graded reject may seat.
+  watch_evict_margin: 0.25 # (door only) anti-churn: a seated incumbent is
+                           # evicted only when a challenger's score beats it
+                           # by at least this margin (0.25 = +25%), so window
+                           # noise alone can't flip seats
   ear_grade_per_run: 0     # ear-arrival grading batch (0 = off): never-judged
                            # TG/Cielo wallets from data/v2/ear-ungraded.txt
   ear_grade_every_min: 60  # ear grading cadence

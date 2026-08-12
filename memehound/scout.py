@@ -101,7 +101,9 @@ def select_watch_tier(graded: dict, already: set, n: int, *,
                       active_map: dict | None = None, now: float | None = None,
                       active_days: float = 0.0, trial_days: float = 7.0,
                       max_churn: int = 0,
-                      incumbents: list[str] | None = None) -> list:
+                      incumbents: list[str] | None = None,
+                      near_only: bool = False,
+                      evict_margin: float = 0.25) -> list:
     """Pick the watch-tier seats: profitable graded wallets worth live ears.
 
     Legacy rule (active_days<=0 or no activity data): top-n by lifetime
@@ -125,6 +127,17 @@ def select_watch_tier(graded: dict, already: set, n: int, *,
     per selection. Seats freed by wallets that went dormant or lost their
     grade never count against the churn budget — that turnover is the cure,
     not the thrash.
+
+    Near-miss door (near_only, flag scout.watch_near_miss_only, 2026-08-11
+    overhaul A4): admission narrows from "every profitable graded reject"
+    to wallets whose grade record carries the existing `near` verdict
+    (2 of 3 bars). Everyone below near-miss: not watched, not streamed.
+    The RANKING KEY IS UNCHANGED (net_sol; owner ruling 08-11 — the fixed-
+    window replacement backtested no better), and one anti-churn guard is
+    added: an incumbent seat falls only to a challenger whose score beats
+    it by >= evict_margin (default 25%), so window noise alone can't flip
+    seats. With the door on, stickiness applies whenever an incumbent list
+    exists (max_churn>0 additionally bounds the swap count).
     """
     now = time.time() if now is None else now
 
@@ -135,24 +148,30 @@ def select_watch_tier(graded: dict, already: set, n: int, *,
                 and int(g.get("closed_trades") or 0) >= 3)
 
     pool = [kv for kv in graded.items() if _quality(kv)]
+    if near_only:
+        pool = [kv for kv in pool if kv[1].get("near")]
     key = lambda kv: float(kv[1].get("net_sol") or 0)   # noqa: E731
     if active_days <= 0 or active_map is None:
-        return sorted(pool, key=key, reverse=True)[:n]
+        ranked = sorted(pool, key=key, reverse=True)
+        live = ranked            # no activity data: nobody reads as dormant
+        if not near_only:        # legacy path: no stickiness in this mode
+            return ranked[:n]
+    else:
+        horizon = now - active_days * 86400.0
+        trial_floor = now - trial_days * 86400.0
 
-    horizon = now - active_days * 86400.0
-    trial_floor = now - trial_days * 86400.0
+        def _live(kv):
+            w, g = kv
+            ts = active_map.get(w)
+            if ts is not None and float(ts) >= horizon:
+                return True                               # proven active
+            return ts is None and float(g.get("at") or 0) >= trial_floor
 
-    def _live(kv):
-        w, g = kv
-        ts = active_map.get(w)
-        if ts is not None and float(ts) >= horizon:
-            return True                               # proven active
-        return ts is None and float(g.get("at") or 0) >= trial_floor
-
-    live = sorted((kv for kv in pool if _live(kv)), key=key, reverse=True)
-    rest = sorted((kv for kv in pool if not _live(kv)), key=key, reverse=True)
-    ranked = live + rest
-    if not incumbents or max_churn <= 0:
+        live = sorted((kv for kv in pool if _live(kv)), key=key, reverse=True)
+        rest = sorted((kv for kv in pool if not _live(kv)), key=key,
+                      reverse=True)
+        ranked = live + rest
+    if not incumbents or (max_churn <= 0 and not near_only):
         return ranked[:n]
 
     rank = {kv[0]: i for i, kv in enumerate(ranked)}
@@ -167,9 +186,17 @@ def select_watch_tier(graded: dict, already: set, n: int, *,
     seated += newcomers[:vacancies]                    # free fills, not churn
     challengers = newcomers[vacancies:]
     swaps = 0
-    while challengers and kept and swaps < max_churn:
+    budget = max_churn if max_churn > 0 else len(ranked)
+    while challengers and kept and swaps < budget:
         cand, worst = challengers[0], kept[-1]
         if rank[cand] >= rank[worst]:
+            break
+        if near_only and evict_margin > 0 and \
+                key((cand, by_w[cand])) < key((worst, by_w[worst])) * (
+                    1.0 + evict_margin):
+            # anti-churn margin: the best remaining challenger can't clear
+            # the weakest seat by the required margin — nobody behind it
+            # can either (rank order = score order within the live band)
             break
         kept.pop(); seated.remove(worst)
         seated.append(cand); challengers.pop(0)

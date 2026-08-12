@@ -208,6 +208,17 @@ DEFAULTS = {
                                     # mint resolves nothing, <3 resolvable →
                                     # entry_mcap_med None (ranked neutral).
                                     # False = blanket 1e9, today's behavior.
+        "watch_near_miss_only": False,  # watch-tier door: seats only for
+                                    # graded near-missers (the existing
+                                    # 2-of-3-bars `near` verdict); below
+                                    # near-miss = not watched, not streamed.
+                                    # Ranking key UNCHANGED (net_sol; owner
+                                    # ruling 08-11). False = legacy: every
+                                    # profitable graded reject may seat.
+        "watch_evict_margin": 0.25, # (door only) an incumbent seat falls
+                                    # only to a challenger scoring >= this
+                                    # much higher (0.25 = +25%) — window
+                                    # noise alone can't flip seats
         "auto_every_min": 20,       # rerun scout inside `watch` this often (0 = off)
         "ear_grade_per_run": 0,     # ear-arrival grading batch (0 = off): never-
                                     # judged TG/Cielo wallets from the bridge's
