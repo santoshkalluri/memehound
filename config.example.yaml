@@ -199,6 +199,28 @@ scout:                     # smart-wallet auto-discovery
                            # 152/152 roster rows with a permanent 1.0
                            # earliness multiplier. false = the legacy wipe
                            # exactly. INTENDED DEPLOY VALUE: true.
+  bench_enabled: false     # B1 THE BENCH: every grading reject and every
+                           # tier demotion (roster/slow/sensors/watch) joins
+                           # data/bench.json for a scheduled re-test every
+                           # 3-4 days, jittered per wallet (no giant
+                           # sweeps). 10 consecutive fails -> monthly
+                           # cadence; ANY pass fully re-enters (strikes
+                           # reset). Landing: full pass -> the existing
+                           # adoption path; near-miss -> the watch-tier
+                           # candidate pool (A4's door); fail -> stays
+                           # benched. Benched wallets get NO tracking,
+                           # streaming or votes. Nothing is ever deleted.
+                           # false = legacy: rejects/demotions vanish.
+                           # INTENDED DEPLOY VALUE: true.
+  bench_grades_per_day: 400  # the bench sweep's OWN daily ration — a
+                           # governor, not a meter: the counter
+                           # (data/bench-spent.json) survives restarts.
+                           # Spends only reval-pool spare-key rations
+                           # (grade.spare_keys), never the paid key; pool
+                           # dry = the sweep waits. The 100k/day master
+                           # governor across all grading lines is Phase C —
+                           # this knob may be retuned then.
+                           # INTENDED DEPLOY VALUE: 400.
   ear_grade_per_run: 0     # ear-arrival grading batch (0 = off): never-judged
                            # TG/Cielo wallets from data/v2/ear-ungraded.txt
   ear_grade_every_min: 60  # ear grading cadence

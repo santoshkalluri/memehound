@@ -20,6 +20,7 @@ import statistics
 import time
 
 from . import sources as S
+from . import bench as benchmod
 from . import insider
 from . import revalpool
 from .audit import NullAudit, wallet_grade_snapshot
@@ -456,6 +457,11 @@ class Store:
         # that computed NO entry profile keeps the stored one instead of
         # wiping it. False = legacy wipe, byte for byte.
         self._keep_entry_mcap = False
+        # the bench (B1, armed from scout.bench_enabled by cfg-holding
+        # callers): tier evictions on the save/add paths land there instead
+        # of vanishing; a pass recorded anywhere is a comeback. None =
+        # legacy drop-and-forget, byte for byte.
+        self._bench: benchmod.Bench | None = None
 
     def _rank(self, row: dict) -> float:
         """Roster keep-priority: proven profit, tilted toward wallets that
@@ -514,17 +520,29 @@ class Store:
             for w in [w for w, row in self.slow.items()
                       if not self._slow_gate(row)]:
                 del self.slow[w]
+                if self._bench is not None:     # style-kicked = demoted (B1)
+                    self._bench.add(w, "slow")
         if self._slow_cap is not None and len(self.slow) > self._slow_cap:
             ranked = sorted(self.slow.items(),
                             key=lambda kv: kv[1].get("net_sol", 0),
                             reverse=True)
-            self.slow = dict(ranked[:self._slow_cap])
+            keep = dict(ranked[:self._slow_cap])
+            if self._bench is not None:
+                for w in self.slow:
+                    if w not in keep:           # cap-evicted = demoted (B1)
+                        self._bench.add(w, "slow")
+            self.slow = keep
         if self._sensor_cap is not None and len(self.sensors) > self._sensor_cap:
             ranked = sorted(self.sensors.items(),
                             key=lambda kv: (kv[1].get("net_sol", 0),
                                             kv[1].get("closed_trades", 0)),
                             reverse=True)
-            self.sensors = dict(ranked[:self._sensor_cap])
+            keep = dict(ranked[:self._sensor_cap])
+            if self._bench is not None:
+                for w in self.sensors:
+                    if w not in keep:           # cap-evicted = demoted (B1)
+                        self._bench.add(w, "sensors")
+            self.sensors = keep
         if len(self.graded) > 5000:            # keep the freshest verdicts
             keep = dict(sorted(self.graded.items(),
                                key=lambda kv: kv[1].get("at", 0))[-5000:])
@@ -540,6 +558,8 @@ class Store:
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(payload, f, indent=1)
             os.replace(tmp, path)
+        if self._bench is not None:
+            self._bench.save()      # batched: no-op unless something changed
 
     def graded_recently(self, wallet: str, ttl_h: float) -> bool:
         row = self.graded.get(wallet)
@@ -569,6 +589,17 @@ class Store:
                 and prev.get("entry_mcap_med") is not None:
             row["entry_mcap_med"] = prev["entry_mcap_med"]
         self.graded[g.wallet] = row
+        # bench landings (B1): ANY pass fully re-enters — a comeback toward
+        # the adoption path, wherever the grade came from. A near-miss lands
+        # in the watch-tier candidate pool (the `near` mark on this very
+        # row is what A4's door consumes). Fails don't auto-bench here: the
+        # explicit intake/demotion sites decide that, because record() also
+        # runs BEFORE the sensor-seating decision in grade_one.
+        if self._bench is not None:
+            if passed:
+                self._bench.promote(g.wallet, "roster")
+            elif near:
+                self._bench.promote(g.wallet, "watch")
         self.history({"ev": "grade", **self.graded[g.wallet]})
 
     def history(self, entry: dict) -> None:
@@ -584,18 +615,27 @@ class Store:
 
     def add(self, g: WalletGrade, max_wallets: int, via: str = ""):
         self.sensors.pop(g.wallet, None)
+        if self._bench is not None:     # earning a seat is the bench's exit
+            self._bench.promote(g.wallet, "roster")
         self.wallets[g.wallet] = {**g.as_dict(), "via": via,
                                   "label": label_for(g, via)}
         if len(self.wallets) > max_wallets:      # keep the best, drop the rest
             ranked = sorted(self.wallets.items(),
                             key=lambda kv: self._rank(kv[1]), reverse=True)
-            self.wallets = dict(ranked[:max_wallets])
+            keep = dict(ranked[:max_wallets])
+            if self._bench is not None:
+                for w in self.wallets:
+                    if w not in keep:           # cap-evicted = demoted (B1)
+                        self._bench.add(w, "roster")
+            self.wallets = keep
         self.save()
 
     def add_sensor(self, g: WalletGrade, max_sensors: int, via: str = ""):
         if g.wallet in self.wallets:
             return
         self._sensor_cap = max_sensors
+        if self._bench is not None:     # a live tier seat ends the benching
+            self._bench.promote(g.wallet, "sensor")
         self.sensors[g.wallet] = {**g.as_dict(), "via": via,
                                   "label": sensor_label_for(g, via),
                                   "at": time.time()}
@@ -604,7 +644,12 @@ class Store:
                             key=lambda kv: (kv[1].get("net_sol", 0),
                                             kv[1].get("closed_trades", 0)),
                             reverse=True)
-            self.sensors = dict(ranked[:max_sensors])
+            keep = dict(ranked[:max_sensors])
+            if self._bench is not None:
+                for w in self.sensors:
+                    if w not in keep:           # cap-evicted = demoted (B1)
+                        self._bench.add(w, "sensors")
+            self.sensors = keep
         self.save()
 
 
@@ -649,6 +694,8 @@ async def revalidate(cfg, rpc: Rpc, store: Store,
     audit = audit or NullAudit()
     # B3: revalidation is the wipe site the audit measured — arm the merge
     store._keep_entry_mcap = bool(getattr(scfg, "preserve_entry_mcap", False))
+    # B1: demotions land on the bench (None when scout.bench_enabled is off)
+    store._bench = benchmod.for_cfg(cfg)
     now = time.time()
     pool = revalpool.for_cfg(cfg)
     eff_h = (pool.effective_reval_h(scfg.revalidate_after_h,
@@ -689,8 +736,108 @@ async def revalidate(cfg, rpc: Rpc, store: Store,
         if action == "demoted":
             del store.wallets[w]
             store.record(g, False, row.get("via", ""), near=near_miss(g, scfg))
+            if store._bench is not None:
+                # B1: demotion stops being a one-way door — the wallet keeps
+                # a scheduled re-test on the bench. Benched even when the
+                # demoting grade reads `near`: a demotion outranks the
+                # watch-pool landing (its own bench re-test can still route
+                # it there in 3-4 days).
+                store._bench.add(w, "roster")
     if due:
         store.save()
+    return out
+
+
+BENCH_SWEEP_CHUNK = 25          # per-sweep ceiling: with a 15-min loop this
+                                # paces ~2,400/day max — the persisted daily
+                                # ration (scout.bench_grades_per_day) binds
+                                # long before it, so a post-downtime backlog
+                                # never becomes one giant sweep
+
+
+async def bench_sweep(cfg, store: Store, progress=None, audit=None,
+                      limit: int | None = None) -> dict:
+    """Re-test due benched wallets (B1, plan item 1). Returns counts.
+
+    Landing after a re-test:
+      full pass  -> the EXISTING adoption path: record() lands passed=True
+                    in graded.json and pops the bench row (comeback); the
+                    adoption sweeps seat it next scout cycle under the
+                    unchanged bars + insider screen (import/dune first_via
+                    rows keep their stricter A-bar in adopt_import_passers).
+      near-miss  -> the watch-tier candidate pool: record() lands the
+                    `near` mark A4's door consumes, bench row pops.
+      fail       -> stays benched; strike counted (10 straight -> monthly).
+
+    Spend rides ONLY the reval-pool spare keys (revalpool claim/ration
+    machinery) under the bench's own persisted daily ration — governor,
+    not meter (house rule): pool dry or ration spent = the sweep stops.
+    It NEVER rides the paid key; the plan's priority order sheds the bench
+    before roster re-checks by construction (revalpool rations first).
+    Benched wallets get no tracking/streaming/votes — nothing here touches
+    the tracker; only graded.json rows and the bench file move."""
+    scfg = cfg.scout
+    say = progress or (lambda *_: None)
+    audit = audit or NullAudit()
+    out = {"checked": 0, "passed": 0, "near": 0, "failed": 0}
+    b = benchmod.for_cfg(cfg)
+    if b is None:
+        return out
+    store._bench = b
+    store._keep_entry_mcap = bool(getattr(scfg, "preserve_entry_mcap", False))
+    pool = revalpool.for_cfg(cfg)
+    if pool is None:
+        say("bench: no spare-key pool (grade.spare_keys=0) — sweep idles, "
+            "the paid key is never an option here")
+        return out
+    now = time.time()
+    per_day = int(getattr(scfg, "bench_grades_per_day", 400) or 0)
+    ration = b.ration_left(per_day, now)
+    chunk = min(ration, BENCH_SWEEP_CHUNK if limit is None else int(limit))
+    if chunk <= 0:
+        return out
+    due = b.due(now, limit=chunk)
+    cache = walletcache.for_cfg(cfg)
+    for w in due:
+        grpc = pool.pick()
+        if grpc is None:
+            say("bench: spare-key rations dry — sweep waits for tomorrow")
+            break
+        depth = scfg.swaps_per_wallet * 2
+        events = await wallet_history(grpc, w, depth, max_tx=depth + 10,
+                                      max_age_s=30 * 86400, cache=cache)
+        g = grade(events, w)
+        ok = passes(g, scfg)
+        near = near_miss(g, scfg)
+        veteran = bool(b.wallets.get(w, {}).get("veteran"))
+        b.spend(1, now=time.time())     # persisted BEFORE the verdict lands
+        store.record(g, ok, "bench", near=near)   # pops the row on pass/near
+        row_g = store.graded.get(g.wallet)
+        if row_g is not None:
+            row_g["size_class"] = wallet_class(events)
+        if ok:
+            out["passed"] += 1
+        elif near:
+            out["near"] += 1
+        else:
+            b.fail(w)
+            out["failed"] += 1
+        out["checked"] += 1
+        audit.write(
+            "scout", "bench-regrade",
+            wallet=w,
+            decision="pass" if ok else "near" if near else "fail",
+            reason="bench-due",
+            evidence={"veteran": veteran,
+                      **wallet_grade_snapshot(g, events)},
+        )
+        say(f"bench {w[:6]}…: {g.closed_trades}cl {g.win_rate:.0%} "
+            f"{g.net_sol:+.2f} SOL → "
+            + ("comeback (adoption path)" if ok else
+               "watch pool" if near else "stays benched"))
+    if out["checked"]:
+        store.save()
+    b.save()
     return out
 
 
@@ -711,6 +858,9 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
     # B3 (scout.preserve_entry_mcap): record() must not wipe a stored entry
     # profile when a path that never computes one re-grades the wallet
     store._keep_entry_mcap = bool(getattr(scfg, "preserve_entry_mcap", False))
+    # B1 (scout.bench_enabled): judged-and-rejected wallets and tier
+    # evictions keep a scheduled re-test instead of vanishing
+    store._bench = benchmod.for_cfg(cfg)
     # flag-gated (scout.grade_live_sol_price): entry-mcap conversions use
     # the live SOL/USD the app already maintains, one read per run — the
     # daemon's price marks keep sources' cache warm. None = legacy $160.
@@ -860,8 +1010,9 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
                 funder = None
             verdict, vdetail = screener.verdict(w, events=events,
                                                 wallet_funder=funder)
+        near = near_miss(g, scfg)
         store.record(g, ok and not insider.is_reject(verdict),
-                     via.get(w, ""), near=near_miss(g, scfg))
+                     via.get(w, ""), near=near)
         # market-structure spec §1: size identity rides every grade record
         row_g = getattr(store, "graded", {}).get(g.wallet)
         if row_g is not None:
@@ -878,6 +1029,19 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
         elif not ok and (sensor_candidate(g, scfg)
                          or (slow and passes(g, scfg))):
             store.add_sensor(g, scfg.max_sensors, via.get(w, ""))
+        # bench intake (B1): a wallet that failed the bar and seated no tier
+        # keeps a scheduled re-test instead of vanishing. Near-misses are
+        # NOT benched — they live in the watch-tier candidate pool (the
+        # `near` mark A4's door consumes), and benched wallets are barred
+        # from watch seats, so benching them would starve the very pool
+        # they feed. Bar-passers rejected by the insider screen aren't
+        # bench material either: they didn't fail grading, the screen
+        # holds its own line at every adoption.
+        if (store._bench is not None and not passes(g, scfg) and not near
+                and g.wallet not in store.wallets
+                and g.wallet not in store.sensors
+                and g.wallet not in store.slow):
+            store._bench.add(g.wallet, "grade")
         decision = ("track" if rostered else
                     "reject" if ok and insider.is_reject(verdict) else
                     "sensor" if g.wallet in store.sensors else

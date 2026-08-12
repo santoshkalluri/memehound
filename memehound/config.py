@@ -227,6 +227,20 @@ DEFAULTS = {
                                     # early_entry_mcap — 152/152 roster rows
                                     # had lost their profile). False =
                                     # legacy wipe, today's behavior exactly.
+        "bench_enabled": False,     # B1: grading rejects + tier demotions
+                                    # (roster/slow/sensors/watch) join
+                                    # data/bench.json for scheduled re-tests
+                                    # every 3-4 days (jittered per wallet;
+                                    # 10 straight fails → monthly; any pass
+                                    # fully re-enters). Benched wallets get
+                                    # no tracking/streaming/votes. False =
+                                    # legacy: rejects/demotions vanish.
+        "bench_grades_per_day": 400,  # bench sweep's OWN persisted daily
+                                    # ration (governor, not meter — counter
+                                    # survives restarts); spends only
+                                    # reval-pool spare-key rations, never
+                                    # the paid key. The 100k master
+                                    # governor is Phase C.
         "auto_every_min": 20,       # rerun scout inside `watch` this often (0 = off)
         "ear_grade_per_run": 0,     # ear-arrival grading batch (0 = off): never-
                                     # judged TG/Cielo wallets from the bridge's

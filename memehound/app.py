@@ -16,7 +16,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from . import (__version__, brief, config, confluence,
+from . import (__version__, bench as bench_mod, brief, config, confluence,
                diagnostics as diag_mod,
                scout as scout_mod, selfreload, sources as S, ui,
                wallet_control, walletcache)
@@ -1593,6 +1593,11 @@ class App:
         self.scanner.v2hot.log = self.log
         self.tracker = Tracker(cfg, self.rpc, audit=self.audit)
         self.store = scout_mod.Store(cfg.data_dir)
+        # B1 (scout.bench_enabled): the bench rides this store's save/add
+        # paths for the whole process lifetime — tier evictions land there
+        # instead of vanishing, passes recorded anywhere are comebacks.
+        # None = flag off = legacy drop-and-forget, byte for byte.
+        self.store._bench = bench_mod.for_cfg(cfg)
         self.traderdb = TraderDB(self.store.graded)
         self.scanner.enricher.traderdb = self.traderdb
         self.clusters = Clusters(os.path.join(cfg.data_dir, "clusters.json"))
@@ -1680,6 +1685,13 @@ class App:
         self.watch_wallets: set[str] = set()
         already = (set(self.store.wallets) | self.sensor_wallets
                    | self.slow_wallets | set(cfg.tracked_wallets or []))
+        # B1: benched wallets get NO ears — bar them from watch seats. Their
+        # graded rows can still read `near` (a demotion outranks the watch
+        # landing), so without this the door would re-seat them; the bench's
+        # own re-test is their only road back (a near landing pops the bench
+        # row first, THEN the pool may seat it).
+        if self.store._bench is not None:
+            already |= set(self.store._bench.wallets)
         n_watch = int(getattr(cfg.tracker, "watch_tier_max", 0) or 0)
         if n_watch > 0:
             active_days = float(getattr(cfg.tracker,
@@ -1728,6 +1740,14 @@ class App:
                      + (", near-miss door" if near_only else "")
                      + (f", {n_active} active<={active_days:g}d"
                         if active_days > 0 else "") + ")")
+            # B1: an incumbent that lost its seat this selection is a
+            # watch-tier demotion — it joins the bench for a scheduled
+            # re-test instead of silently falling off every list.
+            if self.store._bench is not None and incumbents:
+                for w in incumbents:
+                    if w not in self.watch_wallets:
+                        self.store._bench.add(w, "watch")
+                self.store._bench.save()
             # export the ACTUAL picks: v2's Cielo allocator prefers this file
             # over its net_sol mirror, which can't reproduce activity ranking
             try:
@@ -3179,6 +3199,35 @@ class App:
                 except Exception as e:
                     self.log(f"scout error: {e!r}")
 
+        async def bench_loop():
+            """B1 (plan-grader-overhaul item 1): re-test the bench on its
+            jittered per-wallet cadence. The sweep spends ONLY reval-pool
+            spare-key rations under its own persisted daily governor
+            (scout.bench_grades_per_day); landings ride record() — pass →
+            adoption path, near → watch pool, fail → stays benched. Inert
+            unless scout.bench_enabled."""
+            if not bool(getattr(self.cfg.scout, "bench_enabled", False)):
+                return
+            every = 15 * 60         # the per-wallet clocks pace the load;
+                                    # this only bounds detection latency
+            while not stop.is_set():
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=every)
+                    return
+                except asyncio.TimeoutError:
+                    pass
+                try:
+                    res = await scout_mod.bench_sweep(
+                        self.cfg, self.store, progress=self.log,
+                        audit=self.audit)
+                    if res.get("checked"):
+                        self.log(f"🪑 bench sweep: {res['checked']} re-tested "
+                                 f"— {res['passed']} comeback(s), "
+                                 f"{res['near']} to the watch pool, "
+                                 f"{res['failed']} stay benched")
+                except Exception as e:
+                    self.log(f"bench sweep error: {e!r}")
+
         async def ear_grader_loop():
             """Ear arrivals (GMGN TG / Cielo → v2 Wallet Book) flow into the
             grading queue via the bridge's ear-ungraded export. The ears were
@@ -3508,6 +3557,7 @@ class App:
                  asyncio.create_task(self.tracker.run(stop)),
                  asyncio.create_task(scout_loop()),
                  asyncio.create_task(ear_grader_loop()),
+                 asyncio.create_task(bench_loop()),
                  asyncio.create_task(tick_loop()),
                  asyncio.create_task(ui_command_loop())]
         # position warden (warden.enabled + alchemy.warden_url): re-verifies
@@ -4462,12 +4512,20 @@ async def grade_wallets(app, wallets: list[str], *, rpc=None, progress=None,
                 continue
             g = scout_mod.grade(events, w)
             ok = scout_mod.passes(g, scfg)
-            app.store.record(g, ok, via,
-                             near=scout_mod.near_miss(g, scfg))
+            near = scout_mod.near_miss(g, scfg)
+            app.store.record(g, ok, via, near=near)
             from .marketstructure import wallet_class
             row = getattr(app.store, "graded", {}).get(g.wallet)
             if row is not None:
                 row["size_class"] = wallet_class(events)
+            # B1 bench intake: an import/ear reject that seated no tier
+            # keeps a scheduled re-test; near-misses live in the watch-tier
+            # candidate pool instead (the `near` mark A4's door consumes)
+            if (app.store._bench is not None and not ok and not near
+                    and w not in app.store.wallets
+                    and w not in app.store.sensors
+                    and w not in app.store.slow):
+                app.store._bench.add(w, "grade")
             app.store.save()
             stats["graded"] += 1
             stats["positive"] += int(g.net_sol > 0 and g.closed_trades)
