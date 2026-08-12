@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
+import stat as stat_module
 import subprocess
 import time
 from dataclasses import dataclass, replace
@@ -24,8 +25,7 @@ _SHOW_PROPERTY = (
 GMGN_ROW_STALE_S = 2.0 * 30
 GMGN_CURSOR_STALE_S = 3.0 * 10
 GMGN_BACKLOG_ROWS = 100
-GMGN_COVERAGE_WINDOW_S = 5 * 60.0
-GMGN_COVERAGE_ROWS = 5_000
+CLOCK_FUTURE_TOLERANCE_S = 5.0
 
 # v2 rewrites its small transport exports every 60s when it has dirty state.
 # This remains migration readiness, not a live-input alarm, until migration.
@@ -98,48 +98,88 @@ def _readonly_db(path: str | Path) -> sqlite3.Connection:
     return con
 
 
+def _future_seconds(timestamp: float, now: float) -> float | None:
+    ahead = timestamp - now
+    return ahead if ahead > CLOCK_FUTURE_TOLERANCE_S else None
+
+
 def probe_gmgn_collector(db_path: str | Path, *,
                          now: float | None = None) -> WorkProbeResult:
-    """Read the newest bounded collector window and its wallet coverage."""
+    """Read successful-request coverage, never quiet business-event arrival."""
     now = time.time() if now is None else now
     path = Path(db_path)
     if not path.is_file():
         return WorkProbeResult(None, "fail", "collector db missing")
     try:
         with _readonly_db(path) as con:
-            latest, wallets = con.execute(
-                "select max(received_at_ms), "
-                "count(distinct case when received_at_ms >= ? then wallet end) "
-                "from (select received_at_ms, wallet from wallet_trades "
-                "order by rowid desc limit ?)",
-                ((now - GMGN_COVERAGE_WINDOW_S) * 1000,
-                 GMGN_COVERAGE_ROWS),
+            tables = {row[0] for row in con.execute(
+                "select name from sqlite_master where type='table' and "
+                "name in ('wallet_coverage','collector_groups')")}
+            if tables != {"wallet_coverage", "collector_groups"}:
+                return WorkProbeResult(
+                    None, "warn",
+                    "coverage unavailable (old schema); migration readiness")
+            wallet_count, wallet_min, wallet_max = con.execute(
+                "select count(*), min(last_successful_request_ms), "
+                "max(last_successful_request_ms) from wallet_coverage"
+            ).fetchone()
+            (group_count, covered_groups, group_min, group_max,
+             group_errors) = con.execute(
+                "select count(*), count(last_successful_coverage_ms), "
+                "min(last_successful_coverage_ms), "
+                "max(last_successful_coverage_ms), "
+                "sum(case when last_error is not null then 1 else 0 end) "
+                "from collector_groups"
             ).fetchone()
     except sqlite3.Error as exc:
         return WorkProbeResult(
             None, "fail", f"collector db unreadable: {type(exc).__name__}")
-    if latest is None:
-        return WorkProbeResult(None, "fail", "collector db empty")
+    if not wallet_count or not group_count:
+        return WorkProbeResult(
+            None, "warn", "coverage unavailable (empty coverage tables)")
+    if covered_groups != group_count:
+        return WorkProbeResult(
+            None, "fail",
+            f"group coverage incomplete: {covered_groups}/{group_count}")
     try:
-        last_output_at = float(latest) / 1000.0
+        timestamps = [float(value) / 1000.0 for value in
+                      (wallet_min, wallet_max, group_min, group_max)]
     except (TypeError, ValueError, OverflowError):
-        return WorkProbeResult(None, "fail", "collector last row timestamp invalid")
-    if not math.isfinite(last_output_at):
-        return WorkProbeResult(None, "fail", "collector last row timestamp invalid")
-    age = _age_s(last_output_at, now)
-    coverage = f"{int(wallets or 0)} wallets/5m"
+        return WorkProbeResult(None, "fail", "collector coverage timestamp invalid")
+    if not all(math.isfinite(value) for value in timestamps):
+        return WorkProbeResult(None, "fail", "collector coverage timestamp invalid")
+    future = max(filter(None, (_future_seconds(value, now)
+                               for value in timestamps)), default=None)
+    if future is not None:
+        return WorkProbeResult(
+            max(timestamps), "fail",
+            f"collector coverage timestamp {_age_text(future)} in future")
+    oldest = min(timestamps)
+    newest = max(timestamps)
+    age = _age_s(oldest, now)
+    coverage = f"{wallet_count} wallets/{group_count} groups covered"
+    if group_errors:
+        return WorkProbeResult(
+            newest, "fail", f"{group_errors} collector groups have errors; "
+            f"{coverage}")
     if age > GMGN_ROW_STALE_S:
         return WorkProbeResult(
-            last_output_at, "fail",
-            f"last row {_age_text(age)} old; {coverage}")
+            newest, "fail",
+            f"oldest coverage {_age_text(age)} old; {coverage}")
     return WorkProbeResult(
-        last_output_at, "ok", f"last row {_age_text(age)} old; {coverage}")
+        newest, "ok", f"oldest coverage {_age_text(age)} old; {coverage}")
+
+
+def _regular_file_stat(path: Path):
+    info = path.stat()
+    if not stat_module.S_ISREG(info.st_mode):
+        raise ValueError("not a regular file")
+    return info
 
 
 def _read_small_json(path: Path, max_bytes: int = 64 * 1024) -> dict:
-    if not path.is_file():
-        raise FileNotFoundError(path)
-    if path.stat().st_size > max_bytes:
+    info = _regular_file_stat(path)
+    if info.st_size > max_bytes:
         raise ValueError("artifact too large")
     value = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(value, dict):
@@ -168,6 +208,11 @@ def probe_gmgn_bridge(db_path: str | Path, state_path: str | Path, *,
         return WorkProbeResult(None, "fail", "cursor state invalid")
     if rowid < 0 or not math.isfinite(updated_at):
         return WorkProbeResult(None, "fail", "cursor state invalid")
+    future = _future_seconds(updated_at, now)
+    if future is not None:
+        return WorkProbeResult(
+            updated_at, "fail",
+            f"cursor timestamp {_age_text(future)} in future")
     pending_received_at = None
     try:
         with _readonly_db(db) as con:
@@ -190,6 +235,12 @@ def probe_gmgn_bridge(db_path: str | Path, state_path: str | Path, *,
     if backlog > GMGN_BACKLOG_ROWS:
         return WorkProbeResult(
             updated_at, "fail", f"cursor {backlog} rows behind")
+    pending_future = (_future_seconds(pending_received_at, now)
+                      if pending_received_at is not None else None)
+    if pending_future is not None:
+        return WorkProbeResult(
+            updated_at, "fail",
+            f"pending row timestamp {_age_text(pending_future)} in future")
     pending_age = (_age_s(pending_received_at, now)
                    if pending_received_at is not None
                    and math.isfinite(pending_received_at) else age)
@@ -211,13 +262,102 @@ def probe_file_heartbeat(path: str | Path, *, now: float | None = None,
     """Classify an artifact whose writer explicitly refreshes it on cadence."""
     now = time.time() if now is None else now
     try:
-        modified = Path(path).stat().st_mtime
-    except OSError:
+        modified = _regular_file_stat(Path(path)).st_mtime
+    except FileNotFoundError:
         return WorkProbeResult(None, missing_severity, f"{label} missing")
+    except ValueError:
+        return WorkProbeResult(
+            None, missing_severity, f"{label} not a regular file")
+    except OSError:
+        return WorkProbeResult(None, missing_severity, f"{label} unreadable")
+    future = _future_seconds(modified, now)
+    if future is not None:
+        return WorkProbeResult(
+            modified, stale_severity,
+            f"{label} timestamp {_age_text(future)} in future")
     age = _age_s(modified, now)
     severity = stale_severity if age > stale_s else "ok"
     return WorkProbeResult(
         modified, severity, f"{label} {_age_text(age)} old")
+
+
+def probe_json_heartbeat(path: str | Path, *, now: float | None = None,
+                         stale_s: float, label: str,
+                         max_bytes: int = 8 * 1024 * 1024) -> WorkProbeResult:
+    """Require a bounded JSON-object artifact before trusting its mtime."""
+    try:
+        _read_small_json(Path(path), max_bytes=max_bytes)
+    except FileNotFoundError:
+        return WorkProbeResult(None, "fail", f"{label} missing")
+    except (OSError, ValueError, json.JSONDecodeError, UnicodeError):
+        return WorkProbeResult(None, "fail", f"{label} invalid")
+    return probe_file_heartbeat(
+        path, now=now, stale_s=stale_s, label=label)
+
+
+def probe_jsonl_heartbeat(path: str | Path, *, now: float | None = None,
+                          stale_s: float, label: str,
+                          tail_bytes: int = 64 * 1024) -> WorkProbeResult:
+    """Validate the latest complete JSONL record with a bounded tail read."""
+    source = Path(path)
+    try:
+        info = _regular_file_stat(source)
+        with source.open("rb") as fh:
+            fh.seek(max(0, info.st_size - tail_bytes))
+            tail = fh.read(tail_bytes)
+        lines = [line for line in tail.splitlines() if line.strip()]
+        if not lines or not isinstance(json.loads(lines[-1]), dict):
+            raise ValueError("invalid JSONL tail")
+    except FileNotFoundError:
+        return WorkProbeResult(None, "fail", f"{label} missing")
+    except (OSError, ValueError, json.JSONDecodeError, UnicodeError):
+        return WorkProbeResult(None, "fail", f"{label} invalid")
+    return probe_file_heartbeat(
+        source, now=now, stale_s=stale_s, label=label)
+
+
+def probe_gmgn_x_bridge_status(path: str | Path, *,
+                               now: float | None = None) -> WorkProbeResult:
+    """Validate the bridge's current scan result, not merely its fresh mtime."""
+    now = time.time() if now is None else now
+    source = Path(path)
+    try:
+        status = _read_small_json(source)
+    except FileNotFoundError:
+        return WorkProbeResult(None, "fail", "bridge status missing")
+    except (OSError, ValueError, json.JSONDecodeError, UnicodeError):
+        return WorkProbeResult(None, "fail", "bridge status invalid")
+    freshness = probe_file_heartbeat(
+        source, now=now, stale_s=GMGN_X_BRIDGE_STATUS_STALE_S,
+        label="bridge status")
+    if freshness.severity != "ok":
+        return freshness
+    scan = status.get("last_scan")
+    if not isinstance(scan, dict):
+        return WorkProbeResult(
+            freshness.last_output_at, "fail", "bridge status missing last_scan")
+    try:
+        errors = int(scan["errors"])
+        scanned = int(scan["scanned_dbs"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return WorkProbeResult(
+            freshness.last_output_at, "fail", "bridge status invalid last_scan")
+    if errors:
+        return WorkProbeResult(
+            freshness.last_output_at, "fail",
+            f"bridge current scan errors {errors}")
+    if scanned <= 0:
+        return WorkProbeResult(
+            freshness.last_output_at, "fail", "bridge no sources scanned")
+    if status.get("last_error"):
+        return WorkProbeResult(
+            freshness.last_output_at, "fail",
+            f"bridge last error: {status['last_error']}")
+    return WorkProbeResult(
+        freshness.last_output_at, "ok",
+        f"bridge status "
+        f"{_age_text(_age_s(freshness.last_output_at, now))} old; "
+        f"{scanned} sources scanned")
 
 
 def probe_dynamic_export(path: str | Path, *,
@@ -226,7 +366,7 @@ def probe_dynamic_export(path: str | Path, *,
     now = time.time() if now is None else now
     export = Path(path)
     try:
-        stat = export.stat()
+        stat = _regular_file_stat(export)
         if stat.st_size > 1024 * 1024:
             raise ValueError("too large")
         wallets = [line.strip() for line in export.read_text(
@@ -237,6 +377,12 @@ def probe_dynamic_export(path: str | Path, *,
     except (OSError, UnicodeError, ValueError):
         return WorkProbeResult(
             None, "warn", "migration export unreadable; static experiment active")
+    future = _future_seconds(stat.st_mtime, now)
+    if future is not None:
+        return WorkProbeResult(
+            stat.st_mtime, "warn",
+            f"migration export timestamp {_age_text(future)} in future; "
+            "static experiment active")
     age = _age_s(stat.st_mtime, now)
     count = len(set(wallets))
     if not count:
@@ -380,28 +526,47 @@ def _heartbeat(relative: str, stale_s: float,
     return probe
 
 
+def _json_heartbeat(relative: str, stale_s: float,
+                    label: str) -> WorkProbe:
+    def probe(root: Path, now: float) -> WorkProbeResult:
+        return probe_json_heartbeat(
+            root / relative, now=now, stale_s=stale_s, label=label)
+    return probe
+
+
+def _jsonl_heartbeat(relative: str, stale_s: float,
+                     label: str) -> WorkProbe:
+    def probe(root: Path, now: float) -> WorkProbeResult:
+        return probe_jsonl_heartbeat(
+            root / relative, now=now, stale_s=stale_s, label=label)
+    return probe
+
+
+def _gmgn_x_bridge_work(root: Path, now: float) -> WorkProbeResult:
+    return probe_gmgn_x_bridge_status(
+        root / "data/gmgn_x_bridge/status.json", now=now)
+
+
 # Only continuous services with a source-declared, cadence-driven artifact
 # belong here. Event-only files (Discord deliveries, trades, launches, etc.)
 # are intentionally absent: quiet business activity is not a stalled worker.
 WORK_PROBES: Mapping[str, WorkProbe] = {
     "gmgn-wallet.service": _collector_work,
-    "memehound-agbook.service": _heartbeat(
+    "memehound-agbook.service": _json_heartbeat(
         "data/agbook-state.json", AGBOOK_STATE_STALE_S, "grader state"),
-    "memehound-cielo-telegram-listener.service": _heartbeat(
+    "memehound-cielo-telegram-listener.service": _json_heartbeat(
         "data/cielo-listener-heartbeat.json", CIELO_HEARTBEAT_STALE_S,
         "Telegram round-trip heartbeat"),
     "memehound-gmgn-telegram.service": _heartbeat(
         "data/ag-alerts.heartbeat", GMGN_TELEGRAM_HEARTBEAT_STALE_S,
         "adapter heartbeat"),
     "memehound-gmgn-wallet-bridge.service": _wallet_bridge_work,
-    "memehound-gmgn-x-bridge.service": _heartbeat(
-        "data/gmgn_x_bridge/status.json", GMGN_X_BRIDGE_STATUS_STALE_S,
-        "bridge status"),
+    "memehound-gmgn-x-bridge.service": _gmgn_x_bridge_work,
     "memehound-v2-bridge.service": _export_work,
-    "memehound-walletminer.service": _heartbeat(
+    "memehound-walletminer.service": _jsonl_heartbeat(
         "data/coin-winners-runs.jsonl", WALLETMINER_HEARTBEAT_STALE_S,
         "job heartbeat"),
-    "memehound.service": _heartbeat(
+    "memehound.service": _json_heartbeat(
         "data/radar.json", MAIN_RADAR_STALE_S, "radar heartbeat"),
 }
 
@@ -424,23 +589,27 @@ class ServiceHealthMonitor:
                  manifest_path: str | Path | None = None,
                  unit_dir: str | Path | None = None,
                  runner: Callable = subprocess.run,
-                 work_probes: Mapping[str, WorkProbe] = WORK_PROBES) -> None:
+                 work_probes: Mapping[str, WorkProbe] = WORK_PROBES,
+                 clock: Callable[[], float] = time.time) -> None:
         self.repo_root = Path(repo_root or Path(__file__).resolve().parent.parent)
         self.manifest_path = Path(
             manifest_path or self.repo_root / "systemd/units-manifest.json")
         self.unit_dir = Path(unit_dir or Path.home() / ".config/systemd/user")
         self.runner = runner
         self.work_probes = work_probes
+        self.clock = clock
         self._previous_restarts: dict[str, int] = {}
 
     def get(self, now: float | None = None) -> HealthSnapshot:
-        checked_at = time.time() if now is None else now
         specs = load_manifest(self.manifest_path, self.repo_root)
         command = ["systemctl", "--user", "show",
                    *(spec.name for spec in specs), _SHOW_PROPERTY]
         checked = self.runner(command, capture_output=True, text=True)
         runtime = _parse_show(getattr(checked, "stdout", ""))
         drift = compare_files(specs, self.repo_root, self.unit_dir)
+        # Systemd and drift reads may block. Observe freshness only after both
+        # complete so their latency cannot make stale artifacts look fresh.
+        checked_at = self.clock() if now is None else now
 
         rows = []
         for spec in specs:

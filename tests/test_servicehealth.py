@@ -28,6 +28,8 @@ from memehound.servicehealth import (
     probe_file_heartbeat,
     probe_gmgn_bridge,
     probe_gmgn_collector,
+    probe_gmgn_x_bridge_status,
+    probe_json_heartbeat,
 )
 
 
@@ -35,7 +37,9 @@ NOW = 1_800_000_000.0
 
 
 def _make_wallet_db(tmp_path: Path, *, received_at_ms: float | None = None,
-                    row_count: int = 1, wallets: int = 1) -> Path:
+                    row_count: int = 1, wallets: int = 1,
+                    coverage_at_ms: float | None = None,
+                    group_coverage_at_ms: float | None = None) -> Path:
     path = tmp_path / "wallets.db"
     con = sqlite3.connect(path)
     con.execute("create table wallet_trades (wallet text, received_at_ms integer)")
@@ -44,6 +48,24 @@ def _make_wallet_db(tmp_path: Path, *, received_at_ms: float | None = None,
         "insert into wallet_trades values (?, ?)",
         ((f"wallet-{i % wallets}", received_at_ms) for i in range(row_count)),
     )
+    if coverage_at_ms is not None:
+        con.executescript("""
+            create table wallet_coverage (
+              wallet text primary key, group_id text not null,
+              last_successful_request_ms integer not null);
+            create table collector_groups (
+              group_id text primary key,
+              last_successful_coverage_ms integer, last_error text);
+        """)
+        group_at = (coverage_at_ms if group_coverage_at_ms is None
+                    else group_coverage_at_ms)
+        con.execute("insert into collector_groups values (?, ?, NULL)",
+                    ("group-1", group_at))
+        con.executemany(
+            "insert into wallet_coverage values (?, ?, ?)",
+            ((f"covered-{i}", "group-1", coverage_at_ms)
+             for i in range(wallets)),
+        )
     con.commit()
     con.close()
     return path
@@ -160,49 +182,82 @@ def test_work_thresholds_are_derived_from_service_cadences():
     assert MAIN_RADAR_STALE_S == 180.0  # 45s scan x 4
 
 
-def test_running_collector_is_red_when_rows_are_stale(tmp_path):
-    db = _make_wallet_db(
-        tmp_path, received_at_ms=(NOW - 90) * 1000, row_count=3)
+def test_running_collector_is_red_when_wallet_coverage_is_stale(tmp_path):
+    db = _make_wallet_db(tmp_path, row_count=0, wallets=3,
+                         coverage_at_ms=(NOW - 90) * 1000)
 
     result = probe_gmgn_collector(db, now=NOW)
 
     assert result.severity == "fail"
-    assert "last row" in result.reason
+    assert "oldest coverage" in result.reason
     assert result.last_output_at == NOW - 90
 
 
-def test_collector_reports_fresh_row_and_recent_distinct_wallet_coverage(tmp_path):
-    db = _make_wallet_db(
-        tmp_path, received_at_ms=(NOW - 5) * 1000, row_count=6, wallets=3)
+def test_collector_is_green_when_quiet_wallets_were_successfully_covered(tmp_path):
+    db = _make_wallet_db(tmp_path, row_count=0, wallets=3,
+                         coverage_at_ms=(NOW - 5) * 1000)
 
     result = probe_gmgn_collector(db, now=NOW)
 
     assert result.severity == "ok"
-    assert "3 wallets/5m" in result.reason
+    assert "3 wallets/1 groups covered" in result.reason
     assert result.last_output_at == NOW - 5
 
 
-def test_collector_recent_coverage_query_is_bounded_to_latest_rows(tmp_path):
-    db = _make_wallet_db(tmp_path, received_at_ms=(NOW - 5) * 1000,
-                         row_count=5_001, wallets=5_001)
-
-    result = probe_gmgn_collector(db, now=NOW)
-
-    assert result.severity == "ok"
-    assert "5000 wallets/5m" in result.reason
-
-
-@pytest.mark.parametrize("kind", ["missing", "empty"])
-def test_collector_is_red_without_an_authoritative_row(tmp_path, kind):
-    db = tmp_path / "wallets.db"
-    if kind == "empty":
-        _make_wallet_db(tmp_path, row_count=0)
+def test_collector_fails_when_one_wallet_coverage_is_stale(tmp_path):
+    db = _make_wallet_db(tmp_path, row_count=0, wallets=3,
+                         coverage_at_ms=(NOW - 5) * 1000)
+    con = sqlite3.connect(db)
+    con.execute("update wallet_coverage set last_successful_request_ms=? "
+                "where wallet='covered-0'", ((NOW - 90) * 1000,))
+    con.commit()
+    con.close()
 
     result = probe_gmgn_collector(db, now=NOW)
 
     assert result.severity == "fail"
-    assert kind in result.reason
+    assert "oldest coverage 90s old" in result.reason
+
+
+def test_collector_fails_when_group_coverage_is_stale(tmp_path):
+    db = _make_wallet_db(
+        tmp_path, row_count=0, wallets=3,
+        coverage_at_ms=(NOW - 5) * 1000,
+        group_coverage_at_ms=(NOW - 90) * 1000)
+
+    result = probe_gmgn_collector(db, now=NOW)
+
+    assert result.severity == "fail"
+    assert "oldest coverage 90s old" in result.reason
+
+
+def test_collector_old_schema_warns_that_coverage_is_unavailable(tmp_path):
+    db = _make_wallet_db(tmp_path, row_count=20,
+                         received_at_ms=(NOW - 90) * 1000)
+
+    result = probe_gmgn_collector(db, now=NOW)
+
+    assert result.severity == "warn"
+    assert "coverage unavailable" in result.reason
+    assert "old schema" in result.reason
     assert result.last_output_at is None
+
+
+def test_collector_is_red_when_database_is_missing(tmp_path):
+    result = probe_gmgn_collector(tmp_path / "missing.db", now=NOW)
+
+    assert result.severity == "fail"
+    assert result.reason == "collector db missing"
+
+
+def test_collector_rejects_future_coverage_timestamp(tmp_path):
+    db = _make_wallet_db(tmp_path, row_count=0, wallets=3,
+                         coverage_at_ms=(NOW + 30) * 1000)
+
+    result = probe_gmgn_collector(db, now=NOW)
+
+    assert result.severity == "fail"
+    assert "30s in future" in result.reason
 
 
 def test_bridge_cursor_backlog_is_red(tmp_path):
@@ -312,6 +367,92 @@ def test_durable_heartbeat_uses_file_mtime_not_quiet_business_events(tmp_path):
     assert stale.severity == "fail"
     assert "scan heartbeat 31s old" in stale.reason
     assert fresh.severity == "ok"
+
+
+def test_heartbeat_rejects_directory_and_far_future_mtime(tmp_path):
+    directory = tmp_path / "heartbeat"
+    directory.mkdir()
+    future = tmp_path / "future"
+    future.write_text("")
+    os.utime(future, (NOW + 30,) * 2)
+
+    not_file = probe_file_heartbeat(
+        directory, now=NOW, stale_s=60, label="heartbeat")
+    future_result = probe_file_heartbeat(
+        future, now=NOW, stale_s=60, label="heartbeat")
+
+    assert not_file.severity == "fail"
+    assert "not a regular file" in not_file.reason
+    assert future_result.severity == "fail"
+    assert "30s in future" in future_result.reason
+
+
+def test_json_heartbeat_requires_bounded_object(tmp_path):
+    invalid = tmp_path / "invalid.json"
+    invalid.write_text("not json")
+    array = tmp_path / "array.json"
+    array.write_text("[]")
+
+    for path in (invalid, array):
+        result = probe_json_heartbeat(
+            path, now=NOW, stale_s=60, label="status")
+        assert result.severity == "fail"
+        assert "invalid" in result.reason
+
+
+def test_touched_empty_ag_heartbeat_remains_a_valid_mtime_contract(tmp_path):
+    heartbeat = tmp_path / "ag-alerts.heartbeat"
+    heartbeat.touch()
+    os.utime(heartbeat, (NOW, NOW))
+
+    result = probe_file_heartbeat(
+        heartbeat, now=NOW, stale_s=60, label="adapter heartbeat")
+
+    assert result.severity == "ok"
+
+
+@pytest.mark.parametrize("status,reason", [
+    ({"last_scan": {"errors": 1, "scanned_dbs": 2}, "last_error": None},
+     "current scan errors 1"),
+    ({"last_scan": {"errors": 0, "scanned_dbs": 0}, "last_error": None},
+     "no sources scanned"),
+    ({"last_scan": {"errors": 0, "scanned_dbs": 2},
+      "last_error": "database is locked"}, "database is locked"),
+])
+def test_gmgn_x_bridge_status_fails_on_semantic_error(tmp_path, status, reason):
+    path = tmp_path / "status.json"
+    path.write_text(json.dumps(status))
+    os.utime(path, (NOW, NOW))
+
+    result = probe_gmgn_x_bridge_status(path, now=NOW)
+
+    assert result.severity == "fail"
+    assert reason in result.reason
+
+
+def test_gmgn_x_bridge_status_is_green_only_for_fresh_successful_scan(tmp_path):
+    path = tmp_path / "status.json"
+    path.write_text(json.dumps({
+        "last_scan": {"errors": 0, "scanned_dbs": 2},
+        "last_error": None,
+    }))
+    os.utime(path, (NOW - 2, NOW - 2))
+
+    result = probe_gmgn_x_bridge_status(path, now=NOW)
+
+    assert result.severity == "ok"
+    assert "2 sources scanned" in result.reason
+
+
+def test_gmgn_x_bridge_status_rejects_fresh_invalid_json(tmp_path):
+    path = tmp_path / "status.json"
+    path.write_text("not json")
+    os.utime(path, (NOW, NOW))
+
+    result = probe_gmgn_x_bridge_status(path, now=NOW)
+
+    assert result.severity == "fail"
+    assert result.reason == "bridge status invalid"
 
 
 def test_main_service_probe_uses_radar_heartbeat_not_quiet_event_log(tmp_path):
@@ -503,6 +644,40 @@ def test_monitor_fails_running_service_when_its_work_probe_is_stale(tmp_path):
     assert row.severity == "fail"
     assert row.last_output_at == NOW - 90
     assert row.reason == "running; last row 90s old"
+
+
+def test_monitor_observes_work_after_slow_systemd_and_drift_reads(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    specs = [{"name": "worker.service", "source": "systemd/worker.service",
+              "expected_state": "enabled"}]
+    _write_manifest(root, specs)
+    installed = tmp_path / "installed"
+    installed.mkdir()
+    (installed / "worker.service").write_text("[Service]\nExecStart=/bin/true\n")
+    observed = []
+
+    def probe(_root, now):
+        observed.append(now)
+        return WorkProbeResult(now, "ok", "heartbeat 0s old")
+
+    clock_state = {"now": 100.0}
+
+    def slow_runner(argv, **kwargs):
+        clock_state["now"] = 200.0
+        return subprocess.CompletedProcess(
+            argv, 0, _show_output(_unit(Id="worker.service")), "")
+
+    monitor = ServiceHealthMonitor(
+        repo_root=root, unit_dir=installed,
+        runner=slow_runner,
+        work_probes={"worker.service": probe},
+        clock=lambda: clock_state["now"])
+
+    snapshot = monitor.get()
+
+    assert observed == [200.0]
+    assert snapshot.checked_at == 200.0
 
 
 def test_monitor_reports_work_na_without_claiming_semantic_health(tmp_path):
