@@ -506,6 +506,50 @@ def _activity(data_dir: str, keep: int = 12) -> Panel:
                  title_align="left", border_style="bright_black")
 
 
+def _service_output_age(checked_at: float,
+                        last_output_at: float | None) -> str:
+    if last_output_at is None:
+        return "never"
+    age_s = max(0.0, checked_at - last_output_at)
+    if age_s < 60:
+        return f"{age_s:.0f}s"
+    if age_s < 3600:
+        return f"{age_s / 60:.0f}m"
+    if age_s < 86400:
+        return f"{age_s / 3600:.1f}h"
+    return f"{age_s / 86400:.1f}d"
+
+
+def service_health_panel(snapshot) -> Panel:
+    """Complete service inventory; the live Layout supplies the viewport."""
+    table = Table(box=None, expand=True, pad_edge=False, padding=(0, 1))
+    table.add_column("unit", style="bold", no_wrap=True, ratio=3)
+    table.add_column("expected", no_wrap=True, ratio=1)
+    table.add_column("actual", no_wrap=True, ratio=2)
+    table.add_column("restarts", justify="right", no_wrap=True, width=8)
+    table.add_column("last useful output", justify="right", no_wrap=True,
+                     width=18)
+    table.add_column("status / reason", overflow="fold", ratio=4)
+    severity_order = {"fail": 0, "warn": 1, "ok": 2}
+    status_style = {"fail": "bold red", "warn": "yellow", "ok": "green"}
+    rows = sorted(snapshot.rows,
+                  key=lambda row: (severity_order.get(row.severity, 3),
+                                   row.name))
+    for row in rows:
+        table.add_row(
+            str(row.name), str(row.expected), str(row.actual),
+            str(row.restarts),
+            _service_output_age(snapshot.checked_at, row.last_output_at),
+            Text(f"{str(row.severity).upper()}  {row.reason}",
+                 style=status_style.get(row.severity, "white")),
+        )
+    return Panel(
+        table, box=box.ROUNDED,
+        title=f"[bold]SERVICES[/] [bright_black]{len(rows)} manifest units · "
+              "failures first[/]",
+        title_align="left", border_style="bright_black")
+
+
 # ------------------------------------------------------------------ frame
 def build_pulse(data_dir: str, cfg, height: int | None = None, health=None) -> Layout:
     """height = console rows; the low panels stretch to fill them so the
@@ -517,6 +561,9 @@ def build_pulse(data_dir: str, cfg, height: int | None = None, health=None) -> L
     rows = [Layout(_header(data_dir, cfg), name="header", size=3)]
     if health is not None:
         rows.append(Layout(service_health_banner(health), name="health", size=1))
+        service_rows = min(len(health.rows) + 4, max(10, height // 2))
+        rows.append(Layout(service_health_panel(health), name="services",
+                           size=service_rows))
     rows.extend((Layout(name="mid", size=mid), Layout(name="low")))
     root.split_column(*rows)
     root["mid"].split_row(
