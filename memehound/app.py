@@ -710,7 +710,12 @@ def _trade_mouse_action_after_key(page: str | int | None, key: str,
 
 def _service_scroll_after_key(scroll: int, key: str, total: int,
                               visible: int) -> tuple[int, bool]:
-    delta = _top_scroll_delta_after_key(key)
+    wheel = _mouse_wheel_delta(key)
+    delta = (1 if key in ("j", "J") else
+             -1 if key in ("k", "K") else
+             FEED_SCROLL_PAGE if key == "\x1b[6~" else
+             -FEED_SCROLL_PAGE if key == "\x1b[5~" else
+             -wheel if wheel is not None else None)
     if delta is None:
         return scroll, False
     maximum = max(0, int(total) - max(1, int(visible)))
