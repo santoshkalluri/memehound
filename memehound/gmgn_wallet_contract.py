@@ -27,7 +27,7 @@ def finite_nonnegative_float(value: object) -> float | None:
         return None
     try:
         amount = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(amount) or amount < 0:
         return None

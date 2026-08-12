@@ -81,3 +81,10 @@ def test_invalid_quote_amount_never_produces_a_size(amount):
 
     assert trade.quote_amount is None
     assert trade.sol_amount is None
+
+
+def test_unrepresentably_large_quote_amount_never_raises_or_produces_a_size():
+    trade = normalize_trade(_row(quote_amount=10**10_000))
+
+    assert trade.quote_amount is None
+    assert trade.sol_amount is None
