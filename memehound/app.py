@@ -3303,6 +3303,7 @@ class App:
             Collector: private_feeds/gmgn_wallet_collect.py. Off via
             config gmgn_wallet_feed_enabled=false."""
             import sqlite3
+            from .gmgn_wallet_contract import to_v1_wallet_trade
             if not getattr(self.cfg, "gmgn_wallet_feed_enabled", True):
                 return
             db_path = getattr(self.cfg, "gmgn_wallet_db",
@@ -3329,22 +3330,45 @@ class App:
                     if last_rowid is None:
                         row = conn.execute("select max(rowid) from wallet_trades").fetchone()
                         last_rowid = (row[0] or 0)   # skip history on startup
+                    schema = {
+                        row[1] for row in conn.execute(
+                            "PRAGMA table_info(wallet_trades)")
+                    }
+                    cols = (
+                        "rowid", "tx_hash", "wallet", "event_type",
+                        "token_address", "token_symbol", "token_amount",
+                        "quote_amount", "timestamp", "quote_address", "raw_json",
+                    )
+                    select_cols = [
+                        "rowid", "tx_hash", "wallet", "event_type",
+                        "token_address", "token_symbol", "token_amount",
+                        "quote_amount", "timestamp",
+                        "quote_address" if "quote_address" in schema
+                        else "NULL AS quote_address",
+                        "raw_json" if "raw_json" in schema else "NULL AS raw_json",
+                    ]
                     rows = conn.execute(
-                        "select rowid,tx_hash,wallet,event_type,token_address,"
-                        "token_symbol,token_amount,quote_amount,timestamp "
-                        "from wallet_trades where rowid>? order by rowid limit 500",
+                        f"select {', '.join(select_cols)} from wallet_trades "
+                        "where rowid>? order by rowid limit 500",
                         (last_rowid,)).fetchall()
                     conn.close()
                     now = time.time()
-                    for rid, sig, wallet, etype, mint, sym, tamt, qamt, ts in rows:
-                        last_rowid = rid
+                    for values in rows:
+                        row = dict(zip(cols, values))
+                        last_rowid = row["rowid"]
+                        sig = row["tx_hash"]
+                        wallet = row["wallet"]
+                        mint = row["token_address"]
+                        sym = row["token_symbol"]
+                        tamt = row["token_amount"]
+                        ts = row["timestamp"]
                         if not (sig and mint and ts) or (now - ts) > fresh_s:
                             continue
-                        try:
-                            sol = float(qamt or 0)
-                        except (TypeError, ValueError):
-                            sol = 0.0
-                        side = "SELL" if str(etype).lower() == "sell" else "BUY"
+                        trade = to_v1_wallet_trade(row)
+                        if trade is None:
+                            continue
+                        side = str(trade["side"])
+                        sol = float(trade["sol_amount"])
                         bar = min_sol if side == "BUY" else min_sol * 0.4
                         if sol < bar:
                             continue

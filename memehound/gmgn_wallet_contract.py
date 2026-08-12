@@ -66,3 +66,13 @@ def normalize_trade(row: Mapping[str, object]) -> NormalizedTrade | None:
         quote_amount=quote_amount,
         sol_amount=quote_amount if quote_address in SOL_QUOTES else None,
     )
+
+
+def to_v1_wallet_trade(
+    row: Mapping[str, object],
+) -> dict[str, object] | None:
+    """Return only literal SOL/WSOL trades accepted by the legacy v1 path."""
+    trade = normalize_trade(row)
+    if trade is None or trade.sol_amount is None:
+        return None
+    return {"side": trade.side, "sol_amount": trade.sol_amount}

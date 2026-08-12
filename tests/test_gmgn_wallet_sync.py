@@ -1,73 +1,57 @@
-"""GMGN wallet-trade -> WalletEvent injection: field mapping, freshness gate,
-dust bar, and shared-seen dedup (mirrors App.gmgn_wallet_sync's loop body)."""
-import time
+"""Fail-closed normalization for the disabled direct GMGN v1 consumer."""
 
-from memehound.models import WalletEvent
-from memehound.tracker import Tracker
+import pytest
+
+from memehound.gmgn_wallet_contract import to_v1_wallet_trade
 
 
-def row_to_event(row, tracker, now, min_sol, fresh_s=120.0):
-    """Faithful copy of the per-row logic in app.py:gmgn_wallet_sync. Returns a
-    WalletEvent, or None if the row is filtered. Any change must mirror app.py."""
-    rid, sig, wallet, etype, mint, sym, tamt, qamt, ts = row
-    if not (sig and mint and ts) or (now - ts) > fresh_s:
+WSOL = "So11111111111111111111111111111111111111112"
+USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+
+
+def _row(**overrides):
+    row = {
+        "event_type": "buy",
+        "quote_address": WSOL,
+        "quote_amount": "1.25",
+    }
+    row.update(overrides)
+    return row
+
+
+def test_v1_rejects_non_sol_and_non_trade_rows():
+    assert to_v1_wallet_trade(_row(event_type="burn")) is None
+    assert to_v1_wallet_trade(_row(quote_address=USDC)) is None
+
+
+@pytest.mark.parametrize("event_type, side", [("buy", "BUY"), ("sell", "SELL")])
+def test_v1_accepts_literal_sol_trades(event_type, side):
+    out = to_v1_wallet_trade(_row(event_type=event_type))
+
+    assert out == {"side": side, "sol_amount": 1.25}
+
+
+@pytest.mark.parametrize(
+    "quote_amount",
+    [None, "", "not-a-number", -1, float("nan"), float("inf"), True],
+)
+def test_v1_rejects_missing_or_invalid_sol_amount(quote_amount):
+    assert to_v1_wallet_trade(_row(quote_amount=quote_amount)) is None
+
+
+def test_v1_normalization_never_fetches_rpc_or_jupiter(monkeypatch):
+    calls = []
+
+    async def record_call(*args, **kwargs):
+        calls.append((args, kwargs))
         return None
-    try:
-        sol = float(qamt or 0)
-    except (TypeError, ValueError):
-        sol = 0.0
-    side = "SELL" if str(etype).lower() == "sell" else "BUY"
-    bar = min_sol if side == "BUY" else min_sol * 0.4
-    if sol < bar:
-        return None
-    if tracker._mark_seen(sig):
-        return None
-    try:
-        tamt_f = float(tamt or 0)
-    except (TypeError, ValueError):
-        tamt_f = 0.0
-    return WalletEvent(wallet=wallet, side=side, mint=mint, token_amount=tamt_f,
-                       sol_amount=sol, sig=sig, ts=float(ts), symbol=(sym or "?"))
 
+    monkeypatch.setattr("memehound.rpc.Rpc.call", record_call)
+    monkeypatch.setattr("memehound.sources.jup_prices", record_call)
+    monkeypatch.setattr("memehound.sources.sol_price", record_call)
 
-def _row(sig="sig1", etype="buy", ts=None, qamt="1.5"):
-    ts = ts if ts is not None else time.time()
-    return (1, sig, "WALLETxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", etype,
-            "MINTaddrxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "FOO", "1000", qamt, ts)
-
-
-def test_field_mapping_buy():
-    t = Tracker(None, None)
-    ev = row_to_event(_row(etype="buy"), t, time.time(), 0.1)
-    assert ev.side == "BUY"                     # uppercased for trader
-    assert ev.mint == "MINTaddrxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
-    assert ev.sol_amount == 1.5 and ev.sig == "sig1" and ev.symbol == "FOO"
-
-
-def test_sell_uppercased():
-    t = Tracker(None, None)
-    ev = row_to_event(_row(sig="s2", etype="sell"), t, time.time(), 0.0)
-    assert ev.side == "SELL"
-
-
-def test_stale_trade_skipped():
-    t = Tracker(None, None)
-    old = time.time() - 600     # 10 min old
-    assert row_to_event(_row(sig="s3", ts=old), t, time.time(), 0.0) is None
-
-
-def test_dust_bar():
-    t = Tracker(None, None)
-    # buy below min_sol -> filtered
-    assert row_to_event(_row(sig="s4", etype="buy", qamt="0.05"), t, time.time(), 0.1) is None
-    # sell uses 0.4x bar -> 0.05 passes when min_sol=0.1 (bar=0.04)
-    assert row_to_event(_row(sig="s5", etype="sell", qamt="0.05"), t, time.time(), 0.1) is not None
-
-
-def test_shared_seen_dedup():
-    t = Tracker(None, None)
-    r = _row(sig="dup")
-    assert row_to_event(r, t, time.time(), 0.0) is not None   # first: emitted
-    assert row_to_event(r, t, time.time(), 0.0) is None       # second: deduped
-    # and the on-chain path would also skip it now
-    assert t._mark_seen("dup") is True
+    assert to_v1_wallet_trade(_row()) == {
+        "side": "BUY",
+        "sol_amount": 1.25,
+    }
+    assert calls == []
