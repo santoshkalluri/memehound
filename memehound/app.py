@@ -4520,12 +4520,16 @@ async def grade_wallets(app, wallets: list[str], *, rpc=None, progress=None,
                 row["size_class"] = wallet_class(events)
             # B1 bench intake: an import/ear reject that seated no tier
             # keeps a scheduled re-test; near-misses live in the watch-tier
-            # candidate pool instead (the `near` mark A4's door consumes)
-            if (app.store._bench is not None and not ok and not near
+            # candidate pool instead (the `near` mark A4's door consumes).
+            # getattr, not attribute: this helper accepts minimal store
+            # objects (the passive/CLI paths and the test fakes), which
+            # carry no bench arming at all — same guard as `graded` above.
+            _bench_b1 = getattr(app.store, "_bench", None)
+            if (_bench_b1 is not None and not ok and not near
                     and w not in app.store.wallets
                     and w not in app.store.sensors
                     and w not in app.store.slow):
-                app.store._bench.add(w, "grade")
+                _bench_b1.add(w, "grade")
             app.store.save()
             stats["graded"] += 1
             stats["positive"] += int(g.net_sol > 0 and g.closed_trades)
