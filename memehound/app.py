@@ -639,10 +639,10 @@ def _mouse_wheel_delta(key: str) -> int | None:
     return event[0] if event is not None else None
 
 
-def _trade_panel_top(width: int, height: int) -> int | None:
+def _trade_panel_top(width: int, height: int, health_rows: int = 0) -> int | None:
     if width <= 0 or height <= 0:
         return None
-    body_top = 4
+    body_top = 4 + max(0, int(health_rows or 0))
     body_bottom = max(body_top, height - 2)
     if width >= ui.WIDE_AT:
         radar_rows = max(5, min(12, height - 18))
@@ -679,7 +679,8 @@ def _trade_mouse_action_after_key(page: str | int | None, key: str,
                                   width: int, height: int,
                                   position_count: int,
                                   position_scroll: int = 0,
-                                  panel_width: int | None = None):
+                                  panel_width: int | None = None,
+                                  health_rows: int = 0):
     """panel_width = POSITIONS panel width when a side panel (LANES) shrinks
     it; hitboxes are panel-relative while the layout branch uses full width."""
     if ui.page_key(page) != "trade":
@@ -691,7 +692,7 @@ def _trade_mouse_action_after_key(page: str | int | None, key: str,
     panel_w = int(panel_width) if panel_width else width
     if x > panel_w:
         return None, False          # click landed on the side panel
-    top = _trade_panel_top(width, height)
+    top = _trade_panel_top(width, height, health_rows)
     if top is None:
         return None, False
     rel_y = y - top
@@ -705,6 +706,15 @@ def _trade_mouse_action_after_key(page: str | int | None, key: str,
             < max(0, int(position_count or 0))):
         return ("select", row_index, ""), True
     return None, False
+
+
+def _service_scroll_after_key(scroll: int, key: str, total: int,
+                              visible: int) -> tuple[int, bool]:
+    delta = _top_scroll_delta_after_key(key)
+    if delta is None:
+        return scroll, False
+    maximum = max(0, int(total) - max(1, int(visible)))
+    return max(0, min(maximum, int(scroll) + delta)), True
 
 
 def _normalize_ui_command(command) -> dict | None:
@@ -3751,6 +3761,7 @@ async def cmd_top(app: App):
     trades_scroll = 0
     memehound_scroll = 0
     wallets_scroll = 0
+    service_scroll = 0
     position_cursor = 0
     position_scroll = 0
     # page-2 book selection: its own cursor + scroll (the page-1 pair
@@ -4045,7 +4056,7 @@ async def cmd_top(app: App):
         if ui.page_key(app.page) == "pulse":
             from .pulse import build_pulse     # passive page: files only
             return build_pulse(data, app.cfg, height=console.height,
-                               health=health)
+                               health=health, service_scroll=service_scroll)
         t = trader_cache.get()                 # reparsed only when files change
         selected_mint = selected_mint_for(t)
         on_book = ui.page_key(app.page) == "positions"
@@ -4229,13 +4240,23 @@ async def cmd_top(app: App):
                                 app.page, key, console.width, console.height,
                                 len(top_trader.positions),
                                 position_scroll=position_scroll,
-                                panel_width=console.width
-                                - ui.trade_lanes_width(console.width))
+                            panel_width=console.width
+                            - ui.trade_lanes_width(console.width),
+                            health_rows=1)
                             if mouse_handled:
                                 if action and action[0] == "select":
                                     position_cursor = int(action[1])
                                     selected_mint_for(top_trader)
-                                else:
+                        elif pk == "pulse":
+                            from .pulse import service_viewport_rows
+                            health = health_monitor.get()
+                            service_scroll, handled = _service_scroll_after_key(
+                                service_scroll, key, len(health.rows),
+                                service_viewport_rows(console.height))
+                            if handled:
+                                key = keys.read_key()
+                                continue
+                        else:
                                     command = _ui_command_for_trade_action(
                                         action, selected_mint_for(top_trader))
                                     if command and daemon_alive():
@@ -4268,7 +4289,8 @@ async def cmd_top(app: App):
                                     feed_scroll = 0
                                     trades_scroll = 0
                                     memehound_scroll = 0
-                                    wallets_scroll = 0
+                            wallets_scroll = 0
+                            service_scroll = 0
                                     search.update(active=False, text="",
                                                   status="", card=None,
                                                   pending="")

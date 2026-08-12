@@ -6,7 +6,8 @@ from pathlib import Path
 from rich.console import Console
 
 from memehound.config import Section
-from memehound.pulse import build_pulse, service_health_panel
+from memehound.pulse import (build_pulse, service_health_panel,
+                             service_viewport_rows)
 from memehound.servicehealth import HealthSnapshot, ServiceRow
 
 
@@ -92,6 +93,40 @@ def test_services_layout_keeps_existing_critical_status_reachable(tmp_path):
     assert "SERVICES" in out and "GOVERNORS" in out
     assert "EXPERIMENTS" in out and "SOURCES" in out
     assert all(len(line) <= console.width for line in out.splitlines())
+
+
+def test_services_pages_reach_every_unit_at_supported_terminal_heights(tmp_path):
+    snapshot = _manifest_health_snapshot()
+    expected = {row.name for row in snapshot.rows}
+    for height in (25, 34, 42, 60):
+        visible = service_viewport_rows(height)
+        seen = set()
+        for scroll in range(0, len(snapshot.rows), visible):
+            console = Console(record=True, width=240)
+            console.print(service_health_panel(snapshot, scroll=scroll,
+                                                max_rows=visible))
+            out = console.export_text()
+            seen.update(name for name in expected if name in out)
+            assert f"/{len(snapshot.rows)}" in out
+        assert seen == expected
+        console = Console(record=True, width=180, height=height)
+        console.print(build_pulse(str(tmp_path), cfg(tmp_path), height=height,
+                                  health=snapshot, service_scroll=0))
+        out = console.export_text()
+        assert all(word in out for word in
+                   ("SERVICES", "GOVERNORS", "EXPERIMENTS", "SOURCES"))
+
+
+def test_services_scrolled_window_keeps_full_failure_reason():
+    snapshot = HealthSnapshot(checked_at=1000.0, rows=tuple(
+        ServiceRow(f"unit-{i:02}.service", "enabled", "inactive/dead",
+                   "fail", i, None, f"complete failure reason {i:02}")
+        for i in range(12)))
+    console = Console(record=True, width=180)
+    console.print(service_health_panel(snapshot, scroll=8, max_rows=4))
+    out = console.export_text()
+    assert "9-12/12" in out
+    assert all(f"complete failure reason {i:02}" in out for i in range(8, 12))
 
 
 def test_renders_with_data(tmp_path):

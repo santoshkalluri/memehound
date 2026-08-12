@@ -33,6 +33,29 @@ def test_service_health_banner_is_compact_bounded_and_warning_aware():
     assert "three.service" not in failed and "+2 more" in failed
 
 
+def test_service_health_banner_stays_one_line_and_preserves_failure_count():
+    health = _service_health_snapshot(
+        ("gmgn-wallet.service", "fail", "oldest coverage 999s old"),
+        ("memehound-gmgn-wallet-bridge.service", "fail", "cursor behind"),
+        ("memehound.service", "fail", "radar stale"),
+        ("memehound-walletminer.service", "fail", "job stale"))
+    for width in (60, 80, 120):
+        console = Console(record=True, width=width, height=3)
+        console.print(ui.service_health_banner(health, width=width))
+        lines = console.export_text().rstrip("\n").splitlines()
+        assert len(lines) == 1 and lines[0].startswith("SYSTEM FAIL")
+        assert "more" in lines[0] and len(lines[0]) <= width
+
+
+def test_services_scroll_accepts_list_keys_and_clamps_to_last_window():
+    from memehound.app import _service_scroll_after_key
+    assert _service_scroll_after_key(0, "j", 41, 4) == (1, True)
+    assert _service_scroll_after_key(0, "k", 41, 4) == (0, True)
+    assert _service_scroll_after_key(0, "\x1b[6~", 41, 4) == (10, True)
+    assert _service_scroll_after_key(37, "\x1b[6~", 41, 4) == (37, True)
+    assert _service_scroll_after_key(1, "\x1b[<64;20;10M", 41, 4) == (0, True)
+
+
 def test_money_strip_plain_words_and_sign_styling():
     m = ui.money_strip(in_play_usd=42.0, open_pnl_usd=3.1, day_usd=12.0,
                        live=False, has_open=True)

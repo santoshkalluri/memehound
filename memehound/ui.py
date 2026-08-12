@@ -3233,22 +3233,37 @@ def diagnostics_panel(snapshot, wide: bool, max_rows: int = 24,
     return t
 
 
-def service_health_banner(snapshot) -> Text:
-    """One bounded status line shared by every dashboard page."""
+def service_health_banner(snapshot, width: int | None = None) -> Text:
+    """One bounded status line shared by every numbered dashboard page."""
+    width = max(1, int(width or 10_000))
+
+    def compact(prefix: str, rows) -> Text:
+        total = len(rows)
+        shown = 0
+        parts = []
+        for row in rows[:SERVICE_HEALTH_BANNER_ROWS]:
+            candidate = f"{row.name}: {row.reason}"
+            remaining = total - shown - 1
+            suffix = f", +{remaining} more" if remaining else ""
+            if len(f"{prefix}: {', '.join(parts + [candidate])}{suffix}") > width:
+                break
+            parts.append(candidate)
+            shown += 1
+        more = total - shown
+        suffix = f", +{more} more" if more else ""
+        body = f"{prefix}: {', '.join(parts)}{suffix}" if parts else f"{prefix}: +{total} more"
+        return Text(body[:width], no_wrap=True, overflow="crop")
+
     failures = tuple(snapshot.failures)
-    rows = failures[:SERVICE_HEALTH_BANNER_ROWS]
-    if rows:
-        detail = ", ".join(f"{row.name}: {row.reason}" for row in rows)
-        more = len(failures) - len(rows)
-        return Text(f"SYSTEM FAIL: {detail}" + (f", +{more} more" if more else ""),
-                    style="bold white on red")
+    if failures:
+        result = compact("SYSTEM FAIL", failures)
+        result.stylize("bold white on red")
+        return result
     warnings = tuple(row for row in snapshot.rows if row.severity == "warn")
-    rows = warnings[:SERVICE_HEALTH_BANNER_ROWS]
-    if rows:
-        detail = ", ".join(f"{row.name}: {row.reason}" for row in rows)
-        more = len(warnings) - len(rows)
-        return Text(f"SYSTEM WARN: {detail}" + (f", +{more} more" if more else ""),
-                    style="bold black on yellow")
+    if warnings:
+        result = compact("SYSTEM WARN", warnings)
+        result.stylize("bold black on yellow")
+        return result
     return Text("SYSTEM OK", style="bold white on green")
 
 
@@ -3329,7 +3344,7 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
     root = Layout()
     rows = [Layout(name="hdr", size=3)]
     if health is not None:
-        rows.append(Layout(service_health_banner(health), name="health", size=1))
+        rows.append(Layout(service_health_banner(health, console.width), name="health", size=1))
     rows.append(Layout(name="body"))
     root.split_column(*rows)
     body = root["body"]

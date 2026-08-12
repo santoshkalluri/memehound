@@ -520,7 +520,12 @@ def _service_output_age(checked_at: float,
     return f"{age_s / 86400:.1f}d"
 
 
-def service_health_panel(snapshot) -> Panel:
+def service_viewport_rows(height: int) -> int:
+    return max(2, min(12, int(height or 42) - 22))
+
+
+def service_health_panel(snapshot, scroll: int = 0,
+                         max_rows: int | None = None) -> Panel:
     """Complete service inventory; the live Layout supplies the viewport."""
     table = Table(box=None, expand=True, pad_edge=False, padding=(0, 1))
     table.add_column("unit", style="bold", no_wrap=True, ratio=3)
@@ -535,7 +540,11 @@ def service_health_panel(snapshot) -> Panel:
     rows = sorted(snapshot.rows,
                   key=lambda row: (severity_order.get(row.severity, 3),
                                    row.name))
-    for row in rows:
+    total = len(rows)
+    limit = total if max_rows is None else max(1, int(max_rows))
+    scroll = max(0, min(int(scroll or 0), max(0, total - limit)))
+    shown = rows[scroll:scroll + limit]
+    for row in shown:
         table.add_row(
             str(row.name), str(row.expected), str(row.actual),
             str(row.restarts),
@@ -545,13 +554,14 @@ def service_health_panel(snapshot) -> Panel:
         )
     return Panel(
         table, box=box.ROUNDED,
-        title=f"[bold]SERVICES[/] [bright_black]{len(rows)} manifest units · "
-              "failures first[/]",
+        title=f"[bold]SERVICES[/] [bright_black]{scroll + 1 if shown else 0}-"
+              f"{scroll + len(shown)}/{total} · failures first · j/k scroll[/]",
         title_align="left", border_style="bright_black")
 
 
 # ------------------------------------------------------------------ frame
-def build_pulse(data_dir: str, cfg, height: int | None = None, health=None) -> Layout:
+def build_pulse(data_dir: str, cfg, height: int | None = None, health=None,
+                service_scroll: int = 0) -> Layout:
     """height = console rows; the low panels stretch to fill them so the
     page doesn't render as two islands in a sea of blank space."""
     height = int(height or 42)
@@ -561,9 +571,10 @@ def build_pulse(data_dir: str, cfg, height: int | None = None, health=None) -> L
     rows = [Layout(_header(data_dir, cfg), name="header", size=3)]
     if health is not None:
         rows.append(Layout(service_health_banner(health), name="health", size=1))
-        service_rows = min(len(health.rows) + 4, max(10, height // 2))
-        rows.append(Layout(service_health_panel(health), name="services",
-                           size=service_rows))
+        visible = service_viewport_rows(height)
+        rows.append(Layout(service_health_panel(
+            health, scroll=service_scroll, max_rows=visible),
+            name="services", size=visible + 4))
     rows.extend((Layout(name="mid", size=mid), Layout(name="low")))
     root.split_column(*rows)
     root["mid"].split_row(
