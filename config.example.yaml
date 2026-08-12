@@ -258,6 +258,30 @@ scout:                     # smart-wallet auto-discovery
                            # research/hunt-band-backtest-2026-08-12.md
                            # PASSED). Binds only while the master governor
                            # is armed. INTENDED DEPLOY VALUE: 0.15.
+  hunt_reaim: false        # C3(b) HUNT RE-AIM (gate PASSED —
+                           # research/hunt-band-backtest-2026-08-12.md):
+                           # the winner channel stops fishing the
+                           # +1,830-2,000% top of the book (a measured
+                           # dead zone: 3.2% pass rate, and >2,000%
+                           # graded 0-for-42) and samples coins whose
+                           # gain max(chg_h1, chg_h24) sits in
+                           # [hunt_band_min_pct, hunt_band_max_pct] —
+                           # 6.4% pass rate (n=298, Wilson CI 4.1-9.7%;
+                           # August-only 7.2% vs 1.8%, p=0.0009).
+                           # Smallest gain first (the gradient is
+                           # monotone: 100-300% graded 9.5% vs 300-500%
+                           # 4.9%); fresh h1 pumps keep priority. false =
+                           # legacy biggest-gain-first sampling exactly.
+                           # INTENDED DEPLOY VALUE: true.
+  hunt_band_min_pct: 100   # the re-aimed band floor.
+                           # INTENDED DEPLOY VALUE: 100.
+  hunt_band_max_pct: 500   # …and ceiling, clamped to the 2,000% HARD cap
+                           # (never raised — >2,000% graded 0-for-42).
+                           # APPROVED FALLBACK if the re-aimed channel
+                           # starves for candidates: widen to 1000
+                           # (500-1,000% measured 6.2%, n=1,048 — a
+                           # separate owner decision, knob-only, no code
+                           # change). INTENDED DEPLOY VALUE: 500.
   grade_on_spares: false   # C2 GRADING OFF THE PAID KEY (plan §7): every
                            # grading walk — run_scout discovery,
                            # grade_wallets imports/ears/dune/miner —

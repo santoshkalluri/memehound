@@ -267,6 +267,20 @@ DEFAULTS = {
                                     # master governor's day (~50% -> 15%,
                                     # plan §5). Binds only with the master
                                     # governor armed.
+        "hunt_reaim": False,        # C3(b) — gate PASSED (hunt-band-
+                                    # backtest-2026-08-12): the winner
+                                    # channel samples coins gaining
+                                    # [hunt_band_min_pct, hunt_band_max
+                                    # _pct] instead of the top-of-book
+                                    # +1,830-2,000% dead zone (3.2% pass
+                                    # vs 6.4%); smallest gain first
+                                    # (monotone gradient), 2,000% stays a
+                                    # hard cap. False = legacy top-sort.
+        "hunt_band_min_pct": 100,   # re-aimed band floor (plan §5)
+        "hunt_band_max_pct": 500,   # …and ceiling. APPROVED FALLBACK if
+                                    # the channel starves: widen to 1000
+                                    # (500-1,000% measured 6.2%, n=1,048).
+                                    # Clamped to the 2,000% hard cap.
         "grade_on_spares": False,   # C2: grading walks (run_scout
                                     # discovery, grade_wallets imports/
                                     # ears/dune/miner) ride the reval-pool

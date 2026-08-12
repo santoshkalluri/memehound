@@ -84,7 +84,34 @@ async def discover(rpc: Rpc, pair_addrs: list[str], per_pair: int = 12,
 
 def pick_winners(tokens: dict[str, Token], scfg) -> list[Token]:
     """Tokens that already pumped and still have real liquidity + a live tape —
-    proof, not promise. Their sellers are the wallets worth grading."""
+    proof, not promise. Their sellers are the wallets worth grading.
+
+    Re-aim (flag scout.hunt_reaim, C3 of the 2026-08-11 grader overhaul —
+    gate PASSED, research/hunt-band-backtest-2026-08-12.md): the legacy
+    rule sorts by biggest gain and so fishes the +1,830–2,000% top of the
+    book — a measured dead zone (3.2% pass rate vs 6.4% in the 100–500%
+    band; >2,000% graded 0-for-42). Armed, the channel samples coins whose
+    gain (max(chg_h1, chg_h24) — the exact number the backtest banded) sits
+    inside [scout.hunt_band_min_pct, scout.hunt_band_max_pct], smallest
+    gain first (the gradient is monotone: 100–300% graded 9.5% vs 300–500%
+    4.9%), fresh h1 pumps still ahead. The 2,000% cap stays a HARD wall
+    whatever the knob says. Approved fallback if the channel starves:
+    widen hunt_band_max_pct 500 → 1,000 (500–1,000% measured 6.2%)."""
+    reaim = bool(getattr(scfg, "hunt_reaim", False))
+    if reaim:
+        lo = float(getattr(scfg, "hunt_band_min_pct", 100) or 100)
+        hi = min(float(getattr(scfg, "hunt_band_max_pct", 500) or 500),
+                 MAX_WINNER_CHG_PCT)
+        ws = [t for t in tokens.values()
+              if t.pair_address
+              and t.liquidity_usd >= scfg.winner_min_liq_usd
+              and t.vol_h1 >= 1000
+              and (t.tape_organic is None
+                   or t.tape_organic >= MIN_WINNER_TAPE)
+              and lo <= max(t.chg_h1, t.chg_h24) <= hi]
+        ws.sort(key=lambda t: (t.chg_h1 >= lo / 2,
+                               -max(t.chg_h1, t.chg_h24)), reverse=True)
+        return ws[: scfg.winners_to_sample]
     ws = [t for t in tokens.values()
           if t.pair_address
           and t.liquidity_usd >= scfg.winner_min_liq_usd
