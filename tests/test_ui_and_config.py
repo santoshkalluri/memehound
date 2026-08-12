@@ -4,10 +4,33 @@ from rich.console import Console
 from memehound import config, ui
 from memehound.models import Position, Token
 from memehound.scanner import note_price_sample, window_change_pct
+from memehound.servicehealth import HealthSnapshot, ServiceRow
 
 
 def _styled_parts(t):
     return [(t.plain[s.start:s.end], str(s.style)) for s in t.spans]
+
+
+def _service_health_snapshot(*rows):
+    return HealthSnapshot(checked_at=100.0, rows=tuple(
+        ServiceRow(name=name, expected="enabled", actual="active/running",
+                   severity=severity, restarts=0, last_output_at=99.0,
+                   reason=reason) for name, severity, reason in rows))
+
+
+def test_service_health_banner_is_compact_bounded_and_warning_aware():
+    healthy = _service_health_snapshot(("memehound.service", "ok", "running"))
+    warning = _service_health_snapshot(
+        ("optional.service", "warn", "active but disabled"))
+    failing = _service_health_snapshot(
+        ("one.service", "fail", "one"), ("two.service", "fail", "two"),
+        ("three.service", "fail", "three"), ("four.service", "fail", "four"))
+    assert ui.service_health_banner(healthy).plain == "SYSTEM OK"
+    assert ui.service_health_banner(warning).plain.startswith("SYSTEM WARN")
+    failed = ui.service_health_banner(failing).plain
+    assert failed.startswith("SYSTEM FAIL")
+    assert "one.service: one" in failed and "two.service: two" in failed
+    assert "three.service" not in failed and "+2 more" in failed
 
 
 def test_money_strip_plain_words_and_sign_styling():

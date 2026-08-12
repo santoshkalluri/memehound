@@ -4,6 +4,7 @@ from rich.console import Console
 
 from memehound.config import Section
 from memehound.pulse import build_pulse
+from memehound.servicehealth import HealthSnapshot, ServiceRow
 
 
 def cfg(data_dir):
@@ -23,6 +24,18 @@ def render(tmp_path):
 def test_renders_on_empty_data_dir(tmp_path):
     out = render(tmp_path)
     assert "memehound pulse" in out and "GHOST VS REAL" in out
+
+
+def test_service_health_failure_banner_is_on_page_five(tmp_path):
+    health = HealthSnapshot(checked_at=100.0, rows=(ServiceRow(
+        name="gmgn-wallet.service", expected="enabled",
+        actual="active/running", severity="fail", restarts=0,
+        last_output_at=9.0, reason="last row 91s old"),))
+    console = Console(record=True, width=120)
+    layout = build_pulse(str(tmp_path), cfg(tmp_path), health=health)
+    console.print(layout)
+    assert "SYSTEM FAIL: gmgn-wallet.service: last row 91s old" in console.export_text()
+    assert layout["health"].size == 1
 
 
 def test_renders_with_data(tmp_path):

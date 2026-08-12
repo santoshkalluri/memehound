@@ -23,6 +23,8 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from .ui import service_health_banner
+
 REFRESH_S = 2.0
 
 
@@ -505,18 +507,18 @@ def _activity(data_dir: str, keep: int = 12) -> Panel:
 
 
 # ------------------------------------------------------------------ frame
-def build_pulse(data_dir: str, cfg, height: int | None = None) -> Layout:
+def build_pulse(data_dir: str, cfg, height: int | None = None, health=None) -> Layout:
     """height = console rows; the low panels stretch to fill them so the
     page doesn't render as two islands in a sea of blank space."""
     height = int(height or 42)
     mid = 12                     # governors 4 rows + borders; waves 6 rows
     low = max(10, height - 3 - mid)
     root = Layout()
-    root.split_column(
-        Layout(_header(data_dir, cfg), name="header", size=3),
-        Layout(name="mid", size=mid),
-        Layout(name="low"),
-    )
+    rows = [Layout(_header(data_dir, cfg), name="header", size=3)]
+    if health is not None:
+        rows.append(Layout(service_health_banner(health), name="health", size=1))
+    rows.extend((Layout(name="mid", size=mid), Layout(name="low")))
+    root.split_column(*rows)
     root["mid"].split_row(
         Layout(_governors(data_dir, cfg), name="gov", ratio=2),
         Layout(_ghost(data_dir), name="ghost", ratio=3),

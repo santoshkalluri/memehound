@@ -29,6 +29,7 @@ from .logdb import db_file_size
 from .models import Token, WalletEvent
 from .rpc import Rpc
 from .scanner import Scanner, price_values
+from .servicehealth import ServiceHealthMonitor
 from .traderdb import TraderDB
 from .tracker import Tracker, wallet_history
 from .trader import Trader, trade_label
@@ -3692,6 +3693,7 @@ async def cmd_top(app: App):
 
     data = app.cfg.data_dir
     trader_cache = _PassiveTraderCache(app.cfg, data)
+    health_monitor = ServiceHealthMonitor()
 
     class _StoreCache:
         """Store() re-parses graded.json (4.5k wallets) — reload only when
@@ -4039,9 +4041,11 @@ async def cmd_top(app: App):
 
     def render():
         poll_replies()
+        health = health_monitor.get()
         if ui.page_key(app.page) == "pulse":
             from .pulse import build_pulse     # passive page: files only
-            return build_pulse(data, app.cfg, height=console.height)
+            return build_pulse(data, app.cfg, height=console.height,
+                               health=health)
         t = trader_cache.get()                 # reparsed only when files change
         selected_mint = selected_mint_for(t)
         on_book = ui.page_key(app.page) == "positions"
@@ -4100,6 +4104,7 @@ async def cmd_top(app: App):
             book_scroll=book_scroll,
             bag_selected_mint=bag_mint,
             bag_scroll=bag_scroll,
+            health=health,
         )
 
     await refresh_prices()

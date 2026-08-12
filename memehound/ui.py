@@ -32,6 +32,7 @@ INTEL_CONTEXT_AT = 140  # columns needed for dense intel + source context
 INTEL_VERBOSE_AT = 202  # columns needed for page-3 source-context columns
 LANES_AT = 140         # columns needed for the page-1 LANES side panel
 LANES_W = 52           # side panel width; positions keep >= the tested 88 cols
+SERVICE_HEALTH_BANNER_ROWS = 2
 LINE_RE = re.compile(r"^(\d\d:\d\d:\d\d)\s+(.*)$")
 TRADE_FEED_RE = re.compile(
     r"(?:\b(?:PAPER|LIVE)\s+(?:BUY|SELL|SOLD)\b|👁.*\b(?:BUY|SELL|SOLD)\b)"
@@ -3232,6 +3233,25 @@ def diagnostics_panel(snapshot, wide: bool, max_rows: int = 24,
     return t
 
 
+def service_health_banner(snapshot) -> Text:
+    """One bounded status line shared by every dashboard page."""
+    failures = tuple(snapshot.failures)
+    rows = failures[:SERVICE_HEALTH_BANNER_ROWS]
+    if rows:
+        detail = ", ".join(f"{row.name}: {row.reason}" for row in rows)
+        more = len(failures) - len(rows)
+        return Text(f"SYSTEM FAIL: {detail}" + (f", +{more} more" if more else ""),
+                    style="bold white on red")
+    warnings = tuple(row for row in snapshot.rows if row.severity == "warn")
+    rows = warnings[:SERVICE_HEALTH_BANNER_ROWS]
+    if rows:
+        detail = ", ".join(f"{row.name}: {row.reason}" for row in rows)
+        more = len(warnings) - len(rows)
+        return Text(f"SYSTEM WARN: {detail}" + (f", +{more} more" if more else ""),
+                    style="bold black on yellow")
+    return Text("SYSTEM OK", style="bold white on green")
+
+
 def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
           scan_age, tokens, trader, prices, feed, n_wallets, breaker,
           attach_mode, charts=None, db=None, roster=None, diagnostics=None,
@@ -3251,7 +3271,8 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
           book_selected_mint: str | None = None,
           book_scroll: int | None = None,
           bag_selected_mint: str | None = None,
-          bag_scroll: int = 0) -> Layout:
+          bag_scroll: int = 0,
+          health=None) -> Layout:
     page = page_key(page)
     # mcap for open bags is read from the in-memory token board only; when the
     # caller has no dedicated registry, index the ranked tokens we already hold.
@@ -3306,8 +3327,11 @@ def build(console, *, mode, daemon, ws_live, pushes, sol, scan_n, scan_s,
         pass
 
     root = Layout()
-    root.split_column(Layout(name="hdr", size=3),
-                      Layout(name="body"))
+    rows = [Layout(name="hdr", size=3)]
+    if health is not None:
+        rows.append(Layout(service_health_banner(health), name="health", size=1))
+    rows.append(Layout(name="body"))
+    root.split_column(*rows)
     body = root["body"]
     radar_rows = max(5, min(12, height - 18))
     # page 2 (positions) lays out the same at every width: one full-length
