@@ -22,6 +22,7 @@ import time
 from . import sources as S
 from . import bench as benchmod
 from . import career
+from . import gradegovernor
 from . import insider
 from . import revalpool
 from .audit import NullAudit, wallet_grade_snapshot
@@ -711,11 +712,21 @@ async def revalidate(cfg, rpc: Rpc, store: Store,
            > eff_h * 3600]
     out: list[tuple[str, str, str]] = []
     cache = walletcache.for_cfg(cfg)
+    # C1 (scout.master_grading_governor): every grading line shares one
+    # 100k/day budget. Roster re-checks are the TOP priority line — they
+    # shed last, so a refusal here means the whole day is truly spent.
+    gov = gradegovernor.for_cfg(cfg)
     for w in due:
+        if gov is not None and not gov.allow("roster"):
+            say("⛔ master grading governor: day ration spent — roster "
+                "re-checks resume when the hourly allowance re-accrues")
+            break
         depth = scfg.swaps_per_wallet * 2
         # same 30-day ruler as grading — revalidating a tracked wallet on a
         # 3-day window would demote every patient trader we just admitted
         grpc = (pool.pick() if pool else None) or rpc
+        if gov is not None:
+            gov.spend("roster")     # charged BEFORE the walk (house doctrine)
         events = await wallet_history(grpc, w, depth, max_tx=depth + 10,
                                       max_age_s=30 * 86400, cache=cache)
         g = grade(events, w)
@@ -803,12 +814,21 @@ async def bench_sweep(cfg, store: Store, progress=None, audit=None,
         return out
     due = b.due(now, limit=chunk)
     cache = walletcache.for_cfg(cfg)
+    # C1: the bench rides the master governor one rung below roster
+    # re-checks — it goes quiet before they do, never after
+    gov = gradegovernor.for_cfg(cfg)
     for w in due:
+        if gov is not None and not gov.allow("bench"):
+            say("bench: master grading governor out of ration — sweep "
+                "waits for the allowance to re-accrue")
+            break
         grpc = pool.pick()
         if grpc is None:
             say("bench: spare-key rations dry — sweep waits for tomorrow")
             break
         depth = scfg.swaps_per_wallet * 2
+        if gov is not None:
+            gov.spend("bench")      # charged BEFORE the walk (house doctrine)
         events = await wallet_history(grpc, w, depth, max_tx=depth + 10,
                                       max_age_s=30 * 86400, cache=cache)
         g = grade(events, w)
@@ -983,9 +1003,24 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
 
     sem = asyncio.Semaphore(GRADE_PARALLEL)
     done = 0
+    # C1 (scout.master_grading_governor): discovery grading shares the one
+    # day budget. Line mapping: the hunt (winner-sellers, launch buyers,
+    # hot-pair padding) sheds before nothing else here does; every list-fed
+    # nomination (gmgn smart/KOL, birdeye) rides the "lists" line.
+    gov = gradegovernor.for_cfg(cfg)
 
-    async def grade_one(w: str) -> WalletGrade:
+    async def grade_one(w: str) -> WalletGrade | None:
         nonlocal done
+        line = ("hunt" if via.get(w) in ("winner", "launchwin", "hot-pair")
+                else "lists")
+        if gov is not None and not gov.allow(line):
+            audit.write("scout", "nomination", wallet=w, decision="skip",
+                        reason="grading-governor",
+                        evidence={"line": line, "via": via.get(w, "")})
+            done += 1
+            say(f"[{done}/{len(cands)}] {w[:6]}… ({via.get(w, '?')}) "
+                f"shed by the master grading governor ({line})")
+            return None
         # a winner-seller or graduated-launch buyer earned a deeper read:
         # same bar, enough sample to judge a selective trader (2 closed
         # in 20 swaps ≠ evidence)
@@ -997,6 +1032,8 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
             # hyperactive bots — patient traders' round-trips simply didn't
             # exist on it (2026-07-11 false-negative experiment)
             grpc = wide_rpc if w in wide_set else rpc
+            if gov is not None:
+                gov.spend(line)     # charged BEFORE the walk (house doctrine)
             events = await wallet_history(
                 grpc, w, depth, max_tx=depth + 10,
                 max_age_s=30 * 86400,
@@ -1078,7 +1115,8 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
             f"{'→ TRACKING 🧠' if ok else '→ SENSOR 👁' if g.wallet in store.sensors else ''}")
         return g
 
-    grades = list(await asyncio.gather(*(grade_one(w) for w in cands)))
+    grades = [g for g in await asyncio.gather(*(grade_one(w) for w in cands))
+              if g is not None]        # None = shed by the master governor
     # per-cycle adoption ceiling (0 = no ceiling — the legacy code never
     # counted adoptions either; the old 1-2/cycle pace was the loop shape,
     # not a number). One budget spans both adoption sweeps.

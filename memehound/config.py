@@ -250,6 +250,23 @@ DEFAULTS = {
                                     # tagged veteran, never anything
                                     # harsher. Zero API cost (disk only);
                                     # rides scout.bench_enabled.
+        "master_grading_governor": False,  # C1 (plan §7): ONE shared daily
+                                    # call budget across EVERY grading line
+                                    # (roster reval, bench, watch, dune/
+                                    # gmgn/import lists, hunt, miner drip);
+                                    # counter persists restarts (data/
+                                    # grading-spent.json), hourly pro-rata
+                                    # accrual, priority shed order roster >
+                                    # bench > watch > lists > hunt > miner
+                                    # (miner first, always). False = no
+                                    # shared cap, today's behavior exactly.
+        "grading_day_call_budget": 100_000,  # the master governor's day
+                                    # (owner-set hard number, plan §7)
+        "hunt_day_share": 0.15,     # C3(a): the hunt (winner channel) may
+                                    # spend at most this fraction of the
+                                    # master governor's day (~50% -> 15%,
+                                    # plan §5). Binds only with the master
+                                    # governor armed.
         "auto_every_min": 20,       # rerun scout inside `watch` this often (0 = off)
         "ear_grade_per_run": 0,     # ear-arrival grading batch (0 = off): never-
                                     # judged TG/Cielo wallets from the bridge's

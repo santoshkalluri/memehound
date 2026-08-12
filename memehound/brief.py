@@ -506,6 +506,43 @@ def bench_line(cfg, now: float | None = None) -> str | None:
             f"{comebacks} comeback(s) this week · {due} due in 24h")
 
 
+def governor_line(cfg, now: float | None = None) -> str | None:
+    """One compact line: where the master grading budget went today (C1,
+    grader overhaul plan §7 verification — "grading spend visible per
+    line"). Reads data/grading-spent.json directly (the brief runs
+    out-of-process); no file, a stale day, or an empty book = no line —
+    inert while scout.master_grading_governor ships DISARMED."""
+    now = now or time.time()
+    try:
+        with open(os.path.join(cfg.data_dir, "grading-spent.json"),
+                  encoding="utf-8") as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(d, dict) \
+            or d.get("day") != time.strftime("%Y-%m-%d", time.gmtime(now)):
+        return None
+    try:
+        total = int(d.get("total") or 0)
+    except (TypeError, ValueError):
+        return None
+    lines_book = d.get("lines") if isinstance(d.get("lines"), dict) else {}
+    budget = int(getattr(getattr(cfg, "scout", object()),
+                         "grading_day_call_budget", 100_000) or 100_000)
+
+    def _n(v):
+        try:
+            return int(v or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    order = ("roster", "bench", "watch", "lists", "hunt", "miner")
+    parts = [f"{ln} {_n(lines_book.get(ln)):,}" for ln in order
+             if _n(lines_book.get(ln))]
+    return (f"**Grading budget**: {total:,}/{budget:,} calls today"
+            + (" · " + " · ".join(parts) if parts else ""))
+
+
 def self_audit_line(cfg, now: float | None = None) -> str:
     """One line: did last night's self-audit find our numbers disagreeing
     with the outside world? `OK`, or the alarms with their numbers.
@@ -539,6 +576,9 @@ def render_brief(cfg, today: str | None = None) -> str:
     exp_life, exp_day = total(experiment)
     lines = [f"# memehound brief — {today}", ""]
     lines += [grading_line(cfg), ""]
+    _gov = governor_line(cfg)
+    if _gov:
+        lines += [_gov, ""]
     _bench = bench_line(cfg)
     if _bench:
         lines += [_bench, ""]

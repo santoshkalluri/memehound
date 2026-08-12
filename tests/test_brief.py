@@ -287,3 +287,38 @@ def test_bench_line_survives_junk_rows(tmp_path):
     cfg = _cfg(tmp_path)
     line = brief.bench_line(cfg, now=now)
     assert line.startswith("**Bench**: 1 benched (0 veterans)")
+
+
+# --------------------------------------------------- C1 master governor line
+
+
+def _write_gov(tmp_path, total, lines, day=None):
+    day = day or time.strftime("%Y-%m-%d", time.gmtime())
+    with open(tmp_path / "grading-spent.json", "w", encoding="utf-8") as f:
+        json.dump({"day": day, "total": total, "lines": lines}, f)
+
+
+def test_governor_line_shows_per_line_spend(tmp_path):
+    _write_gov(tmp_path, 12_345, {"roster": 5000, "miner": 7000,
+                                  "hunt": 345})
+    cfg = _cfg(tmp_path)
+    line = brief.governor_line(cfg)
+    assert line == ("**Grading budget**: 12,345/100,000 calls today · "
+                    "roster 5,000 · hunt 345 · miner 7,000")
+
+
+def test_governor_line_absent_without_file_or_on_a_stale_day(tmp_path):
+    cfg = _cfg(tmp_path)
+    assert brief.governor_line(cfg) is None       # disarmed = dark = no line
+    _write_gov(tmp_path, 99, {"roster": 99}, day="2020-01-01")
+    assert brief.governor_line(cfg) is None       # yesterday's book: no line
+    _write_ledger(tmp_path, [])
+    assert "**Grading budget**" not in brief.render_brief(cfg)
+
+
+def test_render_brief_includes_the_governor_line(tmp_path):
+    _write_ledger(tmp_path, [])
+    _write_gov(tmp_path, 10, {"bench": 10})
+    cfg = _cfg(tmp_path)
+    assert "**Grading budget**: 10/100,000 calls today · bench 10" \
+        in brief.render_brief(cfg)

@@ -17,7 +17,7 @@ from rich.table import Table
 from rich.text import Text
 
 from . import (__version__, bench as bench_mod, brief, config, confluence,
-               diagnostics as diag_mod,
+               diagnostics as diag_mod, gradegovernor,
                scout as scout_mod, selfreload, sources as S, ui,
                wallet_control, walletcache)
 from .audit import AuditTrail, token_snapshot
@@ -4451,15 +4451,20 @@ async def cmd_wallet(app: App, addr: str):
 
 
 async def grade_wallets(app, wallets: list[str], *, rpc=None, progress=None,
-                        via: str = "import"):
+                        via: str = "import", line: str = "lists"):
     """Grade wallet imports defensively: bounded, resumable, grade-only.
 
     `via` tags the graded.json rows with the nomination channel ("import"
     for wallet files, "tg-ear" for the TG/Cielo ears, etc.) — provenance
     for later hit-rate analysis; all ride the same adopt_import_passers
-    adoption path."""
+    adoption path. `line` is the master grading governor's budget line
+    (C1): batch imports/ears/dune ride "lists"; the miner drip passes
+    "miner" so it sheds first, always."""
     rpc = rpc or app.rpc
     scfg = app.cfg.scout
+    # C1 (scout.master_grading_governor): one shared day budget across every
+    # grading consumer; a refusal stops the batch (rerun safely resumes)
+    gov = gradegovernor.for_cfg(app.cfg)
     # B3 (scout.preserve_entry_mcap): import/ear re-grades never compute an
     # entry profile — the record must merge, not wipe (audit -grading §8)
     app.store._keep_entry_mcap = bool(
@@ -4482,13 +4487,21 @@ async def grade_wallets(app, wallets: list[str], *, rpc=None, progress=None,
         "timeout": 0,
         "retried": 0,
         "failed": 0,
+        "shed": 0,
         "keepers": [],
         "failures": [],
     }
     say = progress or (lambda *_: None)
 
-    for w in fresh:
+    for i, w in enumerate(fresh):
+        if gov is not None and not gov.allow(line):
+            stats["shed"] = len(fresh) - i
+            say(f"  master grading governor out of ration ({line}) — "
+                f"{stats['shed']} wallet(s) wait; rerun safely resumes")
+            break
         depth = scfg.swaps_per_wallet * 2
+        if gov is not None:
+            gov.spend(line)     # charged BEFORE the walk (house doctrine)
         try:
             events = None
             for attempt in range(timeout_retries + 1):

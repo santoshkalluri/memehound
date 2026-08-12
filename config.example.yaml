@@ -234,6 +234,30 @@ scout:                     # smart-wallet auto-discovery
                            # see plan-move-watch-tier-to-gmgn-2026-08-11.md;
                            # not built here.)
                            # INTENDED DEPLOY VALUES: 10 / 30.
+  master_grading_governor: false  # C1 MASTER GRADING GOVERNOR (plan §7,
+                           # owner-set): ONE shared daily call budget over
+                           # EVERY grading line — roster revalidation, the
+                           # bench sweep, watch re-ranks, dune/gmgn/import
+                           # batch grading, the hunt and the miner drip.
+                           # The counter (data/grading-spent.json, per-line
+                           # book for the brief) SURVIVES restarts; the
+                           # allowance accrues hourly pro-rata through the
+                           # UTC day. Priority shed order when the budget
+                           # tightens: roster re-checks > bench > watch
+                           # re-ranks > dune/gmgn lists > hunt > miner —
+                           # the miner sheds first, always. false = no
+                           # shared cap (each line only under its own
+                           # governor), today's behavior exactly.
+                           # INTENDED DEPLOY VALUE: true.
+  grading_day_call_budget: 100000  # the governor's day — the owner-set
+                           # HARD number from plan §7's budget table.
+                           # INTENDED DEPLOY VALUE: 100000.
+  hunt_day_share: 0.15     # C3(a) HUNT SHRINK: the winner channel may
+                           # spend at most this fraction of the master
+                           # governor's day (~50% -> 15%, plan §5; gate
+                           # research/hunt-band-backtest-2026-08-12.md
+                           # PASSED). Binds only while the master governor
+                           # is armed. INTENDED DEPLOY VALUE: 0.15.
   ear_grade_per_run: 0     # ear-arrival grading batch (0 = off): never-judged
                            # TG/Cielo wallets from data/v2/ear-ungraded.txt
   ear_grade_every_min: 60  # ear grading cadence
