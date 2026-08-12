@@ -241,6 +241,15 @@ DEFAULTS = {
                                     # reval-pool spare-key rations, never
                                     # the paid key. The 100k master
                                     # governor is Phase C.
+        "career_min_net_sol": 10.0, # B2 career memory: a wallet whose
+                                    # STORED history (grade-history files +
+                                    # wallet-events.db) shows net >= this…
+        "career_min_closes": 30,    # …over >= this many closed trades
+                                    # lifetime is a CAREER wallet: failing
+                                    # a re-grade sends it to the bench
+                                    # tagged veteran, never anything
+                                    # harsher. Zero API cost (disk only);
+                                    # rides scout.bench_enabled.
         "auto_every_min": 20,       # rerun scout inside `watch` this often (0 = off)
         "ear_grade_per_run": 0,     # ear-arrival grading batch (0 = off): never-
                                     # judged TG/Cielo wallets from the bridge's

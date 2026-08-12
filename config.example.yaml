@@ -221,6 +221,19 @@ scout:                     # smart-wallet auto-discovery
                            # governor across all grading lines is Phase C —
                            # this knob may be retuned then.
                            # INTENDED DEPLOY VALUE: 400.
+  career_min_net_sol: 10   # B2 CAREER MEMORY: a wallet whose STORED history
+                           # (graded-history.jsonl since 08-04 +
+                           # wallet-events.db) shows net >= this over…
+  career_min_closes: 30    # …>= this many closed trades lifetime is a
+                           # CAREER wallet — failing any re-grade sends it
+                           # to the bench tagged veteran=true, never
+                           # dropped/deleted/harsher. Computed from disk,
+                           # zero API cost; active only with bench_enabled.
+                           # (Career wallets joining the free GMGN follow
+                           # list is GATED on the separate GMGN migration —
+                           # see plan-move-watch-tier-to-gmgn-2026-08-11.md;
+                           # not built here.)
+                           # INTENDED DEPLOY VALUES: 10 / 30.
   ear_grade_per_run: 0     # ear-arrival grading batch (0 = off): never-judged
                            # TG/Cielo wallets from data/v2/ear-ungraded.txt
   ear_grade_every_min: 60  # ear grading cadence

@@ -21,6 +21,7 @@ import time
 
 from . import sources as S
 from . import bench as benchmod
+from . import career
 from . import insider
 from . import revalpool
 from .audit import NullAudit, wallet_grade_snapshot
@@ -741,8 +742,12 @@ async def revalidate(cfg, rpc: Rpc, store: Store,
                 # a scheduled re-test on the bench. Benched even when the
                 # demoting grade reads `near`: a demotion outranks the
                 # watch-pool landing (its own bench re-test can still route
-                # it there in 3-4 days).
-                store._bench.add(w, "roster")
+                # it there in 3-4 days). B2: a career wallet (stored history
+                # proves net ≥ +10 SOL over ≥ 30 closes lifetime) arrives
+                # tagged veteran — never dropped, never anything harsher.
+                store._bench.add(w, "roster",
+                                 veteran=career.is_career(cfg, w,
+                                                          cache=cache))
     if due:
         store.save()
     return out
@@ -820,6 +825,13 @@ async def bench_sweep(cfg, store: Store, progress=None, audit=None,
         elif near:
             out["near"] += 1
         else:
+            # B2 veteran rule: a career wallet failing its re-test STAYS on
+            # the bench tagged veteran — the strike clock still runs (10
+            # straight = monthly cadence, which is still the bench, never a
+            # drop), and the brief surfaces the benched veterans
+            if not veteran and career.is_career(cfg, w, cache=cache):
+                b.tag_veteran(w)
+                veteran = True
             b.fail(w)
             out["failed"] += 1
         out["checked"] += 1
