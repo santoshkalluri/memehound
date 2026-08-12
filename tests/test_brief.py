@@ -231,3 +231,59 @@ def test_render_brief_includes_grading_line(tmp_path):
     _write_ledger(tmp_path, [])
     text = brief.render_brief(_cfg(tmp_path))
     assert "**Grading**:" in text
+
+
+# ---- B4 (grader overhaul 2026-08-11): the bench line
+
+
+def _write_bench(tmp_path, now, wallets=None, comebacks=None):
+    with open(tmp_path / "bench.json", "w", encoding="utf-8") as f:
+        json.dump({"wallets": wallets or {}, "comebacks": comebacks or []}, f)
+
+
+def test_bench_line_counts_size_veterans_comebacks_and_due(tmp_path):
+    now = time.time()
+    _write_bench(
+        tmp_path, now,
+        wallets={
+            "VET": {"veteran": True, "next_due": now + 3600},      # due <24h
+            "PLAIN": {"veteran": False, "next_due": now + 3 * 86400},
+            "OVERDUE": {"veteran": False, "next_due": now - 60},   # due <24h
+        },
+        comebacks=[
+            {"w": "A", "t": now - 86400, "to": "roster"},          # counts
+            {"w": "B", "t": now - 2 * 86400, "to": "watch"},       # counts
+            {"w": "C", "t": now - 86400, "to": "sensor"},          # not r/w
+            {"w": "D", "t": now - 20 * 86400, "to": "roster"},     # too old
+        ])
+    cfg = _cfg(tmp_path)
+    line = brief.bench_line(cfg, now=now)
+    assert line == ("**Bench**: 3 benched (1 veterans) · "
+                    "2 comeback(s) this week · 2 due in 24h")
+
+
+def test_bench_line_absent_without_the_file(tmp_path):
+    cfg = _cfg(tmp_path)
+    assert brief.bench_line(cfg) is None
+    _write_ledger(tmp_path, [])
+    assert "**Bench**" not in brief.render_brief(cfg)   # bench dark = no line
+
+
+def test_render_brief_includes_the_bench_line(tmp_path):
+    now = time.time()
+    _write_ledger(tmp_path, [])
+    _write_bench(tmp_path, now,
+                 wallets={"W": {"veteran": False, "next_due": now + 9e5}})
+    cfg = _cfg(tmp_path)
+    text = brief.render_brief(cfg)
+    assert "**Bench**: 1 benched (0 veterans)" in text
+
+
+def test_bench_line_survives_junk_rows(tmp_path):
+    now = time.time()
+    _write_bench(tmp_path, now,
+                 wallets={"W": {"next_due": "junk"}},
+                 comebacks=[{"t": None, "to": "roster"}, "garbage-free"])
+    cfg = _cfg(tmp_path)
+    line = brief.bench_line(cfg, now=now)
+    assert line.startswith("**Bench**: 1 benched (0 veterans)")

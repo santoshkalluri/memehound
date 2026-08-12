@@ -473,6 +473,39 @@ def grading_line(cfg, now: float | None = None) -> str:
             f"graded pool {len(graded)}")
 
 
+def bench_line(cfg, now: float | None = None) -> str | None:
+    """One compact line: the bench at a glance (B4, grader overhaul
+    2026-08-11) — size, benched veterans, comebacks this week
+    (bench→roster/watch promotions), and how many re-tests fall due in the
+    next 24h. Reads data/bench.json directly (the brief runs
+    out-of-process); no file = the bench is dark (scout.bench_enabled off)
+    = no line — the brief needs no flag of its own to stay inert."""
+    now = now or time.time()
+    try:
+        with open(os.path.join(cfg.data_dir, "bench.json"),
+                  encoding="utf-8") as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return None
+    wallets = d.get("wallets") or {}
+    week = now - 7 * 86400
+
+    def _f(v):
+        try:
+            return float(v or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    rows = [r for r in wallets.values() if isinstance(r, dict)]
+    vets = sum(1 for r in rows if r.get("veteran"))
+    comebacks = sum(1 for c in d.get("comebacks") or []
+                    if isinstance(c, dict) and _f(c.get("t")) >= week
+                    and c.get("to") in ("roster", "watch"))
+    due = sum(1 for r in rows if _f(r.get("next_due")) <= now + 86400)
+    return (f"**Bench**: {len(wallets)} benched ({vets} veterans) · "
+            f"{comebacks} comeback(s) this week · {due} due in 24h")
+
+
 def self_audit_line(cfg, now: float | None = None) -> str:
     """One line: did last night's self-audit find our numbers disagreeing
     with the outside world? `OK`, or the alarms with their numbers.
@@ -506,6 +539,9 @@ def render_brief(cfg, today: str | None = None) -> str:
     exp_life, exp_day = total(experiment)
     lines = [f"# memehound brief — {today}", ""]
     lines += [grading_line(cfg), ""]
+    _bench = bench_line(cfg)
+    if _bench:
+        lines += [_bench, ""]
     lines += [experiments_line(cfg), ""]
     lines += [self_audit_line(cfg), ""]
     from . import moonernet
