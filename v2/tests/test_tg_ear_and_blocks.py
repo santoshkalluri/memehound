@@ -21,6 +21,45 @@ def make(tmp_path):
     return data, Bridge(str(data), str(tmp_path / "state"))
 
 
+def _wallet_row(wallet, sig=None, **extra):
+    row = {
+        "mint": "MSIG", "wallet": wallet, "observed_at": T0,
+        "alert_types": [],
+    }
+    if sig is not None:
+        row["sig"] = sig
+    row.update(extra)
+    return row
+
+
+def _drain(rows, tmp_path):
+    data, bridge = make(tmp_path)
+    fanned_out = []
+    bridge.spine.subscribe(fanned_out.append)
+    write_rows(data / "gmgn_telegram_adapter.jsonl", rows)
+    bridge.drain_once()
+    return len(fanned_out)
+
+
+def test_two_wallets_same_mint_same_second_with_distinct_sigs_both_fan_out(tmp_path):
+    rows = [_wallet_row(wallet="A", sig="tx-a"),
+            _wallet_row(wallet="B", sig="tx-b")]
+    assert _drain(rows, tmp_path) == 2
+
+
+def test_exact_signature_replay_fans_out_once(tmp_path):
+    row = _wallet_row(wallet="A", sig="tx-a")
+    assert _drain([row, row], tmp_path) == 1
+
+
+def test_legacy_row_without_sig_keeps_two_second_fallback(tmp_path):
+    first = _wallet_row(wallet="A", source_key="not-a-signature")
+    second = _wallet_row(wallet="B", observed_at=T0 + 1,
+                         source_key="another-not-a-signature")
+    assert tg_to_event(json.dumps(first)).sig is None
+    assert _drain([first, second], tmp_path) == 1
+
+
 # -- TG ear ---------------------------------------------------------------------
 
 def test_tg_nomination_parses_iso_and_maps_kind():

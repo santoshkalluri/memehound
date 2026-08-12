@@ -327,6 +327,7 @@ def tg_to_event(line: str) -> Event | None:
     return Event(kind=kind, source=source,
                  observed_at=obs_at, source_time=msg_at, mint=mint,
                  wallet=wallet,
+                 sig=d.get("sig") if isinstance(d.get("sig"), str) and d.get("sig") else None,
                  fields=make_fields(source, seen_at=obs_at, **ev_fields),
                  payload={"channel": d.get("channel"),
                           "feed_key": d.get("feed_key"),
