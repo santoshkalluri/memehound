@@ -129,6 +129,12 @@ DEFAULTS = {
                                     # keep their seat; at most this many
                                     # better newcomers displace per restart
                                     # (0 = no stickiness, full re-sort)
+        "watch_on_helius": True,    # rollback path. false moves watch-only
+                                    # membership to GMGN; roster/slow/sensors
+                                    # remain on Helius
+        "watch_votes_from_gmgn": False,  # separately armed vote-only reader
+        "gmgn_watch_export": "",   # atomic collector membership file;
+                                    # empty -> data/gmgn-watch-wallets.txt
         "poll_interval_s": 15,      # cadence when websocket is down
         "fallback_poll_s": 180,     # relaxed cadence when websocket is live
         "poll_floor_s": 1.2,        # sweep floor between wallet polls (legacy;

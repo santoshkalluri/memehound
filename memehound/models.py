@@ -178,6 +178,8 @@ class WalletEvent:
     sig: str
     ts: float
     symbol: str = "?"
+    source: str = "chain"
+    source_lag_s: float | None = None
 
     def as_dict(self):
         return asdict(self)

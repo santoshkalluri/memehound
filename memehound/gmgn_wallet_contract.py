@@ -92,3 +92,11 @@ def to_v1_wallet_trade(
     if trade is None or trade.sol_amount is None:
         return None
     return {"side": trade.side, "sol_amount": trade.sol_amount}
+
+
+def to_vote(row: Mapping[str, object]) -> dict[str, str] | None:
+    """Return a literal trade side without trusting any provider-reported size."""
+    trade = normalize_trade(row)
+    if trade is None:
+        return None
+    return {"side": trade.side}

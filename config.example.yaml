@@ -90,6 +90,9 @@ tracker:
   watch_tier_trial_days: 7  # freshly graded wallets with no walk history yet
                             # count as live (fair trial for new imports)
   watch_tier_max_churn: 50  # sticky seats: max better-newcomer displacements
+  watch_on_helius: true     # rollback path; false = watch-only rides GMGN
+  watch_votes_from_gmgn: false # GMGN rows may confirm, never lead/size/exit
+  gmgn_watch_export: data/gmgn-watch-wallets.txt
                             # per restart (0 = no stickiness)
   poll_interval_s: 15      # poll cadence when the websocket is DOWN
   fallback_poll_s: 180     # WS is realtime; the net only catches its misses

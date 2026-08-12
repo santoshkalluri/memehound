@@ -1657,6 +1657,7 @@ class App:
         # (+ "_t" recency stamp); bounded like trader._hold_flow.
         self._coin_wallets: dict[str, dict] = {}
         self.sensor_wallets: set[str] = set()
+        self.gmgn_watch_wallets: set[str] = set()
         for w in cfg.tracked_wallets or []:
             self.tracker.track(w, "config", priority=0)
         for w in extra_wallets:
@@ -1684,81 +1685,7 @@ class App:
         # as smart-money on coins. The WSS budget is ~0.05% used, so this is
         # nearly free. They don't trigger solo copies; they feed the signal.
         self.watch_wallets: set[str] = set()
-        already = (set(self.store.wallets) | self.sensor_wallets
-                   | self.slow_wallets | set(cfg.tracked_wallets or []))
-        # B1: benched wallets get NO ears — bar them from watch seats. Their
-        # graded rows can still read `near` (a demotion outranks the watch
-        # landing), so without this the door would re-seat them; the bench's
-        # own re-test is their only road back (a near landing pops the bench
-        # row first, THEN the pool may seat it).
-        if self.store._bench is not None:
-            already |= set(self.store._bench.wallets)
-        n_watch = int(getattr(cfg.tracker, "watch_tier_max", 0) or 0)
-        if n_watch > 0:
-            active_days = float(getattr(cfg.tracker,
-                                        "watch_tier_active_days", 0) or 0)
-            # near-miss door (2026-08-11 overhaul A4, scout.watch_near_miss
-            # _only): seats go only to graded near-missers (the existing
-            # 2-of-3-bars `near` verdict) — everyone below is not watched,
-            # not streamed. Ranking key unchanged (owner ruling 08-11);
-            # eviction only past the anti-churn margin.
-            near_only = bool(getattr(cfg.scout, "watch_near_miss_only",
-                                     False))
-            active_map = None
-            incumbents: list[str] = []
-            wt_path = os.path.join(cfg.data_dir, "watch-tier.json")
-            if active_days > 0:
-                cache = walletcache.for_cfg(cfg)
-                active_map = cache.newest_ts_map() if cache else {}
-            if active_days > 0 or near_only:
-                # the anti-churn margin needs the previous seats either way
-                try:
-                    with open(wt_path, encoding="utf-8") as fh:
-                        incumbents = [str(w) for w in json.load(fh)["watch"]]
-                except Exception:
-                    incumbents = []
-            chosen = scout_mod.select_watch_tier(
-                self.store.graded, already, n_watch,
-                active_map=active_map, active_days=active_days,
-                trial_days=float(getattr(cfg.tracker,
-                                         "watch_tier_trial_days", 7) or 7),
-                max_churn=int(getattr(cfg.tracker,
-                                      "watch_tier_max_churn", 0) or 0),
-                incumbents=incumbents,
-                near_only=near_only,
-                evict_margin=float(getattr(cfg.scout, "watch_evict_margin",
-                                           0.25) or 0.25))
-            n_active = 0
-            horizon = time.time() - active_days * 86400.0
-            for w, meta in chosen:
-                self.watch_wallets.add(w)
-                self.tracker.track(w, "watch:" + grade_line(meta), priority=80)
-                if active_map and (active_map.get(w) or 0) >= horizon:
-                    n_active += 1
-            self.log(f"👁 watch-tier: streaming {len(self.watch_wallets)} "
-                     f"extra graded wallets (of {len(self.store.graded)} "
-                     f"graded"
-                     + (", near-miss door" if near_only else "")
-                     + (f", {n_active} active<={active_days:g}d"
-                        if active_days > 0 else "") + ")")
-            # B1: an incumbent that lost its seat this selection is a
-            # watch-tier demotion — it joins the bench for a scheduled
-            # re-test instead of silently falling off every list.
-            if self.store._bench is not None and incumbents:
-                for w in incumbents:
-                    if w not in self.watch_wallets:
-                        self.store._bench.add(w, "watch")
-                self.store._bench.save()
-            # export the ACTUAL picks: v2's Cielo allocator prefers this file
-            # over its net_sol mirror, which can't reproduce activity ranking
-            try:
-                tmp = wt_path + ".tmp"
-                with open(tmp, "w", encoding="utf-8") as fh:
-                    json.dump({"ts": time.time(),
-                               "watch": sorted(self.watch_wallets)}, fh)
-                os.replace(tmp, wt_path)
-            except Exception as exc:
-                self.log(f"⚠ watch-tier export failed: {exc}")
+        self.refresh_watch_tier()
 
         def _leader_row(w: str):
             # live view over the in-process store: rosters first (freshest
@@ -1784,6 +1711,87 @@ class App:
             self.trader.cohort_lookup = (
                 lambda w: cohort.cohort_for(cfg, w, self.store))
         self.tracker.listeners.append(self.on_event)
+
+    def refresh_watch_tier(self) -> dict[str, set[str]]:
+        """Recompute watch seats and atomically publish collector membership."""
+        from .watchmembership import (
+            MAX_GMGN_WATCH_WALLETS,
+            reconcile_watch_membership,
+            write_wallet_export,
+        )
+
+        cfg = self.cfg
+        protected = (set(self.store.wallets) | self.sensor_wallets
+                     | self.slow_wallets | set(cfg.tracked_wallets or []))
+        excluded = set(protected)
+        bench = getattr(self.store, "_bench", None)
+        if bench is not None:
+            excluded |= set(bench.wallets)
+
+        configured = int(getattr(cfg.tracker, "watch_tier_max", 0) or 0)
+        n_watch = min(max(0, configured), MAX_GMGN_WATCH_WALLETS)
+        active_days = float(getattr(
+            cfg.tracker, "watch_tier_active_days", 0) or 0)
+        near_only = bool(getattr(
+            cfg.scout, "watch_near_miss_only", False))
+        wt_path = os.path.join(cfg.data_dir, "watch-tier.json")
+        incumbents = list(self.watch_wallets)
+        if not incumbents and (active_days > 0 or near_only):
+            try:
+                with open(wt_path, encoding="utf-8") as fh:
+                    incumbents = [str(w) for w in json.load(fh)["watch"]]
+            except Exception:
+                incumbents = []
+        active_map = None
+        if active_days > 0:
+            cache = walletcache.for_cfg(cfg)
+            active_map = cache.newest_ts_map() if cache else {}
+
+        chosen = scout_mod.select_watch_tier(
+            self.store.graded, excluded, n_watch,
+            active_map=active_map, active_days=active_days,
+            trial_days=float(getattr(
+                cfg.tracker, "watch_tier_trial_days", 7) or 7),
+            max_churn=int(getattr(
+                cfg.tracker, "watch_tier_max_churn", 0) or 0),
+            incumbents=incumbents,
+            near_only=near_only,
+            evict_margin=float(getattr(
+                cfg.scout, "watch_evict_margin", 0.25) or 0.25),
+        )
+        selected = {wallet: grade_line(meta) for wallet, meta in chosen}
+        result = reconcile_watch_membership(
+            self.tracker,
+            current=self.watch_wallets,
+            selected=selected,
+            protected=protected,
+            watch_on_helius=bool(getattr(
+                cfg.tracker, "watch_on_helius", True)),
+        )
+
+        try:
+            tmp = wt_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"ts": time.time(),
+                           "watch": sorted(self.watch_wallets)}, fh)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, wt_path)
+            export_path = getattr(
+                cfg.tracker, "gmgn_watch_export", "") or os.path.join(
+                    cfg.data_dir, "gmgn-watch-wallets.txt")
+            if self.watch_wallets:
+                write_wallet_export(export_path, sorted(self.watch_wallets))
+        except Exception as exc:
+            self.log(f"⚠ watch-tier export failed: {exc}")
+
+        if configured > MAX_GMGN_WATCH_WALLETS:
+            self.log(f"⚠ watch-tier cap {configured} clamped to "
+                     f"{MAX_GMGN_WATCH_WALLETS} for GMGN collector safety")
+        if result["added"] or result["removed"]:
+            self.log(f"👁 watch-tier refreshed: {len(self.watch_wallets)} "
+                     f"seats (+{len(result['added'])}/-{len(result['removed'])})")
+        return result
 
     def log(self, msg: str):
         line = f"{time.strftime('%H:%M:%S')} {msg}"
@@ -2687,6 +2695,20 @@ class App:
         return open_need + shadow_take
 
     async def on_event(self, ev):
+        from .gmgn_vote_feed import CrossFeedVoteDedupe
+        dedupe = self.__dict__.get("_gmgn_vote_dedupe")
+        if dedupe is None:
+            dedupe = CrossFeedVoteDedupe()
+            self._gmgn_vote_dedupe = dedupe
+        if not dedupe.accept(
+                source=getattr(ev, "source", "chain"), sig=ev.sig,
+                wallet=ev.wallet, mint=ev.mint, side=ev.side,
+                ts=ev.ts or time.time(), now=time.time()):
+            self.audit.write(
+                "ingest", "drop", wallet=ev.wallet, mint=ev.mint,
+                decision="drop", reason="gmgn-cross-feed-duplicate",
+                evidence={"sig": ev.sig, "source": ev.source})
+            return
         tok = self.scanner.tokens.get(ev.mint)
         sym = (tok.symbol if tok and tok.symbol else ev.mint)
         label = (self.tracker.wallets.get(ev.wallet, "") or "").split(" ", 1)[0]
@@ -2702,14 +2724,19 @@ class App:
             # slow roster routes to its own lane — never the fast copy path
             await self.trader.on_slow_event(ev, await S.sol_price())
         else:
-            if ev.wallet in self.sensor_wallets:
+            if (ev.wallet in self.sensor_wallets
+                    or ev.wallet in getattr(self, "gmgn_watch_wallets", set())):
                 role = "sensor"
             elif ev.wallet in self.watch_wallets:
                 role = "watcher"
             else:
                 role = "roster"
+            # A GMGN row never starts a provider call. It can second a roster
+            # leader using the daemon's already-maintained SOL mark only.
+            sol_price = (self.sol if ev.source == "gmgn_feed"
+                         else await S.sol_price())
             await self.trader.on_wallet_event(
-                ev, await S.sol_price(), copy_allowed=(role == "roster"),
+                ev, sol_price, copy_allowed=(role == "roster"),
                 observed_role=role)
         self._sync_pool_subs()
 
@@ -3152,6 +3179,10 @@ class App:
                             self.log(f"✅ revalidated {w[:6]}… ({label})")
                 except Exception as e:
                     self.log(f"revalidate error: {e!r}")
+                try:
+                    self.refresh_watch_tier()
+                except Exception as e:
+                    self.log(f"watch-tier refresh error: {e!r}")
                 if not hot and not winners:
                     # an empty tick must only skip DISCOVERY — roster
                     # revalidation above already ran (the old order skipped
@@ -3205,6 +3236,7 @@ class App:
                         self.slow_wallets.discard(w)
                         if w not in self.store.wallets and w not in self.store.sensors:
                             self.tracker.untrack(w)
+                    self.refresh_watch_tier()
                     if not new:
                         self.log(f"🔭 auto-scout: none passed the bar "
                                  f"({len(self.store.graded)} wallets graded all-time)")
@@ -3233,6 +3265,7 @@ class App:
                         self.cfg, self.store, progress=self.log,
                         audit=self.audit)
                     if res.get("checked"):
+                        self.refresh_watch_tier()
                         self.log(f"🪑 bench sweep: {res['checked']} re-tested "
                                  f"— {res['passed']} comeback(s), "
                                  f"{res['near']} to the watch pool, "
@@ -3312,6 +3345,8 @@ class App:
                         stats = await grade_wallets(
                             self, cands, rpc=grade_rpc, via="tg-ear",
                             progress=self.log)
+                        if stats["graded"]:
+                            self.refresh_watch_tier()
                         self.log(f"📡 ear grader: {stats['graded']} graded, "
                                  f"{stats['passed']} passed the bar")
                 except Exception as e:
@@ -3411,69 +3446,123 @@ class App:
                     pass
 
         async def gmgn_wallet_sync():
-            """GMGN wallet-trade feed (private-host batch REST, ~300 wallets, no
-            Helius cost) injected as watch-only smart-money SIGNALS. These wallets
-            join sensor_wallets ONLY (copy_allowed=False) and are deliberately NOT
-            tracker.track()'d — so memehound never on-chain-polls them (no Helius
-            burn); GMGN does the indexing and we just replay its trades into the
-            same consumer path (on_event -> trader). Fresh trades only (never
-            replays history); shares the tracker seen-set for cross-feed dedup.
-            Collector: private_feeds/gmgn_wallet_collect.py. Off via
-            config gmgn_wallet_feed_enabled=false."""
+            """GMGN wallet-trade feed injected as size-blind watch-only votes.
+
+            These wallets join gmgn_watch_wallets only and are deliberately
+            not tracker.track()'d when watch_on_helius is false. GMGN does the
+            indexing; this reader registers fresh, size-blind votes. A GMGN
+            event returns before token resolution or trading, and cross-feed
+            dedupe always prefers a later chain-truth event. The collector is
+            private_feeds/gmgn_wallet_collect.py; this reader is independently
+            gated by tracker.watch_votes_from_gmgn."""
+            from contextlib import closing
             import sqlite3
-            from .gmgn_wallet_contract import fresh_timestamp, to_v1_wallet_trade
-            if not getattr(self.cfg, "gmgn_wallet_feed_enabled", True):
+            from .gmgn_vote_feed import (
+                VoteFeedHealthState, feed_silence_reason, health_reason)
+            from .gmgn_wallet_contract import fresh_timestamp, to_vote
+            if not bool(getattr(
+                    self.cfg.tracker, "watch_votes_from_gmgn", False)):
                 return
             db_path = getattr(self.cfg, "gmgn_wallet_db",
                               "/home/user/private_feeds/out/gmgn_wallet_trades_prod.db")
-            watch_path = getattr(self.cfg, "gmgn_wallet_watch",
-                                 "/home/user/private_feeds/gmgn_wallet_watch.txt")
-            if not os.path.exists(db_path):
-                return
+            watch_path = (getattr(
+                self.cfg.tracker, "gmgn_watch_export", "") or os.path.join(
+                    self.cfg.data_dir, "gmgn-watch-wallets.txt"))
+            health_path = getattr(
+                self.cfg, "gmgn_wallet_health",
+                "/home/user/private_feeds/out/gmgn-wallet-health.json")
             fresh_s = 120.0
-            min_sol = float(getattr(self.cfg.tracker, "min_sol_amount", 0) or 0)
             last_rowid = None
-            registered: set[str] = set()
+            feed_health = VoteFeedHealthState()
+            last_feed_event_at = time.time()
+            feed_silent = False
+            from .watchmembership import (
+                replace_membership, wallet_row_is_registered)
             while not stop.is_set():
                 try:
                     try:
-                        want = {w.strip() for w in open(watch_path, encoding="utf-8")
-                                if len(w.strip()) > 30}
+                        with open(watch_path, encoding="utf-8") as fh:
+                            ordered = [w.strip() for w in fh if len(w.strip()) > 30]
                     except OSError:
-                        want = set()
-                    for w in want - registered:
-                        self.sensor_wallets.add(w)   # watch-only; NO tracker.track
-                        registered.add(w)
-                    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
-                    if last_rowid is None:
-                        row = conn.execute("select max(rowid) from wallet_trades").fetchone()
-                        last_rowid = (row[0] or 0)   # skip history on startup
-                    schema = {
-                        row[1] for row in conn.execute(
-                            "PRAGMA table_info(wallet_trades)")
-                    }
-                    cols = (
-                        "rowid", "tx_hash", "wallet", "event_type",
-                        "token_address", "token_symbol", "token_amount",
-                        "quote_amount", "timestamp", "quote_address", "raw_json",
-                    )
-                    select_cols = [
-                        "rowid", "tx_hash", "wallet", "event_type",
-                        "token_address", "token_symbol", "token_amount",
-                        "quote_amount", "timestamp",
-                        "quote_address" if "quote_address" in schema
-                        else "NULL AS quote_address",
-                        "raw_json" if "raw_json" in schema else "NULL AS raw_json",
-                    ]
-                    rows = conn.execute(
-                        f"select {', '.join(select_cols)} from wallet_trades "
-                        "where rowid>? order by rowid limit 500",
-                        (last_rowid,)).fetchall()
-                    conn.close()
+                        ordered = []
+                    replace_membership(self.gmgn_watch_wallets, ordered)
+                    problem = health_reason(
+                        health_path, ordered, now=time.time(), stale_s=900)
+                    if problem is not None:
+                        alert = feed_health.pause(problem)
+                        if alert is not None:
+                            self.alert(alert)
+                        try:
+                            await asyncio.wait_for(stop.wait(), timeout=4)
+                            return
+                        except asyncio.TimeoutError:
+                            continue
+                    with closing(sqlite3.connect(
+                            f"file:{db_path}?mode=ro", uri=True,
+                            timeout=5)) as conn:
+                        if last_rowid is None:
+                            row = conn.execute(
+                                "select max(rowid) from wallet_trades").fetchone()
+                            last_rowid = (row[0] or 0)  # skip history on startup
+                        schema = {
+                            row[1] for row in conn.execute(
+                                "PRAGMA table_info(wallet_trades)")
+                        }
+                        cols = (
+                            "rowid", "tx_hash", "wallet", "event_type",
+                            "token_address", "token_symbol", "token_amount",
+                            "quote_amount", "timestamp", "quote_address",
+                            "raw_json",
+                        )
+                        select_cols = [
+                            "rowid",
+                            ("COALESCE(upstream_tx_hash, tx_hash) AS tx_hash"
+                             if "upstream_tx_hash" in schema else "tx_hash"),
+                            "wallet", "event_type",
+                            "token_address", "token_symbol", "token_amount",
+                            "quote_amount", "timestamp",
+                            "quote_address" if "quote_address" in schema
+                            else "NULL AS quote_address",
+                            "raw_json" if "raw_json" in schema
+                            else "NULL AS raw_json",
+                        ]
+                        rows = conn.execute(
+                            f"select {', '.join(select_cols)} "
+                            "from wallet_trades where rowid>? "
+                            "order by rowid limit 500",
+                            (last_rowid,)).fetchall()
                     now = time.time()
+                    # Do not claim recovery merely because the collector's
+                    # health JSON is green. A prior reader error clears only
+                    # after this process successfully opens and queries the DB.
+                    alert = feed_health.recovered()
+                    if alert is not None:
+                        self.alert(alert)
+                        last_feed_event_at = now
+                    if rows:
+                        if feed_silent:
+                            self.alert("🟩 GMGN watch votes RECOVERED: trade feed moving")
+                            self.audit.write(
+                                "runtime", "gmgn-watch-feed",
+                                decision="healthy", reason="events-resumed")
+                        last_feed_event_at = now
+                        feed_silent = False
+                    else:
+                        silence = feed_silence_reason(
+                            last_event_at=last_feed_event_at, now=now,
+                            silent_s=900.0)
+                        if silence is not None and not feed_silent:
+                            self.alert(f"🟥 GMGN watch feed WARNING: {silence}")
+                            self.audit.write(
+                                "runtime", "gmgn-watch-feed",
+                                decision="unhealthy", reason=silence)
+                        feed_silent = silence is not None
                     for values in rows:
                         row = dict(zip(cols, values))
                         last_rowid = row["rowid"]
+                        if not wallet_row_is_registered(
+                                row, self.gmgn_watch_wallets):
+                            continue
                         sig = row["tx_hash"]
                         wallet = row["wallet"]
                         mint = row["token_address"]
@@ -3483,26 +3572,24 @@ class App:
                             row["timestamp"], now=now, max_age_s=fresh_s)
                         if not (sig and mint and ts):
                             continue
-                        trade = to_v1_wallet_trade(row)
-                        if trade is None:
+                        vote = to_vote(row)
+                        if vote is None:
                             continue
-                        side = str(trade["side"])
-                        sol = float(trade["sol_amount"])
-                        bar = min_sol if side == "BUY" else min_sol * 0.4
-                        if sol < bar:
-                            continue
-                        if self.tracker._mark_seen(sig):   # shared dedup w/ on-chain
-                            continue
-                        try:
-                            tamt_f = float(tamt or 0)
-                        except (TypeError, ValueError):
-                            tamt_f = 0.0
-                        ev = WalletEvent(wallet=wallet, side=side, mint=mint,
-                                         token_amount=tamt_f, sol_amount=sol,
-                                         sig=sig, ts=float(ts), symbol=(sym or "?"))
+                        ev = WalletEvent(
+                            wallet=wallet, side=str(vote["side"]), mint=mint,
+                            token_amount=0.0, sol_amount=0.0, sig=sig,
+                            ts=float(ts), symbol=(sym or "?"),
+                            source="gmgn_feed",
+                            source_lag_s=max(0.0, now - float(ts)),
+                        )
                         await self.on_event(ev)
-                except Exception:
+                except asyncio.TimeoutError:
                     pass
+                except Exception as exc:
+                    alert = feed_health.pause(
+                        f"reader error {type(exc).__name__}")
+                    if alert is not None:
+                        self.alert(alert)
                 try:
                     await asyncio.wait_for(stop.wait(), timeout=4)
                     return
@@ -3621,14 +3708,8 @@ class App:
             tasks.append(asyncio.create_task(wallet_wss_governor()))
             tasks.append(asyncio.create_task(own_ws_sync()))
             tasks.append(asyncio.create_task(manual_sync()))
-            # gmgn_wallet_sync DISABLED by design (2026-07-08 decision): the GMGN
-            # wallet-trade feed is routed to the v2 Wallet Book via the adapter
-            # JSONL (Cielo row shape), NOT injected into the v1 trader. The main
-            # bot stays deliberately deaf to these. Collector still runs
-            # (gmgn-wallet.service -> gmgn_wallet_trades_prod.db); a separate
-            # bridge feeds data/gmgn_telegram_adapter.jsonl. Re-enable only if the
-            # v1-direct path is wanted again.
-            # tasks.append(asyncio.create_task(gmgn_wallet_sync()))
+        if bool(getattr(self.cfg.tracker, "watch_votes_from_gmgn", False)):
+            tasks.append(asyncio.create_task(gmgn_wallet_sync()))
         async def pool_wss_governor():
             """Re-judge the pool-feed budget between position events —
             _sync_pool_subs only runs on open/close/restore, but the byte

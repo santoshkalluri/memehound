@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import time
+from dataclasses import replace
 from datetime import date
 
 from .audit import NullAudit, token_snapshot
@@ -1652,6 +1653,20 @@ class Trader:
                               copy_allowed: bool = True,
                               observed_role: str | None = None):
         c = self.cfg.copy
+        gmgn_vote = ev.source == "gmgn_feed"
+        if gmgn_vote:
+            # GMGN is an indexed, secondhand feed. It may confirm a roster
+            # leader's BUY, but it never supplies authority, size, or exits.
+            copy_allowed = False
+            observed_role = "watcher"
+            if ev.side != "BUY":
+                self.audit.write(
+                    "wallet", "event", wallet=ev.wallet, mint=ev.mint,
+                    side=ev.side, decision="skip", reason="gmgn-vote-buy-only",
+                    evidence={"sig": ev.sig, "source": ev.source},
+                )
+                return
+            ev = replace(ev, token_amount=0.0, sol_amount=0.0)
         self.audit.write(
             "wallet", "event",
             wallet=ev.wallet,
@@ -1659,10 +1674,42 @@ class Trader:
             side=ev.side,
             decision="evaluate" if copy_allowed else "observe-only",
             reason="copy-allowed" if copy_allowed else "sensor-watch-only",
-            evidence={"sol_amount": ev.sol_amount,
+            evidence={"source": ev.source,
+                      "source_lag_s": ev.source_lag_s,
+                      "sol_amount": ev.sol_amount,
                       "token_amount": ev.token_amount,
                       "sig": ev.sig},
         )
+        sensor_quorum = bool(getattr(c, "sensor_quorum", False))
+        if gmgn_vote:
+            if not sensor_quorum:
+                self.audit.write(
+                    "copy", "skip", wallet=ev.wallet, mint=ev.mint,
+                    decision="skip", reason="gmgn-vote-disabled")
+                return
+            # Record the secondhand observation, then stop. A later chain-truth
+            # roster BUY may consume this vote; this GMGN event itself can
+            # never run token resolution, safety gates, sizing, or open().
+            now = time.time()
+            cutoff = now - c.convergence_window_min * 60
+            sensors = self.sensor_buys.setdefault(ev.mint, {})
+            sensors[ev.wallet] = (ev.ts or now, 0.0)
+            sensors = {wallet: rec for wallet, rec in sensors.items()
+                       if rec[0] >= cutoff}
+            if sensors:
+                self.sensor_buys[ev.mint] = sensors
+                roles = self.sensor_roles.setdefault(ev.mint, {})
+                roles[ev.wallet] = "watcher"
+                self.sensor_roles[ev.mint] = {
+                    wallet: roles.get(wallet, "watcher")
+                    for wallet in sensors}
+            else:
+                self.sensor_buys.pop(ev.mint, None)
+                self.sensor_roles.pop(ev.mint, None)
+            self.audit.write(
+                "copy", "observe", wallet=ev.wallet, mint=ev.mint,
+                decision="record", reason="gmgn-vote-recorded")
+            return
         if ev.mint in self.positions:
             # every tracked wallet's move in a held mint feeds conviction —
             # not just the leader's
@@ -1731,7 +1778,6 @@ class Trader:
         if ev.side == "BUY":
             self._note_extra_buyer(ev)
 
-        sensor_quorum = bool(getattr(c, "sensor_quorum", False))
         if not copy_allowed and not sensor_quorum:
             self.audit.write("copy", "skip", wallet=ev.wallet, mint=ev.mint,
                              decision="skip", reason="sensor-watch-only")
@@ -1807,7 +1853,7 @@ class Trader:
                 # copy under the roster leader's name so leader-keep and the
                 # follow-out track a real proven wallet, not the sensor.
                 leader_wallet = max(roster, key=roster.get)
-            elif conviction:
+            elif conviction and not gmgn_vote:
                 # a sensor buy may TRIP the pile-in; the entry books under
                 # the freshest roster leader when one is in the window. A
                 # sensor-waiver pile (no roster co-timing) books under the
@@ -1817,7 +1863,8 @@ class Trader:
                     leader_wallet = max(conv_roster, key=conv_roster.get)
                 conviction_used.append("sensor-watch-only")
             else:
-                if independent >= 2 and not roster_present:
+                if (independent >= 2 and not roster_present
+                        and not gmgn_vote):
                     await self._mark_sensor_only(ev, sensors)
                 self.audit.write("copy", "skip", wallet=ev.wallet,
                                  mint=ev.mint, decision="skip",
