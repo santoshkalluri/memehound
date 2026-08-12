@@ -191,6 +191,14 @@ scout:                     # smart-wallet auto-discovery
                            # evicted only when a challenger's score beats it
                            # by at least this margin (0.25 = +25%), so window
                            # noise alone can't flip seats
+  preserve_entry_mcap: false  # B3 (audit -grading §8): a re-grade that
+                           # computes no entry-mcap PRESERVES the stored
+                           # entry_mcap_med instead of wiping it to None —
+                           # revalidation and import/ear/bench re-grades
+                           # never compute the profile, and the wipe left
+                           # 152/152 roster rows with a permanent 1.0
+                           # earliness multiplier. false = the legacy wipe
+                           # exactly. INTENDED DEPLOY VALUE: true.
   ear_grade_per_run: 0     # ear-arrival grading batch (0 = off): never-judged
                            # TG/Cielo wallets from data/v2/ear-ungraded.txt
   ear_grade_every_min: 60  # ear grading cadence

@@ -219,6 +219,14 @@ DEFAULTS = {
                                     # only to a challenger scoring >= this
                                     # much higher (0.25 = +25%) — window
                                     # noise alone can't flip seats
+        "preserve_entry_mcap": False,  # B3 (audit -grading §8): a re-grade
+                                    # that computes no entry-mcap PRESERVES
+                                    # the stored entry_mcap_med instead of
+                                    # wiping it to None (revalidation and
+                                    # import/ear/bench re-grades never call
+                                    # early_entry_mcap — 152/152 roster rows
+                                    # had lost their profile). False =
+                                    # legacy wipe, today's behavior exactly.
         "auto_every_min": 20,       # rerun scout inside `watch` this often (0 = off)
         "ear_grade_per_run": 0,     # ear-arrival grading batch (0 = off): never-
                                     # judged TG/Cielo wallets from the bridge's

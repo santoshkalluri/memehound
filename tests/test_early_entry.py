@@ -110,3 +110,63 @@ def test_ranking_keeps_the_earlier_of_two_at_cap(cfg):
                          entry_mcap_med=9_000_000)
     store.add(filler, max_wallets=2)
     assert "EARLY" in store.wallets       # 8*1.5=12 beats 10 and 9
+
+
+# ---- B3 (2026-08-11 overhaul): re-grades must not wipe the stored profile
+
+
+def _scfg(preserve: bool):
+    class S:
+        min_closed_trades = 4
+        min_win_rate = 0.55
+        min_net_sol = 0.5
+        demote_strikes = 2
+        preserve_entry_mcap = preserve
+    return S()
+
+
+def _regrade(net=6.0):
+    # a re-grade path's WalletGrade: real stats, NO computed entry profile
+    return WalletGrade(wallet="W", closed_trades=6, wins=5, net_sol=net)
+
+
+def test_revalidation_preserves_entry_mcap_when_armed():
+    from memehound.scout import apply_revalidation
+    row = {"net_sol": 4.0, "entry_mcap_med": 42_000, "via": "winner"}
+    action = apply_revalidation(row, _regrade(), _scfg(True))
+    assert action == "kept"
+    assert row["entry_mcap_med"] == 42_000       # preserved, not wiped
+    assert row["net_sol"] == 6.0                 # stats still refreshed
+
+
+def test_revalidation_wipe_is_the_legacy_default():
+    from memehound.scout import apply_revalidation
+    row = {"net_sol": 4.0, "entry_mcap_med": 42_000, "via": "winner"}
+    apply_revalidation(row, _regrade(), _scfg(False))
+    assert row["entry_mcap_med"] is None         # flag off = today's wipe
+
+
+def test_revalidation_fresh_value_still_replaces():
+    from memehound.scout import apply_revalidation
+    row = {"net_sol": 4.0, "entry_mcap_med": 42_000, "via": "winner"}
+    g = _regrade()
+    g.entry_mcap_med = 90_000.0                  # a re-grade that DID compute
+    apply_revalidation(row, g, _scfg(True))
+    assert row["entry_mcap_med"] == 90_000.0     # real value wins
+
+
+def test_record_merges_entry_mcap_for_compute_nothing_regrade(cfg):
+    store = Store(cfg.data_dir)
+    g0 = WalletGrade(wallet="W", closed_trades=6, wins=5, net_sol=6.0,
+                     entry_mcap_med=42_000.0)
+    store.record(g0, True, "winner")
+    store._keep_entry_mcap = True                # armed by cfg-holding caller
+    store.record(_regrade(), False, "bench")
+    assert store.graded["W"]["entry_mcap_med"] == 42_000.0
+    store._keep_entry_mcap = False               # legacy: wiped
+    store.record(_regrade(), False, "bench")
+    assert store.graded["W"]["entry_mcap_med"] is None
+
+
+def test_preserve_entry_mcap_defaults_off(cfg):
+    assert cfg.scout.preserve_entry_mcap is False

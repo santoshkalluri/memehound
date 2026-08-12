@@ -4410,6 +4410,10 @@ async def grade_wallets(app, wallets: list[str], *, rpc=None, progress=None,
     adoption path."""
     rpc = rpc or app.rpc
     scfg = app.cfg.scout
+    # B3 (scout.preserve_entry_mcap): import/ear re-grades never compute an
+    # entry profile — the record must merge, not wipe (audit -grading §8)
+    app.store._keep_entry_mcap = bool(
+        getattr(scfg, "preserve_entry_mcap", False))
     gcfg = getattr(app.cfg, "grade", object())
     timeout_s = max(0.001, float(getattr(gcfg, "wallet_timeout_s", 75)))
     retry_timeout_s = max(timeout_s, float(

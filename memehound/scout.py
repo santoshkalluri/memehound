@@ -451,6 +451,11 @@ class Store:
         # scout.slow_style_door is on (None/None = legacy: never pruned)
         self._slow_cap: int | None = None
         self._slow_gate = None             # row -> bool: may this seat stay?
+        # entry-mcap merge (2026-08-11 overhaul B3, armed from
+        # scout.preserve_entry_mcap by every cfg-holding caller): a re-grade
+        # that computed NO entry profile keeps the stored one instead of
+        # wiping it. False = legacy wipe, byte for byte.
+        self._keep_entry_mcap = False
 
     def _rank(self, row: dict) -> float:
         """Roster keep-priority: proven profit, tilted toward wallets that
@@ -551,9 +556,19 @@ class Store:
         # used to overwrite it and made source hit-rate studies unanswerable
         prev = self.graded.get(g.wallet) or {}
         first_via = prev.get("first_via") or prev.get("via") or via
-        self.graded[g.wallet] = {"at": time.time(), "passed": passed,
-                                 "via": via, "first_via": first_via,
-                                 "near": near, **g.as_dict()}
+        row = {"at": time.time(), "passed": passed,
+               "via": via, "first_via": first_via,
+               "near": near, **g.as_dict()}
+        # entry-mcap merge (B3, audit 2026-08-10-grading §8): only run_scout's
+        # grade_one ever computes an entry profile — imports, the ears, the
+        # bench and revalidation demotions all record grades whose
+        # entry_mcap_med is None, and this overwrite silently erased the
+        # profile a discovery grade had paid for. Armed, a computed-nothing
+        # re-grade keeps the stored value; a REAL new value still replaces.
+        if self._keep_entry_mcap and row.get("entry_mcap_med") is None \
+                and prev.get("entry_mcap_med") is not None:
+            row["entry_mcap_med"] = prev["entry_mcap_med"]
+        self.graded[g.wallet] = row
         self.history({"ev": "grade", **self.graded[g.wallet]})
 
     def history(self, entry: dict) -> None:
@@ -600,7 +615,18 @@ def apply_revalidation(row: dict, g: WalletGrade, scfg) -> str:
     strike  — below the bar but not bleeding: hysteresis, not execution
     demoted — bleeding hard, or a second strike: the spot is un-earned
     """
+    # B3 (flag scout.preserve_entry_mcap, audit 2026-08-10-grading §8):
+    # revalidate never computes early_entry_mcap, so this update wiped
+    # entry_mcap_med to None on EVERY re-check — 152/152 roster rows had
+    # lost their profile and the earliness multiplier sat at a permanent
+    # 1.0 (A1/A2's honest mcap never reached roster ranking). Armed, a
+    # re-grade that computed no entry profile PRESERVES the stored value;
+    # off = the legacy wipe, byte for byte.
+    kept_mcap = row.get("entry_mcap_med")
     row.update(g.as_dict())
+    if bool(getattr(scfg, "preserve_entry_mcap", False)) \
+            and row.get("entry_mcap_med") is None and kept_mcap is not None:
+        row["entry_mcap_med"] = kept_mcap
     row["revalidated_at"] = time.time()
     row["label"] = label_for(g, row.get("via", ""))
     if passes(g, scfg):
@@ -621,6 +647,8 @@ async def revalidate(cfg, rpc: Rpc, store: Store,
     scfg = cfg.scout
     say = progress or (lambda *_: None)
     audit = audit or NullAudit()
+    # B3: revalidation is the wipe site the audit measured — arm the merge
+    store._keep_entry_mcap = bool(getattr(scfg, "preserve_entry_mcap", False))
     now = time.time()
     pool = revalpool.for_cfg(cfg)
     eff_h = (pool.effective_reval_h(scfg.revalidate_after_h,
@@ -680,6 +708,9 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
     audit = audit or NullAudit()
     screener = insider.Screener(cfg)
     store._early_bonus = bool(getattr(scfg, "early_profile_bonus", True))
+    # B3 (scout.preserve_entry_mcap): record() must not wipe a stored entry
+    # profile when a path that never computes one re-grades the wallet
+    store._keep_entry_mcap = bool(getattr(scfg, "preserve_entry_mcap", False))
     # flag-gated (scout.grade_live_sol_price): entry-mcap conversions use
     # the live SOL/USD the app already maintains, one read per run — the
     # daemon's price marks keep sources' cache warm. None = legacy $160.
