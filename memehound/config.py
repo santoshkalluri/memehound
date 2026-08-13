@@ -596,20 +596,23 @@ DEFAULTS = {
         "trail_pct": 30,
         "stop_loss_pct": -35,
         "max_hold_min": 360,
-        # revival-lane exit A/B (relook-buy-vs-exit study + per-lane stop
-        # audit, 2026-08-04): re-look is the book's 2nd-best coin-picker
-        # (52% up>=20%) executed at 28% wr because the book stop fires on
-        # revival-class shakeouts — 94% of its runner money died at the
-        # stop; second-look is the same family (n=16, -40 flips it green).
-        # Arm B (deterministic 50/50 by mint, BOTH lanes): wide stop + hard
-        # time-box; profit rungs/trail/rug reflexes unchanged in both arms.
-        # False = off/legacy (deploy true, 7d clock).
+        # revival-lane stop (re-look AND second-look entries), GRADUATED
+        # 2026-08-12 from the re-look exit A/B (armed 2026-08-04, verdict
+        # read 2026-08-11 READABLE-WITH-CAVEATS): arm A died at the tight
+        # book stop (40 stop-outs, -$51.67); arm B netted +$4.30 with its
+        # wide-stop leg the winner (B-A ~ +$43). Positive number; the
+        # trader applies it as -abs(). Every other lane keeps
+        # stop_loss_pct.
+        "relook_stop_pct": 40,
+        # ENDED experiment keys — kept parseable for old configs, read by
+        # nothing: arm assignment stopped 2026-08-12 (historical
+        # relook_arm stamps on ledger rows remain the record, and an
+        # in-flight stamp still rides its close row) and the arm-B 4h
+        # time-box died with the experiment (6 fires, all second-look,
+        # net -$0.85).
         "relook_ab": False,
-        "relook_b_stop_pct": 40,     # arm-B stop distance (% below entry):
-                                     # audit grid optimum — -40 = +$247/era
-                                     # on re-look; -50 gives back ~$68
-        "relook_b_maxhold_h": 4,     # arm-B hard time-box (the +4h
-                                     # counterfactual: +$719 vs actual -$116)
+        "relook_b_stop_pct": 40,
+        "relook_b_maxhold_h": 4,
         # THE TWO-CONTRACT EXIT SYSTEM — paper A/B (2026-08-05; basis:
         # mooner-filter-study treatments, third-strike backtest's
         # strength-condition law, cate-xsignals-ladder autopsy, relook

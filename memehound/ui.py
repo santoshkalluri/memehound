@@ -1454,8 +1454,8 @@ def position_guard_text(pos, exits=None) -> Text:
         return Text(f"trail {trail:.0f}%", style="cyan")
     if ratchet or getattr(pos, "be_armed", False):
         return Text("floor entry", style="bold green")
-    stop = (-abs(knob("relook_b_stop_pct", 40))
-            if getattr(pos, "relook_arm", "") == "b"
+    stop = (-abs(knob("relook_stop_pct", 40))
+            if reason.startswith(("re-look", "second-look"))
             else knob("stop_loss_pct", -35))
     return Text(f"stop {stop:.0f}%", style="bright_black")
 

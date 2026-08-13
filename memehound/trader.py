@@ -108,9 +108,14 @@ PARTIAL_REMAINDER_MIN_FRAC = 0.005
 def relook_arm_for(mint: str) -> str:
     """Re-look exit A/B (relook-buy-vs-exit study 2026-08-04): deterministic
     50/50 arm by mint content — stable across restarts and replays (no RNG,
-    no clock). Arm "b" gets the wide-stop + time-box exit contract; the
+    no clock). Arm "b" got the wide-stop + time-box exit contract; the
     study's fault split showed the book -20/-35% stop killed 94% of the
-    lane's runner money on revival-class shakeouts."""
+    lane's runner money on revival-class shakeouts.
+
+    GRADUATED 2026-08-12 (verdict read 2026-08-11, B-A ~ +$43): no live
+    code deals arms anymore — the wide stop is the lane's stop
+    (exits.relook_stop_pct). The function stays as the record of how the
+    historical relook_arm stamps on ledger rows were dealt."""
     import hashlib
     return "b" if int(hashlib.sha256(mint.encode()).hexdigest(), 16) & 1 \
         else "a"
@@ -436,19 +441,6 @@ class Trader:
         # (mooner_score / whale_flow / launch_taint / pro_buyers_30m) —
         # one injection point instead of touching each mark call site
         self.shadow.stamper = self.coin_stamps
-        if getattr(cfg.exits, "relook_ab", False):
-            # re-look exit A/B clock: starts the first time the daemon runs
-            # with the flag on (verdict = start + 7d, brief experiments line)
-            p = os.path.join(data_dir, "relook-ab-started.json")
-            if not os.path.exists(p):
-                try:
-                    os.makedirs(data_dir, exist_ok=True)
-                    with open(p, "w", encoding="utf-8") as fh:
-                        json.dump({"experiment": "relook-ab",
-                                   "started_at": time.time(),
-                                   "verdict_days": 7}, fh)
-                except OSError:
-                    pass                         # clock is telemetry, never fatal
         if getattr(cfg.exits, "whale_contract", False):
             # two-contract exit system clock: starts the first time the
             # daemon runs with the flag on. The verdict date is FIXED at
@@ -2919,9 +2911,6 @@ class Trader:
         # composite record-only stamps (mooner score / whale flow / launch
         # taint / pro buyers) — same provider the shadow marks ride
         evidence.update(self.coin_stamps(tok))
-        arm = (relook_arm_for(tok.mint)
-               if (str(reason).startswith(("re-look", "second-look"))
-                   and getattr(self.cfg.exits, "relook_ab", False)) else "")
         pos = Position(mint=tok.mint, symbol=tok.symbol, entry_price=entry,
                        feed_price=feed_price or 0.0, price_src=price_src,
                        qty=qty, sol_in=sol, usd_in=usd_in, opened=time.time(),
@@ -2931,7 +2920,7 @@ class Trader:
                        entry_confluence=tok.confluence, entry_confl=tok.confl,
                        size_mult=self.lane_size_mult(
                            reason == "convergence", leader),
-                       evidence=evidence, relook_arm=arm)
+                       evidence=evidence)
         self.positions[tok.mint] = pos
         # third-strike counter: every BOOKED open counts, whatever the lane
         # (re-look and accum re-entries are half the tell — CATE's 20 opens
@@ -2979,8 +2968,7 @@ class Trader:
                                   **({"leader": leader,
                                       "cohort": pos.cohort}
                                      if pos.cohort else {}),
-                                  mode=mode, fill_src=(fill or {}).get("src"),
-                                  **({"relook_arm": arm} if arm else {}))
+                                  mode=mode, fill_src=(fill or {}).get("src"))
         self.save()
         return True
 
@@ -3510,18 +3498,21 @@ class Trader:
                             float(getattr(e, "blowoff_trail_pct", 25)))
         max_hold_min = (float(getattr(e, "slow_max_hold_h", 72)) * 60
                         if is_slow else e.max_hold_min)
-        # revival-lane exit A/B arm B (re-look study + per-lane stop audit,
-        # 2026-08-04): revival coins (re-look AND second-look) shake out
-        # violently before running — the book stop killed 94% of re-look's
-        # runner money; the audit grid puts the sweet spot at -40 (-50 gives
-        # back ~$68 riding mid-collapses). Arm B: wide stop + hard time-box;
-        # ONLY these two change (profit rungs, trail, break-even, conviction,
-        # fade, and every rug reflex keep full authority in both arms).
+        # revival-lane stop, GRADUATED 2026-08-12 from the re-look exit A/B
+        # (armed 2026-08-04, verdict read 2026-08-11 READABLE-WITH-CAVEATS):
+        # revival coins (re-look AND second-look — exactly the entries the
+        # A/B stamped) shake out violently before running. Arm A died at
+        # the tight book stop (40 stop-outs, -$51.67); arm B netted +$4.30
+        # with its wide-stop leg the winner (B-A ~ +$43). The -40 stop is
+        # now the LANE's stop — arm stamp or not — and ONLY the stop
+        # differs from the book (profit rungs, trail, break-even,
+        # conviction, fade and every rug reflex keep full authority). Arm
+        # B's 4h time-box died with the experiment (6 fires, all
+        # second-look, net -$0.85): revival positions leave on evidence,
+        # like every other lane.
         stop_pct = e.stop_loss_pct
-        arm_b = getattr(pos, "relook_arm", "") == "b"
-        if arm_b:
-            stop_pct = -abs(float(getattr(e, "relook_b_stop_pct", 40)))
-            max_hold_min = float(getattr(e, "relook_b_maxhold_h", 4)) * 60
+        if pos.reason.startswith(("re-look", "second-look")):
+            stop_pct = -abs(float(getattr(e, "relook_stop_pct", 40)))
         if not pos.be_armed and pnl >= self.cfg.copy.breakeven_at_pct:
             pos.be_armed = True
             self.log(f"🛡 {pos.symbol} +{pnl:.0f}% — stop moved to break-even")
@@ -3658,10 +3649,7 @@ class Trader:
                     self.positions[mint].conv_trim = True
                     self.save()
         elif held_min >= max_hold_min:
-            # arm B's time-box is HARD: closes at the box regardless of
-            # leader-keep (the study's +4h counterfactual assumed no
-            # patience overrides; the arm must test the contract as specced)
-            if not arm_b and self._leader_keep_active(pos):
+            if self._leader_keep_active(pos):
                 # borrowed patience: a 💎 leader still holds, so the CLOCK
                 # stands down (every judgment exit above already ran). Log +
                 # audit the suppressed exit once; then keep silently.
@@ -4683,11 +4671,8 @@ class Trader:
         # shadow-mark every eligible signal (even when we can't spend) so a
         # regime gate can be armed from this lane's own evidence later
         from .insiderflow import VETO_STATES
-        ab_on = getattr(self.cfg.exits, "relook_ab", False)
-        arm = relook_arm_for(tok.mint) if ab_on else ""
         self.shadow.mark("re-look", tok,
-                         extra={"branch": branch, "flow": flow,
-                                **({"relook_arm": arm} if arm else {})})
+                         extra={"branch": branch, "flow": flow})
         if flow in VETO_STATES:
             self.audit.write("strategy", "re-look", mint=tok.mint,
                              decision="reject", reason=f"insider-flow:{flow}",

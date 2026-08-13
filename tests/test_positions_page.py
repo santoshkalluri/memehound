@@ -150,8 +150,14 @@ def test_book_orders_by_open_dollars_not_percent():
 def test_guard_ladder_words():
     e = None
     assert ui.position_guard_text(_pos(), e).plain == "stop -35%"
-    assert ui.position_guard_text(_pos(relook_arm="b"), e).plain \
+    # revival lane (A/B graduated 2026-08-12): the stop follows the
+    # REASON now, not the retired arm stamp
+    assert ui.position_guard_text(_pos(reason="re-look:stack"), e).plain \
         == "stop -40%"
+    assert ui.position_guard_text(_pos(reason="second-look"), e).plain \
+        == "stop -40%"
+    assert ui.position_guard_text(_pos(relook_arm="b"), e).plain \
+        == "stop -35%"
     assert ui.position_guard_text(_pos(be_armed=True), e).plain \
         == "floor entry"
     assert ui.position_guard_text(_pos(took_profit=True), e).plain \

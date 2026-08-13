@@ -538,16 +538,20 @@ exits:
   trail_pct: 30            # trailing stop distance from peak
   stop_loss_pct: -20   # was -35: coins that touch -20% recover 2/28; the 15-point ride was pure loss (~$230/wk)
   max_hold_min: 360
-  # revival-lane exit A/B (relook-buy-vs-exit study + per-lane stop audit,
-  # 2026-08-04): re-look picks coins 2nd-best in the book but the standard
-  # stop kills them on revival shakeouts; second-look is the same family.
-  # Arm B (50/50 by mint hash, both lanes): wide stop + hard time-box; only
-  # those two rules differ — profit rungs, trail and rug reflexes identical
-  # in both arms. relook_ab false = off/legacy.
-  relook_ab: true
-  relook_b_stop_pct: 40    # arm-B stop distance (audit optimum; -50 rides
-                           # mid-collapses ~$68 worse)
-  relook_b_maxhold_h: 4    # arm-B hard time-box in hours
+  # revival-lane stop — GRADUATED 2026-08-12 from the re-look exit A/B
+  # (armed 2026-08-04, verdict read 2026-08-11 READABLE-WITH-CAVEATS):
+  # the tight book stop killed the lane (arm A: 40 stop-outs, -$51.67);
+  # arm B netted +$4.30 with its wide-stop leg the winner (B-A ~ +$43).
+  # Applies to EVERY re-look and second-look entry (exactly the lane the
+  # A/B stamped); every other lane keeps stop_loss_pct. Positive number;
+  # the trader applies it as -abs().
+  relook_stop_pct: 40
+  # ended experiment keys — parseable but inert (arm assignment stopped;
+  # historical relook_arm stamps on ledger rows remain the record; the
+  # arm-B 4h time-box is dead: 6 fires, all second-look, net -$0.85)
+  relook_ab: false
+  relook_b_stop_pct: 40
+  relook_b_maxhold_h: 4
   # THE TWO-CONTRACT EXIT SYSTEM — paper A/B (2026-08-05). Every position
   # starts NORMAL (bit-identical to today). Promotion, checked live at
   # every exit tick: mooner FULL score >= whale_min_score AND price above
