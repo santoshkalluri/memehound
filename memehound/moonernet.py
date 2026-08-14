@@ -18,6 +18,13 @@ shadow-scored.jsonl (mark-resolution outcomes, the studies' ruler),
 the events db (refusal rows), the ledger (opens/closes), and
 graded-history.jsonl (per-grade provenance).  Cached; never raises into the
 brief — a broken census renders as absence, not a crash.
+
+2026-08-14 re-baseline (secondbooks audit finding #5): the old line called any
+open anywhere in the 7-day window a "catch" — a buy 4.9 days after the mooner
+counted, inflating ~21.5% honest to ~42%.  A catch is now our FIRST buy within
+moonernet.catch_window_min minutes (default 15) of the first mark that put the
+coin over the mooner bar; later buys render separately as "late" and never
+inflate the headline rate.
 """
 from __future__ import annotations
 
@@ -31,6 +38,8 @@ MOON_X = 5.0                    # ">=5x" defines a mooner throughout
 SCORED_TAIL_BYTES = 48_000_000  # bounded read of shadow-scored.jsonl
 CACHE_TTL_S = 6 * 3600
 CALLS_PER_GRADE_EST = 30        # same estimate revalpool documents
+CATCH_WINDOW_MIN = 15.0         # honest act window (minutes) — knob
+                                # moonernet.catch_window_min
 
 LEAK_SQL = {
     "roster": ("select count(distinct mint) from events "
@@ -44,9 +53,14 @@ LEAK_SQL = {
 _cache: dict = {}
 
 
-def _scored_mooners(scored_path: str, since: float) -> dict[str, float]:
-    """mint -> best mark-multiple (capped) for marks stamped in the window."""
+def _scored_mooners(scored_path: str, since: float) -> dict[str, tuple]:
+    """mint -> (best capped mark-multiple, anchor t) for the window.
+
+    The anchor is the t0 of the FIRST mark that put the coin over MOON_X —
+    the qualifying moment the secondbooks study measured see->act lag from.
+    """
     best: dict[str, float] = {}
+    anchor: dict[str, float] = {}
     try:
         size = os.path.getsize(scored_path)
         with open(scored_path, "rb") as fh:
@@ -70,11 +84,15 @@ def _scored_mooners(scored_path: str, since: float) -> dict[str, float]:
                 if x > X_CAP:                        # corrupt print
                     continue
                 m = r.get("mint")
-                if m and x > best.get(m, 0.0):
+                if not m:
+                    continue
+                if x > best.get(m, 0.0):
                     best[m] = x
+                if x >= MOON_X and (m not in anchor or t0 < anchor[m]):
+                    anchor[m] = t0
     except OSError:
         return {}
-    return {m: x for m, x in best.items() if x >= MOON_X}
+    return {m: (x, anchor[m]) for m, x in best.items() if x >= MOON_X}
 
 
 def _ledger_paths(ledger_path: str) -> list[str]:
@@ -93,8 +111,9 @@ def _ledger_paths(ledger_path: str) -> list[str]:
     return sorted(out)
 
 
-def _opened_mints(ledger_path: str, since: float) -> set[str]:
-    out: set[str] = set()
+def _first_buys(ledger_path: str, since: float) -> dict[str, float]:
+    """mint -> t of our FIRST buy (ledger open) at/after `since`."""
+    out: dict[str, float] = {}
     for path in _ledger_paths(ledger_path):
         try:
             fh = open(path, encoding="utf-8")
@@ -110,9 +129,20 @@ def _opened_mints(ledger_path: str, since: float) -> set[str]:
                     continue
                 if r.get("kind") == "open" and float(r.get("t") or 0) >= since:
                     m = r.get("mint")
-                    if m:
-                        out.add(m)
+                    t = float(r.get("t") or 0)
+                    if m and (m not in out or t < out[m]):
+                        out[m] = t
     return out
+
+
+def _catch_window_min(cfg) -> float:
+    """The act window in minutes; knob moonernet.catch_window_min."""
+    try:
+        v = float(getattr(getattr(cfg, "moonernet", None),
+                          "catch_window_min", CATCH_WINDOW_MIN))
+    except (TypeError, ValueError):
+        return CATCH_WINDOW_MIN
+    return v if v > 0 else CATCH_WINDOW_MIN
 
 
 def _leaks(db_path: str, since: float, mints: set[str]) -> dict[str, int]:
@@ -185,7 +215,8 @@ def _grading_roi(data_dir: str, ledger_path: str,
 
 def census(cfg, days: int = 7) -> dict:
     """The whole picture, cached CACHE_TTL_S.  Never raises."""
-    key = ("census", days)
+    window_min = _catch_window_min(cfg)
+    key = ("census", days, window_min)
     hit = _cache.get(key)
     now = time.time()
     if hit and now - hit["at"] < CACHE_TTL_S:
@@ -193,17 +224,22 @@ def census(cfg, days: int = 7) -> dict:
     try:
         data_dir = getattr(cfg, "data_dir", "data")
         since = now - days * 86400
+        window_s = window_min * 60.0
         ledger = os.path.join(data_dir, "ledger.jsonl")
         mooners = _scored_mooners(
             os.path.join(data_dir, "shadow-scored.jsonl"), since)
-        opened = _opened_mints(ledger, since)
-        bought = sorted(m for m in mooners if m in opened)
+        buys = _first_buys(ledger, since)
+        caught = sorted(m for m, (_x, at) in mooners.items()
+                        if m in buys and 0 <= buys[m] - at <= window_s)
+        late = sum(1 for m, (_x, at) in mooners.items()
+                   if m in buys and buys[m] - at > window_s)
         leaks = _leaks(os.path.join(data_dir, "memehound.db"),
-                       since, set(mooners) - set(bought))
+                       since, set(mooners) - set(buys))
         from .brief import leader_pnl
         roi = _grading_roi(data_dir, ledger, since, leader_pnl(ledger))
-        val = {"days": days, "seen": len(mooners), "bought": len(bought),
-               "rate": (len(bought) / len(mooners)) if mooners else None,
+        val = {"days": days, "seen": len(mooners), "bought": len(caught),
+               "late": late, "window_min": window_min,
+               "rate": (len(caught) / len(mooners)) if mooners else None,
                "leaks": leaks, "roi": roi}
     except Exception:
         val = {}
@@ -216,8 +252,10 @@ def brief_lines(cfg) -> list[str]:
     if not c or not c.get("seen"):
         return []
     rate = f"{c['rate']:.0%}" if c.get("rate") is not None else "—"
-    lines = [f"**Mooner net ({c['days']}d)**: bought {c['bought']}/"
-             f"{c['seen']} seen-mooners ({rate}) · leaks: "
+    late = f" (+{c['late']} late)" if c.get("late") else ""
+    lines = [f"**Mooner net ({c['days']}d)**: caught {c['bought']}/"
+             f"{c['seen']} seen-mooners ({rate}) within "
+             f"{c['window_min']:g}m of the mark{late} · leaks: "
              f"roster {c['leaks']['roster']}, quorum {c['leaks']['quorum']}"
              f" — hypothesis: 44%→70-80% by 2026-08-18"]
     if c.get("roi"):

@@ -549,6 +549,12 @@ DEFAULTS = {
                                        # speaks before any tracked wallet
                                        # (0=off; deploy 20)
     },
+    # mooner-net census (2026-08-14, secondbooks audit #5): a "catch" is our
+    # FIRST buy within this many minutes of the first mark that put the coin
+    # over the mooner bar; later buys report as "late", never in the %.
+    "moonernet": {
+        "catch_window_min": 15,
+    },
     "exits": {
         "take_profit_pct": 100,
         # micro-bag (2026-07-24 backtest: +28% book, red ~flat): a micro-cap

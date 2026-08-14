@@ -507,6 +507,11 @@ mooner:                    # mooner flag: record-only Discord alerts (research 2
   voice_per_handle_day: 3   # a caller who calls everything calls nothing
   x_first_per_day: 20       # X-first forced looks/day (0 = off)
 
+moonernet:                 # brief's mooner-net census (audit re-base 2026-08-14)
+  catch_window_min: 15     # a "catch" = our FIRST buy within this many minutes
+                           # of the first mark over the mooner bar; later buys
+                           # render as "(+N late)" and never inflate the %
+
 exits:
   take_profit_pct: 100     # at +100%: sell half, trail the rest (moonbag)
   micro_bag_liq_max: 0     # micro-cap full exits keep a trailed remainder.
