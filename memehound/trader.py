@@ -644,6 +644,18 @@ class Trader:
             return ""
         return f"{k} straight losing copies"
 
+    def _leader_banned(self, wallet: str) -> bool:
+        """Owner blocklist (approved 2026-08-14): copy.banned_leaders wallets
+        are stripped of lead/booking/trigger rights for measured copy bleed
+        (FVVazf/BbH4yD/7BNaxx — $307.12 of the $308 known bleeder dollars,
+        license backtest 08-13). They stay tracked, watched, graded and
+        QUORUM-COUNTED — only an entry in their name is refused. Unlike the
+        timed mute, the ban is checked ABOVE the convergence fork, which the
+        mute never sees (BbH4 led 23 convergence entries for −$125.71 AFTER
+        its transfer-test fire). Empty list = legacy."""
+        wallets = getattr(self.cfg.copy, "banned_leaders", None) or ()
+        return bool(wallet) and wallet in wallets
+
     def _load(self):
         path = os.path.join(self.data_dir, STATE)
         if not os.path.exists(path):
@@ -1844,7 +1856,12 @@ class Trader:
             if convergence:
                 # copy under the roster leader's name so leader-keep and the
                 # follow-out track a real proven wallet, not the sensor.
-                leader_wallet = max(roster, key=roster.get)
+                # A banned leader keeps its quorum vote but never the
+                # booking: prefer a clean roster wallet when one is here
+                # (all-banned falls through to the ban gate below).
+                pool = {w: rec for w, rec in roster.items()
+                        if not self._leader_banned(w)} or roster
+                leader_wallet = max(pool, key=pool.get)
             elif conviction and not gmgn_vote:
                 # a sensor buy may TRIP the pile-in; the entry books under
                 # the freshest roster leader when one is in the window. A
@@ -1852,7 +1869,9 @@ class Trader:
                 # triggering sensor — its copies still feed leader stats
                 # and the transfer test like any leader.
                 if conv_roster:
-                    leader_wallet = max(conv_roster, key=conv_roster.get)
+                    pool = {w: rec for w, rec in conv_roster.items()
+                            if not self._leader_banned(w)} or conv_roster
+                    leader_wallet = max(pool, key=pool.get)
                 conviction_used.append("sensor-watch-only")
             else:
                 if (independent >= 2 and not roster_present
@@ -1879,6 +1898,28 @@ class Trader:
                 del wide[w]
             independent_wide = (self.clusters.independent_count(wide)
                                 if self.clusters is not None else len(wide))
+
+        # banned-leader gate (owner 2026-08-14): a banned wallet never
+        # TRIGGERS an entry (ev.wallet) and never has one BOOKED in its
+        # name (leader_wallet — they differ on sensor-triggered entries).
+        # It sits ABOVE the convergence fork on purpose: the timed mute /
+        # transfer test below run only `if not convergence`, the hole BbH4
+        # rode for 23 convergence entries. The vote already registered
+        # above, so a clean wallet's next buy still converges WITH the
+        # banned wallet counted in the quorum — that right stays.
+        banned_actor = next((w for w in (leader_wallet, ev.wallet)
+                             if self._leader_banned(w)), "")
+        if banned_actor:
+            self._log_once(("banned-leader", ev.mint, banned_actor),
+                           f"🚫 {banned_actor[:6]}… banned leader on "
+                           f"{ev.mint[:6]}… — vote counted, no entry")
+            self.audit.write("copy", "skip", wallet=banned_actor,
+                             mint=ev.mint, decision="shadow-only",
+                             reason="banned-leader",
+                             evidence={"trigger": ev.wallet,
+                                       "booking": leader_wallet,
+                                       "convergence": convergence})
+            return
 
         if not c.enabled:
             self.audit.write("copy", "skip", wallet=ev.wallet, mint=ev.mint,
@@ -2290,6 +2331,15 @@ class Trader:
                 self.log(f"🐢 slow leader {ev.wallet[:6]}… sold "
                          f"{pos.symbol} — following out")
                 await self.close(ev.mint, price, "slow-leader-sold", sol_price)
+            return
+        if self._leader_banned(ev.wallet):
+            # owner 2026-08-14: banned leaders never book — the slow lane
+            # included (the roster refreshes at runtime, so a banned wallet
+            # could be promoted here later). The SELL follow-out above still
+            # manages any existing position; only a NEW entry is refused.
+            self.audit.write("strategy", "slow-copy", mint=ev.mint,
+                             decision="shadow-only", reason="banned-leader",
+                             evidence={"wallet": ev.wallet})
             return
         if self.executor is not None or ev.mint in self.positions:
             return

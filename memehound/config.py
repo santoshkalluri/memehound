@@ -483,6 +483,12 @@ DEFAULTS = {
                                     # had median -34.8%@1h (guards right) but 14
                                     # went 2x+ with zero second look (febu)
         "second_look_min_wait_min": 30,  # wait at least this long before re-looking
+        "banned_leaders": [],       # owner blocklist (2026-08-14): wallets here
+                                    # never trigger or book an entry — solo copy
+                                    # AND convergence booking (the timed mute
+                                    # below never sees convergence). They stay
+                                    # tracked/watched and still count in
+                                    # quorums. [] = legacy (feature dark).
         "mute_after_losses": 3,     # K straight losing copies mutes the leader…
         "mute_hours": 12,           # …for this long (shadow keeps measuring)
         "muted_size_mult": 0.5,     # muted leader trades at this size: copy-muted

@@ -455,6 +455,15 @@ copy:
                            # (guards right) but 14 went 2x+ unwatched (febu) — re-enter
                            # half-size if price holds above the leader's fill + whale flow
   second_look_min_wait_min: 30  # wait at least this long; entry window closes at 60m
+  banned_leaders: []       # owner blocklist (2026-08-14): full wallet addresses
+                           # listed here never TRIGGER an entry and never have
+                           # one BOOKED in their name — solo copy AND convergence
+                           # (the timed mute below never sees convergence; BbH4
+                           # led 23 convergence entries for -$125.71 after its
+                           # transfer-test fire). Banned wallets stay tracked,
+                           # watched, graded and still COUNT in convergence /
+                           # pile-in quorums — only lead/booking rights are gone.
+                           # [] = feature dark (legacy).
   mute_after_losses: 3     # 3 straight losing copies mutes that leader…
   mute_hours: 12           # …for 12h (its signals stay shadow-tracked)
   muted_size_mult: 0.5     # muted leaders trade at this size: copy-muted graded
