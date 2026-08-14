@@ -469,6 +469,12 @@ class Position:
                                  # legacy pipe; "" = tagging off / no
                                  # leader. Stamped once at open, rides
                                  # every close row of the position.
+    x_first: bool = False        # exp 5 REBUILD (2026-08-14): the coin was
+                                 # an x-first nomination inside its 24h
+                                 # window at entry. Stamped once at open,
+                                 # rides every close row — a LEDGER field,
+                                 # because v1 stamped only the evidence
+                                 # card and archive churn nulled all 228.
     closed: float = 0.0
     exit_price: float = 0.0
     exit_reason: str = ""

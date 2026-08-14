@@ -29,6 +29,11 @@ WAVE_WINDOW_S = 30 * 60      # x-wave: distinct handles inside this window
 WAVE_MIN_HANDLES = 2         # nominate when this many name an unknown mint
 WAVE_EMIT_DEDUP_S = 6 * 3600  # one nomination per mint per 6h
 EXPORT_EVERY_S = 600.0
+XFIRST_LOG = "x-first-log.jsonl"     # durable nominations: the once-ever set
+XFIRST_SPENT = "x-first-spent.json"  # restart-proof day-cap counter
+XFIRST_WINDOW_S = 24 * 3600          # a nomination stamps entries this long
+XFIRST_VERDICT_DAYS = 3              # rebuild clock (v2): 3-day readout
+XFIRST_REBUILD = 2                   # clock generation; bump = restart clock
 TOP_K = 20                   # the "free pass" budget
 MIN_CALLS = 5                # below this a handle has no record, just luck
 FADE_HIT60 = 0.15            # calls that mark tops
@@ -59,19 +64,29 @@ class KolBook:
         self.on_mention = None    # app wires XHeat.note — the x_heat
                                   # evidence field rides this book's parse
                                   # (one reader of the gmgn_x rows)
-        # x-first (experiment 5, record-only, verdict = start + 7d): ONE
-        # fresh call on a mint no tracked wallet has printed and the radar
-        # doesn't hold yet forces ONE full look — CATE's X layer led every
-        # other signal by 2h18m and nothing looked. Gates judge normally;
-        # the stamp is the experiment. Day cap is in-RAM (a restart resets
-        # the day's spend — worst case a few extra looks, never a flood).
+        # x-first (experiment 5 REBUILD 2026-08-14, verdict = start + 3d):
+        # ONE fresh call on a mint no tracked wallet has printed and the
+        # radar doesn't hold yet forces ONE full look — CATE's X layer led
+        # every other signal by 2h18m and nothing looked. Gates judge
+        # normally; the stamp is the experiment. v1 kept ALL of this in
+        # RAM (accounting audit B2b): every restart refunded the day cap
+        # (observed 40-180 looks/day against 20) and the stamps lived on
+        # evictable entry cards (228/228 entries read x_first null). v2:
+        # the once-ever set and every nomination live in
+        # data/x-first-log.jsonl (fsync'd appends), the day counter in
+        # data/x-first-spent.json (governor, not meter — house rule), and
+        # the entry stamp rides LEDGER rows via trader open/close.
         self.x_first_per_day = 0  # app wires cfg.mooner.x_first_per_day
         self.wallet_seen = None   # app wires a trader hold-flow lookup
         self.x_first_started = os.path.join(data_dir, "x-first-started.json")
-        self._xfirst_meta: dict[str, dict] = {}
+        self.x_first_log = os.path.join(data_dir, XFIRST_LOG)
+        self.x_first_spent = os.path.join(data_dir, XFIRST_SPENT)
+        self._xfirst_meta: dict[str, dict] = {}      # once-ever, replayed
         self._xfirst_ready: list[str] = []
-        self._xfirst_day = 0
+        self._xfirst_pending: dict[str, float] = {}  # awaiting a priced look
+        self._xfirst_day = ""
         self._xfirst_today = 0
+        self._load_x_first()
 
     def _note_wave(self, mint: str, handle: str, now: float,
                    known: bool = False, audit=None) -> None:
@@ -124,26 +139,139 @@ class KolBook:
 
     # ------------------------------------------------- x-first (exp 5)
 
-    def arm_x_first(self) -> None:
-        """Starts the experiment clock once, at app wiring time."""
+    @staticmethod
+    def _xfirst_day_key(now: float) -> str:
+        return time.strftime("%Y-%m-%d", time.gmtime(now))
+
+    def _load_x_first(self) -> None:
+        """Replay the durable book at construction: the once-ever dedupe
+        set, the examined flags and the day spend all survive a kill -9.
+        Un-examined nominations still inside the stamp window re-enter the
+        ready queue — a crash between nomination and the forced look never
+        loses the look."""
         try:
-            if not os.path.exists(self.x_first_started):
-                with open(self.x_first_started, "w", encoding="utf-8") as fh:
-                    json.dump({"experiment": "x-first",
-                               "started_at": time.time(),
-                               "verdict_days": 7}, fh)
+            with open(self.x_first_log, encoding="utf-8") as fh:
+                for line in fh:
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue        # a torn tail line never poisons boot
+                    if not isinstance(row, dict):
+                        continue
+                    mint = str(row.get("mint") or "")
+                    if not mint:
+                        continue
+                    ev = row.get("event")
+                    if ev == "nominate":
+                        self._xfirst_meta[mint] = {
+                            "handle": str(row.get("handle") or ""),
+                            "t": float(row.get("t") or 0.0),
+                            "noted_at": float(row.get("noted_at") or 0.0),
+                            "done": False}
+                    elif ev in ("examined", "expired") \
+                            and mint in self._xfirst_meta:
+                        self._xfirst_meta[mint]["done"] = True
+        except OSError:
+            pass                        # no log yet: fresh book
+        now = time.time()
+        self._xfirst_pending = {
+            m: meta["noted_at"] for m, meta in self._xfirst_meta.items()
+            if not meta.get("done")
+            and now - meta.get("noted_at", 0.0) <= XFIRST_WINDOW_S}
+        self._xfirst_ready = sorted(self._xfirst_pending,
+                                    key=self._xfirst_pending.get)
+        book = self._read_x_first_spent(now)
+        self._xfirst_day, self._xfirst_today = book["day"], book["spent"]
+
+    def _read_x_first_spent(self, now: float) -> dict:
+        """Today's spend, straight from disk — a restart never refunds the
+        day (governor doctrine, gradegovernor shape). Any other day on
+        disk reads as a fresh zero book."""
+        try:
+            with open(self.x_first_spent, encoding="utf-8") as fh:
+                d = json.load(fh)
+            if isinstance(d, dict) and d.get("day") == \
+                    self._xfirst_day_key(now):
+                return {"day": d["day"],
+                        "spent": max(0, int(d.get("spent") or 0))}
+        except (OSError, ValueError, TypeError):
+            pass
+        return {"day": self._xfirst_day_key(now), "spent": 0}
+
+    def _write_x_first_spent(self) -> None:
+        try:
+            tmp = self.x_first_spent + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"day": self._xfirst_day,
+                           "spent": self._xfirst_today}, fh)
+            os.replace(tmp, self.x_first_spent)
+        except OSError:
+            pass                        # never break the scan loop
+
+    def _append_x_first(self, row: dict) -> None:
+        """Fsync'd append (the ear-writer shape): the row is on disk before
+        anything acts on it, so no crash can un-happen a nomination."""
+        try:
+            with open(self.x_first_log, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(row, separators=(",", ":")) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+        except OSError:
+            pass                        # never break the scan loop
+
+    def arm_x_first(self) -> None:
+        """Deploy clock. The v2 rebuild restarts the clock exactly ONCE: a
+        v1-shape file (no rebuild stamp) is rewritten because v1's stamps
+        were RAM-only and all null — its clock measured nothing. The
+        verdict is PINNED: started_at + 3 days, on the file and in the
+        brief's experiment line."""
+        try:
+            try:
+                with open(self.x_first_started, encoding="utf-8") as fh:
+                    cur = json.load(fh)
+            except (OSError, ValueError):
+                cur = None
+            if isinstance(cur, dict) and \
+                    int(cur.get("rebuild") or 0) >= XFIRST_REBUILD:
+                return                  # v2 clock already running: keep t0
+            now = time.time()
+            tmp = self.x_first_started + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"experiment": "x-first",
+                           "rebuild": XFIRST_REBUILD,
+                           "started_at": now,
+                           "verdict_days": XFIRST_VERDICT_DAYS,
+                           "verdict_date": time.strftime(
+                               "%Y-%m-%d", time.localtime(
+                                   now + XFIRST_VERDICT_DAYS * 86400))}, fh)
+            os.replace(tmp, self.x_first_started)
         except OSError:
             pass
+
+    def x_first_status(self) -> str:
+        """One boot line proving the wiring is armed (deploy verification:
+        grep the boot log for 'x-first armed')."""
+        verdict = ""
+        try:
+            with open(self.x_first_started, encoding="utf-8") as fh:
+                verdict = str(json.load(fh).get("verdict_date") or "")
+        except (OSError, ValueError):
+            pass
+        return (f"x-first armed: cap {self.x_first_per_day}/day "
+                f"(spent {self._xfirst_today} today), "
+                f"{len(self._xfirst_meta)} mints in the once-ever book, "
+                f"{len(self._xfirst_pending)} awaiting a look, "
+                f"verdict {verdict or '?'}")
 
     def _note_x_first(self, mint: str, handle: str, tweet_t: float,
                       now: float, audit=None) -> None:
         if self.x_first_per_day <= 0:
             return                      # knob 0 = experiment dark (legacy)
-        day = int(now // 86400)
+        day = self._xfirst_day_key(now)
         if day != self._xfirst_day:
             self._xfirst_day, self._xfirst_today = day, 0
-        if mint in self._xfirst_meta:   # one forced look per mint, ever
-            return
+        if mint in self._xfirst_meta:   # one forced look per mint, EVER —
+            return                      # the durable set, not a RAM cache
         if self._xfirst_today >= self.x_first_per_day:
             return                      # spam-wave guard: capped looks/day
         if self.wallet_seen is not None:
@@ -155,19 +283,61 @@ class KolBook:
         block = self.blocked(mint) if self.blocked is not None else None
         if block:
             return                      # rug lineage never earns a look
-        self._xfirst_meta[mint] = {"handle": handle, "t": tweet_t}
-        if len(self._xfirst_meta) > 2000:
-            oldest = min(self._xfirst_meta,
-                         key=lambda m: self._xfirst_meta[m]["t"])
-            del self._xfirst_meta[oldest]
+        self._xfirst_meta[mint] = {"handle": handle, "t": tweet_t,
+                                   "noted_at": now, "done": False}
+        self._xfirst_pending[mint] = now
         self._xfirst_ready.append(mint)
         self._xfirst_today += 1
+        self._write_x_first_spent()     # spend on disk BEFORE the look
+        self._append_x_first({"event": "nominate", "mint": mint,
+                              "handle": handle, "t": tweet_t,
+                              "noted_at": now, "day": day,
+                              "spent": self._xfirst_today})
         if audit is not None:
             audit.write("market", "x-first", mint=mint,
                         decision="nominate", reason=handle,
                         evidence={"tweet_t": tweet_t,
                                   "min_ago": round((now - tweet_t) / 60, 1),
                                   "today": self._xfirst_today})
+
+    def _sweep_x_first(self, tokens: dict, shadow, now: float,
+                       audit=None) -> None:
+        """Forced-look outcomes for coins that never became entries: the
+        FIRST time a nominated mint shows up priced, one shadow mark (kind
+        "x-first") records the examination — the existing checkpoint
+        machinery scores p60/p240, so the 3-day readout judges examined-
+        but-not-bought coins too. Durable: examined/expired rows replay at
+        boot, so a restart never double-marks and never forgets."""
+        if not self._xfirst_pending:
+            return
+        for mint in list(self._xfirst_pending):
+            noted = self._xfirst_pending[mint]
+            meta = self._xfirst_meta.get(mint) or {}
+            if now - noted > XFIRST_WINDOW_S:
+                del self._xfirst_pending[mint]
+                meta["done"] = True     # never priced inside the window —
+                self._append_x_first({  # a durable outcome, not silence
+                    "event": "expired", "mint": mint, "noted_at": noted,
+                    "at": now})
+                continue
+            tok = tokens.get(mint)
+            if tok is None or not getattr(tok, "price_usd", 0.0):
+                continue                # not priced yet: keep waiting
+            m = shadow.mark(
+                "x-first", tok,
+                extra={"kol": meta.get("handle") or "", "x_first": True,
+                       "x_first_min": round(
+                           (now - float(meta.get("t") or noted)) / 60, 1)})
+            del self._xfirst_pending[mint]
+            meta["done"] = True
+            self._append_x_first({"event": "examined", "mint": mint,
+                                  "at": now, "marked": bool(m)})
+            if audit is not None:
+                audit.write("market", "x-first", mint=mint,
+                            decision="examined",
+                            reason=meta.get("handle") or "",
+                            evidence={"marked": bool(m),
+                                      "p0": tok.price_usd})
 
     def x_first_mints(self, limit: int = 10) -> list[str]:
         """Drain forced-look nominations for scanner (source x-first)."""
@@ -176,12 +346,17 @@ class KolBook:
         return out
 
     def x_first_state(self, mint: str) -> dict | None:
-        """Stamp payload for evidence/marks; None = not an x-first coin."""
+        """Stamp payload for evidence/marks/LEDGER rows; None = not an
+        x-first coin (or a nomination gone stale — a stamp landing days
+        after the tweet would be a lie about causality)."""
         meta = self._xfirst_meta.get(mint)
         if not meta:
             return None
+        now = time.time()
+        if now - float(meta.get("noted_at") or 0.0) > XFIRST_WINDOW_S:
+            return None
         return {"x_first": True, "handle": meta["handle"],
-                "min_ago": round((time.time() - meta["t"]) / 60, 1)}
+                "min_ago": round((now - meta["t"]) / 60, 1)}
 
     def _db(self) -> sqlite3.Connection | None:
         if self._con is None:
@@ -199,6 +374,9 @@ class KolBook:
              now: float | None = None) -> int:
         """One bounded pass over fresh gmgn_x rows -> kol-call marks."""
         now = now or time.time()
+        # exp 5: score pending forced looks FIRST — the sweep depends on
+        # the radar's tokens, never on this poll's db handle
+        self._sweep_x_first(tokens, shadow, now, audit=audit)
         con = self._db()
         if con is None:
             return 0

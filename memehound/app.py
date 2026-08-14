@@ -2994,9 +2994,11 @@ class App:
             # launch-taint + pro-buyer stamps read the same live records
             self.trader.launches = launchlane.launches.get
             self.scanner.x_wave = self.kolbook.wave_mints
-            # exp 5 x-first (record-only, verdict = start+7d): one fresh
-            # KOL call + zero tracked-wallet prints + unknown to the radar
-            # -> one forced look; knob 0 keeps the experiment dark
+            # exp 5 x-first REBUILD (2026-08-14, verdict = start+3d): one
+            # fresh KOL call + zero tracked-wallet prints + unknown to the
+            # radar -> one forced look; knob 0 keeps the experiment dark.
+            # Dedupe/day-cap/meta are durable (kolbook); the boot line
+            # below is the deploy proof the wiring is armed.
             self.kolbook.x_first_per_day = int(
                 getattr(self.cfg.mooner, "x_first_per_day", 0) or 0)
             self.kolbook.wallet_seen = (
@@ -3005,6 +3007,7 @@ class App:
             self.trader.x_first = self.kolbook.x_first_state
             if self.kolbook.x_first_per_day > 0:
                 self.kolbook.arm_x_first()
+                self.log("🧪 " + self.kolbook.x_first_status())
             # x-wave correlates with our own records before nominating:
             # rug-lineage coins shilled on X are refused at the door
             self.kolbook.blocked = self.trader.v2gate.reason

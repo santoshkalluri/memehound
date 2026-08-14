@@ -440,7 +440,7 @@ def experiments_line(cfg, now: float | None = None) -> str:
             f"refined first-finder {_verdict(_refined_start())} · "
             f"ag-stamps {_verdict(_clock_start('ag-stamps-started.json'))} · "
             f"dev-stamps {_verdict(_clock_start('dev-stamps-started.json'))}"
-            f" · x-first {_verdict(_clock_start('x-first-started.json'))}"
+            f" · x-first {_pinned_verdict('x-first-started.json')}"
             f" · relook-ab {_verdict(_clock_start('relook-ab-started.json'))}"
             f" · whale-ab {_pinned_verdict('whale-ab-started.json')}")
 

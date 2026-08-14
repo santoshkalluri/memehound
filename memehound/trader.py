@@ -2990,6 +2990,10 @@ class Trader:
         # is never suppressed (never hold blind).
         pos.leader_hands = leader_hands
         pos.cohort = self._cohort_stamp(leader)
+        # exp 5 REBUILD (2026-08-14): the x-first flag becomes a POSITION
+        # field so it reaches the ledger — evidence cards evict, ledger
+        # rows don't. The provider applies the 24h nomination window.
+        pos.x_first = bool(evidence.get("x_first"))
         pos.ldr_bought = float(seed[0] or 0.0)
         self.ghost.on_open(tok.mint, tok.symbol, entry, usd_in,
                            entry_liq=tok.liquidity_usd,
@@ -3018,6 +3022,11 @@ class Trader:
                                   **({"leader": leader,
                                       "cohort": pos.cohort}
                                      if pos.cohort else {}),
+                                  # exp 5 REBUILD: x-first rides the OPEN
+                                  # row itself — archive churn can never
+                                  # eat the experiment again
+                                  **({"x_first": True} if pos.x_first
+                                     else {}),
                                   mode=mode, fill_src=(fill or {}).get("src"))
         self.save()
         return True
@@ -3284,6 +3293,11 @@ class Trader:
             # splits into control-vs-contract without position archaeology
             **({"relook_arm": pos.relook_arm}
                if getattr(pos, "relook_arm", "") else {}),
+            # exp 5 REBUILD: the x-first stamp from open rides every
+            # close row — the 3-day readout is a ledger filter, not
+            # position archaeology
+            **({"x_first": True}
+               if getattr(pos, "x_first", False) else {}),
             # two-contract A/B: every close row of a QUALIFIED position
             # carries its arm + the contract in force at this close, so
             # the W-vs-C readout is a ledger filter, not archaeology
