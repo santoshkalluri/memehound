@@ -381,6 +381,24 @@ def _graveyard_line(cfg) -> list[str]:
             f"{rows[-1].get('symbol') or rows[-1].get('mint', '?')[:8]}"]
 
 
+def experiments_block(cfg, now: float | None = None) -> list[str]:
+    """The compact Experiments block, rendered FROM the registry (THE
+    EXPERIMENT STANDARD, memehound/experiments.py, 2026-08-14) — replaces
+    the ad-hoc experiments_line in the rendered brief, which listed retired
+    experiments forever and could not show a recorded verdict.
+    experiments_line stays below for direct callers and as the fallback:
+    a registry defect must degrade to the old line, never take the whole
+    brief down."""
+    try:
+        from . import experiments
+        lines = experiments.brief_lines(cfg.data_dir, now)
+        if lines:
+            return lines
+    except Exception:
+        pass
+    return [experiments_line(cfg, now)]
+
+
 def experiments_line(cfg, now: float | None = None) -> str:
     """One line: the running experiments and their verdict dates, derived
     from each system's own artifacts (never hardcoded): verdict = the
@@ -636,7 +654,7 @@ def render_brief(cfg, today: str | None = None) -> str:
     _cohorts = cohort_line(cfg)
     if _cohorts:
         lines += [_cohorts, ""]
-    lines += [experiments_line(cfg), ""]
+    lines += experiments_block(cfg) + [""]
     lines += [self_audit_line(cfg), ""]
     from . import moonernet
     _mn = moonernet.brief_lines(cfg)

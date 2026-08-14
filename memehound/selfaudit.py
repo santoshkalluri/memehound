@@ -1267,6 +1267,15 @@ def check_experiment_integrity(data_dir: str, rows: list[dict], state: dict,
         report.append({"experiment": name, "stamped_entries": landed,
                        "entries_inspected": len(entries)})
 
+    # rulings recorded in the experiment registry's persisted ledger
+    # (data/experiments-registry.json): a ruled experiment is finished,
+    # not overdue
+    try:
+        from . import experiments
+        ruled = set(experiments.recorded_verdicts(data_dir))
+    except Exception:
+        ruled = set()            # a registry defect must not kill this check
+
     for name in CLOCK_FILES:
         clock = _clock(data_dir, name)
         entry = next((r for r in report if r["experiment"] == name), None)
@@ -1287,6 +1296,14 @@ def check_experiment_integrity(data_dir: str, rows: list[dict], state: dict,
         })
         if not clock["started_at"]:
             entry["state"] = "not started"
+            continue
+        if name in ruled:
+            # The registry RULED on this one: it is finished, and its
+            # leftover clock file must not cry zombie forever (relook-ab
+            # was GRADUATED 2026-08-12 and this check alarmed "verdict
+            # overdue" for days after — there was nowhere to record the
+            # ruling until the registry existed).
+            entry["state"] = "verdicted"
             continue
         entry["state"] = "running"
 
@@ -1338,6 +1355,64 @@ def check_experiment_integrity(data_dir: str, rows: list[dict], state: dict,
         chk.alarm = True
         chk.alarm_text = f"{len(misses)} experiment fault"
         chk.evidence = misses
+    return chk
+
+
+def check_experiment_registry(data_dir: str, now: float) -> Check:
+    """Does every experiment in THE REGISTRY actually run, and has every
+    passed verdict date produced a recorded ruling?
+
+    check_experiment_integrity above watches the clocked A/B machinery
+    (stamps, arms, clock files). This check watches THE STANDARD
+    (memehound/experiments.py): every registered ACTIVE experiment must show
+    a live instrument — >=1 new row/stamp inside 24h unless its entry
+    pre-declares quiet as expected — with state files that exist and parse,
+    and a verdict date that passes stays an ALARM until the ruling lands in
+    data/experiments-registry.json. x-first v1 measured nothing for ten
+    days because nobody asked "did the instrument record anything today?";
+    this is that question, asked nightly, for every experiment at once.
+    """
+    chk = Check(
+        name="experiment_registry",
+        title="Experiment standard (registry)",
+        claim="that every registered ACTIVE experiment is collecting data "
+              "and no verdict date has passed without a recorded ruling",
+        source="memehound/experiments.py registry, each experiment's own "
+               "instrument files, and the rulings ledger "
+               "data/experiments-registry.json")
+    # imported here so a registry defect degrades this one check to NOT RUN
+    # instead of taking the whole audit module down with it
+    from . import experiments
+    chk.tolerance = (
+        f"an active instrument must land >=1 row/stamp within "
+        f"{experiments.FRESH_WINDOW_S / 3600:.0f}h (unless the registry "
+        f"pre-declares quiet as expected) · state files must exist and "
+        f"parse · a verdict may not be more than "
+        f"{experiments.VERDICT_GRACE_S / 3600:.0f}h past its date without "
+        f"a recorded ruling")
+    try:
+        report = experiments.health(data_dir, now)
+    except Exception as exc:
+        chk.ok = False           # could not run — never a silent pass
+        chk.result = f"registry health unreadable: {exc!r}"
+        return chk
+    active = report["active"]
+    dated = [e for e in active if e.get("verdict_date")]
+    ruled = [e for e in active if e["status"] == "verdicted"]
+    chk.sample = (f"{len(active)} registered active experiments "
+                  f"({len(dated)} with verdict dates, {len(ruled)} already "
+                  f"ruled), {len(report['graveyard'])} in the graveyard")
+    chk.detail = {"active": active,
+                  "graveyard": [e["name"] for e in report["graveyard"]]}
+    faults = report["faults"]
+    faulted = {f.split(":", 1)[0] for f in faults}
+    chk.result = (f"{len(active) - len(faulted)} of {len(active)} "
+                  f"registered experiments are healthy" if faults else
+                  f"all {len(active)} registered experiments are healthy")
+    if faults:
+        chk.alarm = True
+        chk.alarm_text = f"{len(faults)} experiment-standard fault"
+        chk.evidence = list(faults)
     return chk
 
 
@@ -1491,6 +1566,7 @@ def run_audit(data_dir: str, *, now: float | None = None,
             check_counter_truth(data_dir, state, rows, cfg),
             check_staleness(state, now),
             check_experiment_integrity(data_dir, rows, state, now),
+            check_experiment_registry(data_dir, now),
         ]
     finally:
         if con is not None:

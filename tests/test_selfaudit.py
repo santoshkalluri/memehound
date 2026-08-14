@@ -690,6 +690,12 @@ def test_run_audit_on_a_clean_book_reports_ok(tmp_path):
     data, state = counter_fixture(tmp_path)
     for filename in selfaudit.CLOCK_FILES.values():
         _write_json(os.path.join(data, filename), {})
+    # rule every registered experiment: this test is about the clean BOOK;
+    # the registry check has its own suite (test_experiments.py)
+    from memehound import experiments
+    for exp in experiments.ACTIVE:
+        experiments.record_verdict(data, exp["name"], "clean-book fixture",
+                                   now=NOW)
     report = selfaudit.run_audit(
         data, now=NOW,
         quotes={"BAGMINT": 0.001, "POSMINT": 0.002},
@@ -758,6 +764,12 @@ def test_the_brief_says_so_when_the_audit_never_ran(tmp_path):
 def test_the_report_prints_every_sample_and_tolerance(tmp_path):
     """A number without its sample and its tolerance is an opinion."""
     data, state = counter_fixture(tmp_path)
+    # rule every registered experiment so the summary reads OK — the
+    # registry check's own behavior is pinned in test_experiments.py
+    from memehound import experiments
+    for exp in experiments.ACTIVE:
+        experiments.record_verdict(data, exp["name"], "clean-book fixture",
+                                   now=NOW)
     report = selfaudit.run_audit(
         data, now=NOW, quotes={"BAGMINT": 0.001, "POSMINT": 0.002},
         liquidity={"BAGMINT": 40000.0, "POSMINT": 50000.0})
