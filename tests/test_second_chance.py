@@ -151,6 +151,59 @@ def test_arm_rule_needs_sample_size_and_resists_flapping():
     assert sc.arm_status(rows)["status"] == "PARKED"
 
 
+def _runs_per_day(day_i, runs, n, harsh_mean, day=None):
+    """Several scoreboard rows landing on ONE calendar day (re-runs)."""
+    out = []
+    for run in range(runs):
+        r = _row(day_i, n, harsh_mean)
+        r["t"] = day_i * 86400.0 + run * 3600.0
+        if day:
+            r["d"] = day
+        out.append(r)
+    return out
+
+
+def test_arm_rule_counts_days_not_runs():
+    # THE BUG (experiment-verdict audit 2026-08-06): three Aug 4 rows —
+    # one a zero-sample manual re-run — each counted as a "daily" reading.
+    # 3 runs/day for 3 days is 9 green rows but only THREE days: the old
+    # code armed on the 7th ROW; days must stay PARKED at streak 3.
+    rows = []
+    for day in range(3):
+        rows += _runs_per_day(day, 3, 40, 0.05, day=f"2026-08-{4 + day:02d}")
+    st = sc.arm_status(rows)
+    assert st["status"] == "PARKED" and st["green_streak"] == 3
+    # the same cadence over 7 real days arms — days were never the problem
+    rows = []
+    for day in range(7):
+        rows += _runs_per_day(day, 3, 40, 0.05, day=f"2026-08-{4 + day:02d}")
+    st = sc.arm_status(rows)
+    assert st["status"] == "ARMED" and st["green_streak"] == 7
+
+
+def test_arm_rule_red_runs_in_one_day_are_one_reading():
+    # 9 clean green days arm; then 5 red RE-RUNS inside one day are ONE red
+    # reading — never a 5-streak park
+    rows = [_row(i, 40, 0.05) for i in range(9)]
+    rows += _runs_per_day(9, 5, 40, -0.90)
+    st = sc.arm_status(rows)
+    assert st["status"] == "ARMED" and st["red_streak"] == 1
+    # the same five red readings spread over five DAYS park, as registered
+    rows = [_row(i, 40, 0.05) for i in range(9)]
+    rows += [_row(9 + i, 40, -0.90) for i in range(5)]
+    st = sc.arm_status(rows)
+    assert st["status"] == "PARKED" and st["red_streak"] == 5
+
+
+def test_arm_rule_day_from_time_when_d_missing():
+    # a hand-inserted row without "d" joins its calendar day instead of
+    # becoming a phantom extra reading
+    rows = [_row(0, 60, 0.05), _row(0, 60, 0.05)]
+    rows[1]["t"] = 1800.0                  # same UTC day as rows[0]
+    st = sc.arm_status(rows)
+    assert st["green_streak"] == 1
+
+
 # ------------------------------------------------- scorer end to end
 
 def _events_db(path, rows):

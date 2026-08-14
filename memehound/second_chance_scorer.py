@@ -170,14 +170,40 @@ def simulate(block_t: float,
 
 # ------------------------------------------------------------- arm rule
 
+def _row_day(row: dict) -> str:
+    """The reading's calendar day: the stamped "d" (what run_once writes),
+    falling back to the row time — a hand-inserted row without "d" must
+    still land in a day instead of becoming its own phantom reading."""
+    d = row.get("d")
+    if d:
+        return str(d)
+    return time.strftime("%Y-%m-%d", time.gmtime(float(row.get("t") or 0.0)))
+
+
 def arm_status(rows: list[dict]) -> dict:
     """Pre-registered arm/park with hysteresis over daily scoreboard rows.
     A reading is green when its rolling-14d harsh pooled mean > 0 with
     n >= ARM_MIN_N, red when the pooled mean < 0. Status starts PARKED;
-    7 consecutive greens arm, 5 consecutive reds park."""
+    7 consecutive greens arm, 5 consecutive reds park.
+
+    A READING IS A DAY, NOT A RUN (fixed 2026-08-14). The scoreboard gains
+    a row per RUN, and re-runs inside one day (three Aug 4 rows, one of
+    them a zero-sample manual row — experiment-verdict audit 2026-08-06)
+    each counted toward the 7-green/5-red streaks, so a streak could be
+    bought with re-runs instead of days. Rows are grouped by their day and
+    each day contributes exactly ONE reading, evaluated at the day's last
+    row; the rolling-14d pool still sums every row inside the window
+    (re-runs are honest increments of n/harsh_sum — only the STREAK must
+    count days)."""
     status, green, red = "PARKED", 0, 0
     roll_mean, roll_n = None, 0
+    last_row_of_day: dict[str, int] = {}
     for i, row in enumerate(rows):
+        last_row_of_day[_row_day(row)] = i
+    readings = set(last_row_of_day.values())
+    for i, row in enumerate(rows):
+        if i not in readings:
+            continue
         cut = row["t"] - ROLLING_S
         window = [r for r in rows[: i + 1] if r["t"] >= cut]
         n = sum(r["n"] for r in window)
