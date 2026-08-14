@@ -500,9 +500,15 @@ mooner:                    # mooner flag: record-only Discord alerts (research 2
 
 exits:
   take_profit_pct: 100     # at +100%: sell half, trail the rest (moonbag)
-  micro_bag_liq_max: 25000  # micro-cap full exits keep a trailed remainder (backtest +28%)
-  micro_bag_frac: 0.12
-  micro_bag_trail_pct: 40
+  micro_bag_liq_max: 0     # micro-cap full exits keep a trailed remainder.
+                           # 0 = no NEW bags (deployed off 2026-08-14: TEST 5,
+                           # entry-contract backtest 08-13 — 1,200 bag closes
+                           # net -$310.15, close win rate +6.9pts without them;
+                           # the +28% 07-24 backtest did not survive). EXISTING
+                           # bags are untouched by this knob: the sweep still
+                           # trails/dead-books them to their natural close.
+  micro_bag_frac: 0.12     # fraction withheld per bag while creation is on
+  micro_bag_trail_pct: 40  # trail on EVERY bag, new or pre-existing
   # bag route-probe: Jupiter's batch price API drops most micro-caps, so a
   # bag can go dark while its coin still routes a sell. Bags the feeds miss
   # get a router quote; only a VERIFIED no-route starts the dead clock.

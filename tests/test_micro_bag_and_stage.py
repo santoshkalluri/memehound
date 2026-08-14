@@ -439,3 +439,52 @@ def test_bag_prices_reach_the_file_the_viewer_polls(cfg, monkeypatch):
     assert bag["last_px"] > 0
     assert time.time() - bag["last_px_t"] < 60      # a LIVE mark, not stale
     assert bag["route"] == "alive"
+
+# ---- creation OFF (owner 2026-08-14, TEST 5 08-13: 1,200 bag closes net
+# -$310.15, close win rate +6.9pts without them). micro_bag_liq_max 0 stops
+# NEW bags only; every pre-existing bag keeps its trail/dead management. ----
+
+def _sweep(t, prices, sol_price):
+    """Version-agnostic sweep: sync today, tolerant of an async refactor."""
+    r = t._sweep_micro_bags(prices, sol_price)
+    if asyncio.iscoroutine(r):
+        run(r)
+
+
+def test_liq_max_zero_keeps_no_new_bag_and_books_the_full_close(cfg):
+    # pure defaults: micro_bag_liq_max 0 == the deployed value since 08-14
+    t = Trader(cfg, cfg.data_dir)                   # no arm()
+    run(t.open(micro_tok(), 0.1, "copy:LEAD", "LEAD", 80.0))
+    qty0 = t.positions[MINT].qty
+    entry = t.positions[MINT].entry_price
+    run(t.close(MINT, 2.0, "trailing-stop", 80.0))
+    assert MINT not in t.positions
+    assert MINT not in t.micro_bags                 # nothing withheld
+    closed = t.closed[-1]
+    full = (2.0 * (1 - t.cfg.copy.sim_haircut_pct / 100) - entry) * qty0
+    assert abs(closed.realized_usd - full) < 0.01   # 100% of the close booked
+
+
+def test_existing_bags_still_managed_after_creation_turned_off(cfg):
+    # a bag born while the knob was on...
+    t = Trader(arm(cfg), cfg.data_dir)
+    run(t.open(micro_tok(), 0.1, "copy:LEAD", "LEAD", 80.0))
+    run(t.close(MINT, 2.0, "trailing-stop", 80.0))
+    t.save()
+    assert MINT in t.micro_bags
+    # ...survives the restart that turns creation off (the 08-14 deploy)
+    cfg._d["exits"]["micro_bag_liq_max"] = 0
+    t2 = Trader(cfg, cfg.data_dir)
+    assert MINT in t2.micro_bags        # not orphaned, not force-closed
+    # the sweep still trails it to its natural close
+    _sweep(t2, {MINT: 5.0}, 80.0)
+    assert t2.micro_bags[MINT]["peak"] == 5.0
+    day0 = t2.day_realized_usd
+    _sweep(t2, {MINT: 2.9}, 80.0)                   # 42% off peak
+    assert MINT not in t2.micro_bags
+    assert t2.day_realized_usd > day0               # banked, not dropped
+    # ...while a NEW micro-cap full close on the same book keeps nothing
+    m2 = "N2" + MINT[2:]
+    run(t2.open(micro_tok(mint=m2), 0.1, "copy:LEAD", "LEAD", 80.0))
+    run(t2.close(m2, 2.0, "trailing-stop", 80.0))
+    assert m2 not in t2.micro_bags
