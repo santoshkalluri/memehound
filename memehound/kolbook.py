@@ -19,7 +19,10 @@ import json
 import os
 import re
 import sqlite3
+import statistics
 import time
+
+from .shadow_outcomes import DEAD, PRICED, valid_dead_provenance, valid_price
 
 BASE58_RE = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
 CALL_DEDUP_S = 6 * 3600      # one scored call per handle x mint per 6h
@@ -36,8 +39,48 @@ XFIRST_VERDICT_DAYS = 3              # rebuild clock (v2): 3-day readout
 XFIRST_REBUILD = 2                   # clock generation; bump = restart clock
 TOP_K = 20                   # the "free pass" budget
 MIN_CALLS = 5                # below this a handle has no record, just luck
-FADE_HIT60 = 0.15            # calls that mark tops
-SCORED_TAIL_LINES = 8000     # persisted shadow evidence read per export
+FREE_PASS_LIFT = 1.5         # free pass: hit60 >= lift x the measured base
+                             # AND a positive median 60m return. The old
+                             # fixed bar (0.15) sat BELOW the honest base
+                             # rate, so below-average handles earned passes
+                             # while every pass lost money at 60m (audit
+                             # D0b: tiers came out inverted).
+CLEAN_T0 = 1786233600.0      # 2026-08-09 00:00 UTC. The zero-writing fill
+                             # path died 08-09 (audit D0a); before the cut
+                             # 61% of rows are unverified zeros, so a rate
+                             # read across them is survivorship-shaped no
+                             # matter how the zeros are labeled. Tiers are
+                             # graded on the clean window only.
+
+
+def honest_x60(mark: dict) -> float | None:
+    """The 60-minute multiple under the zero≠death label rules.
+
+    PRICED -> p60/p0; DEAD with verified router provenance -> 0.0 (a real
+    death is a real miss); an unverified zero, a pending or unknown
+    checkpoint, or a missing/invalid p0 -> None (no observation — the old
+    truthiness test silently conflated all of these with death).
+
+    Read-only on purpose: RAM marks belong to the live checkpoint
+    machinery, so this never normalizes/mutates the row it grades.
+    """
+    p0 = valid_price(mark.get("p0"))
+    if p0 is None:
+        return None
+    outcomes = mark.get("outcomes")
+    meta = outcomes.get("p60") if isinstance(outcomes, dict) else None
+    if isinstance(meta, dict) and meta.get("status"):
+        status = meta.get("status")
+        if status == DEAD:
+            if valid_dead_provenance(meta.get("source"), meta.get("reason")):
+                return 0.0
+            return None                 # zero != death without provenance
+        if status != PRICED:
+            return None                 # pending/unknown: not an outcome
+    p60 = valid_price(mark.get("p60"))
+    if p60 is None:
+        return None                     # legacy zero/missing: no observation
+    return p60 / p0
 
 
 class KolBook:
@@ -48,6 +91,11 @@ class KolBook:
         self._con: sqlite3.Connection | None = None
         self._cursor_t = time.time()      # only NEW tweets; stale calls
                                           # would lie about t0
+        # honest grading state: byte cursor + first-call-per-(handle,mint)
+        # book over the WHOLE scored file (audit D0c: the old export
+        # seeked back a guessed 1.6MB and graded tiers on 1.9% of it)
+        self._scored_pos = 0
+        self._scored_book: dict[tuple[str, str], dict] = {}
         self._seen: dict[tuple[str, str], float] = {}
         self._last_export = 0.0
         self.calls_marked = 0
@@ -463,55 +511,111 @@ class KolBook:
 
     # ------------------------------------------------------------ ranking
 
-    def _scored_calls(self, shadow) -> list[dict]:
-        """kol-call marks with a scored p60: RAM window + persisted tail."""
-        out = [m for m in shadow.marks
-               if m.get("kind") == "kol-call" and m.get("p60")]
-        seen = {(m["f"].get("kol"), m["mint"], m["t0"]) for m in out}
+    @staticmethod
+    def _note_scored(book: dict, mark: dict) -> None:
+        """Fold one kol-call mark into a first-call-per-(handle,mint) book.
+
+        One observation per handle x mint (audit D0a: re-calls of the same
+        coin are the same campaign, not fresh evidence); the earliest call
+        owns the pair, and a re-export of the same mark (same t0, fuller
+        checkpoints) refreshes its outcome.
+        """
+        f = mark.get("f")
+        handle = (f or {}).get("kol")
+        mint, t0 = mark.get("mint"), mark.get("t0")
+        if not handle or not mint or not t0:
+            return
+        key = (str(handle).lower(), mint)
+        cur = book.get(key)
+        if cur is not None and float(t0) > cur["t0"]:
+            return
+        book[key] = {"t0": float(t0), "x60": honest_x60(mark)}
+
+    def _read_scored_file(self) -> None:
+        """Fold every NEW line of the scored file into the grading book.
+
+        The whole file counts: the old code seeked back SCORED_TAIL_LINES
+        * 200 assumed-bytes-per-line where real lines run ~740 bytes, so
+        tiers were graded on ~1.9% of the evidence and flipped on window
+        drift alone (audit D0c). The byte cursor makes the full read
+        incremental — one streaming pass at boot, pennies afterwards. A
+        shrunken file (rotation/truncation) resets the book and re-reads.
+        """
+        try:
+            size = os.path.getsize(self.scored_path)
+        except OSError:
+            return                      # no file yet: RAM marks still grade
+        if size < self._scored_pos:
+            self._scored_pos, self._scored_book = 0, {}
+        if size == self._scored_pos:
+            return
         try:
             with open(self.scored_path, "rb") as fh:
-                fh.seek(0, os.SEEK_END)
-                fh.seek(max(0, fh.tell() - SCORED_TAIL_LINES * 200))
-                lines = fh.read().decode("utf-8", "replace").splitlines()
+                fh.seek(self._scored_pos)
+                for line in fh:
+                    if not line.endswith(b"\n"):
+                        break           # torn tail: next pass finishes it
+                    self._scored_pos += len(line)
+                    if b'"kol-call"' not in line:
+                        continue
+                    try:
+                        m = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(m, dict) and m.get("kind") == "kol-call":
+                        self._note_scored(self._scored_book, m)
         except OSError:
-            lines = []
-        for line in lines[-SCORED_TAIL_LINES:]:
-            if '"kol-call"' not in line:
-                continue
-            try:
-                m = json.loads(line)
-            except ValueError:
-                continue
-            if not m.get("p60"):
-                continue
-            key = (m.get("f", {}).get("kol"), m.get("mint"), m.get("t0"))
-            if key not in seen:
-                seen.add(key)
-                out.append(m)
-        return out
+            return
 
     def rank(self, shadow, now: float | None = None) -> dict:
+        """Tiers from the honest scores, clean window only (record/evidence
+        only — nothing reads these back into trading). free_pass must beat
+        the measured base rate by FREE_PASS_LIFT *and* carry a positive
+        median 60m return; fade is any qualified handle below the base —
+        following it does worse than following a random call."""
+        self._read_scored_file()
+        calls = dict(self._scored_book)
+        for m in shadow.marks:          # RAM window: newest, maybe unexported
+            if isinstance(m, dict) and m.get("kind") == "kol-call":
+                self._note_scored(calls, m)
         by_handle: dict[str, list[float]] = {}
-        for m in self._scored_calls(shadow):
-            handle = m.get("f", {}).get("kol")
-            if handle and m.get("p0"):
-                by_handle.setdefault(handle, []).append(m["p60"] / m["p0"])
+        dropped = 0
+        for (handle, _mint), rec in calls.items():
+            if rec["t0"] < CLEAN_T0:
+                continue                # pre-clean rows: survivorship-shaped
+            if rec["x60"] is None:
+                dropped += 1            # no honest 60m observation (yet)
+                continue
+            by_handle.setdefault(handle, []).append(rec["x60"])
+        scored = sum(len(xs) for xs in by_handle.values())
+        hits = sum(1 for xs in by_handle.values() for x in xs if x > 1)
+        base = (hits / scored) if scored else 0.0
         handles = []
         for h, xs in by_handle.items():
-            rets = sorted((x - 1) * 100 for x in xs)
+            rets = [(x - 1) * 100 for x in xs]
             handles.append({"handle": h, "n": len(xs),
                             "hit60": round(sum(1 for x in xs if x > 1)
                                            / len(xs), 3),
-                            "med60_pct": round(rets[len(rets) // 2], 1)})
-        handles.sort(key=lambda r: (-r["hit60"], -r["n"]))
+                            "med60_pct": round(statistics.median(rets), 1)})
+        handles.sort(key=lambda r: (r["n"] < MIN_CALLS, -r["hit60"],
+                                    -r["n"]))
         qualified = [h for h in handles if h["n"] >= MIN_CALLS]
+        free_pass = [h["handle"] for h in qualified
+                     if scored and h["hit60"] >= FREE_PASS_LIFT * base
+                     and h["med60_pct"] > 0.0][:TOP_K]
         return {
             "generated_at": now or time.time(),
+            "window_start": CLEAN_T0,
+            "labels": "priced->p60/p0; verified dead->0x; "
+                      "unverified zero/pending->no observation; "
+                      "first call per handle x mint; whole scored file",
+            "base_hit60": round(base, 3),
+            "scored_calls": scored,
+            "unscored_calls": dropped,
             "handles": handles,
-            "free_pass": [h["handle"] for h in qualified[:TOP_K]
-                          if h["hit60"] > FADE_HIT60],
+            "free_pass": free_pass,
             "fade": [h["handle"] for h in qualified
-                     if h["hit60"] < FADE_HIT60],
+                     if scored and h["hit60"] < base],
             "calls_seen": self.calls_seen,
             "calls_marked": self.calls_marked,
         }
