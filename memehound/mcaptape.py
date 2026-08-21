@@ -88,6 +88,8 @@ JUP_PASS_S = 60.0
 CURVE_PASS_S = 300.0
 PRUNE_EVERY_S = 86_400.0
 STATE_SAVE_S = 30.0
+SOL_REFRESH_S = 60.0            # SOL/USD refresh cadence (sources' own TTL)
+SOL_RETRY_S = 15.0              # while SOL/USD is unknown (fail-retry)
 
 HOT_WINDOW_S = 30 * 60          # tape point this recent keeps a mint polled
 JUP_BIRTH_WINDOW_S = 2 * 3600
@@ -121,30 +123,93 @@ def _epoch(v, now: float | None = None) -> float:
 # the store
 # --------------------------------------------------------------------------
 
+# $10/token = a $10B mcap at the 1B pump supply — nothing real trades
+# there. The house corrupt-scale guard (launch.CORRUPT_MC_LIQ, mcap study)
+# judges mc/liquidity; the tape has no liquidity leg, so it uses the flat
+# band. The swapped-legs whale-print class ($338M "SOL" in one row) sits
+# 9 orders of magnitude above it.
+PRICE_SANITY_MAX_USD = 10.0
+INSANE_LOG_EVERY_S = 3600.0
+
+
 class TapeStore:
     """data/tape/tape.sqlite — points(mint, t, price, src), WAL, ONE writer
     (this sidecar). The unique index doubles as the (mint, t) lookup index
-    and as the dedupe that makes tail replays after rotation harmless."""
+    and as the dedupe that makes tail replays after rotation harmless.
+
+    A corrupt database file is QUARANTINED (renamed .corrupt-<ts>, with
+    its -wal/-shm) and rebuilt empty — a recorder that crash-loops on its
+    own bad disk records nothing (the pulse doctrine). Points above
+    PRICE_SANITY_MAX_USD never enter: the door-state phase will read this
+    tape, and poison stored now is a bad entry later."""
 
     def __init__(self, path: Path | str):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(str(self.path), timeout=10.0)
-        self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute("PRAGMA synchronous=NORMAL")
-        self.db.execute(
-            "CREATE TABLE IF NOT EXISTS points ("
-            " mint TEXT NOT NULL, t REAL NOT NULL,"
-            " price REAL NOT NULL, src TEXT NOT NULL)")
-        self.db.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS uq_points_mint_t"
-            " ON points(mint, t, src, price)")
-        self.db.execute(
-            "CREATE INDEX IF NOT EXISTS idx_points_t ON points(t)")
-        self.db.commit()
+        self._insane_n = 0
+        self._insane_logged_at = 0.0
+        try:
+            self.db = self._open()
+        except sqlite3.DatabaseError as e:
+            if not self._is_corrupt(e):
+                raise
+            stamp = int(time.time())
+            for suffix in ("", "-wal", "-shm"):
+                src = str(self.path) + suffix
+                if os.path.exists(src):
+                    os.replace(src, f"{self.path}.corrupt-{stamp}{suffix}")
+            print(f"tape: STORE CORRUPT ({e!r}) — quarantined to "
+                  f"{self.path.name}.corrupt-{stamp}, rebuilding empty; "
+                  f"history before this boot is lost", flush=True)
+            self.db = self._open()
+
+    def _open(self) -> sqlite3.Connection:
+        db = sqlite3.connect(str(self.path), timeout=10.0)
+        try:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=NORMAL")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS points ("
+                " mint TEXT NOT NULL, t REAL NOT NULL,"
+                " price REAL NOT NULL, src TEXT NOT NULL)")
+            db.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_points_mint_t"
+                " ON points(mint, t, src, price)")
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_points_t ON points(t)")
+            db.commit()
+        except sqlite3.DatabaseError:
+            db.close()
+            raise
+        return db
+
+    @staticmethod
+    def _is_corrupt(e: Exception) -> bool:
+        """Corruption only — a read-only/locked/full disk must still RAISE
+        (quarantining a healthy store because of permissions deletes it)."""
+        msg = str(e).lower()
+        return "not a database" in msg or "malformed" in msg
+
+    def _sane(self, p: tuple, now: float) -> bool:
+        try:
+            price = float(p[2])
+            ok = math.isfinite(price) and 0 < price <= PRICE_SANITY_MAX_USD
+        except (TypeError, ValueError, IndexError):
+            ok = False
+        if not ok:
+            self._insane_n += 1
+            if now - self._insane_logged_at >= INSANE_LOG_EVERY_S:
+                self._insane_logged_at = now
+                print(f"tape: rejected {self._insane_n} insane point(s)"
+                      f" (price outside (0, ${PRICE_SANITY_MAX_USD:.0f}]"
+                      f" per token), latest {p!r}", flush=True)
+        return ok
 
     def add(self, points: list[tuple]) -> int:
-        """Insert (mint, t, price, src) rows; exact replays are ignored."""
+        """Insert (mint, t, price, src) rows; exact replays are ignored,
+        insane prices are rejected (counted, logged at most 1/hour)."""
+        now = time.time()
+        points = [p for p in points if self._sane(p, now)]
         if not points:
             return 0
         before = self.db.total_changes
@@ -217,6 +282,8 @@ class CallGovernor:
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(book, fh)
+            fh.flush()
+            os.fsync(fh.fileno())   # a torn spent file refunds a whole day
         os.replace(tmp, self.path)
 
     def allowed(self, now: float | None = None) -> float:
@@ -291,6 +358,15 @@ class WalletTape:
         else:
             self.tail.offset = int(cursor.get("offset") or 0)
             self.tail.inode = cursor.get("inode")
+            try:
+                fp = cursor.get("fp")
+                if fp:
+                    # the fingerprint crosses restarts too — without it a
+                    # truncate-then-regrow that happened while we were down
+                    # is invisible and rows are silently skipped
+                    self.tail._fp = bytes.fromhex(fp)
+            except (TypeError, ValueError):
+                pass
 
     def drain(self, sol_usd: float, now: float | None = None) -> int:
         pts = []
@@ -301,7 +377,9 @@ class WalletTape:
         return self.store.add(pts)
 
     def cursor(self) -> dict:
-        return {"offset": self.tail.offset, "inode": self.tail.inode}
+        fp = self.tail._fp
+        return {"offset": self.tail.offset, "inode": self.tail.inode,
+                "fp": fp.hex() if isinstance(fp, bytes) else None}
 
 
 # --------------------------------------------------------------------------
@@ -626,17 +704,24 @@ def _curve_reader(cfg, say):
     return Rpc(url, say=say).get_accounts_b64
 
 
-def _load_state(path: Path) -> dict:
+def _load_state(path: Path) -> tuple[dict, bool]:
+    """(state, lost): lost=True means the file EXISTED but was unreadable —
+    the caller must say so loudly, a silent cursor loss is a silent gap."""
     try:
         d = json.loads(path.read_text())
-        return d if isinstance(d, dict) else {}
+        return (d, False) if isinstance(d, dict) else ({}, True)
+    except FileNotFoundError:
+        return {}, False
     except (OSError, ValueError):
-        return {}
+        return {}, True
 
 
 def _save_state(path: Path, state: dict) -> None:
     tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(state))
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(state))
+        fh.flush()
+        os.fsync(fh.fileno())
     tmp.replace(path)
 
 
@@ -648,7 +733,11 @@ class Runner:
             data = ROOT / data
         self.data = data
         self.state_path = data / STATE_FILE
-        state = _load_state(self.state_path)
+        state, lost = _load_state(self.state_path)
+        if lost:
+            self._say(f"CURSOR LOST ({STATE_FILE} unreadable) — arming the"
+                      " wallet tail at EOF; prints between the last save"
+                      " and now are a GAP")
         self.store = TapeStore(data / "tape" / "tape.sqlite")
         self.retention_s = 86_400.0 * float(
             getattr(tcfg, "retention_days", 14) or 14)
@@ -681,21 +770,51 @@ class Runner:
                 self.curve = CurveHeartbeat(
                     self.store, gov, self.births, reader,
                     data / REIGNITE_FILE, state=state.get("curve"))
+        # SOL/USD refreshes ride the same spent file as the jup polls so
+        # the meters see EVERY Price V3 spender (validator: ~5.7k/day
+        # worst case was invisible). Accounting only, never a gate —
+        # SOL/USD is load-bearing for wallet prints (fail-open doctrine).
+        self.sol_meter = CallGovernor(
+            data / JUP_SPENT_FILE,
+            getattr(tcfg, "jup_day_call_budget", 60_000))
+        self._sol_cache = (0.0, 0.0)         # (price, refreshed_at)
         self._next_jup = 0.0
         self._next_curve = 0.0
         self._next_prune = float(state.get("next_prune") or 0.0)
         self._last_save = 0.0
+        self._oops_at: dict[str, float] = {}
 
     @staticmethod
     def _say(msg: str) -> None:
         print(f"tape: {msg}", flush=True)
 
-    async def _sol_usd(self) -> float:
+    def _oops(self, stage: str, exc: Exception, now: float) -> None:
+        """A failed stage degrades THIS pass and logs (rate-limited); it
+        must never kill the process — the daemon's 3-day zombie was one
+        uncaught error away from exactly this loop."""
+        if now - self._oops_at.get(stage, 0.0) >= 300.0:
+            self._oops_at[stage] = now
+            self._say(f"PASS DEGRADED ({stage}): {exc!r} — continuing")
+
+    async def _sol_usd(self, now: float) -> float:
+        """House SOL/USD (sources.sol_price), refreshed at most every
+        SOL_REFRESH_S (SOL_RETRY_S while unknown); each refresh attempt is
+        charged to the jup spent file BEFORE it launches."""
+        price, at = self._sol_cache
+        ttl = SOL_REFRESH_S if price > 0 else SOL_RETRY_S
+        if now - at < ttl:
+            return price
+        self._sol_cache = (price, now)       # stamp the attempt, not success
+        self.sol_meter.spend(1, now)
         try:
             from . import sources as S
-            return float(await S.sol_price() or 0.0)
-        except Exception:
-            return 0.0
+            p = float(await S.sol_price() or 0.0)
+        except Exception as e:
+            self._oops("sol_price", e, now)
+            p = 0.0
+        if p > 0:
+            self._sol_cache = (p, now)
+        return p or price
 
     def save(self, now: float) -> None:
         state = {"adapter": self.wallet.cursor(),
@@ -706,31 +825,51 @@ class Runner:
         self._last_save = now
 
     async def pass_once(self, now: float | None = None) -> None:
+        """One tick. Every stage is guarded independently: a bad pass in
+        one source degrades that source for this pass and the rest keep
+        recording — one exception must never kill the recorder."""
         now = time.time() if now is None else now
-        sol = await self._sol_usd()
-        n = self.wallet.drain(sol, now)
-        if n:
-            self._say(f"{n} wallet prints")
+        sol = await self._sol_usd(now)
+        try:
+            n = self.wallet.drain(sol, now)
+            if n:
+                self._say(f"{n} wallet prints")
+        except Exception as e:
+            self._oops("wallet", e, now)
         if self.jup is not None and now >= self._next_jup:
             self._next_jup = now + JUP_PASS_S
-            self.births.drain(now)
-            extra = self.curve.completed(now) if self.curve else ()
-            res = await self.jup.poll(now, extra_hot=extra)
-            self._say(f"jup {res['stored']} pts / {res['targets']} targets"
-                      f" ({res['calls']} calls, shed {res['shed']})")
+            try:
+                self.births.drain(now)
+                extra = self.curve.completed(now) if self.curve else ()
+                res = await self.jup.poll(now, extra_hot=extra)
+                self._say(f"jup {res['stored']} pts / {res['targets']}"
+                          f" targets ({res['calls']} calls,"
+                          f" shed {res['shed']})")
+            except Exception as e:
+                self._oops("jup", e, now)
         if self.curve is not None and now >= self._next_curve:
             self._next_curve = now + CURVE_PASS_S
-            self.births.drain(now)
-            res = await self.curve.beat(now, sol)
-            self._say(f"curve {res['stored']} pts / {res['targets']} curves"
-                      f" ({res['calls']} calls, shed {res['shed']},"
-                      f" reignites {res['reignites']})")
+            try:
+                self.births.drain(now)
+                res = await self.curve.beat(now, sol)
+                self._say(f"curve {res['stored']} pts / {res['targets']}"
+                          f" curves ({res['calls']} calls,"
+                          f" shed {res['shed']},"
+                          f" reignites {res['reignites']})")
+            except Exception as e:
+                self._oops("curve", e, now)
         if now >= self._next_prune:
             self._next_prune = now + PRUNE_EVERY_S
-            gone = self.store.prune(now - self.retention_s)
-            self._say(f"pruned {gone} points past retention")
+            try:
+                gone = self.store.prune(now - self.retention_s)
+                self._say(f"pruned {gone} points past retention")
+            except Exception as e:
+                self._oops("prune", e, now)
         if now - self._last_save >= STATE_SAVE_S:
-            self.save(now)
+            try:
+                self.save(now)
+            except Exception as e:
+                self._oops("save", e, now)
 
 
 async def _run(args) -> int:

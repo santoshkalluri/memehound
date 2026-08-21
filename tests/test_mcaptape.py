@@ -515,6 +515,133 @@ def test_runner_all_flags_on_boots_and_records(tmp_path, monkeypatch,
 
 
 # --------------------------------------------------------------------------
+# hardening (adversarial validation 2026-08-21, required warns)
+# --------------------------------------------------------------------------
+
+def test_store_rejects_insane_prices(tmp_path):
+    """The sanity band: nothing above $10/token (a $10B mcap at the 1B
+    pump supply) enters the store — the swapped-SOL-leg whale-print class
+    computed $12.8B/token and door-state must never read it."""
+    s = _store(tmp_path)
+    assert s.add([("M", NOW, 1.28e10, "wallet")]) == 0
+    assert s.add([("M", NOW, float("inf"), "jup")]) == 0
+    assert s.add([("M", NOW, -1.0, "curve")]) == 0
+    assert s.points("M") == []
+    row = {"kind": "wallet_trade", "mint": "M",
+           "sol_amount": 338_000_000.0, "token_amount": 2.0,
+           "message_at": NOW}
+    p = trade_to_point(row, 76.0)                    # math flows through...
+    assert p is not None and s.add([p]) == 0         # ...the store refuses
+    assert s.add([("M", NOW, 9.99, "wallet")]) == 1  # under the band: kept
+
+
+def test_store_quarantines_garbage_db_and_rebuilds(tmp_path):
+    """Torn/garbage tape.sqlite must never crash-loop the recorder: the
+    bad file is quarantined (.corrupt-<ts>) and the store rebuilds empty,
+    loudly. (A read-only healthy store still raises — see the battery.)"""
+    p = tmp_path / "tape" / "tape.sqlite"
+    p.parent.mkdir(parents=True)
+    p.write_bytes(b"definitely not a sqlite file" * 100)
+    s = TapeStore(p)
+    assert s.add([("M", NOW, 1.0, "wallet")]) == 1
+    assert list(p.parent.glob("tape.sqlite.corrupt-*"))
+    s.close()
+
+
+def test_pass_once_survives_stage_failures(tmp_path, monkeypatch, capsys):
+    """One bad stage degrades THIS pass and logs (rate-limited to one
+    line per 5 min) — it never kills the process. The daemon's 3-day
+    zombie came from exactly this class."""
+    import memehound.sources as S
+
+    async def fake_sol():
+        return 76.0
+
+    monkeypatch.setattr(S, "sol_price", fake_sol)
+    (tmp_path / "gmgn_telegram_adapter.jsonl").write_text("")
+    r = Runner(_runner_cfg(tmp_path), data_dir=tmp_path)
+
+    def boom(*a, **k):
+        raise RuntimeError("disk on fire")
+
+    monkeypatch.setattr(r.wallet, "drain", boom)
+    asyncio.run(r.pass_once(NOW))                    # no raise
+    asyncio.run(r.pass_once(NOW + 5))                # no raise, no re-log
+    assert capsys.readouterr().out.count("PASS DEGRADED (wallet)") == 1
+    r.store.close()
+
+
+def test_wallet_cursor_fingerprint_survives_restart(tmp_path):
+    """The persisted cursor carries the Tail fingerprint: an in-place
+    truncate-then-regrow-past that happens while the sidecar is DOWN is
+    detected at the next boot and replayed from 0 (store dedupes) —
+    without it the restarted tail seeks into the middle and silently
+    skips rows."""
+    f = tmp_path / "adapter.jsonl"
+    f.write_text(_trade_line("A", 1.0, 1000.0, NOW)
+                 + _trade_line("B", 1.0, 1000.0, NOW))
+    s = _store(tmp_path)
+    wt = WalletTape(s, f, cursor={})
+    assert wt.drain(76.0, NOW) == 2
+    cur = wt.cursor()
+    assert cur["fp"]
+    lines = [_trade_line(f"R{i}", 1.0, 1000.0, NOW + i) for i in range(6)]
+    f.write_text("".join(lines))                     # rewritten while down,
+    assert f.stat().st_size > cur["offset"]          # regrown past offset
+    wt2 = WalletTape(s, f, cursor=cur)               # restart
+    assert wt2.drain(76.0, NOW) == 6                 # replay from 0: all six
+    assert all(s.points(f"R{i}") for i in range(6))
+
+
+def test_runner_says_cursor_lost_loudly(tmp_path, monkeypatch, capsys):
+    """Corrupt tape-state.json still boots (arm at EOF) but the gap is
+    ANNOUNCED — a silent cursor loss is a silent hole in the tape. A
+    missing file is a fresh boot, not a loss: no alarm."""
+    import memehound.sources as S
+
+    async def fake_sol():
+        return 76.0
+
+    monkeypatch.setattr(S, "sol_price", fake_sol)
+    a, b = tmp_path / "a", tmp_path / "b"
+    for d in (a, b):
+        d.mkdir()
+        (d / "gmgn_telegram_adapter.jsonl").write_text("")
+    (a / "tape-state.json").write_text("{{{ not json")
+    r = Runner(_runner_cfg(a), data_dir=a)
+    assert "CURSOR LOST" in capsys.readouterr().out
+    r.store.close()
+    r2 = Runner(_runner_cfg(b), data_dir=b)          # fresh boot: quiet
+    assert "CURSOR LOST" not in capsys.readouterr().out
+    r2.store.close()
+
+
+def test_sol_refresh_is_metered(tmp_path, monkeypatch):
+    """SOL/USD refreshes are charged to the jup spent file (accounting,
+    never a gate): ~5.7k/day worst case was invisible to every meter."""
+    import memehound.sources as S
+    calls = {"n": 0}
+
+    async def fake_sol():
+        calls["n"] += 1
+        return 76.0
+
+    monkeypatch.setattr(S, "sol_price", fake_sol)
+    (tmp_path / "gmgn_telegram_adapter.jsonl").write_text("")
+    r = Runner(_runner_cfg(tmp_path), data_dir=tmp_path)
+    for k in range(3):                               # 3 ticks inside the TTL
+        asyncio.run(r.pass_once(NOW + k * 5))
+    assert calls["n"] == 1                           # cache served the rest
+    spent = json.loads((tmp_path / "tape-jup-spent.json").read_text())
+    assert spent["calls"] == 1
+    asyncio.run(r.pass_once(NOW + 65))               # TTL expired: refresh
+    assert calls["n"] == 2
+    assert json.loads(
+        (tmp_path / "tape-jup-spent.json").read_text())["calls"] == 2
+    r.store.close()
+
+
+# --------------------------------------------------------------------------
 # THE EYE FIXTURE — the receipt
 # --------------------------------------------------------------------------
 
