@@ -412,6 +412,173 @@ class JupPoller:
 
 
 # --------------------------------------------------------------------------
+# component 3 — curve heartbeat + re-ignition recorder
+# --------------------------------------------------------------------------
+
+class CurveHeartbeat:
+    """Reads bonding-curve accounts for pre-pool births and keeps the
+    per-mint raised-SOL history that the re-ignition detector judges.
+    `reader` is injected (the runner wires rpc.get_accounts_b64 on the
+    Alchemy batch key); `addr_fn` defaults to the pump PDA derivation."""
+
+    def __init__(self, store: TapeStore, governor: CallGovernor,
+                 births: Births, reader, reignite_path: Path | str,
+                 state: dict | None = None, addr_fn=None,
+                 batch: int = CURVE_BATCH):
+        self.store = store
+        self.gov = governor
+        self.births = births
+        self.reader = reader
+        self.reignite_path = str(reignite_path)
+        self.state = state if isinstance(state, dict) else {}
+        self.addr_fn = addr_fn
+        self.batch = int(batch)
+
+    # ---- targets
+
+    def _active(self, mint: str, now: float) -> bool:
+        st = self.state.get(mint)
+        try:
+            hist = st["hist"]
+            recent = [r for t, r in hist if now - t <= HOT_WINDOW_S]
+            return len(recent) >= 2 and max(recent) - min(recent) > 0.01
+        except (TypeError, KeyError, ValueError):
+            return False
+
+    def targets(self, now: float) -> list[str]:
+        rows = [
+            (m, r) for m, r in self.births.rows.items()
+            if now - r["t0"] <= CURVE_BIRTH_WINDOW_S
+            and r.get("outcome") != "graduated"
+            and not (self.state.get(m) or {}).get("complete")]
+        rows.sort(key=lambda mr: (0 if self._active(mr[0], now) else 1,
+                                  now - mr[1]["t0"]))
+        return [m for m, _ in rows]
+
+    def completed(self, now: float) -> list[str]:
+        """Curves seen complete recently — jup's cue to start pricing the
+        pool the moment it opens (EYE's graduation minute)."""
+        out = []
+        for m, st in self.state.items():
+            try:
+                if st.get("complete") and \
+                        now - float(st.get("complete_at") or 0) \
+                        <= JUP_BIRTH_WINDOW_S:
+                    out.append(m)
+            except (TypeError, ValueError):
+                continue
+        return sorted(out)
+
+    # ---- the beat
+
+    async def beat(self, now: float | None = None,
+                   sol_usd: float = 0.0) -> dict:
+        from .launch import parse_curve
+        if self.addr_fn is None:
+            from .launch import curve_address
+            self.addr_fn = curve_address
+        now = time.time() if now is None else now
+        mints = self.targets(now)
+        calls = stored = shed = fired = 0
+        for i in range(0, len(mints), self.batch):
+            chunk = mints[i:i + self.batch]
+            if not self.gov.allow(1, now):
+                shed = len(mints) - i
+                break
+            self.gov.spend(1, now)
+            calls += 1
+            accounts = await self.reader([self.addr_fn(m) for m in chunk])
+            for m, acct in zip(chunk, accounts or []):
+                if not isinstance(acct, dict):
+                    continue                    # closed/unknown account
+                parsed = None
+                data = acct.get("data")
+                if isinstance(data, (list, tuple)) and data:
+                    parsed = parse_curve(data[0])
+                if parsed:
+                    raised = float(parsed["sol_raised"])
+                    price = (float(parsed["price_sol"]) * sol_usd
+                             if sol_usd and sol_usd > 0 else 0.0)
+                    complete = (bool(parsed["complete"])
+                                or raised >= CURVE_COMPLETE_SOL)
+                else:
+                    # layout uncertainty: not a pump-shaped curve account.
+                    # The lamports balance is the raised-SOL proxy — good
+                    # enough for the re-ignition detector, never a price.
+                    raised = float(acct.get("lamports") or 0) / 1e9
+                    price, complete = 0.0, False
+                st = self.state.get(m)
+                if not isinstance(st, dict):
+                    st = {"hist": [], "fired_at": 0.0}
+                    self.state[m] = st
+                if complete and not st.get("complete"):
+                    st["complete"] = True
+                    st["complete_at"] = now
+                if price > 0 and price != st.get("last_price"):
+                    stored += self.store.add([(m, now, price, "curve")])
+                    st["last_price"] = price
+                fired += self._note(m, st, now, raised,
+                                    proxy=parsed is None)
+        self._evict(now)
+        return {"targets": len(mints), "calls": calls, "stored": stored,
+                "shed": shed, "reignites": fired}
+
+    def _evict(self, now: float) -> None:
+        for m in [m for m, r in list(self.state.items())
+                  if m not in self.births.rows]:
+            self.state.pop(m, None)
+
+    # ---- re-ignition
+
+    def _note(self, mint: str, st: dict, now: float, raised: float,
+              proxy: bool = False) -> int:
+        """Flat >=20 min, then >=2 SOL of growth within 15 min => one
+        recorded row per mint per hour. Corrupt state resets, never
+        crashes — the recorder must outlive its own bad disk."""
+        try:
+            hist = st.setdefault("hist", [])
+            hist.append([float(now), float(raised)])
+            del hist[:-CURVE_HIST_KEEP]
+            base = None
+            for t, r in reversed(hist[:-1]):
+                if now - t >= JUMP_S:
+                    base = (float(t), float(r))
+                    break
+            if base is None or raised - base[1] < JUMP_SOL:
+                return 0
+            flat = [(float(t), float(r)) for t, r in hist
+                    if base[0] - FLAT_S <= t <= base[0]]
+            if not flat or base[0] - flat[0][0] < FLAT_S * 0.9:
+                return 0                        # not enough flat history yet
+            lows = [r for _, r in flat]
+            if max(lows) - min(lows) > FLAT_EPS_SOL:
+                return 0                        # it was drifting, not dead
+            if now - float(st.get("fired_at") or 0.0) < REIGNITE_COOLDOWN_S:
+                return 0
+            st["fired_at"] = now
+            self._fire(mint, now, {
+                "raised": round(raised, 4), "raised_base": round(base[1], 4),
+                "jump_sol": round(raised - base[1], 4),
+                "jump_s": round(now - base[0], 1),
+                "flat_span_s": round(base[0] - flat[0][0], 1),
+                "flat_range_sol": round(max(lows) - min(lows), 4),
+                "proxy": bool(proxy)})
+            return 1
+        except Exception:
+            st.clear()
+            st.update({"hist": [], "fired_at": 0.0})
+            return 0
+
+    def _fire(self, mint: str, now: float, evidence: dict) -> None:
+        row = {"t": round(now, 3), "mint": mint, "kind": "reignite",
+               "evidence": evidence}
+        with open(self.reignite_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+
+
+# --------------------------------------------------------------------------
 # the runner
 # --------------------------------------------------------------------------
 
@@ -434,6 +601,17 @@ def _wire_jupiter(cfg) -> None:
     }, developer_rps=float(getattr(jcfg, "developer_rps", 9.0)),
         free_rps=float(getattr(jcfg, "free_rps", 1.0)),
         max_in_flight=int(getattr(jcfg, "max_in_flight", 16)))
+
+
+def _curve_reader(cfg, say):
+    """rpc.get_accounts_b64 on the Alchemy batch key — sweeps/experiments
+    ride key 3 (regrade-backlog doctrine). No key, no heartbeat: this
+    sidecar never rides the paid primary."""
+    url = str(getattr(getattr(cfg, "alchemy", None), "batch_url", "") or "")
+    if not url:
+        return None
+    from .rpc import RPC
+    return RPC(url, say=say).get_accounts_b64
 
 
 def _load_state(path: Path) -> dict:
@@ -478,7 +656,19 @@ class Runner:
 
             self.jup = JupPoller(self.store, gov, self.births, fetch,
                                  grad_path=data / GRADUATIONS_FILE)
-        # component 3 (curve_heartbeat) — next commit
+        if bool(getattr(tcfg, "curve_heartbeat", False)):
+            reader = _curve_reader(cfg, self._say)
+            if reader is None:
+                self._say("tape: curve heartbeat ON but alchemy.batch_url"
+                          " is empty — refusing to ride the paid primary;"
+                          " heartbeat idle")
+            else:
+                gov = CallGovernor(
+                    data / CURVE_SPENT_FILE,
+                    getattr(tcfg, "curve_day_call_budget", 8_000))
+                self.curve = CurveHeartbeat(
+                    self.store, gov, self.births, reader,
+                    data / REIGNITE_FILE, state=state.get("curve"))
         self._next_jup = 0.0
         self._next_curve = 0.0
         self._next_prune = float(state.get("next_prune") or 0.0)

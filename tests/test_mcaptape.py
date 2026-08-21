@@ -11,13 +11,15 @@ test is the receipt that the wallet-print tape would have reconstructed
 the launch minute from our own tracked wallets' real recorded trades.
 """
 import asyncio
+import base64
 import json
+import struct
 import time
 from pathlib import Path
 
 from memehound.mcaptape import (
-    SOL_MINT, Births, CallGovernor, JupPoller, TapeStore, WalletTape,
-    trade_to_point)
+    SOL_MINT, Births, CallGovernor, CurveHeartbeat, JupPoller, TapeStore,
+    WalletTape, trade_to_point)
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -241,6 +243,143 @@ def test_jup_targets_composition(tmp_path):
     assert set(t) == {SOL_MINT, "HOT", "DONE", "GRAD", "BG", "BN"}
     grad.write_text("{corrupt")                     # bad file, not a crash
     assert "GRAD" not in p.targets(NOW)
+
+
+# --------------------------------------------------------------------------
+# curve heartbeat
+# --------------------------------------------------------------------------
+
+def _curve_account(r_sol_lamports, complete=False, v_tok=10 ** 15,
+                   v_sol=30 * 10 ** 9):
+    raw = b"\x00" * 8 + struct.pack(
+        "<QQQQQ?", v_tok, v_sol, v_tok, int(r_sol_lamports),
+        10 ** 15, complete)
+    return {"data": [base64.b64encode(raw).decode(), "base64"],
+            "lamports": int(r_sol_lamports) + 2_000_000}
+
+
+def _heartbeat(tmp_path, store, births, accounts_by_addr, budget=8_000):
+    calls = []
+
+    async def reader(pubkeys):
+        calls.append(list(pubkeys))
+        return [accounts_by_addr.get(a) for a in pubkeys]
+
+    hb = CurveHeartbeat(store, CallGovernor(tmp_path / "cg.json", budget),
+                        births, reader, tmp_path / "reignite.jsonl",
+                        addr_fn=lambda m: "A" + m)
+    return hb, calls
+
+
+def test_curve_chunks_of_100_and_prices_points(tmp_path):
+    s = _store(tmp_path)
+    births = _births({f"C{i:03d}": {"t0": NOW - 1800, "outcome": "faded",
+                                    "raised": 1.0} for i in range(150)})
+    accounts = {"A" + m: _curve_account(5 * 10 ** 9) for m in births.rows}
+    hb, calls = _heartbeat(tmp_path, s, births, accounts)
+    res = asyncio.run(hb.beat(NOW, sol_usd=76.16))
+    assert [len(c) for c in calls] == [100, 50]
+    assert res["calls"] == 2 and res["stored"] == 150
+    t, price, src = s.points("C000")[0]
+    assert src == "curve"
+    # price_sol = (v_sol/1e9)/(v_tok/1e6) = 30/1e9 SOL/token, x SOL/USD
+    assert abs(price - 3e-8 * 76.16) < 1e-15
+    # unchanged curve -> no duplicate point on the next beat
+    res2 = asyncio.run(hb.beat(NOW + 300, sol_usd=76.16))
+    assert res2["stored"] == 0
+
+
+def test_curve_sheds_over_cap_never_blocks(tmp_path):
+    s = _store(tmp_path)
+    births = _births({f"C{i:03d}": {"t0": NOW - 1800, "outcome": "faded",
+                                    "raised": 1.0} for i in range(150)})
+    accounts = {"A" + m: _curve_account(5 * 10 ** 9) for m in births.rows}
+    hb, calls = _heartbeat(tmp_path, s, births, accounts, budget=2)
+    res = asyncio.run(hb.beat(NOW, sol_usd=76.16))  # 15:00: 1 call accrued
+    assert res["calls"] == 1 and res["shed"] == 50
+
+
+def test_curve_unparseable_account_degrades_to_lamports_proxy(tmp_path):
+    """A non-pump-shaped account is never priced — its lamports balance
+    still feeds the re-ignition detector as the raised-SOL proxy."""
+    s = _store(tmp_path)
+    births = _births({"CX": {"t0": NOW - 1800, "outcome": "faded",
+                             "raised": 1.0}})
+    accounts = {"ACX": {"data": ["!!! not base64", "base64"],
+                        "lamports": 5_000_000_000}}
+    hb, _ = _heartbeat(tmp_path, s, births, accounts)
+    res = asyncio.run(hb.beat(NOW, sol_usd=76.16))
+    assert res["stored"] == 0
+    assert hb.state["CX"]["hist"] == [[NOW, 5.0]]
+
+
+def test_curve_completion_feeds_jup(tmp_path):
+    s = _store(tmp_path)
+    births = _births({"CD": {"t0": NOW - 1800, "outcome": "faded",
+                             "raised": 1.0}})
+    accounts = {"ACD": _curve_account(84 * 10 ** 9, complete=True)}
+    hb, _ = _heartbeat(tmp_path, s, births, accounts)
+    asyncio.run(hb.beat(NOW, sol_usd=76.16))
+    assert hb.completed(NOW + 60) == ["CD"]
+    assert "CD" not in hb.targets(NOW + 60)         # graduated: curve done
+
+
+# --------------------------------------------------------------------------
+# re-ignition detector
+# --------------------------------------------------------------------------
+
+def _hb_bare(tmp_path) -> CurveHeartbeat:
+    return CurveHeartbeat(_store(tmp_path), CallGovernor(
+        tmp_path / "cg.json", 10), _births(), None,
+        tmp_path / "reignite.jsonl")
+
+
+def _rows(tmp_path):
+    p = tmp_path / "reignite.jsonl"
+    if not p.exists():
+        return []
+    return [json.loads(x) for x in p.read_text().splitlines()]
+
+
+def test_reignite_flat_then_jump_fires_once_per_hour(tmp_path):
+    hb = _hb_bare(tmp_path)
+    st = {"hist": [], "fired_at": 0.0}
+    t0 = NOW
+    for i in range(6):                              # 25 min dead flat
+        hb._note("EYE2", st, t0 + i * 300, 1.0)
+    assert _rows(tmp_path) == []
+    hb._note("EYE2", st, t0 + 2400, 4.0)            # +3 SOL in 15 min
+    rows = _rows(tmp_path)
+    assert len(rows) == 1
+    assert rows[0]["mint"] == "EYE2" and rows[0]["kind"] == "reignite"
+    assert rows[0]["evidence"]["jump_sol"] >= 2.0
+    hb._note("EYE2", st, t0 + 2700, 6.0)            # still climbing: 1/hour
+    assert len(_rows(tmp_path)) == 1
+    for i in range(6):                              # new plateau, flat again
+        hb._note("EYE2", st, t0 + 7000 + i * 300, 6.0)
+    hb._note("EYE2", st, t0 + 7000 + 2400, 9.0)     # next hour: fires again
+    assert len(_rows(tmp_path)) == 2
+
+
+def test_reignite_steady_drip_never_fires(tmp_path):
+    """A drip adding 0.8 SOL every 5 min clears the 15-min jump bar but
+    was never FLAT before it — no row, ever."""
+    hb = _hb_bare(tmp_path)
+    st = {"hist": [], "fired_at": 0.0}
+    for i in range(40):
+        hb._note("DRIP", st, NOW + i * 300, 1.0 + 0.8 * i)
+    assert _rows(tmp_path) == []
+
+
+def test_reignite_corrupt_state_never_crashes(tmp_path):
+    hb = _hb_bare(tmp_path)
+    st = {"hist": "garbage", "fired_at": None}
+    assert hb._note("M", st, NOW, 5.0) == 0         # resets, no crash
+    assert st["hist"] == []
+    hb2 = CurveHeartbeat(_store(tmp_path), CallGovernor(
+        tmp_path / "g2.json", 10), _births(), None,
+        tmp_path / "r2.jsonl", state="not a dict")
+    assert hb2.state == {}
 
 
 # --------------------------------------------------------------------------
