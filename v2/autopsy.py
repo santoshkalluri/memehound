@@ -17,8 +17,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 import time
 import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from memehound.shadow_store import unique_export_row  # noqa: E402
 
 GECKO_TRENDING = ("https://api.geckoterminal.com/api/v2/networks/solana/"
                   "trending_pools?page=1")
@@ -106,11 +110,14 @@ def load_trades(data_dir: str) -> dict[str, dict]:
     path = os.path.join(data_dir, "ledger.jsonl")
     if not os.path.exists(path):
         return out
+    seen_ids = set()
     with open(path, encoding="utf-8") as fh:
         for line in fh:
             try:
                 d = json.loads(line)
             except Exception:
+                continue
+            if not unique_export_row(d, seen_ids):
                 continue
             mint = d.get("mint")
             if not mint:

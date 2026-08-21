@@ -96,7 +96,11 @@ class Event:
         globally unique; without one we bucket time so near-simultaneous
         reports of the same (kind, subject) coalesce."""
         if self.sig:
-            return (self.kind, self.sig)
+            # One transaction may contain activity for two independently
+            # watched wallets. Collapse cross-feed replays of the same wallet,
+            # but preserve the two wallet votes.
+            return ((self.kind, self.sig, self.wallet) if self.wallet
+                    else (self.kind, self.sig))
         t = self.source_time if self.source_time is not None else self.observed_at
         return (self.kind, self.subject, int(t / bucket_s))
 

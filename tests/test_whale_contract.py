@@ -297,7 +297,7 @@ def test_bag_rows_inherit_the_arm(cfg):
     assert m in t.micro_bags
     assert t.micro_bags[m]["whale_arm"] == "w"
     t.micro_bags[m]["peak"] = 10.0
-    t._sweep_micro_bags({m: 1.0}, 80.0)      # 90% off bag peak: trail-close
+    run(t._sweep_micro_bags({m: 1.0}, 80.0))  # 90% off bag peak: trail-close
     assert ledger_rows(cfg, "close")[-1]["whale_arm"] == "w"
 
 

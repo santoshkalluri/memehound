@@ -1,7 +1,6 @@
-"""The three go-live execution fixes (2026-08-04, live-slippage study §4):
+"""Go-live execution invariants and crash recovery regressions.
 
-1. force write-off keeps its behavior (owner: stranded tokens = free
-   dead-cat lottery) but every corpse lands in token-graveyard.jsonl.
+1. A failed LIVE sell never writes off tokens that remain in the wallet.
 2. A LIVE partial fill on a full close keeps the remainder as a governed
    position instead of orphaning tokens in the wallet.
 3. The ledger-append→save() crash window reconciles exactly-once on
@@ -14,7 +13,6 @@ import json
 import os
 import shutil
 
-from memehound.brief import _graveyard_line
 from memehound.models import Token
 from memehound.trader import Trader
 
@@ -39,9 +37,23 @@ class FakeExec:
 
     def __init__(self, result):
         self.result = result
+        self.booked = []
 
     async def sell(self, pos, fraction):
         return self.result(pos, fraction)
+
+    def mark_booked(self, operation_id):
+        self.booked.append(operation_id)
+
+
+def exact_sell_fill(pos, fraction, sol):
+    scale = 10 ** pos.decimals
+    pre_raw = int(round(pos.qty * scale))
+    filled_raw = int(pre_raw * fraction)
+    return {"qty": filled_raw / scale, "sol": sol, "src": "chain",
+            "wallet_pre_token_raw": pre_raw,
+            "wallet_post_token_raw": pre_raw - filled_raw,
+            "operation_id": "test-sell-operation"}
 
 
 def ledger_rows(cfg, kind=None):
@@ -98,7 +110,7 @@ def test_live_partial_fill_keeps_remainder_governed(cfg):
     qty0 = t.positions[MINT].qty
     # chain filled only 60% of the requested full close
     t.executor = FakeExec(lambda pos, frac: (
-        True, "sig", {"qty": pos.qty * 0.6, "sol": 0.05, "src": "chain"}))
+        True, "sig", exact_sell_fill(pos, 0.6, 0.05)))
     assert run(t.close(MINT, 2.0, "trailing-stop", 80.0))
     assert MINT in t.positions             # remainder lives, still governed
     assert abs(t.positions[MINT].qty - qty0 * 0.4) < qty0 * 1e-6
@@ -113,29 +125,29 @@ def test_live_dust_remainder_still_closes(cfg):
     run(t.open(tok(), 0.1, "copy:LEAD", "LEAD", 80.0))
     # 99.9% filled: remainder under the 0.5% dust floor closes as before
     t.executor = FakeExec(lambda pos, frac: (
-        True, "sig", {"qty": pos.qty * 0.999, "sol": 0.09, "src": "chain"}))
+        True, "sig", exact_sell_fill(pos, 0.999, 0.09)))
     assert run(t.close(MINT, 2.0, "trailing-stop", 80.0))
     assert MINT not in t.positions
 
 
-# ------------------------------------------------------ bug 1: the graveyard
+# ------------------------------------------ bug 1: failed LIVE sell retention
 
-def test_force_write_off_records_graveyard(cfg):
+def test_force_live_sell_failure_retains_position_for_retry(cfg):
     t = Trader(cfg, cfg.data_dir)
     run(t.open(tok(), 0.1, "copy:LEAD", "LEAD", 80.0))
     t.executor = FakeExec(lambda pos, frac: (False, "no route", None))
     # not force: close refuses, position stays, nothing stranded-invisible
     assert not run(t.close(MINT, 0.5, "trailing-stop", 80.0))
     assert MINT in t.positions
-    # force (dead-token class): write-off books, corpse goes to graveyard
-    assert run(t.close(MINT, 0.5, "dead-token", 80.0, force=True))
-    assert MINT not in t.positions
-    with open(os.path.join(cfg.data_dir, "token-graveyard.jsonl")) as f:
-        rows = [json.loads(x) for x in f]
-    assert rows[-1]["mint"] == MINT and rows[-1]["qty_stranded"] > 0
-    assert rows[-1]["reason"] == "dead-token"
-    line = _graveyard_line(cfg)
-    assert line and "1 written-off" in line[0]
+    qty = t.positions[MINT].qty
+    # force changes exit-policy authority, never chain truth: a failed sell
+    # leaves the wallet tokens in the open book and records a retry state.
+    t.positions[MINT].evidence["live_exit_blocked"]["retry_at"] = 0.0
+    assert not run(t.close(MINT, 0.5, "dead-token", 80.0, force=True))
+    assert MINT in t.positions and t.positions[MINT].qty == qty
+    assert t.positions[MINT].evidence["live_exit_blocked"]["attempts"] == 2
+    assert not os.path.exists(os.path.join(cfg.data_dir,
+                                           "token-graveyard.jsonl"))
 
 
 # ---------------------------------------------- bug 3: crash-window reconcile

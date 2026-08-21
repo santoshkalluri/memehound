@@ -72,7 +72,7 @@ _FEED = ["01:35:00 🔥 confluence: 6 tokens", "01:35:10 🛰 heartbeat noise",
          "01:35:30 🌧 regime gate: fresh-green parked"]
 
 
-def _render(page="intel", width=150, trades=_TRADES, growth=_GROWTH,
+def _render(page="ledger", width=150, trades=_TRADES, growth=_GROWTH,
             feed=_FEED, height=42, mode="PAPER"):
     console = Console(record=True, width=width, height=height)
     console.print(ui.build(
@@ -83,6 +83,17 @@ def _render(page="intel", width=150, trades=_TRADES, growth=_GROWTH,
         trade_rows=trades, launch_pipeline=growth,
         ledger_closes=[r for r in (trades or [])
                        if r.get("kind") == "close"]))
+    return console.export_text()
+
+
+def _board(growth=_GROWTH, width=150, rows=12):
+    """Render the GROWTH BOARD table DIRECTLY (2026-08-08: the growth board
+    left the terminal as a nav page — ui.launch_pipeline_panel is still the
+    renderer, and the browser flow map + direct callers use it)."""
+    console = Console(record=True, width=width, height=42)
+    wide = width >= ui.WIDE_AT
+    console.print(ui.launch_pipeline_panel(growth, rows,
+                                           max(60, width - 4), wide=wide))
     return console.export_text()
 
 
@@ -156,20 +167,19 @@ def test_growth_board_money_never_truncates():
 
 
 def test_growth_board_fills_height_no_empty_band():
-    # a tall terminal with a big dump must show many rows, not just 12
+    # a bigger row budget shows more of a big dump, not a fixed 12
     big = [{"mint": "m%d" % i, "symbol": "COIN%d" % i, "age_s": i * 3600,
             "cur_mcap": 50000 + i * 1000, "peak_mcap": 90000,
             "day_pct": 900.0 - i, "day_approx": False, "mult": None,
             "approx": True, "last_known": (i % 6 == 0), "stage": None,
             "veto": None, "qualified": False, "verdict": "🟢", "score": 80,
             "dev_sold": False, "action": None} for i in range(40)]
-    tall = _render(growth=big, width=150, height=42)
-    short = _render(growth=big, width=150, height=20)
+    tall = _board(growth=big, width=150, rows=30)
+    short = _board(growth=big, width=150, rows=8)
     tall_rows = sum(1 for ln in tall.splitlines() if "COIN" in ln)
     short_rows = sum(1 for ln in short.splitlines() if "COIN" in ln)
-    assert tall_rows > 20, f"tall terminal only rendered {tall_rows} rows"
-    assert tall_rows > short_rows           # more height → more rows shown
-    assert "showing" in tall                # title reflects what's shown
+    assert tall_rows > 20, f"only rendered {tall_rows} rows"
+    assert tall_rows > short_rows           # bigger budget → more rows shown
 
 
 def test_growth_board_last_known_keeps_arrow():
@@ -187,15 +197,19 @@ def test_growth_board_last_known_keeps_arrow():
     assert "▲ 1565%" in out                 # arrow present even when dim
 
 
-def test_page2_is_growth_board_only():
-    out = _render()
-    assert "GROWTH BOARD" in out
-    # page 2 is the growth board ALONE now — ledger + happenings are gone
-    assert "TRADE LEDGER" not in out
-    assert "HAPPENINGS" not in out
-    assert "TRADES" not in out                 # trades live on their own page
-    assert "INTELLIGENCE" not in out
-    assert "POSITIONS" not in out             # positions live on page 1
+def test_growth_board_renders_directly_not_as_a_page():
+    # 2026-08-08: the growth board is no longer a terminal nav page. It
+    # renders on demand via launch_pipeline_panel (columns + rows), and the
+    # book page it was merged near does NOT carry it.
+    board = _board()
+    for col in ("token", "age", "mcap", "today", "stage", "ours"):
+        assert col in board, col
+    assert "RUNE" in board
+    # no terminal page titles it "GROWTH BOARD" any more
+    book = _render(page="book")
+    assert "GROWTH BOARD" not in book
+    assert "BOOK 0 positions · 0 bags" in book
+    assert "no holdings" in book
 
 
 def test_trades_page_shows_all_buys_sells():
@@ -229,23 +243,23 @@ def test_trades_page_summary_counts_today_only():
 
 
 def test_ops_panels_match_page1_box_and_columns():
-    out = _render()
+    board = _board()
     page1 = _render(page="trade")
     ledger = _render(page="ledger")
-    # page 1 uses rounded-box panels — pages 2 and 6 use the same corners
-    assert "╭" in page1 and "╭" in out and "╭" in ledger
+    # page 1 uses rounded-box panels — the history page uses the same corners
+    assert "╭" in page1 and "╭" in ledger
     # growth board reads as aligned columns (page-1 SIMPLE_HEAD table)
     for col in ("token", "age", "mcap", "today", "stage", "ours"):
-        assert col in out
-    # trades page is columnar too
+        assert col in board
+    # history (trades) page is columnar too
     for col in ("token", "made", "how it ended"):
         assert col in ledger
     # rows render inside a SIMPLE_HEAD table (header underline rule present)
-    assert "────" in out and "────" in ledger
+    assert "────" in board and "────" in ledger
 
 
 def test_growth_board_ranks_any_age_by_today_move():
-    out = _render()
+    out = _board()
     # a 180-day-old coin up 120% today outranks a young coin up 60% — any age
     # competes by today's move; DERIV (+200%) tops the board
     assert out.index("DERIV") < out.index("OLDBIG")
@@ -255,7 +269,7 @@ def test_growth_board_ranks_any_age_by_today_move():
 
 
 def test_growth_board_marks_derived_and_stale():
-    out = _render()
+    out = _board()
     assert "~" in out                          # DERIV today% derived (day_approx)
     assert "15.8x" in out                      # RUNE birth known → ×birth column
     assert "°" in out                          # ZOMBIE stale → ° mcap marker
@@ -263,7 +277,7 @@ def test_growth_board_marks_derived_and_stale():
 
 
 def test_growth_board_carries_stage_and_our_action():
-    out = _render()
+    out = _board()
     assert "qualified" in out                  # RUNE stage shows real stage
     assert "bundle-sha" in out                 # DERIV veto (stage col, cropped)
     assert "graduated" in out                  # ZOMBIE stage shows even when stale
@@ -271,32 +285,45 @@ def test_growth_board_carries_stage_and_our_action():
     assert "holding +5%" in out
 
 
-def test_s_key_opens_trades_page_off_page1():
+def test_s_is_home_d_is_growth_e_is_wallets():
     from memehound import app as A
     from memehound import ui
-    # page 2+: 's' is not a trade action, so it falls through to the page
-    # switch → the TRADES page. On page 1 it's consumed by sell-arm upstream.
-    assert A._watch_trade_action_after_key("intel", False, "s") == (
-        None, False, False)
-    assert A._top_page_after_key("intel", "s") == ("ledger", False)
-    assert A._top_page_after_key("flow", "s") == ("ledger", False)
-    # page 1 'ss' still arms the manual sell (collision preserved, not stolen)
+    # owner ruling 2026-08-09: s = Home, d = growth, e = wallets, from every
+    # page. The other letter jumps (p/i/g/f) are gone.
+    for page in ("trade", "ledger", "book", "diag", "pulse",
+                 "growth", "wallets"):
+        assert A._top_page_after_key(page, "s") == ("trade", False), page
+        assert A._top_page_after_key(page, "d") == ("growth", False), page
+        assert A._top_page_after_key(page, "e") == ("wallets", False), page
+    for page in ("trade", "ledger", "book"):
+        for letter in ("p", "i", "g", "f", "t"):
+            assert A._top_page_after_key(page, letter) == (page, False), \
+                (page, letter)
+    # number keys still reach every numbered page from anywhere
+    assert A._top_page_after_key("book", "2") == ("ledger", False)
+    assert A._top_page_after_key("pulse", "1") == ("trade", False)
+    # on the radar the WATCH daemon still arms the manual sell on `s` — the
+    # watch loop consults this handler before the page map, so `s` there arms
+    # the live sell rather than going Home (live sell affordance preserved)
     assert A._watch_trade_action_after_key("trade", False, "s") == (
         None, True, True)
-    assert ui.page_key("s") == "ledger"
-    assert ui.page_label("ledger") == "page 6/8 trades"
+    # `s` off the radar is not a trade action — the loop lets it go Home
+    assert A._watch_trade_action_after_key("book", False, "s") == (
+        None, False, False)
+    # `s` as a --page alias resolves Home to the radar now
+    assert ui.page_key("s") == "trade"
+    assert ui.page_label("ledger") == "page 2/5 history"
 
 
 def test_ops_page_narrow_renders():
-    out = _render(width=100)
-    assert "GROWTH BOARD" in out
+    board = _board(width=100)
+    assert "token" in board and "RUNE" in board
     assert _render(page="ledger", width=100).count("WINNING COINS") >= 1
 
 
 def test_ops_page_empty_states():
-    out = _render(growth=[])
-    assert "GROWTH BOARD" in out
-    assert "no gainers" in out
+    board = _board(growth=[])
+    assert "no gainers" in board
     led = _render(page="ledger", trades=[])
     assert "no closed trades yet" in led
 
@@ -307,9 +334,13 @@ def test_page1_trade_untouched():
     assert "POSITIONS" in out                   # positions still on page 1
 
 
-def test_page_label_reads_ops():
-    assert ui.page_label("intel") == "page 3/8 ops"
-    assert ui.page_label("ledger") == "page 6/8 trades"
+def test_page_labels_read_the_new_names():
+    # owner ruling 2026-08-09: ops/intel became the letter-only GROWTH page
+    # (key d); positions/bags are the book; ledger is "history"
+    assert ui.page_label("intel") == "growth · d"
+    assert ui.page_label("ops") == "growth · d"
+    assert ui.page_label("book") == "page 3/5 book"
+    assert ui.page_label("ledger") == "page 2/5 history"
 
 
 # ---- pure growth_rows builder

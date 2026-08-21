@@ -52,6 +52,12 @@ def test_exact_signature_replay_fans_out_once(tmp_path):
     assert _drain([row, row], tmp_path) == 1
 
 
+def test_same_signature_for_two_wallets_fans_out_both(tmp_path):
+    rows = [_wallet_row(wallet="A", sig="shared-tx"),
+            _wallet_row(wallet="B", sig="shared-tx")]
+    assert _drain(rows, tmp_path) == 2
+
+
 def test_legacy_row_without_sig_keeps_two_second_fallback(tmp_path):
     first = _wallet_row(wallet="A", source_key="not-a-signature")
     second = _wallet_row(wallet="B", observed_at=T0 + 1,

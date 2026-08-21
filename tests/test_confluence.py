@@ -39,10 +39,16 @@ def test_families_stack():
 
 
 def test_kol_calls_reads_shadow_window():
-    marks = [{"kind": "kol-call", "mint": "A", "t0": NOW - 100},
-             {"kind": "kol-call", "mint": "A", "t0": NOW - 50},   # newest wins
-             {"kind": "kol-call", "mint": "B", "t0": NOW - 3000},  # stale
-             {"kind": "green", "mint": "C", "t0": NOW - 50}]       # wrong kind
+    marks = [{"kind": "kol-call", "mint": "A", "t0": NOW - 100,
+              "evidence_era": 2},
+             {"kind": "kol-call", "mint": "A", "t0": NOW - 50,
+              "evidence_era": 2},  # newest wins
+             {"kind": "kol-call", "mint": "B", "t0": NOW - 3000,
+              "evidence_era": 2},  # stale
+             {"kind": "green", "mint": "C", "t0": NOW - 50,
+              "evidence_era": 2},  # wrong kind
+             {"kind": "kol-call", "mint": "LEGACY", "t0": NOW - 10,
+              "evidence_era": 1}]
     assert confluence.kol_calls(marks, NOW) == {"A": NOW - 50}
 
 

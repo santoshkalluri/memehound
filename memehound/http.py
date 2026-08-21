@@ -36,6 +36,18 @@ FAST_FAIL_429 = {
     "api.geckoterminal.com": 0.5,
 }
 
+# Jupiter (and most DEX aggregators) answer a genuine "this token cannot be
+# swapped" with HTTP 400 + one of these errorCodes. That is a DEFINITIVE
+# no-route answer, categorically different from a 5xx/timeout/429 where the
+# server never decided. Booking the two the same is how a transient failure was
+# written off at $0 (LARP, 2026-08-06). Keep this allowlist exact: a new or
+# renamed code must degrade to "defer", never to "book a total loss".
+NO_ROUTE_ERROR_CODES = {
+    "TOKEN_NOT_TRADABLE",
+    "COULD_NOT_FIND_ANY_ROUTE",
+    "NO_ROUTES_FOUND",
+}
+
 
 class _Pacer:
     """Minimal token bucket: one request every 1/rps seconds per host."""
@@ -59,6 +71,7 @@ class Http:
         self._client: httpx.AsyncClient | None = None
         self._pacers: dict[str, _Pacer] = {}
         self.errors: dict[str, int] = {}
+        self.rate_limits: dict[str, int] = {}
 
     async def client(self) -> httpx.AsyncClient:
         if self._client is None:
@@ -77,15 +90,39 @@ class Http:
             self._pacers[host] = _Pacer(HOST_RPS.get(host, DEFAULT_RPS))
         return self._pacers[host]
 
-    async def _request(self, method: str, url: str, *, tries: int = 3, **kw):
+    async def _request(self, method: str, url: str, *, tries: int = 3,
+                       pace: bool = True, on_rate_limit=None,
+                       outcome: dict | None = None, **kw):
+        """`outcome`, when supplied, is a side-channel the caller reads to learn
+        WHY the request produced nothing — the information this layer otherwise
+        destroys by collapsing every failure to `None`. It is NEVER the return
+        value (that stays `dict | None`), so the 16 `get_json`/`post_json` call
+        sites are untouched; only the caller that passes `outcome` sees it.
+
+        `outcome["kind"]` ∈ ok | no_route | server_error | rate_limited |
+        not_found | client_error | bad_json | transport. Only `no_route`/`ok`
+        mean "the server actually answered"; everything else means "we never
+        got a decision" and callers must defer, not book a result."""
+        if outcome is not None:
+            # default until proven otherwise: a failure we could not classify
+            outcome["kind"] = "transport"
+            outcome["status"] = None
+            outcome["error_code"] = None
         client = await self.client()
         host = httpx.URL(url).host or "?"
         for attempt in range(tries):
-            await self._pacer(url).wait()
+            if pace:
+                await self._pacer(url).wait()
             try:
                 r = await client.request(method, url, **kw)
                 if r.status_code == 429:
+                    self.rate_limits[host] = self.rate_limits.get(host, 0) + 1
+                    if on_rate_limit is not None:
+                        on_rate_limit()
                     publish_api_failure(method, url, r.status_code, "rate-limit")
+                    if outcome is not None:
+                        outcome["kind"] = "rate_limited"
+                        outcome["status"] = 429
                     cap = FAST_FAIL_429.get(host, 20.0)
                     retry = float(r.headers.get("retry-after") or 2 ** attempt)
                     if retry > cap and host in FAST_FAIL_429:
@@ -94,10 +131,30 @@ class Http:
                     continue
                 if r.status_code >= 500:
                     publish_api_failure(method, url, r.status_code, "server-error")
+                    if outcome is not None:
+                        outcome["kind"] = "server_error"
+                        outcome["status"] = r.status_code
                     await asyncio.sleep(0.7 * 2 ** attempt)
                     continue
                 if r.status_code == 404:
                     publish_api_failure(method, url, r.status_code, "not-found")
+                    if outcome is not None:
+                        outcome["kind"] = "not_found"
+                        outcome["status"] = 404
+                    return None
+                if outcome is not None and 400 <= r.status_code < 500:
+                    # A 4xx is the SERVER deciding. Parse its body so a genuine
+                    # no-route ("token not tradable") is told apart from a
+                    # generic client error — the whole point of the fix.
+                    ec, kind = self._classify_client_error(r)
+                    outcome["kind"] = kind
+                    outcome["status"] = r.status_code
+                    outcome["error_code"] = ec
+                    publish_api_failure(method, url, r.status_code,
+                                        f"client-error:{ec or kind}")
+                    # instrumented callers: 4xx never recovers on retry — return
+                    # immediately with the classification instead of burning the
+                    # retry budget on raise_for_status → except → retry.
                     return None
                 r.raise_for_status()
                 try:
@@ -105,14 +162,40 @@ class Http:
                 except ValueError as e:
                     publish_api_failure(method, url, r.status_code,
                                         f"bad-json:{e}")
+                    if outcome is not None:
+                        outcome["kind"] = "bad_json"
+                        outcome["status"] = r.status_code
                     raise
                 publish_api_response(method, url, r.status_code, payload)
+                if outcome is not None:
+                    outcome["kind"] = "ok"
+                    outcome["status"] = r.status_code
                 return payload
             except (httpx.HTTPError, ValueError):
                 publish_api_failure(method, url, None, "request-error")
+                # do NOT clobber a classification already made this attempt
+                # (e.g. bad_json above): only a genuinely unclassified failure
+                # stays "transport".
                 await asyncio.sleep(0.7 * 2 ** attempt + random.random() * 0.3)
         self.errors[host] = self.errors.get(host, 0) + 1
         return None
+
+    @staticmethod
+    def _classify_client_error(r) -> tuple[str | None, str]:
+        """(errorCode, kind) for a 4xx. `no_route` only when the server's own
+        error names an untradable token / missing route; every other 4xx is a
+        `client_error` the caller must treat as 'unknown', never as 'dead'."""
+        body = None
+        try:
+            body = r.json()
+        except ValueError:
+            body = None
+        ec = None
+        if isinstance(body, dict):
+            ec = body.get("errorCode") or body.get("error_code")
+        if ec in NO_ROUTE_ERROR_CODES:
+            return ec, "no_route"
+        return ec, "client_error"
 
     async def get_json(self, url: str, **kw):
         return await self._request("GET", url, **kw)

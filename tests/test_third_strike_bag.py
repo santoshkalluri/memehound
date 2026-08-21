@@ -159,8 +159,8 @@ def test_realized_split_accumulates(cfg):
         cycle(t)
     run(t.open(big_tok(), 0.1, "copy:LEAD", "LEAD", 80.0))
     run(t.close(MINT, 2.0, "trailing-stop", 80.0))
-    t._sweep_micro_bags({MINT: 5.0}, 80.0)
-    t._sweep_micro_bags({MINT: 2.9}, 80.0)     # 42% off peak: banks
+    run(t._sweep_micro_bags({MINT: 5.0}, 80.0))
+    run(t._sweep_micro_bags({MINT: 2.9}, 80.0))  # 42% off peak: banks
     assert t.bag_realized_third_strike > 0
     assert abs(t.bag_realized_third_strike - t.bag_realized_total) < 1e-9
     t.save()

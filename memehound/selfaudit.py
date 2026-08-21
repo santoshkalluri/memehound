@@ -39,12 +39,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sqlite3
 import statistics
 import sys
 import time
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation, ROUND_DOWN
 from datetime import date, datetime
 
 from . import eras
@@ -82,20 +84,15 @@ GHOST_LIQ_FLOOR_USD = 250.0
 # share of it. AFAO: shown at $77.44, routable $0.10.
 GHOST_ROUTE_SHORTFALL = 0.5
 GHOST_VALUE_TOL_USD = 25.0
-# the probe ladder, mirroring trader.BAG_PROBE_FRACS: walk DOWN from the full
-# stack and take the first size that answers. One quote at one size cannot
-# tell "no route" from "not this much".
-PROBE_FRACS = (1.0, 1 / 8, 1 / 64, 1 / 512)
-# Probes are per-mint where prices are batched, so the nightly run spends them
-# on the dollars that matter: suspects are probed richest-first and capped.
-# Anything left over is reported as "not verified", never as clean.
+# Route quotes are per-mint where prices are batched. The nightly audit quotes
+# every meaningful holding at its exact full size; only sub-$1 bag dust is
+# excluded from the network sample and is counted explicitly in coverage.
 #
 # MEASURED 2026-08-05: an unpaced pass fired ~200 quotes at the keyless
 # lite-api and earned a 429 for the control quote, so the run could not tell
 # "no route" from "we are rate-limited" and honestly convicted nothing. The
 # free tier is about a request a second and the live bot is spending from the
 # same bucket (bag probes, 25 per 10 minutes), so the nightly paces itself.
-PROBE_MAX = 40
 PROBE_PACE_S = 1.0
 CONTROL_RETRIES = 3
 CONTROL_BACKOFF_S = 5.0
@@ -126,6 +123,16 @@ ARM_MIN_N = 20
 ARM_MIN_SHARE = 0.35
 STAMP_SILENT_S = 24 * 3600.0
 VERDICT_OVERDUE_S = 24 * 3600.0
+
+# 7. FEE SIMULATION HEALTH
+# The unsigned-build probe failed on 28 of 28 live attempts and nothing said
+# so: Jupiter answers a failed build with HTTP 200 and the reason in the
+# body, so the usage meter counted every one as "ok". The meter can now say
+# "error" (jupiter_meter.OUTCOMES) — this check is what READS it. A failure
+# written to a JSON file nobody opens is still a silent failure.
+FEE_SIM_MIN_SAMPLE = 5
+FEE_SIM_ERROR_SHARE = 0.5
+JUPITER_METER_FILE = "jupiter-spent-v2.json"
 
 
 # --------------------------------------------------------------------------
@@ -346,7 +353,7 @@ def check_entry_price_truth(rows: list[dict], con, now: float) -> Check:
     since = now - ENTRY_SAMPLE_DAYS * 86400.0
     opens = [r for r in rows
              if r.get("kind") == "open"
-             and int(r.get("pricing_era") or 0) >= eras.HONEST_ERA
+             and int(r.get("pricing_era") or 0) == eras.HONEST_ERA
              and float(r.get("t") or 0.0) >= since
              and (str(r.get("reason") or "").startswith("copy:")
                   or str(r.get("reason") or "") == "convergence")]
@@ -429,6 +436,27 @@ def check_entry_price_truth(rows: list[dict], con, now: float) -> Check:
 # 2. MARK TRUTH
 # --------------------------------------------------------------------------
 
+def _token_decimals(value) -> int:
+    if value is None:
+        return -1
+    if isinstance(value, bool):
+        return -1
+    try:
+        numeric = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        return -1
+    if (not numeric.is_finite() or
+            numeric != numeric.to_integral_value() or
+            not 0 <= numeric <= 18):
+        return -1
+    return int(numeric)
+
+
+def _holding_id(holding: dict) -> str:
+    return str(holding.get("holding_id") or
+               f"{holding.get('kind')}:{holding.get('mint')}")
+
+
 def marked_holdings(state: dict, now: float,
                     min_bag_value_usd: float = 0.0) -> list[dict]:
     """Every holding the book carries: open positions and micro bags.
@@ -465,30 +493,88 @@ def marked_holdings(state: dict, now: float,
             basis = float(pos.get("usd_in") or 0.0)
         except (TypeError, ValueError):
             basis = 0.0
-        out.append({"mint": mint, "symbol": pos.get("symbol") or "?",
+        out.append({"holding_id": f"position:{mint}", "mint": mint,
+                    "symbol": pos.get("symbol") or "?",
                     "kind": "position", "qty": qty, "mark": mark,
                     "age_s": age,
                     "value_usd": (qty * mark) if mark else basis,
                     "valued_at_cost": mark is None,
-                    "decimals": pos.get("decimals") or 6})
+                    "decimals": _token_decimals(pos.get("decimals")),
+                    "decimals_source": ("state" if pos.get("decimals") is not None
+                                        else "unknown")})
     for mint, bag in (state.get("micro_bags") or {}).items():
         try:
             qty = float(bag.get("qty") or 0.0)
+        except (TypeError, ValueError):
+            qty = 0.0
+        try:
             mark = float(bag.get("last_px") or 0.0) or None
+        except (TypeError, ValueError):
+            mark = None
+        try:
             stamp = float(bag.get("last_px_t") or 0.0)
+        except (TypeError, ValueError):
+            stamp = 0.0
+        try:
             entry = float(bag.get("entry_price") or 0.0)
         except (TypeError, ValueError):
-            continue
+            entry = 0.0
         value = (qty * mark) if mark else (qty * entry)
         if value < min_bag_value_usd:
             continue
-        out.append({"mint": mint, "symbol": bag.get("symbol") or "?",
+        out.append({"holding_id": f"bag:{mint}", "mint": mint,
+                    "symbol": bag.get("symbol") or "?",
                     "kind": "bag", "qty": qty, "mark": mark,
                     "age_s": (now - stamp) if stamp else None,
                     "value_usd": value, "valued_at_cost": mark is None,
-                    "decimals": bag.get("decimals") or 6,
+                    "decimals": _token_decimals(bag.get("decimals")),
+                    "decimals_source": ("state" if bag.get("decimals") is not None
+                                        else "unknown"),
                     "route": bag.get("route") or ""})
     return out
+
+
+def meaningful_holdings(holdings: list[dict], quotes: dict) -> list[dict]:
+    """Positions always qualify; bag threshold uses fresh Price V3 if known."""
+    out = []
+    for holding in holdings:
+        if holding.get("kind") == "position":
+            out.append(holding)
+            continue
+        fresh = (quotes or {}).get(holding.get("mint"))
+        try:
+            displayed = float(fresh) * float(holding.get("qty") or 0.0)
+        except (TypeError, ValueError):
+            displayed = 0.0
+        value = displayed if displayed > 0 else holding.get("value_usd", 0.0)
+        if value >= BAG_MIN_VALUE_USD:
+            out.append(holding)
+    return out
+
+
+async def resolve_holding_decimals(holdings: list[dict], rpc) -> None:
+    """Fill missing token decimals from authoritative parsed mint accounts."""
+    unresolved = sorted({h["mint"] for h in holdings
+                         if not 0 <= _token_decimals(h.get("decimals")) <= 18})
+    if not unresolved or rpc is None:
+        return
+    params = [[mint, {"encoding": "jsonParsed"}] for mint in unresolved]
+    try:
+        results = await rpc.batch_call("getAccountInfo", params, chunk_size=20)
+    except Exception as exc:                         # pragma: no cover
+        print(f"self-audit: mint decimals fetch failed: {exc}", file=sys.stderr)
+        return
+    from .rpc import parse_mint_account
+    resolved = {}
+    for mint, result in zip(unresolved, results):
+        info = parse_mint_account(result)
+        decimals = _token_decimals((info or {}).get("decimals"))
+        if 0 <= decimals <= 18:
+            resolved[mint] = decimals
+    for holding in holdings:
+        if holding["mint"] in resolved:
+            holding["decimals"] = resolved[holding["mint"]]
+            holding["decimals_source"] = "rpc-mint-account"
 
 
 def suspect_marks(holdings: list[dict], quotes: dict,
@@ -517,44 +603,49 @@ def suspect_marks(holdings: list[dict], quotes: dict,
 
 def check_mark_truth(state: dict, quotes: dict, liquidity: dict, now: float,
                      routed: dict | None = None,
-                     jupiter_up: bool = True) -> Check:
-    """Our stored mark vs prices we did not compute.
+                     jupiter_up: bool = True,
+                     quote_observed_at: float | None = None,
+                     sol_price: float | None = None,
+                     sol_price_at: float | None = None,
+                     route_control: dict | None = None) -> Check:
+    """Stored/Price-V3 marks versus exact executable value of every holding.
 
-    Two comparisons. The first is the plain one: our mark against a fresh
-    batch quote. The second is the one that would have caught AFAO — for
-    every mark the batch price or the pool reading finds suspect, ask the
-    ROUTER what our actual stack would fetch right now. A mark the router
-    will not honour is a price with nothing behind it, however confident the
-    number looked on the page: AFAO was shown at $77.44 and was worth $0.10.
-
-    The router is the verdict and the pool reading is only the nomination,
-    because a thin-pool rule on its own is wrong: measured on this book it
-    flagged 48 of 74 holdings, nearly all of them curve-phase coins that
-    route perfectly. And when Jupiter itself is unreachable nothing is
-    convicted at all — "unknown" is never booked as "dead", the same rule the
-    bag sweep and the position reaper already obey.
+    Price V3 remains visible as the displayed mark, but it is not treated as
+    evidence of executable value. Every position and every bag worth at least
+    ``BAG_MIN_VALUE_USD`` needs an exact full-quantity token->SOL quote. A
+    transport/server/rate-limit failure is UNKNOWN. A provider-classified
+    no-route is worth zero only after a SOL->USDC control proves Jupiter route
+    reachability. Its numeric output is discarded; USD conversion separately
+    uses fresh SOL Price V3.
     """
     chk = Check(
         name="mark_truth",
         title="Mark truth",
-        claim="the mark we store on open positions and above-threshold bags",
-        source="a fresh Jupiter batch price, DexScreener pool depth, and a "
-               "live Jupiter route quote of the actual stack")
+        claim="the Price V3 displayed value of every open position and "
+              "above-threshold bag",
+        source="an exact-size Jupiter token-to-SOL route quote for each "
+               "holding, converted with a fresh SOL/USD Price V3 observation")
     chk.tolerance = (
-        f"median |our mark - fresh quote| <= {MARK_GAP_TOL_PCT:.0f}% "
+        f"median |stored mark - fresh Price V3| <= {MARK_GAP_TOL_PCT:.0f}% "
         f"(needs n >= {MARK_MIN_N}) · ghost-backed value "
         f"<= ${GHOST_VALUE_TOL_USD:.0f}, where a mark is ghost-backed when "
-        f"the router hands back less than "
-        f"{GHOST_ROUTE_SHORTFALL:.0%} of it (or nothing at all). A pool under "
-        f"${GHOST_LIQ_FLOOR_USD:.0f} only nominates a mark for that probe — "
-        f"it never convicts one, because a curve-phase pair reads $0 and "
-        f"routes fine · bags under ${BAG_MIN_VALUE_USD:.2f} are not quoted")
-    holdings = marked_holdings(state, now, BAG_MIN_VALUE_USD)
+        f"the exact full-size route hands back less than "
+        f"{GHOST_ROUTE_SHORTFALL:.0%} of displayed value (or a control-proven "
+        f"no-route). UNKNOWN never means zero · bags under "
+        f"${BAG_MIN_VALUE_USD:.2f} are counted but not quoted")
+    all_holdings = marked_holdings(state, now)
     if quotes is None:
+        holdings = meaningful_holdings(all_holdings, {})
+        selected = {_holding_id(h) for h in holdings}
+        dust = [h for h in all_holdings if _holding_id(h) not in selected]
         chk.ok = False
-        chk.sample = f"{len(holdings)} marked holdings"
+        chk.sample = (f"{len(holdings)} meaningful holdings; "
+                      f"{len(dust)} sub-${BAG_MIN_VALUE_USD:.2f} dust bags")
         chk.result = "NOT RUN — no fresh quotes fetched"
         return chk
+    holdings = meaningful_holdings(all_holdings, quotes)
+    selected = {_holding_id(h) for h in holdings}
+    dust = [h for h in all_holdings if _holding_id(h) not in selected]
 
     gaps: list[float] = []
     outliers: list[tuple[float, dict, float, float]] = []
@@ -571,46 +662,165 @@ def check_mark_truth(state: dict, quotes: dict, liquidity: dict, now: float,
     suspects = suspect_marks(holdings, quotes, liquidity)
     routed = {} if routed is None else routed
     ghosts: list[dict] = []
-    unverified = 0
     ghost_marked = ghost_routable = 0.0
-    for h in suspects:
-        if h["mint"] not in routed:
-            unverified += 1
-            continue
-        value = routed[h["mint"]]
-        liq = (liquidity or {}).get(h["mint"])
-        pool = ("no indexed pool" if liq is None else f"pool ${liq:,.2f}")
-        if value is None:
-            if not jupiter_up:
-                unverified += 1
-                continue
-            ghosts.append({**h, "routable_usd": 0.0,
-                           "why": f"the router will not sell it at any size "
-                                  f"({pool})"})
-            ghost_marked += h["value_usd"]
-        elif value < h["value_usd"] * GHOST_ROUTE_SHORTFALL:
-            # 4 significant digits, not 2 decimals: a mark judged a ghost is
-            # usually worth fractions of a cent, and "$0.00" hides whether
-            # that is a rounding artefact or the actual answer
-            ghosts.append({**h, "routable_usd": value,
-                           "why": f"the router offers ${value:.4g} for it "
-                                  f"({pool})"})
-            ghost_marked += h["value_usd"]
-            ghost_routable += value
-    shortfall = ghost_marked - ghost_routable
+    route_rows: list[dict] = []
+    attempted = decided = unknown = missing = not_attempted = 0
+    display_total = 0.0
+    executable_total = 0.0
+    executable_display_total = 0.0
+    for h in holdings:
+        fresh = quotes.get(h["mint"])
+        display_value = h["qty"] * fresh if fresh else None
+        if display_value is not None:
+            display_total += display_value
 
-    chk.sample = (f"{len(holdings)} marked holdings "
+        raw_observation = routed.get(_holding_id(h),
+                                     routed.get(h["mint"], ...))
+        if raw_observation is ...:
+            observation = {"outcome": "missing", "provider_outcome": "missing",
+                           "executable_value_usd": None}
+            missing += 1
+        elif isinstance(raw_observation, dict):
+            observation = dict(raw_observation)
+            if observation.get("attempted", True):
+                attempted += 1
+            else:
+                not_attempted += 1
+        else:
+            # Compatibility for saved/manual inputs from the original auditor.
+            attempted += 1
+            if raw_observation is None:
+                control_healthy = bool(
+                    (route_control or {}).get("healthy") is True)
+                observation = {
+                    "outcome": ("no_route" if control_healthy else "unknown"),
+                    "provider_outcome": ("no_route" if control_healthy
+                                         else "transport"),
+                    "executable_value_usd": (0.0 if control_healthy else None),
+                }
+            else:
+                observation = {"outcome": "ok", "provider_outcome": "ok",
+                               "executable_value_usd": float(raw_observation)}
+
+        outcome = str(observation.get("outcome") or "unknown")
+        executable = observation.get("executable_value_usd")
+        observed_decimals = _token_decimals(observation.get("decimals"))
+        route_decimals = (observed_decimals if 0 <= observed_decimals <= 18
+                          else _token_decimals(h.get("decimals")))
+        expected_raw = _raw_token_amount(h["qty"], route_decimals)
+        observed_raw = observation.get("amount_raw")
+        size_matches = (observed_raw is None or
+                        (expected_raw > 0 and observed_raw == expected_raw))
+        try:
+            executable = float(executable) if executable is not None else None
+        except (TypeError, ValueError):
+            executable = None
+            outcome = "unknown"
+        if not size_matches:
+            executable = None
+            outcome = "unknown"
+            observation["provider_outcome"] = "size_mismatch"
+        if outcome in {"ok", "no_route"} and executable is not None:
+            decided += 1
+            executable_total += executable
+            if display_value is not None:
+                executable_display_total += executable
+        elif outcome != "missing":
+            unknown += 1
+
+        retention = None
+        if display_value and executable is not None:
+            retention = executable / display_value * 100.0
+        quote_at = observation.get("quoted_at")
+        try:
+            quote_at = float(quote_at) if quote_at is not None else None
+        except (TypeError, ValueError):
+            quote_at = None
+        route_row = {
+            "mint": h["mint"], "symbol": h["symbol"], "kind": h["kind"],
+            "qty": h["qty"], "decimals": route_decimals,
+            "decimals_source": (observation.get("decimals_source")
+                                or h.get("decimals_source") or "unknown"),
+            "amount_raw": observation.get("amount_raw"),
+            "stored_mark_usd": h.get("mark"),
+            "stored_value_usd": h["value_usd"],
+            "display_price_usd": fresh,
+            "displayed_value_usd": display_value,
+            "display_price_observed_at": (quote_observed_at
+                                          if fresh is not None else None),
+            "display_price_age_s": (max(0.0, now - quote_observed_at)
+                                    if (fresh is not None and
+                                        quote_observed_at is not None) else None),
+            "executable_sol": observation.get("executable_sol"),
+            "executable_value_usd": executable,
+            "retention_pct": retention,
+            "quoted_at": quote_at,
+            "quote_age_s": (max(0.0, now - quote_at)
+                            if quote_at is not None else None),
+            "outcome": outcome,
+            "provider_outcome": observation.get("provider_outcome") or outcome,
+            "conversion_outcome": observation.get("conversion_outcome"),
+            "size_matches": size_matches,
+            "status": observation.get("status"),
+            "error_code": observation.get("error_code"),
+        }
+        route_rows.append(route_row)
+
+        comparison_value = (display_value if display_value is not None
+                            else h["value_usd"])
+        if (comparison_value > 0 and executable is not None
+                and (outcome == "no_route"
+                     or executable < comparison_value * GHOST_ROUTE_SHORTFALL)):
+            liq = (liquidity or {}).get(h["mint"])
+            pool = ("no indexed pool" if liq is None else f"pool ${liq:,.2f}")
+            why = ("the exact full-size route is a control-proven no-route"
+                   if outcome == "no_route" else
+                   f"the exact full-size route offers ${executable:.4g}")
+            ghosts.append({**h, "displayed_value_usd": display_value,
+                           "comparison_value_usd": comparison_value,
+                           "routable_usd": executable,
+                           "why": f"{why} ({pool})"})
+            ghost_marked += comparison_value
+            ghost_routable += executable
+    shortfall = ghost_marked - ghost_routable
+    control_detail = dict(route_control or {})
+    try:
+        control_at = float(control_detail.get("checked_at"))
+    except (TypeError, ValueError):
+        control_at = None
+    control_detail["age_s"] = (max(0.0, now - control_at)
+                               if control_at is not None else None)
+
+    chk.sample = (f"{len(holdings)} meaningful holdings "
                   f"({sum(1 for h in holdings if h['kind'] == 'position')} "
                   f"positions + "
                   f"{sum(1 for h in holdings if h['kind'] == 'bag')} bags "
-                  f">= ${BAG_MIN_VALUE_USD:.2f}) worth ${total_value:,.2f}; "
-                  f"{quoted} got a fresh batch price, {len(suspects)} were "
-                  f"suspect enough to route-probe")
+                  f">= ${BAG_MIN_VALUE_USD:.2f}) stored at ${total_value:,.2f}; "
+                  f"{quoted} got a fresh Price V3 display and {attempted} got "
+                  f"an exact full-size route; {len(dust)} dust bags excluded")
     chk.detail = {
         "holdings": len(holdings), "quoted": quoted,
         "median_gap_pct": round(_median(gaps), 3) if gaps else None,
         "book_value_usd": round(total_value, 2),
-        "suspect_marks": len(suspects), "unverified": unverified,
+        "displayed_value_usd": round(display_total, 6),
+        "executable_value_usd": round(executable_total, 6),
+        "executable_displayed_value_usd": round(executable_display_total, 6),
+        "display_price_observed_at": quote_observed_at,
+        "display_price_age_s": (max(0.0, now - quote_observed_at)
+                                if quote_observed_at is not None else None),
+        "sol_price_usd": sol_price,
+        "sol_price_observed_at": sol_price_at,
+        "sol_price_age_s": (max(0.0, now - sol_price_at)
+                            if sol_price_at is not None else None),
+        "suspect_marks": len(suspects), "unverified": unknown + missing,
+        "route_coverage": {"eligible": len(holdings), "attempted": attempted,
+                           "decided": decided, "unknown": unknown,
+                           "missing": missing, "not_attempted": not_attempted},
+        "route_control": control_detail,
+        "dust_excluded": {"holdings": len(dust),
+                          "stored_value_usd": round(
+                              sum(h["value_usd"] for h in dust), 6)},
+        "holdings_detail": route_rows,
         "jupiter_up": bool(jupiter_up),
         "ghost_marks": len(ghosts),
         "ghost_marked_usd": round(ghost_marked, 2),
@@ -636,16 +846,19 @@ def check_mark_truth(state: dict, quotes: dict, liquidity: dict, now: float,
         chk.ok = False
         bits.append(f"mark gap NOT RUN — only {len(gaps)} quotes, "
                     f"below the n >= {MARK_MIN_N} floor")
+    bits.append(f"exact route coverage {attempted}/{len(holdings)} "
+                f"({decided} decided, {unknown} UNKNOWN, {missing} missing, "
+                f"{not_attempted} invalid/not attempted)")
     if not jupiter_up:
-        chk.ok = False
-        bits.append("route probe NOT RUN — Jupiter unreachable, so no mark "
-                    "may be called a ghost tonight")
+        bits.append("Jupiter unreachable; unresolved outcomes remain UNKNOWN")
     bits.append(f"{len(ghosts)} ghost-backed marks: shown at "
                 f"${ghost_marked:,.2f}, routable ${ghost_routable:,.2f} "
                 f"(${shortfall:,.2f} of the ${total_value:,.2f} book is not "
                 f"there)")
-    if unverified:
-        bits.append(f"{unverified} suspect mark(s) not verified")
+    if unknown or missing:
+        chk.ok = False
+        bits.append(f"{unknown + missing} holding(s) have UNKNOWN executable "
+                    "value; none were treated as zero")
     chk.result = " · ".join(bits)
     if shortfall > GHOST_VALUE_TOL_USD:
         chk.alarm = True
@@ -654,10 +867,15 @@ def check_mark_truth(state: dict, quotes: dict, liquidity: dict, now: float,
                           if chk.alarm_text else ghost_txt)
     ghosts.sort(key=lambda g: -g["value_usd"])
     for g in ghosts[:5]:
+        fresh = quotes.get(g["mint"])
+        if fresh:
+            shown = (f"Price V3 displays ${g['displayed_value_usd']:,.2f} "
+                     f"({g['qty']:,.8g} x ${fresh:.10g})")
+        else:
+            shown = (f"Price V3 display UNKNOWN; stored book shows "
+                     f"${g['comparison_value_usd']:,.2f}")
         chk.evidence.append(
-            f"{g['symbol']} {g['mint']} {g['kind']} shown at "
-            f"${g['value_usd']:,.2f} ({g['qty']:,.0f} x ${g['mark']:.10g}) — "
-            f"{g['why']}")
+            f"{g['symbol']} {g['mint']} {g['kind']} {shown} — {g['why']}")
     return chk
 
 
@@ -673,8 +891,8 @@ def recompute_pnl(rows: list[dict], now: float) -> dict:
     is local-midnight, matching brief.py.
     """
     midnight = time.mktime(date.fromtimestamp(now).timetuple())
-    honest = pre = day = 0.0
-    honest_n = pre_n = day_n = 0
+    era2 = exact = pre = day = 0.0
+    era2_n = exact_n = pre_n = day_n = 0
     lanes: dict[str, dict] = {}
     for row in rows:
         if row.get("kind") != "close":
@@ -687,9 +905,12 @@ def recompute_pnl(rows: list[dict], now: float) -> dict:
             era = int(row.get("pricing_era") or 0)
         except (TypeError, ValueError):
             era = 0
-        if era >= eras.HONEST_ERA:
-            honest += pnl
-            honest_n += 1
+        if era == eras.HONEST_ERA:
+            era2 += pnl
+            era2_n += 1
+        elif era == eras.EXACT_ROUTE_ERA:
+            exact += pnl
+            exact_n += 1
         else:
             pre += pnl
             pre_n += 1
@@ -697,10 +918,14 @@ def recompute_pnl(rows: list[dict], now: float) -> dict:
         if stamp >= midnight:
             day += pnl
             day_n += 1
-    return {"honest_usd": round(honest, 2), "honest_closes": honest_n,
+    return {"honest_usd": round(era2 + exact, 2),
+            "honest_closes": era2_n + exact_n,
+            "era2_usd": round(era2, 2), "era2_closes": era2_n,
+            "exact_route_usd": round(exact, 2),
+            "exact_route_closes": exact_n,
             "pre_usd": round(pre, 2), "pre_closes": pre_n,
-            "lifetime_usd": round(honest + pre, 2),
-            "lifetime_closes": honest_n + pre_n,
+            "lifetime_usd": round(era2 + exact + pre, 2),
+            "lifetime_closes": era2_n + exact_n + pre_n,
             "day_usd": round(day, 2), "day_closes": day_n,
             "lanes": lanes}
 
@@ -776,7 +1001,7 @@ def check_ledger_recompute(data_dir: str, rows: list[dict], state: dict,
 
     # (a) the era split every screen shows, against a cold recompute.
     shown = eras.realized_split(data_dir) or {}
-    for key in ("honest_usd", "pre_usd"):
+    for key in ("era2_usd", "exact_route_usd", "pre_usd"):
         theirs = float(shown.get(key) or 0.0)
         gap = theirs - mine[key]
         if abs(gap) > LEDGER_TOL_USD:
@@ -823,7 +1048,8 @@ def check_ledger_recompute(data_dir: str, rows: list[dict], state: dict,
                   "day_tolerance_usd": round(day_tol, 4),
                   "excluded_generations": excluded}
     chk.result = (f"lifetime ${mine['lifetime_usd']:+,.2f} "
-                  f"(era 2 ${mine['honest_usd']:+,.2f} / prior "
+                  f"(era 2 ${mine['era2_usd']:+,.2f} / exact-route era 3 "
+                  f"${mine['exact_route_usd']:+,.2f} / prior "
                   f"${mine['pre_usd']:+,.2f}), today "
                   f"${mine['day_usd']:+,.2f}")
     if acc_note:
@@ -1417,52 +1643,191 @@ def check_experiment_registry(data_dir: str, now: float) -> Check:
 
 
 # --------------------------------------------------------------------------
+# 7. fee simulation health
+# --------------------------------------------------------------------------
+
+def _counter(blob: dict, key: str) -> int:
+    """One meter counter, never raising on a hand-edited or truncated file."""
+    try:
+        value = int(blob.get(key) or 0)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, value)
+
+
+def check_fee_simulation_health(data_dir: str) -> Check:
+    """Is the fee MEASUREMENT working, or silently falling back?
+
+    The whole point of this check is that the previous answer was
+    unobservable. `swap: {"failed": 0, "ok": 8}` was the only thing on
+    offer while 8 of 8 builds were failing, because a body-level error
+    inside an HTTP 200 had no counter to land in. It does now; this reads
+    it, so a persistent failure reaches the morning brief as an ALARM
+    instead of sitting in a JSON file.
+    """
+    chk = Check(
+        name="fee_simulation_health",
+        title="Fee simulation health",
+        claim="PAPER fills that price their chain fee from a real Jupiter "
+              "swap build are actually getting one",
+        source=f"data/{JUPITER_METER_FILE} — the day's Jupiter usage meter, "
+               f"counted at the call site in sources.jup_swap")
+    chk.tolerance = (
+        f"alarm when at least {FEE_SIM_MIN_SAMPLE} swap builds are attempted "
+        f"in a day and at least {FEE_SIM_ERROR_SHARE:.0%} of them come back "
+        f"as a body-level error (HTTP 200 carrying a failure)")
+
+    meter = _read_json(os.path.join(data_dir, JUPITER_METER_FILE))
+    if not isinstance(meter, dict):
+        chk.ok = False           # could not run — never a silent pass
+        chk.result = f"no {JUPITER_METER_FILE} on disk yet"
+        return chk
+
+    purposes = meter.get("purposes")
+    swap = (purposes or {}).get("swap") if isinstance(purposes, dict) else {}
+    swap = swap if isinstance(swap, dict) else {}
+    calls = _counter(swap, "calls")
+    errors = _counter(swap, "error")
+    ok_builds = _counter(swap, "ok")
+    unreachable = _counter(swap, "failed")
+    chk.sample = f"{calls} Jupiter swap build(s) recorded today"
+    chk.detail = {"calls": calls, "ok": ok_builds, "error": errors,
+                  "failed": unreachable}
+
+    if calls <= 0:
+        # the shipped default: the probe is off, fees come from the
+        # measured constant, and there is nothing here that can fail.
+        chk.result = ("no swap builds attempted — the unsigned-build probe "
+                      "is off and every leg is charged the measured "
+                      "constant")
+        return chk
+
+    share = errors / calls
+    chk.result = (
+        f"{errors} of {calls} swap build(s) returned a body-level error "
+        f"({share:.0%}); {ok_builds} usable, {unreachable} unreachable")
+    if errors >= FEE_SIM_MIN_SAMPLE and share >= FEE_SIM_ERROR_SHARE:
+        chk.alarm = True
+        chk.alarm_text = (f"fee simulation failing — {errors}/{calls} "
+                          f"Jupiter swap builds returned an error")
+        chk.evidence.append(
+            "every failed build still charges the measured constant, so "
+            "P&L is not wrong; the MEASUREMENT is dead and each attempt "
+            "spends a Developer-lane actual_trade POST")
+        chk.evidence.append(
+            "turn fees.paper_fee_simulate off to stop paying for it, or "
+            "fund fees.paper_fee_payer so a build can succeed")
+    return chk
+
+
+# --------------------------------------------------------------------------
 # fetching the independent quotes (the only network this module does)
 # --------------------------------------------------------------------------
 
-async def route_value_usd(mint: str, qty: float, decimals: int,
-                          sol_price: float) -> float | None:
-    """What the router will actually pay for this whole stack, in USD.
+def _raw_token_amount(qty: float, decimals: int) -> int:
+    """Recover one sellable raw amount from a persisted legacy quantity.
 
-    Walks DOWN the ladder from the full stack and takes the first size that
-    answers, then extrapolates that size's price to the whole holding. Copied
-    in shape from Trader._bag_route_price and for its reasons: one quote at
-    one size cannot tell "no route" from "not this much" — a full-stack-only
-    probe calls a live coin dead whenever the pool is too thin to eat the
-    whole bag, and a small-slice-only probe quotes zero on a collapsed coin
-    because the slice is dust.
-
-    The rungs are fractions of the stack, never a notional derived from the
-    mark: the mark is the number under investigation, so the probe must not
-    lean on it.
-
-    Returns None for "no route at any size". The caller must confirm Jupiter
-    is up before reading that as death.
+    ROUND_DOWN is explicit, but rounding never grants certainty: the result is
+    accepted only when that raw integer uniquely round-trips through the float
+    representation used by Trader. Ambiguous or fractional-base-unit legacy
+    quantities remain UNKNOWN instead of being quoted at a made-up size.
     """
-    import asyncio
-    from . import sources as S
-    if qty <= 0 or sol_price <= 0:
-        return None
-    for i, frac in enumerate(PROBE_FRACS):
-        slice_qty = qty * frac
-        raw = int(slice_qty * 10 ** int(decimals or 6))
-        if raw <= 0:
-            continue
-        if i and PROBE_PACE_S > 0:
-            await asyncio.sleep(PROBE_PACE_S)
-        quote = await S.jup_quote(mint, S.SOL_MINT, raw)
-        try:
-            out_sol = float((quote or {}).get("outAmount") or 0) / 1e9
-        except (TypeError, ValueError):
-            out_sol = 0.0
-        if out_sol > 0:
-            return out_sol * sol_price / frac
+    try:
+        places = _token_decimals(decimals)
+        if places < 0:
+            return 0
+        amount = Decimal(str(qty)) * (Decimal(10) ** places)
+    except (InvalidOperation, TypeError, ValueError, OverflowError):
+        return 0
+    if not amount.is_finite() or amount <= 0:
+        return 0
+    try:
+        raw = int(amount.to_integral_value(rounding=ROUND_DOWN))
+    except (ValueError, OverflowError):
+        return 0
+    if not 0 < raw <= 2**64 - 1:
+        return 0
+    try:
+        qty_float = float(qty)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if not math.isfinite(qty_float):
+        return 0
+    scale = 10 ** places
+    if raw / scale != qty_float:
+        return 0
+    if raw > 1 and (raw - 1) / scale == qty_float:
+        return 0
+    if raw < 2**64 - 1 and (raw + 1) / scale == qty_float:
+        return 0
+    return raw
+
+
+def _strict_positive_raw(value) -> int | None:
+    """Positive u64 from Jupiter JSON, without Python's bool/int coercion."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value if 0 < value <= 2 ** 64 - 1 else None
+    if (isinstance(value, str) and len(value) <= 20
+            and value.isascii() and value.isdigit()):
+        parsed = int(value)
+        return parsed if 0 < parsed <= 2 ** 64 - 1 else None
     return None
 
 
-async def jupiter_reachable(pace: float = CONTROL_BACKOFF_S) -> bool:
-    """A control quote on a guaranteed-routable pair, so "this token has no
-    route" can never be confused with "we are rate-limited".
+async def route_observation(mint: str, qty: float, decimals: int,
+                            sol_price: float | None) -> dict:
+    """One exact full-stack quote, with failure provenance preserved."""
+    from . import sources as S
+    places = _token_decimals(decimals)
+    raw = _raw_token_amount(qty, places)
+    valid_raw = 0 < raw <= 2**64 - 1
+    observed = {
+        "qty": qty, "decimals": places, "amount_raw": raw,
+        "quoted_at": None, "attempted": False, "outcome": "unknown",
+        "provider_outcome": "transport" if valid_raw else "invalid_amount",
+        "status": None, "error_code": None, "executable_sol": None,
+        "executable_value_usd": None, "conversion_outcome": "not_attempted",
+    }
+    if not valid_raw:
+        return observed
+    outcome: dict = {}
+    observed["attempted"] = True
+    observed["quoted_at"] = time.time()
+    try:
+        quote = await S.jup_quote(
+            mint, S.SOL_MINT, raw, outcome=outcome)
+    except Exception as exc:                         # pragma: no cover
+        print(f"self-audit: route probe failed for {mint}: {exc}",
+              file=sys.stderr)
+        quote = None
+        outcome = {"kind": "transport", "detail": str(exc)}
+    observed["quoted_at"] = time.time()
+    observed["provider_outcome"] = outcome.get("kind") or "transport"
+    observed["status"] = outcome.get("status")
+    observed["error_code"] = outcome.get("error_code")
+    if quote is None:
+        # A no-route remains pending until the separate control quote passes.
+        if observed["provider_outcome"] == "no_route":
+            observed["outcome"] = "pending_no_route"
+        return observed
+    quoted_in = _strict_positive_raw((quote or {}).get("inAmount"))
+    out_raw = _strict_positive_raw((quote or {}).get("outAmount"))
+    if quoted_in != raw or out_raw is None:
+        observed["provider_outcome"] = "bad_payload"
+        return observed
+    out_sol = out_raw / 1e9
+    observed["executable_sol"] = out_sol
+    if sol_price is None or sol_price <= 0:
+        observed["conversion_outcome"] = "sol_price_unavailable"
+        return observed
+    observed["conversion_outcome"] = "ok"
+    observed["outcome"] = "ok"
+    observed["executable_value_usd"] = out_sol * sol_price
+    return observed
+
+
+async def jupiter_control_price(pace: float = CONTROL_BACKOFF_S) -> dict:
+    """Exact SOL->USDC control used for both reachability and USD conversion.
 
     Retried with a backoff because a single 429 straight after a run of
     probes proves nothing about the token — it only proves we asked too fast.
@@ -1474,71 +1839,118 @@ async def jupiter_reachable(pace: float = CONTROL_BACKOFF_S) -> bool:
     from .models import SOL_MINT, USDC_MINT
     for attempt in range(CONTROL_RETRIES):
         try:
-            control = await S.jup_quote(SOL_MINT, USDC_MINT, 10 ** 9)
+            outcome: dict = {}
+            control = await S.jup_quote(
+                SOL_MINT, USDC_MINT, 10 ** 9, outcome=outcome)
         except Exception as exc:                     # pragma: no cover
             print(f"self-audit: control quote failed: {exc}", file=sys.stderr)
             control = None
-        if (control or {}).get("outAmount"):
-            return True
+        control_in = _strict_positive_raw(
+            (control or {}).get("inAmount"))
+        control_out = _strict_positive_raw(
+            (control or {}).get("outAmount"))
+        if control_in == 10 ** 9 and control_out is not None:
+            return {"healthy": True, "in_amount_raw": control_in,
+                    "out_amount_raw": control_out,
+                    "usd_per_sol": control_out / 10 ** 6,
+                    "checked_at": time.time()}
         if attempt < CONTROL_RETRIES - 1 and pace > 0:
             await asyncio.sleep(pace)
-    return False
+    return {"healthy": False, "in_amount_raw": None,
+            "out_amount_raw": None, "usd_per_sol": None,
+            "checked_at": time.time()}
 
 
-async def fetch_independent(holdings: list[dict]) -> dict:
+async def jupiter_reachable(pace: float = CONTROL_BACKOFF_S) -> bool:
+    """Compatibility wrapper for callers that need only provider health."""
+    return bool((await jupiter_control_price(pace)).get("healthy"))
+
+
+async def fetch_independent(holdings: list[dict], *, rpc=None) -> dict:
     """Everything this module asks the outside world for, in one place.
 
-    {"quotes": mint -> jupiter batch price, "liquidity": mint -> pool depth,
-     "routed": mint -> USD the router would pay for our stack (None = no
-     route), "jupiter_up": bool}
+    ``routed`` contains one outcome-aware exact-size observation per holding.
+    Price V3 and SOL/USD timestamps are retained so report ages are auditable.
 
     Read-only over the network too: these are quotes, nothing is signed and
-    nothing is traded. Route probes are spent only on marks the first two
-    sources find suspect.
+    nothing is traded.
     """
     from . import sources as S
-    out = {"quotes": {}, "liquidity": {}, "routed": {}, "jupiter_up": True}
+    from .jupiter_priority import DEVELOPER
+    out = {"quotes": {}, "quote_observed_at": None, "liquidity": {},
+           "jupiter_liquidity": {},
+           "routed": {}, "jupiter_up": True, "sol_price": None,
+           "sol_price_at": None,
+           "route_control": {"needed": False, "healthy": None,
+                             "checked_at": None}}
     mints = sorted({h["mint"] for h in holdings})
     if not mints:
         return out
+    price_fetch_started = time.time()
     try:
-        out["quotes"] = dict(await S.jup_prices(list(mints)))
+        out["quotes"] = dict(await S.jup_fresh_prices(
+            list(mints), lane=DEVELOPER))
+        if out["quotes"]:
+            out["quote_observed_at"] = time.time()
     except Exception as exc:                         # pragma: no cover
         print(f"self-audit: jupiter batch price failed: {exc}",
               file=sys.stderr)
+    eligible = meaningful_holdings(holdings, out["quotes"])
+    await resolve_holding_decimals(eligible, rpc)
+    eligible_mints = sorted({h["mint"] for h in eligible})
+    for mint in mints:
+        meta = S.jup_price_metadata(mint, max_age_s=10.0)
+        if float(meta.get("observed_at") or 0.0) < price_fetch_started:
+            continue
+        value = meta.get("liquidity_usd")
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            out["jupiter_liquidity"][mint] = float(value)
+            out["liquidity"][mint] = float(value)
     try:
-        pairs = await S.dex_token_pairs(list(mints))
+        pairs = await S.dex_token_pairs(eligible_mints)
         for mint, fields in (pairs or {}).items():
             value = (fields or {}).get("liquidity_usd")
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
+            if (mint not in out["liquidity"]
+                    and isinstance(value, (int, float))
+                    and not isinstance(value, bool)):
                 out["liquidity"][mint] = float(value)
     except Exception as exc:                         # pragma: no cover
         print(f"self-audit: dexscreener fetch failed: {exc}", file=sys.stderr)
 
-    suspects = suspect_marks(holdings, out["quotes"], out["liquidity"])
-    suspects.sort(key=lambda h: -h["value_usd"])
-    suspects = suspects[:PROBE_MAX]
-    if not suspects:
-        return out
-    try:
-        sol_price = float(await S.sol_price() or 0.0)
-    except Exception:                                # pragma: no cover
-        sol_price = 0.0
-    if sol_price <= 0:
-        out["jupiter_up"] = False
-        return out
     import asyncio
-    for i, h in enumerate(suspects):
+    for i, h in enumerate(eligible):
         if i and PROBE_PACE_S > 0:
             await asyncio.sleep(PROBE_PACE_S)
-        try:
-            out["routed"][h["mint"]] = await route_value_usd(
-                h["mint"], h["qty"], h.get("decimals") or 6, sol_price)
-        except Exception as exc:                     # pragma: no cover
-            print(f"self-audit: route probe failed for {h['mint']}: {exc}",
-                  file=sys.stderr)
-    if any(v is None for v in out["routed"].values()):
-        out["jupiter_up"] = await jupiter_reachable()
+        observation = await route_observation(
+            h["mint"], h["qty"], _token_decimals(h.get("decimals")),
+            None)
+        observation["decimals_source"] = h.get("decimals_source") or "unknown"
+        out["routed"][_holding_id(h)] = observation
+    # One numeric SOL->USDC control is both the independent conversion and
+    # the provider-health proof for typed no-route outcomes.
+    control = await jupiter_control_price(CONTROL_BACKOFF_S)
+    out["route_control"].update(control)
+    out["route_control"]["needed"] = True
+    out["jupiter_up"] = bool(control.get("healthy"))
+    sol_price = float(control.get("usd_per_sol") or 0.0)
+    if sol_price > 0:
+        out["sol_price"] = sol_price
+        out["sol_price_at"] = control.get("checked_at")
+    if sol_price > 0:
+        for row in out["routed"].values():
+            if row.get("executable_sol") is None:
+                continue
+            row["outcome"] = "ok"
+            row["conversion_outcome"] = "ok"
+            row["executable_value_usd"] = row["executable_sol"] * sol_price
+    pending = [row for row in out["routed"].values()
+               if row.get("outcome") == "pending_no_route"]
+    if pending:
+        healthy = bool(control.get("healthy"))
+        for row in pending:
+            row["outcome"] = "no_route" if healthy else "unknown"
+            row["executable_value_usd"] = 0.0 if healthy else None
+            row["executable_sol"] = 0.0 if healthy else None
     return out
 
 
@@ -1546,27 +1958,63 @@ async def fetch_independent(holdings: list[dict]) -> dict:
 # the run
 # --------------------------------------------------------------------------
 
+def configure_jupiter_for_audit(cfg) -> None:
+    """Give the standalone nightly the same Jupiter lanes as the main app."""
+    if cfg is None:
+        return
+    from . import sources as S
+    from .jupiter_priority import (
+        DEVELOPER, FREE_CANDIDATES, FREE_DUST_A, FREE_DUST_B)
+
+    S.JUPITER_KEY = str(getattr(cfg, "jupiter_key", "") or "")
+    S.JUPITER_KEY_2 = str(getattr(cfg, "jupiter_key_2", "") or "")
+    jcfg = getattr(cfg, "jupiter", object())
+    free_keys = list(getattr(jcfg, "free_keys", []) or [])[:3]
+    free_keys += [""] * (3 - len(free_keys))
+    developer_key = str(getattr(jcfg, "developer_key", "") or "")
+    S.configure_jupiter({
+        DEVELOPER: developer_key,
+        FREE_CANDIDATES: str(free_keys[0] or ""),
+        FREE_DUST_A: str(free_keys[1] or ""),
+        FREE_DUST_B: str(free_keys[2] or ""),
+    }, developer_rps=float(getattr(jcfg, "developer_rps", 9.0)),
+        free_rps=float(getattr(jcfg, "free_rps", 1.0)),
+        max_in_flight=int(getattr(jcfg, "max_in_flight", 16)))
+    if not developer_key and S.JUPITER_KEY and S.JUPITER_KEY_2:
+        from .http import HOST_RPS
+        HOST_RPS["api.jup.ag"] = 1.8
+
+
 def run_audit(data_dir: str, *, now: float | None = None,
               quotes: dict | None = None, liquidity: dict | None = None,
               routed: dict | None = None, jupiter_up: bool = True,
+              quote_observed_at: float | None = None,
+              sol_price: float | None = None,
+              sol_price_at: float | None = None,
+              route_control: dict | None = None,
+              state_snapshot: dict | None = None,
               cfg=None) -> dict:
     """Run every check. Pure over its inputs: hand it the outside-world
     readings and it touches no network at all (that is how the tests drive
     it, and why every check is reproducible from a saved report)."""
     now = time.time() if now is None else now
-    state = load_state(data_dir)
+    state = load_state(data_dir) if state_snapshot is None else state_snapshot
     rows = ledger_rows(data_dir)
     con = open_events_db(data_dir)
     try:
         checks = [
             check_entry_price_truth(rows, con, now),
             check_mark_truth(state, quotes, liquidity or {}, now,
-                             routed=routed, jupiter_up=jupiter_up),
+                             routed=routed, jupiter_up=jupiter_up,
+                             quote_observed_at=quote_observed_at,
+                             sol_price=sol_price, sol_price_at=sol_price_at,
+                             route_control=route_control),
             check_ledger_recompute(data_dir, rows, state, now),
             check_counter_truth(data_dir, state, rows, cfg),
             check_staleness(state, now),
             check_experiment_integrity(data_dir, rows, state, now),
             check_experiment_registry(data_dir, now),
+            check_fee_simulation_health(data_dir),
         ]
     finally:
         if con is not None:
@@ -1599,6 +2047,68 @@ def summary_line(checks) -> str:
     return f"{len(alarms)} {word} — {parts}"
 
 
+def _route_coverage_markdown(detail: dict) -> list[str]:
+    rows = detail.get("holdings_detail") or []
+    if not rows:
+        return []
+
+    def money(value) -> str:
+        if value is None:
+            return "UNKNOWN"
+        return f"${float(value):,.6g}"
+
+    def number(value, suffix="") -> str:
+        if value is None:
+            return "n/a"
+        return f"{float(value):,.2f}{suffix}"
+
+    def stamp(value, age) -> str:
+        if value is None:
+            return "UNKNOWN"
+        text = datetime.fromtimestamp(float(value)).isoformat(timespec="seconds")
+        return f"{text} ({number(age, 's')} old)"
+
+    coverage = detail.get("route_coverage") or {}
+    dust = detail.get("dust_excluded") or {}
+    control = detail.get("route_control") or {}
+    control_state = ("healthy" if control.get("healthy") is True else
+                     "unhealthy/unknown" if control.get("needed") else
+                     "not needed")
+    lines = ["", "### Executable route coverage", "",
+             (f"Coverage: {coverage.get('attempted', 0)}/"
+              f"{coverage.get('eligible', len(rows))} exact route calls; "
+              f"{coverage.get('decided', 0)} decided, "
+              f"{coverage.get('unknown', 0)} UNKNOWN, "
+              f"{coverage.get('not_attempted', 0)} invalid/not attempted; "
+              f"{dust.get('holdings', 0)} dust bags excluded."),
+             (f"Price V3 observed "
+              f"{stamp(detail.get('display_price_observed_at'), detail.get('display_price_age_s'))}; "
+              f"SOL/USD {money(detail.get('sol_price_usd'))} observed "
+              f"{stamp(detail.get('sol_price_observed_at'), detail.get('sol_price_age_s'))}; "
+              f"route control {control_state} at "
+              f"{stamp(control.get('checked_at'), control.get('age_s'))}."), "",
+             "| holding | size | Price V3 displayed | price age | executable | retention | route quote | outcome |",
+             "|---|---:|---:|---:|---:|---:|---:|---|"]
+    for row in rows:
+        symbol = str(row.get("symbol") or "?").replace("|", "/")
+        mint = str(row.get("mint") or "?").replace("|", "/")
+        raw = row.get("amount_raw")
+        raw_text = f"{int(raw):,}" if isinstance(raw, int) else "n/a"
+        size = (f"{float(row.get('qty') or 0):,.8g} @ "
+                f"{int(row.get('decimals') if row.get('decimals') is not None else -1)}d "
+                f"[{row.get('decimals_source') or 'unknown'}] ({raw_text})")
+        retention = number(row.get("retention_pct"), "%")
+        outcome = str(row.get("outcome") or "unknown").upper()
+        lines.append(
+            f"| {row.get('kind')} {symbol} `{mint}` | {size} | "
+            f"{money(row.get('displayed_value_usd'))} | "
+            f"{number(row.get('display_price_age_s'), 's')} | "
+            f"{money(row.get('executable_value_usd'))} | {retention} | "
+            f"{stamp(row.get('quoted_at'), row.get('quote_age_s'))} | "
+            f"{outcome} |")
+    return lines
+
+
 def render_markdown(report: dict) -> str:
     lines = [f"# memehound self-audit — {report['date']}", ""]
     lines += [f"**self-audit: {report['summary']}**", ""]
@@ -1622,6 +2132,7 @@ def render_markdown(report: dict) -> str:
         if check["evidence"]:
             lines += ["", "  evidence:"]
             lines += [f"  - {e}" for e in check["evidence"]]
+        lines += _route_coverage_markdown(check.get("detail") or {})
         lines += [""]
     lines += ["---", "",
               "Written by `memehound/selfaudit.py`. Tolerances are constants "
@@ -1683,18 +2194,32 @@ def main(argv=None) -> int:
         cfg = _config.load(args.config)
     except Exception:
         cfg = None
+    configure_jupiter_for_audit(cfg)
 
-    outside = {"quotes": None, "liquidity": None, "routed": None,
-               "jupiter_up": True}
+    outside = {"quotes": None, "quote_observed_at": None,
+               "liquidity": None, "routed": None, "jupiter_up": True,
+               "sol_price": None, "sol_price_at": None,
+               "route_control": None}
+    audit_state = load_state(args.data)
     if not args.no_fetch:
         import asyncio
         from .http import HTTP
-        holdings = marked_holdings(load_state(args.data), time.time(),
-                                   BAG_MIN_VALUE_USD)
+        from .rpc import Rpc
+        # Batch Price V3 for every bag before applying the $1 route threshold;
+        # a stale stored dust mark must not hide a freshly valuable holding.
+        holdings = marked_holdings(audit_state, time.time())
+        audit_rpc = None
+        if cfg is not None:
+            alchemy = getattr(cfg, "alchemy", None)
+            audit_rpc = Rpc(
+                cfg.rpc_url, fallback_url=(cfg.rpc_url_2 or None),
+                extra_fallbacks=[getattr(alchemy, "failover_url", ""),
+                                 getattr(alchemy, "failover_url_2", "")]
+                if alchemy else None)
 
         async def _go():
             try:
-                return await fetch_independent(holdings)
+                return await fetch_independent(holdings, rpc=audit_rpc)
             finally:
                 await HTTP.close()
         outside = asyncio.run(_go())
@@ -1702,7 +2227,12 @@ def main(argv=None) -> int:
     report = run_audit(args.data, quotes=outside["quotes"],
                        liquidity=outside["liquidity"],
                        routed=outside["routed"],
-                       jupiter_up=outside["jupiter_up"], cfg=cfg)
+                       jupiter_up=outside["jupiter_up"],
+                       quote_observed_at=outside["quote_observed_at"],
+                       sol_price=outside["sol_price"],
+                       sol_price_at=outside["sol_price_at"],
+                       route_control=outside["route_control"],
+                       state_snapshot=audit_state, cfg=cfg)
     md_path, json_path = write_report(args.data, report)
     print(f"self-audit: {report['summary']}")
     print(f"wrote {md_path} and {json_path}")

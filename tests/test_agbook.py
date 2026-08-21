@@ -9,6 +9,13 @@ from memehound.agbook import AgBook, CHECKPOINTS, Tail, classify
 
 MINT = "GB68eELgf864" + "x" * 0 + "1" * 32
 MINT = MINT[:44]
+MINT2 = MINT[:-1] + "2"          # a second valid, distinct base58 mint
+
+
+def _iso(epoch: float) -> str:
+    import datetime
+    return datetime.datetime.fromtimestamp(
+        epoch, datetime.timezone.utc).isoformat()
 
 
 class FakePrices:
@@ -180,7 +187,207 @@ def test_tail_handles_partial_line_and_offset(tmp_path):
     assert [r for r in t.read()] == [{"b": 2}]
 
 
+def test_tail_clamp_mode_inplace_trim_does_not_replay(tmp_path):
+    """on_shrink='clamp' (AgNominator ONLY): a same-inode shrink clamps to the
+    new EOF, never replaying from 0.
+
+    Models incident 2026-08-08: a crash leaves NUL padding past the last
+    record; a nominator armed at the padded EOF must not re-read history when
+    the padding is trimmed back to the last complete record (radar flood)."""
+    p = tmp_path / "f.jsonl"
+    p.write_text('{"a": 1}\n{"b": 2}\n')
+    t = Tail(p, on_shrink="clamp")
+    assert [r for r in t.read()] == [{"a": 1}, {"b": 2}]
+    last_nl = p.stat().st_size
+    ino = t.inode
+    with open(p, "ab") as f:           # unclean power loss: NUL padding
+        f.write(b"\x00" * 1169)
+    t.offset = p.stat().st_size        # armed at the padded EOF (the hazard)
+    with open(p, "r+b") as f:          # in-place trim back to last record
+        f.truncate(last_nl)
+    assert p.stat().st_ino == ino      # same inode: in-place, not rotation
+    assert [r for r in t.read()] == []  # clamped to EOF: NO replay
+    assert t.offset == last_nl
+
+
+def test_tail_default_reset_does_not_lose_record_on_shrink_then_append(tmp_path):
+    """DEFECT-1 regression. DEFAULT (on_shrink='reset'): a same-inode shrink
+    that ALSO delivered a NEW record before the next poll must NOT lose that
+    record. A min(offset, size) clamp would land past it and drop it forever;
+    reset replays from 0 and catches it (duplication recoverable, loss not).
+    Contrast: a clamp-mode tail on the SAME sequence loses the record."""
+    p = tmp_path / "f.jsonl"
+    p.write_text('{"a": 1}\n{"b": 2}\n')          # 18 bytes
+    t = Tail(p)                                    # default = reset
+    assert [r for r in t.read()] == [{"a": 1}, {"b": 2}]
+    assert t.offset == 18
+    ino = t.inode
+    # in-place rewrite to a SMALLER file that already contains a NEW record
+    with open(p, "r+b") as f:
+        f.truncate(0)
+        f.write(b'{"c": 3}\n')                     # 9 bytes < old offset 18
+    assert p.stat().st_ino == ino                  # same inode: in-place
+    got = [r for r in t.read()]
+    assert {"c": 3} in got                         # NEW record NOT lost
+    assert t.offset == 9
+
+    # prove the clamp path WOULD have lost it (why the default is reset)
+    p2 = tmp_path / "g.jsonl"
+    p2.write_text('{"a": 1}\n{"b": 2}\n')
+    tc = Tail(p2, on_shrink="clamp")
+    assert [r for r in tc.read()] == [{"a": 1}, {"b": 2}]
+    with open(p2, "r+b") as f:
+        f.truncate(0)
+        f.write(b'{"c": 3}\n')
+    assert [r for r in tc.read()] == []            # clamp SKIPS the new record
+
+
+def test_tail_default_reset_recovers_after_truncate_regrow_past_offset(tmp_path):
+    """DEFECT-4 regression (the exact reviewer reproduction). A file truncated
+    then rewritten PAST the old offset before the next poll never trips the
+    inode or size<offset checks; only the pre-offset FINGERPRINT catches it.
+    DEFAULT (reset) must replay from 0 and lose NOTHING."""
+    p = tmp_path / "f.jsonl"
+    p.write_bytes(b'{"a":1}\n{"a":2}\n')            # 16 bytes
+    t = Tail(p)                                     # default reset
+    assert [r for r in t.read()] == [{"a": 1}, {"a": 2}]
+    assert t.offset == 16
+    ino = t.inode
+    with open(p, "r+b") as f:                       # rewrite in place PAST 16
+        f.truncate(0)
+        f.write(b'{"b":1}\n{"b":2}\n{"b":3}\n')     # 24 bytes > offset 16
+    assert p.stat().st_ino == ino                   # same inode: not rotation
+    assert p.stat().st_size > 16                     # size did NOT drop
+    got = [r for r in t.read()]
+    assert got == [{"b": 1}, {"b": 2}, {"b": 3}]    # NOTHING lost
+
+
+def test_tail_clamp_jumps_to_eof_on_truncate_regrow_past_offset(tmp_path):
+    """DEFECT-4, nominator path. On a detected rewrite the clamp consumer jumps
+    to EOF (flood-averse) rather than replaying history."""
+    p = tmp_path / "f.jsonl"
+    p.write_bytes(b'{"a":1}\n{"a":2}\n')
+    t = Tail(p, on_shrink="clamp")
+    assert [r for r in t.read()] == [{"a": 1}, {"a": 2}]
+    with open(p, "r+b") as f:
+        f.truncate(0)
+        f.write(b'{"b":1}\n{"b":2}\n{"b":3}\n')
+    assert [r for r in t.read()] == []              # jumped to EOF, no replay
+
+
+def test_tail_fingerprint_unchanged_normal_append_no_spurious_reset(tmp_path):
+    """A plain append leaves the pre-offset bytes identical, so the fingerprint
+    matches and streaming continues from offset — no spurious reset/replay."""
+    p = tmp_path / "f.jsonl"
+    p.write_bytes(b'{"a":1}\n{"a":2}\n')
+    t = Tail(p)
+    assert [r for r in t.read()] == [{"a": 1}, {"a": 2}]
+    off = t.offset
+    with open(p, "ab") as f:                        # ordinary append
+        f.write(b'{"a":3}\n')
+    assert [r for r in t.read()] == [{"a": 3}]      # only the new record
+    assert t.offset == off + len(b'{"a":3}\n')
+
+
+def test_tail_true_rotation_new_inode_reads_from_zero(tmp_path):
+    """A brand-new file at the same path (new inode) is a real rotation:
+    read the new file from byte 0."""
+    import os as _os
+    p = tmp_path / "f.jsonl"
+    p.write_text('{"a": 1}\n{"b": 2}\n')
+    t = Tail(p)
+    assert [r for r in t.read()] == [{"a": 1}, {"b": 2}]
+    old_ino = t.inode
+    other = tmp_path / "rotated.jsonl"
+    other.write_text('{"c": 3}\n')
+    _os.replace(other, p)              # atomic rename -> new inode at path
+    assert p.stat().st_ino != old_ino
+    assert [r for r in t.read()] == [{"c": 3}]
+
+
+def test_tail_copytruncate_to_zero_reads_from_zero(tmp_path):
+    """copytruncate rotation (same inode, size -> 0): a per-scan poller observes
+    the empty file, offset goes to 0 (reset default), and the new content is
+    read from the start. (Both reset and clamp collapse to 0 for a to-0 shrink,
+    so this holds regardless of on_shrink.)"""
+    p = tmp_path / "f.jsonl"
+    p.write_text('{"a": 1}\n{"b": 2}\n')
+    t = Tail(p)
+    assert [r for r in t.read()] == [{"a": 1}, {"b": 2}]
+    ino = t.inode
+    with open(p, "r+b") as f:          # copytruncate: same inode, size -> 0
+        f.truncate(0)
+    assert [r for r in t.read()] == []  # poll sees empty file -> offset 0
+    assert t.offset == 0
+    with open(p, "a") as f:
+        f.write('{"c": 3}\n')
+    assert p.stat().st_ino == ino
+    assert [r for r in t.read()] == [{"c": 3}]  # new content read from 0
+
+
+def test_nominator_inplace_trim_after_crash_no_flood(tmp_path):
+    """The actual incident guard: AgNominator armed at a NUL-padded EOF must
+    not flood radar with historical mints when the padding is trimmed. Uses
+    RECENT timestamps so the age guard cannot mask a clamp failure — if the
+    nominator replayed from 0, these would nominate."""
+    now = time.time()
+    p = tmp_path / "ag.jsonl"
+    with open(p, "w") as f:            # a backlog of curated (nominatable) rows
+        for i in range(50):
+            f.write(json.dumps(
+                row(key=f"h{i}", t=now, alert_type="kyc_freshy_buy")) + "\n")
+    last_nl = p.stat().st_size
+    with open(p, "ab") as f:           # unclean power loss NUL padding
+        f.write(b"\x00" * 1169)
+    nom = agbook.AgNominator(p)
+    assert nom.mints() == []           # arms at the PADDED EOF (post-crash)
+    assert nom.tail.offset == p.stat().st_size
+    with open(p, "r+b") as f:          # repair: trim NUL tail in place
+        f.truncate(last_nl)
+    assert nom.mints() == []           # clamp to EOF -> NO historical flood
+
+
+def test_nominator_age_guard_skips_backfilled_history(tmp_path):
+    """DEFECT-3 regression: the reconciler re-appends historical Telegram
+    messages after downtime with a fresh capture `t` but an OLD `message_at`.
+    AgNominator must NOT nominate those stale calls into radar."""
+    now = time.time()
+    old_iso = _iso(now - 3 * 24 * 3600)     # 3 days old message
+    fresh_iso = _iso(now - 30)              # 30 s old message
+    p = tmp_path / "ag.jsonl"
+    p.write_text("")                        # arm at empty EOF
+    nom = agbook.AgNominator(p)
+    assert nom.mints() == []
+    with open(p, "a") as f:
+        # backfill: fresh capture t, but message fired 3 days ago -> SKIP
+        f.write(json.dumps(row(key="old", mint=MINT2, t=now,
+                               message_at=old_iso,
+                               alert_type="kyc_freshy_buy")) + "\n")
+        # genuine live alert: message just fired -> NOMINATE
+        f.write(json.dumps(row(key="new", mint=MINT, t=now,
+                               message_at=fresh_iso,
+                               alert_type="kyc_freshy_buy")) + "\n")
+    assert nom.mints() == [MINT]            # only the fresh call, not the 3d one
+
+
+def test_nominator_age_guard_falls_back_to_capture_t(tmp_path):
+    """No message_at -> age falls back to capture t. An old-t backfill row with
+    no message_at is still skipped; a fresh-t one is nominated."""
+    now = time.time()
+    p = tmp_path / "ag.jsonl"
+    p.write_text("")
+    nom = agbook.AgNominator(p)
+    assert nom.mints() == []
+    with open(p, "a") as f:
+        f.write(json.dumps(row(key="stale", mint=MINT2, t=now - 7200,
+                               alert_type="kyc_freshy_buy")) + "\n")  # 2h old
+        f.write(json.dumps(row(key="fresh", mint=MINT, t=now,
+                               alert_type="kyc_freshy_buy")) + "\n")
+    assert nom.mints() == [MINT]
+
+
 def test_nominator_skips_backlog_then_feeds_fresh(tmp_path):
+    now = time.time()                  # fresh calls (age guard requires recent)
     p = tmp_path / "ag.jsonl"
     old = row(key="k0", alert_type="kyc_freshy_buy")
     p.write_text(json.dumps(old) + "\n")
@@ -188,12 +395,16 @@ def test_nominator_skips_backlog_then_feeds_fresh(tmp_path):
     assert nom.mints() == []          # first call arms at file end
     assert nom.mints() == []          # backlog never nominated
     with open(p, "a") as f:
-        f.write(json.dumps(row(key="k1", alert_type="kyc_freshy_buy")) + "\n")
-        f.write(json.dumps(row(key="k2", alert_type="freshy_sell")) + "\n")
-        f.write(json.dumps(row(key="k3", alert_type="new_mints")) + "\n")
+        f.write(json.dumps(
+            row(key="k1", t=now, alert_type="kyc_freshy_buy")) + "\n")
+        f.write(json.dumps(
+            row(key="k2", t=now, alert_type="freshy_sell")) + "\n")
+        f.write(json.dumps(
+            row(key="k3", t=now, alert_type="new_mints")) + "\n")
     assert nom.mints() == [MINT]      # curated only, deduped
     with open(p, "a") as f:
-        f.write(json.dumps(row(key="k4", alert_type="convinced_swap")) + "\n")
+        f.write(json.dumps(
+            row(key="k4", t=now, alert_type="convinced_swap")) + "\n")
     assert nom.mints() == []          # same mint inside cooldown
 
 

@@ -1,5 +1,18 @@
 """Shadow wallet grading experiment.
 
+RETIRED 2026-08-09 (owner-approved). The experiment failed its own
+pre-registered gates: forward actionable_coverage ~19.7% vs a 40% floor and
+sample_size below the 100 actionable-wallet-day floor, and it never beat the
+trivial "assume every wallet is bad" null. The daily driver
+(``memehound-wallet-grader-shadow.timer``/``.service``) and its entrypoint
+(``scripts/wallet-grader-shadow.py``) were removed, so this module is no longer
+scheduled or invoked by anything at runtime. It is kept, inert, only because the
+dashboards (``projectmap/logic_pages.py``, ``purpose.py``, ``topology.py``) and
+the wallet-grading logic page still cite it, and to preserve the code behind the
+"rehabilitation lane" idea (re-watching recently-DEMOTED wallets to see if they
+recover) written up in ``research/wallet-grader-rehabilitation-lane.md``. Do not
+re-schedule it without a new pre-registered evaluation.
+
 This module never edits the live copy roster.  It builds a wallet population,
 grades cached 24h trade windows with the existing scout grader, and writes
 recommendations under a shadow output directory for later review.

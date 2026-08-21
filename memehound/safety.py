@@ -11,6 +11,7 @@ import os
 import time
 
 from . import gmgn_cache, marketstructure, sources as S, tape
+from .jupiter_priority import FREE_CANDIDATES
 from .models import Token
 from .rpc import Rpc
 
@@ -183,7 +184,9 @@ class Enricher:
 
             at, trip = self._trip.get(tok.mint, (0.0, None))
             if now - at > TRIP_TTL:
-                trip = await S.roundtrip_pct(tok.mint, self.cfg.honeypot.probe_sol)
+                trip = await S.roundtrip_pct(
+                    tok.mint, self.cfg.honeypot.probe_sol,
+                    lane=FREE_CANDIDATES, priority="candidate_enrichment")
                 self._trip[tok.mint] = (now, trip)
             tok.roundtrip_pct = trip
 

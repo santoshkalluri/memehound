@@ -13,13 +13,45 @@ from __future__ import annotations
 import asyncio
 import base64
 import os
+import time
+from decimal import Decimal, InvalidOperation, ROUND_DOWN
 
-from . import jupiter_meter
 from . import sources as S
+from .live_integrity import IntegrityReport, LiveStateIntegrity
+from .live_recovery import LiveOperationJournal, PendingLiveOperationError
 from .models import SOL_MINT, Position, Token
-from .rpc import Rpc
+from .rpc import Rpc, _rpc_uint
 
-JUP = "https://lite-api.jup.ag"
+
+MAX_BLOCKHASH_VALIDITY_WINDOW = 1_000
+
+
+def _stored_uint(value) -> int | None:
+    """Exact integer evidence written by this process, never RPC strings."""
+    return value if isinstance(value, int) and not isinstance(value, bool) \
+        and value >= 0 else None
+
+
+async def live_recovery_loop(executor, trader, stop: asyncio.Event, say=print,
+                             *, interval_s: float = 5.0) -> None:
+    """Resolve ambiguous live operations in-process while admission stays shut."""
+    while not stop.is_set():
+        journal = getattr(executor, "journal", None)
+        pending_fn = getattr(journal, "pending", None)
+        needs_reconcile = (bool(pending_fn()) if callable(pending_fn)
+                           else bool(executor.recovery_required))
+        if needs_reconcile:
+            try:
+                recovered = await executor.reconcile(trader)
+            except Exception as exc:
+                say(f"live transaction recovery error: {exc!r}")
+            else:
+                if recovered and not executor.recovery_required:
+                    say("live transaction recovery completed")
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=max(0.001, interval_s))
+        except asyncio.TimeoutError:
+            pass
 
 
 class LiveExecutor:
@@ -48,20 +80,223 @@ class LiveExecutor:
         except (ValueError, TypeError):
             say("live trading NOT armed — MEMEHOUND_PRIVATE_KEY is not valid base58")
             return None
-        say(f"⚠️  LIVE TRADING ARMED for {kp.pubkey()} — hard caps: "
-            f"{cfg.copy.max_sol_per_trade} SOL/trade, "
-            f"{cfg.copy.daily_sol_budget} SOL/day")
-        return cls(cfg, rpc, kp)
+        executor = cls(cfg, rpc, kp)
+        if executor.journal.blocked_reason:
+            say(f"live trading BLOCKED — {executor.journal.blocked_reason}")
+        elif executor.recovery_required:
+            say("live trading BLOCKED — unresolved transaction recovery "
+                "must finish before new swaps")
+        else:
+            say(f"live credentials accepted for {kp.pubkey()} — state "
+                "integrity verification pending; trading remains blocked")
+        return executor
 
-    def __init__(self, cfg, rpc: Rpc, keypair):
+    def __init__(self, cfg, rpc: Rpc, keypair,
+                 journal: LiveOperationJournal | None = None):
         self.cfg = cfg
         self.rpc = rpc
         self.kp = keypair
+        self.journal = journal or LiveOperationJournal(cfg.data_dir)
+        self.integrity = LiveStateIntegrity(cfg.data_dir)
+        self.integrity_verified = False
+        self.integrity_blocked_reason = ""
+        # Admission is deliberately non-waiting.  A queued lock would let a
+        # second trade proceed automatically after the first external side
+        # effect, instead of making its caller re-evaluate limits and state.
+        self._operation_active = False
+        self._admitted_operation_id: str | None = None
 
-    async def _swap(self, quote: dict) -> tuple[bool, str]:
+    @property
+    def recovery_required(self) -> bool:
+        return bool(self.journal.blocked_reason or self.journal.pending()
+                    or self.integrity_blocked_reason)
+
+    def _admit_operation(self) -> bool:
+        # No await occurs in this method, so the check-and-set is atomic within
+        # the event loop shared by all BUY and SELL callers.
+        if (self._operation_active or self.recovery_required
+                or not self.integrity_verified):
+            return False
+        self._operation_active = True
+        self._admitted_operation_id = None
+        return True
+
+    def _release_admission_if_safe(self, operation_id: str | None) -> None:
+        if not self._operation_active:
+            return
+        if operation_id is None:
+            self._operation_active = False
+            self._admitted_operation_id = None
+            return
+        operation = self.journal.operations().get(operation_id)
+        if operation and operation["state"] in {"booked", "failed",
+                                                "abandoned"}:
+            self._operation_active = False
+            self._admitted_operation_id = None
+
+    def mark_booked(self, operation_id: str) -> None:
+        self.journal.transition(operation_id, "booked",
+                                booked_at=time.time())
+        if self._admitted_operation_id == operation_id:
+            self._operation_active = False
+            self._admitted_operation_id = None
+
+    def advance_integrity(self, operation_id: str) -> None:
+        operation = self.journal.operations().get(operation_id)
+        if operation is None:
+            raise RuntimeError("live operation missing from durable journal")
+        self.integrity.advance_operation(operation)
+
+    def validate_integrity_transition(self, operation_id: str) -> None:
+        operation = self.journal.operations().get(operation_id)
+        if operation is None:
+            raise RuntimeError("live operation missing from durable journal")
+        try:
+            self.integrity.validate_operation_transition(operation)
+        except RuntimeError as exc:
+            self.integrity_verified = False
+            self.integrity_blocked_reason = str(exc)
+            raise
+
+    async def verify_integrity(self, trader) -> IntegrityReport:
+        """Recover transactions, then prove the entire durable live state."""
+        self.integrity_verified = False
+        self.integrity_blocked_reason = ""
+        wallet = str(self.kp.pubkey())
+        precheck = self.integrity.precheck(trader, wallet)
+        if not precheck.ok:
+            self.integrity_blocked_reason = precheck.reason
+            return precheck
+        recovered = await self.reconcile(trader)
+        report = await self.integrity.verify(
+            trader, self.journal, self.rpc, wallet)
+        if not recovered and report.ok:
+            report = IntegrityReport(
+                False, "transaction recovery did not reach a terminal state")
+        if report.ok:
+            self.integrity_verified = True
+        else:
+            self.integrity_blocked_reason = report.reason
+        return report
+
+    async def reconcile(self, trader) -> bool:
+        """Resolve every nonterminal operation before allowing another swap."""
+        if self.journal.blocked_reason:
+            return False
+        for operation in self.journal.pending():
+            operation_id = operation["id"]
+            signature = operation.get("signature") or ""
+            wallet = str(self.kp.pubkey())
+            if operation.get("wallet") != wallet:
+                return False
+            if operation["state"] == "prepared" and not signature:
+                # send_raw is only called after the signed transaction's stable
+                # signature is fsynced into this record.  No signature proves
+                # this operation never crossed the broadcast boundary.
+                self.journal.transition(
+                    operation_id, "abandoned",
+                    terminal_reason="never signed or broadcast")
+                continue
+            if operation["state"] in {"prepared", "broadcast"}:
+                status = await self.rpc.signature_status(signature)
+                if not status or status.get("confirmationStatus") not in (
+                        "confirmed", "finalized"):
+                    if await self._abandon_if_expired(operation):
+                        continue
+                    return False
+                if status.get("err") is not None:
+                    if not await self._mark_chain_failed(operation_id):
+                        return False
+                    continue
+                operation = self.journal.transition(
+                    operation_id, "confirmed", confirmed_at=time.time())
+            if operation["state"] == "confirmed":
+                fill = operation.get("observed_fill")
+                if fill is None:
+                    fill = await self._fill(signature, operation["mint"],
+                                            operation["side"])
+                    if fill is None:
+                        return False
+                    operation = self.journal.transition(
+                        operation_id, "confirmed", observed_fill=fill,
+                        fill_observed_at=time.time())
+                if not await self._wallet_state_matches(operation):
+                    return False
+                try:
+                    self.validate_integrity_transition(operation_id)
+                except RuntimeError:
+                    return False
+                if not await trader.recover_live_operation(operation):
+                    return False
+                self.mark_booked(operation_id)
+        self._release_admission_if_safe(self._admitted_operation_id)
+        return not self.recovery_required
+
+    async def _abandon_if_expired(self, operation: dict) -> bool:
+        """Terminalize a signed non-landing tx only with block-height proof."""
+        last_valid = _stored_uint(operation.get("last_valid_block_height"))
+        block_height_fn = getattr(self.rpc, "block_height", None)
+        if last_valid is None or not callable(block_height_fn):
+            return False
+        observed = _stored_uint(await block_height_fn())
+        if observed is None or observed <= last_valid:
+            return False
+        self.journal.transition(
+            operation["id"], "abandoned",
+            terminal_reason="blockhash expired",
+            observed_block_height=observed)
+        return True
+
+    @staticmethod
+    def _failed_tx_evidence(tx: dict, wallet: str) -> dict | None:
+        """Exact fee and wallet SOL balances from a confirmed failed tx."""
+        if not isinstance(tx, dict):
+            return None
+        meta = tx.get("meta")
+        message = ((tx.get("transaction") or {}).get("message") or {})
+        if not isinstance(meta, dict) or meta.get("err") is None:
+            return None
+        fee = _stored_uint(meta.get("fee"))
+        keys = message.get("accountKeys") or []
+        pubkeys = [str(k.get("pubkey")) if isinstance(k, dict) else str(k)
+                   for k in keys]
+        try:
+            wallet_i = pubkeys.index(wallet)
+            pre = _stored_uint((meta.get("preBalances") or [])[wallet_i])
+            post = _stored_uint((meta.get("postBalances") or [])[wallet_i])
+        except (ValueError, TypeError, IndexError):
+            return None
+        if fee is None or pre is None or post is None or post != pre - fee:
+            return None
+        return {"fee_lamports": fee, "tx_pre_lamports": pre,
+                "tx_post_lamports": post, "chain_error": meta["err"]}
+
+    async def _mark_chain_failed(self, operation_id: str) -> bool:
+        """Account for the fee burn before making a failed tx terminal."""
+        operation = self.journal.operations().get(operation_id)
+        if operation is None:
+            return False
+        try:
+            tx = await self.rpc.transaction(operation["signature"])
+            evidence = self._failed_tx_evidence(tx, operation["wallet"])
+            if evidence is None:
+                return False
+            holdings = await self.rpc.wallet_holdings(operation["wallet"])
+            fee_lamports = self.integrity.advance_failed_operation(
+                operation["wallet"], holdings,
+                fee_lamports=evidence["fee_lamports"],
+                tx_pre_lamports=evidence["tx_pre_lamports"],
+                tx_post_lamports=evidence["tx_post_lamports"])
+        except Exception:
+            return False
+        self.journal.transition(
+            operation_id, "failed", terminal_reason="on-chain error",
+            chain_error=evidence["chain_error"], fee_lamports=fee_lamports)
+        return True
+
+    async def _swap(self, quote: dict, operation_id: str) -> tuple[bool, str]:
         from solders.transaction import VersionedTransaction
 
-        from .http import HTTP
         body = {
             "quoteResponse": quote,
             "userPublicKey": str(self.kp.pubkey()),
@@ -69,25 +304,126 @@ class LiveExecutor:
             "dynamicComputeUnitLimit": True,
             "prioritizationFeeLamports": "auto",
         }
-        res = await HTTP.post_json(f"{JUP}/swap/v1/swap", body)
-        jupiter_meter.record("swap", "ok" if res is not None else "failed")
+        res = await S.jup_swap(body)
         raw = (res or {}).get("swapTransaction")
         if not raw:
+            self.journal.transition(
+                operation_id, "abandoned",
+                terminal_reason="swap transaction was not built")
             return False, f"swap build failed: {res!r}"
+        last_valid = _stored_uint((res or {}).get("lastValidBlockHeight"))
+        block_height_fn = getattr(self.rpc, "block_height", None)
+        current_height = (_stored_uint(await block_height_fn())
+                          if callable(block_height_fn) else None)
+        if (last_valid is None or current_height is None
+                or last_valid <= current_height
+                or last_valid > current_height + MAX_BLOCKHASH_VALIDITY_WINDOW):
+            self.journal.transition(
+                operation_id, "abandoned",
+                terminal_reason="swap build missing blockhash expiry")
+            return False, "swap build missing valid blockhash expiry"
         unsigned = VersionedTransaction.from_bytes(base64.b64decode(raw))
         signed = VersionedTransaction(unsigned.message, [self.kp])
+        expected_sig = str(signed.signatures[0])
+        # Persist the deterministic signature before send_raw.  If the process
+        # dies inside the RPC call, startup can still query the exact tx rather
+        # than guessing that an absent response meant an absent broadcast.
+        transition_fields = {"signature": expected_sig,
+                             "signed_at": time.time(),
+                             "last_valid_block_height": last_valid}
+        self.journal.transition(operation_id, "prepared",
+                                **transition_fields)
         sig = await self.rpc.send_raw(base64.b64encode(bytes(signed)).decode())
         if not sig:
-            return False, "sendTransaction rejected"
+            # The HTTP/RPC layer collapses transport failure, server failure and
+            # an absent result into None.  The signed transaction may therefore
+            # have landed; its deterministic signature remains queryable.
+            return False, f"sendTransaction outcome unknown: {expected_sig}"
+        if str(sig) != expected_sig:
+            # Never replace the signature derived from the signed bytes with an
+            # inconsistent response.  Query the expected signature on restart.
+            return False, "sendTransaction returned an unexpected signature"
+        self.journal.transition(operation_id, "broadcast", signature=expected_sig,
+                                accepted_at=time.time())
         for _ in range(20):                       # ~40s confirmation window
             await asyncio.sleep(2)
             st = await self.rpc.signature_status(sig)
-            if st and st.get("err") is None and st.get("confirmationStatus") in (
-                    "confirmed", "finalized"):
-                return True, sig
-            if st and st.get("err") is not None:
-                return False, f"tx failed on-chain: {sig}"
+            if st and st.get("confirmationStatus") in ("confirmed", "finalized"):
+                if st.get("err") is None:
+                    self.journal.transition(operation_id, "confirmed",
+                                            confirmed_at=time.time())
+                    return True, sig
+                if await self._mark_chain_failed(operation_id):
+                    return False, f"tx failed on-chain: {sig}"
+                return False, (f"tx failed on-chain; fee reconciliation "
+                               f"pending: {sig}")
+        # Ambiguous, deliberately nonterminal.  A later confirmation is
+        # recovered on startup; no second swap may begin while this is pending.
         return False, f"unconfirmed after 40s: {sig}"
+
+    @staticmethod
+    def _tx_wallet_balances(tx: dict, wallet: str, mint: str) -> dict | None:
+        """Exact raw wallet balances on both sides of the confirmed tx."""
+        meta = tx.get("meta") or {}
+        message = ((tx.get("transaction") or {}).get("message") or {})
+        keys = message.get("accountKeys") or []
+        pubkeys = [str(k.get("pubkey")) if isinstance(k, dict) else str(k)
+                   for k in keys]
+        try:
+            wallet_i = pubkeys.index(wallet)
+            pre_lamports = _rpc_uint(
+                (meta.get("preBalances") or [])[wallet_i])
+            post_lamports = _rpc_uint(
+                (meta.get("postBalances") or [])[wallet_i])
+            if pre_lamports is None or post_lamports is None:
+                return None
+        except (ValueError, TypeError, IndexError):
+            return None
+
+        def token_raw(name: str) -> int:
+            total = 0
+            for row in meta.get(name) or []:
+                if row.get("owner") != wallet or row.get("mint") != mint:
+                    continue
+                amount = (row.get("uiTokenAmount") or {}).get("amount")
+                raw = _rpc_uint(amount)
+                if raw is None:
+                    raise ValueError("raw token balance missing")
+                total += raw
+            return total
+
+        try:
+            return {
+                "wallet_pre_token_raw": token_raw("preTokenBalances"),
+                "wallet_post_token_raw": token_raw("postTokenBalances"),
+                "wallet_pre_lamports": pre_lamports,
+                "wallet_post_lamports": post_lamports,
+            }
+        except (TypeError, ValueError):
+            return None
+
+    async def _wallet_state_matches(self, operation: dict) -> bool:
+        fill = operation.get("observed_fill") or {}
+        try:
+            expected_token = _stored_uint(fill["wallet_post_token_raw"])
+            expected_lamports = _stored_uint(fill["wallet_post_lamports"])
+        except (KeyError, TypeError):
+            return False
+        if expected_token is None or expected_lamports is None:
+            return False
+        current = await self.rpc.wallet_balances(
+            operation["wallet"], operation["mint"])
+        if not isinstance(current, dict):
+            return False
+        try:
+            current_token = _stored_uint(current["token_raw"])
+            current_lamports = _stored_uint(current["lamports"])
+            return (current_token is not None
+                    and current_lamports is not None
+                    and current_token == expected_token
+                    and current_lamports == expected_lamports)
+        except (KeyError, TypeError):
+            return False
 
     async def _fill(self, sig: str, mint: str, side: str) -> dict | None:
         """Chain-truth fill: what the wallet ACTUALLY paid/received, read from
@@ -106,52 +442,130 @@ class LiveExecutor:
             tx = await self.rpc.transaction(sig)
             if tx:
                 fee = ((tx.get("meta") or {}).get("fee") or 0) / 1e9
+                balances = self._tx_wallet_balances(tx, wallet, mint)
+                if balances is None:
+                    return None
                 for ev in parse_swaps(tx, wallet):
                     if (ev["mint"] == mint and ev["side"] == side
                             and ev["sol_amount"] and ev["token_amount"]):
                         sol = (ev["sol_amount"] + fee if side == "BUY"
                                else max(ev["sol_amount"] - fee, 0.0))
                         return {"qty": ev["token_amount"],
-                                "sol": sol, "src": "chain"}
+                                "sol": sol, "src": "chain",
+                                "fee_sol": fee,
+                                "block_time": tx.get("blockTime"),
+                                **balances}
                 return None       # parsed, no matching leg — don't spin
             await asyncio.sleep(2)
         return None
 
-    async def buy(self, tok: Token, sol: float) -> tuple[bool, str, dict | None]:
-        sol = min(sol, self.cfg.copy.max_sol_per_trade)   # belt and suspenders
-        quote = await S.jup_quote(SOL_MINT, tok.mint, int(sol * 1e9),
-                                  self.cfg.copy.slippage_bps)
-        if not quote or not quote.get("outAmount"):
-            return False, "no route", None
-        ok, detail = await self._swap(quote)
-        if not ok:
-            return False, detail, None
-        fill = await self._fill(detail, tok.mint, "BUY")
-        if fill is None:          # chain read lagged: quote is the best truth left
-            fill = {"qty": int(quote["outAmount"]) / 10 ** tok.decimals,
-                    "sol": sol, "src": "quote"}
-        return True, detail, fill
+    async def buy(self, tok: Token, sol: float, *, context: dict | None = None
+                  ) -> tuple[bool, str, dict | None]:
+        if not self._admit_operation():
+            return False, "live state integrity or transaction recovery blocks trading", None
+        operation_id = None
+        try:
+            requested_sol = float(sol)
+            sol = min(requested_sol, self.cfg.copy.max_sol_per_trade)
+            operation_context = dict(context or {})
+            operation_context.update({
+                "live_requested_sol": requested_sol,
+                "live_executed_sol": sol,
+                "live_cap_clipped": sol < requested_sol,
+            })
+            quote = await S.jup_quote(SOL_MINT, tok.mint, int(sol * 1e9),
+                                      self.cfg.copy.slippage_bps,
+                                      priority="actual_trade")
+            if not quote or not quote.get("outAmount"):
+                self._release_admission_if_safe(None)
+                return False, "no route", None
+            try:
+                operation = self.journal.prepare(
+                    side="BUY", mint=tok.mint, requested_raw=int(sol * 1e9),
+                    requested_notional_sol=sol, wallet=str(self.kp.pubkey()),
+                    quote=quote, context=operation_context)
+            except PendingLiveOperationError:
+                self._release_admission_if_safe(None)
+                return False, "live transaction recovery required", None
+            operation_id = operation["id"]
+            self._admitted_operation_id = operation_id
+            ok, detail = await self._swap(quote, operation_id)
+            if not ok:
+                self._release_admission_if_safe(operation_id)
+                return False, detail, None
+            fill = await self._fill(detail, tok.mint, "BUY")
+            if fill is None:
+                return False, f"confirmed fill unavailable: {detail}", None
+            self.journal.transition(operation_id, "confirmed",
+                                    observed_fill=fill,
+                                    fill_observed_at=time.time())
+            fill["operation_id"] = operation_id
+            return True, detail, fill
+        except BaseException:
+            self._release_admission_if_safe(operation_id)
+            raise
 
-    async def sell(self, pos: Position, fraction: float) -> tuple[bool, str, dict | None]:
-        # decimals were captured on the Position at buy time; a live RPC read
-        # only ever CONFIRMS them — guessing 10^6 on an RPC miss once sold
-        # 0.1% of a 9-decimals stack while booking a full exit
-        decimals = pos.decimals
-        info = await self.rpc.mint_info(pos.mint)
-        if info:
-            decimals = info["decimals"]
-        raw = int(pos.qty * fraction * 10 ** decimals)
-        if raw <= 0:
-            return False, "nothing to sell", None
-        quote = await S.jup_quote(pos.mint, SOL_MINT, raw,
-                                  self.cfg.copy.slippage_bps)
-        if not quote or not quote.get("outAmount"):
-            return False, "no exit route", None
-        ok, detail = await self._swap(quote)
-        if not ok:
-            return False, detail, None
-        fill = await self._fill(detail, pos.mint, "SELL")
-        if fill is None:
-            fill = {"qty": raw / 10 ** decimals,
-                    "sol": int(quote["outAmount"]) / 1e9, "src": "quote"}
-        return True, detail, fill
+    async def sell(self, pos: Position, fraction: float, *,
+                   context: dict | None = None
+                   ) -> tuple[bool, str, dict | None]:
+        if not self._admit_operation():
+            return False, "live state integrity or transaction recovery blocks trading", None
+        operation_id = None
+        try:
+            # decimals were captured on the Position at buy time; a live RPC read
+            # only ever CONFIRMS them — guessing 10^6 on an RPC miss once sold
+            # 0.1% of a 9-decimals stack while booking a full exit
+            decimals = pos.decimals
+            info = await self.rpc.mint_info(pos.mint)
+            if info:
+                decimals = info["decimals"]
+            evidence = pos.evidence if isinstance(pos.evidence, dict) else {}
+            persisted_raw = evidence.get("wallet_token_raw")
+            if (not isinstance(persisted_raw, int)
+                    or isinstance(persisted_raw, bool) or persisted_raw < 0):
+                self._release_admission_if_safe(None)
+                return False, "exact persisted token balance unavailable", None
+            try:
+                frac = Decimal(str(fraction))
+            except (InvalidOperation, ValueError):
+                self._release_admission_if_safe(None)
+                return False, "invalid sell fraction", None
+            if not frac.is_finite() or frac <= 0 or frac > 1:
+                self._release_admission_if_safe(None)
+                return False, "invalid sell fraction", None
+            raw = int((Decimal(persisted_raw) * frac).to_integral_value(
+                rounding=ROUND_DOWN))
+            if raw <= 0:
+                self._release_admission_if_safe(None)
+                return False, "nothing to sell", None
+            quote = await S.jup_quote(pos.mint, SOL_MINT, raw,
+                                      self.cfg.copy.slippage_bps,
+                                      priority="actual_trade")
+            if not quote or not quote.get("outAmount"):
+                self._release_admission_if_safe(None)
+                return False, "no exit route", None
+            try:
+                operation = self.journal.prepare(
+                    side="SELL", mint=pos.mint, requested_raw=raw,
+                    requested_fraction=fraction, wallet=str(self.kp.pubkey()),
+                    quote=quote, context=context or {})
+            except PendingLiveOperationError:
+                self._release_admission_if_safe(None)
+                return False, "live transaction recovery required", None
+            operation_id = operation["id"]
+            self._admitted_operation_id = operation_id
+            ok, detail = await self._swap(quote, operation_id)
+            if not ok:
+                self._release_admission_if_safe(operation_id)
+                return False, detail, None
+            fill = await self._fill(detail, pos.mint, "SELL")
+            if fill is None:
+                return False, f"confirmed fill unavailable: {detail}", None
+            self.journal.transition(operation_id, "confirmed",
+                                    observed_fill=fill,
+                                    fill_observed_at=time.time())
+            fill["operation_id"] = operation_id
+            return True, detail, fill
+        except BaseException:
+            self._release_admission_if_safe(operation_id)
+            raise

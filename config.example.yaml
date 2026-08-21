@@ -365,7 +365,7 @@ copy:
   enabled: true
   base_sol: 0.1            # base position size (scaled 0.5-1.5x by token score)
   max_sol_per_trade: 0.25  # hard cap, never exceeded
-  max_open_positions: 6
+  max_open_positions: 40  # concurrent ceiling; capital/feed-health gates remain
   paper_max_open_positions: 40  # paper measures every runner; API cost is governed
   reserved_convergence_slots: 2  # seats the golden signal never waits for;
                            # convergence evicts the weakest drifting experiment
@@ -730,6 +730,20 @@ fees:
                            # ledger row — 1 credit/call on the existing key,
                            # 30s cache; calibration data for live fills
   cache_s: 30
+  paper_network_fees: false # include chain fees in PAPER basis/proceeds
+  paper_fee_payer: ""       # public key only; no signing or sending occurs
+  paper_fee_simulate: false # ask Jupiter to build an unsigned swap and read
+                           # back its real priority fee. Needs a payer that
+                           # actually holds the SOL and the tokens, or the
+                           # simulation fails and the measured constant below
+                           # is charged instead (which is the normal case).
+  paper_base_fee_lamports: 5000   # 1 signature, fixed by the runtime
+  paper_priority_fee_fallback_lamports: 10000
+                           # p95 of 5,943 measured Jito landed tips (median
+                           # 3,546). Cross-checked against 14,648 Helius
+                           # getPriorityFeeEstimate samples: 2,000-6,000
+                           # lamports at a 200-600k CU swap. Derivation and
+                           # sample windows in memehound/fees.py.
 
 jupiter_key: ""            # optional free Jupiter portal key: sign up at
                            # https://portal.jup.ag — raises jup_* calls from
@@ -739,6 +753,18 @@ jupiter_key: ""            # optional free Jupiter portal key: sign up at
                            # tier, which works fine — the key just doubles
                            # the rate (re-verified 2026-07-11 against
                            # developers.jup.ag/docs/portal/rate-limits).
+
+jupiter:
+  developer_key: ""       # separate Developer organization; critical path
+  free_keys: ["", "", ""] # three separate Free organizations; background
+  developer_rps: 9.0      # sustained target below the 10 RPS ceiling
+  free_rps: 1.0
+  max_in_flight: 16       # reserves one execution slot + one full-book mark slot
+  position_price_interval_s: 1.0
+  healthy_quote_target_s: 5.0 # telemetry SLO; throughput uses quotes_per_second
+  quotes_per_second: 8
+  candidate_batch_size: 50
+  dust_batch_size: 50
 
 # LIVE TRADING stays off unless ALL THREE: this flag + --live on the CLI +
 # MEMEHOUND_PRIVATE_KEY in the environment. Paper mode needs none of them.
@@ -770,7 +796,7 @@ tracked_wallets: []        # optional manual additions; `scout` fills data/track
 # ghost:                    # paper-on-paper A/B sidecar: mirrors real entries,
 #   enabled: true           # simulates its own exit policy on the live market
 #   moonshot_ladder: true   # winner-study 2026-07-11 ladder instead of the
-  stage_ladder: true       # hybrid A/B: micro entries ride +150/+300 rungs in the ghost
+#   stage_ladder: true       # hybrid A/B: micro entries ride +150/+300 rungs in the ghost
 #                           # classic conviction policy: bank 25% at +50%
 #                           # (50% when the mark prints on a blow-off tape:
 #                           # vol5>=50k / buy-ratio>=0.60 / trend>=10), trail

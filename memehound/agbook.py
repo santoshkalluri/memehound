@@ -101,31 +101,147 @@ NOMINATE_KINDS = {
 }
 NOMINATE_COOLDOWN_S = 1800
 NOMINATE_MAX_PER_SCAN = 30
+# only nominate alerts whose call is still fresh. The AG combo study found the
+# value is in alerts <=60 min old; this also fences out reconciler backfill —
+# after downtime, reconcile_ag_channel re-appends HISTORICAL Telegram messages
+# with a fresh capture `t` but their ORIGINAL (old) `message_at`, and without
+# this guard AgNominator fed them to radar as live picks (up to 7.4 days old,
+# incident 2026-08-08). Age is measured from message_at (the true call time),
+# falling back to capture t.
+NOMINATE_MAX_AGE_S = 3600
+
+
+def _alert_age_s(row: dict, now: float) -> float | None:
+    """Seconds since the alert's call fired. Prefer message_at (true Telegram
+    post time); fall back to capture t. Unusable -> None (treated as stale)."""
+    ma = row.get("message_at")
+    if isinstance(ma, str):
+        try:
+            import datetime as _dt
+            return now - _dt.datetime.fromisoformat(ma).timestamp()
+        except ValueError:
+            pass
+    t = row.get("t")
+    if isinstance(t, (int, float)) and not isinstance(t, bool):
+        return now - float(t)
+    return None
 
 
 class Tail:
-    """Restart-proof jsonl tailer: byte offset + inode, truncation-aware."""
+    """Restart-proof jsonl tailer: byte offset + inode, truncation-aware.
 
-    def __init__(self, path: Path):
+    Three INDEPENDENT triggers detect that the file we are positioned in is no
+    longer the file we last read, so we must not blindly seek to a stale byte
+    offset:
+      1. inode changed  -> a real rotation to a NEW file.
+      2. size < offset  -> an in-place shrink (trim / copytruncate).
+      3. the FINGERPRINT of the bytes just before `offset` changed although the
+         size did NOT drop below offset -> an in-place truncate-then-regrow.
+         This one is essential for the live file: ag-alerts.jsonl grows
+         ~10 MB/h, so after an in-place repair it regrows PAST the old offset
+         within seconds — inside one poll interval — and triggers (1)/(2) never
+         fire. Without the fingerprint the next poll would seek into the MIDDLE
+         of freshly appended data, skipping records and possibly parsing a
+         partial line (defect 2026-08-08, reviewer-found).
+
+    on_shrink controls the response to (2) and (3). After the position is
+    invalidated there is no way to tell an old byte from a new one, so you must
+    pick your poison, and the two consumers want OPPOSITE poisons:
+
+    - "reset" (DEFAULT): replay from byte 0. DUPLICATION over LOSS. For the
+      grader / harvest / stamps / devintel a re-read is harmless (deduped by
+      source_key) but a dropped record is permanent. A min(offset, size) clamp
+      would SILENTLY LOSE any record written before the next poll — never do it.
+    - "clamp": jump to the new EOF (for a rewrite) or clamp to the smaller size
+      (for a shrink). LOSS over DUPLICATION. AgNominator ONLY: replaying history
+      would FLOOD radar with hundreds of thousands of historical picks, far
+      worse than missing a few nominations across a rare repair. Do NOT make
+      this the default.
+    """
+
+    # bytes kept as the pre-offset fingerprint. 256 is long enough that a real
+    # rewrite essentially never reproduces it byte-for-byte (each JSONL record
+    # carries a unique source_key / mint / timestamp, and 256 B spans the tail
+    # of the last consumed ~2.6 KB line), and short enough that re-reading it
+    # per poll is free.
+    _FP_WINDOW = 256
+
+    def __init__(self, path: Path, on_shrink: str = "reset"):
+        assert on_shrink in ("reset", "clamp"), on_shrink
         self.path = path
         self.offset = 0
         self.inode = None
+        self.on_shrink = on_shrink
+        self._fp = None            # fingerprint of the bytes just before offset
+
+    def _window(self, offset: int) -> bytes:
+        """The up-to-_FP_WINDOW bytes immediately BEFORE `offset`. Empty when
+        offset == 0 or on any read error (treated as 'no fingerprint')."""
+        if offset <= 0:
+            return b""
+        start = max(0, offset - self._FP_WINDOW)
+        try:
+            with open(self.path, "rb") as f:
+                f.seek(start)
+                return f.read(offset - start)
+        except OSError:
+            return b""
+
+    def arm_to_eof(self) -> None:
+        """Jump to the current EOF and seed the fingerprint (AgNominator's
+        first arm: the backlog is history, not nominations)."""
+        try:
+            st = os.stat(self.path)
+        except FileNotFoundError:
+            return
+        self.offset = st.st_size
+        self.inode = st.st_ino
+        self._fp = self._window(self.offset)
 
     def read(self):
         try:
             st = os.stat(self.path)
         except FileNotFoundError:
             return
-        if self.inode is not None and (st.st_ino != self.inode
-                                       or st.st_size < self.offset):
-            self.offset = 0  # rotated or truncated: start over
+        if self.inode is not None and st.st_ino != self.inode:
+            # (1) inode changed = real rotation to a NEW file: read from 0.
+            self.offset = 0
+        elif st.st_size < self.offset:
+            # (2) same inode, file shrank (in-place trim / copytruncate).
+            if self.on_shrink == "clamp":
+                self.offset = min(self.offset, st.st_size)
+            else:
+                self.offset = 0
+        elif (self._fp is not None and self.offset > 0
+              and self._window(self.offset) != self._fp):
+            # (3) size did NOT drop below offset, but the content just before
+            # our offset changed underneath us = truncate-then-regrow-past.
+            if self.on_shrink == "clamp":
+                # nominator: jump to EOF, do NOT replay (flood-averse). A
+                # min(offset, size) clamp is meaningless here — offset <= size,
+                # so it would leave the stale offset unchanged.
+                self.offset = st.st_size
+            else:
+                # DEFAULT: replay from 0 (loss-averse); dedupe handles the
+                # re-read. Seeking forward from a stale offset would skip the
+                # records now sitting before it.
+                self.offset = 0
         self.inode = st.st_ino
+        # rolling anchor: the last _FP_WINDOW bytes at/behind the live offset.
+        # Maintained INSIDE the loop so it stays correct even when a caller
+        # breaks early (AgNominator caps at NOMINATE_MAX_PER_SCAN) — otherwise a
+        # stale fingerprint would fake a rewrite on the next poll.
+        window = self._window(self.offset)
+        self._fp = window
         with open(self.path, "r", encoding="utf-8", errors="replace") as f:
             f.seek(self.offset)
             for line in f:
                 if not line.endswith("\n"):
                     break  # partial write; re-read next pass
-                self.offset += len(line.encode("utf-8", "replace"))
+                enc = line.encode("utf-8", "replace")
+                self.offset += len(enc)
+                window = (window + enc)[-self._FP_WINDOW:]
+                self._fp = window
                 line = line.strip()
                 if not line:
                     continue
@@ -144,20 +260,19 @@ class AgNominator:
     """
 
     def __init__(self, path: Path | None = None):
-        self.tail = Tail(path or ALERTS)
+        # clamp (not reset) on shrink: for the nominator a radar flood from
+        # replaying history is far worse than dropping a few picks after a
+        # rare in-place repair. Every other Tail consumer keeps the default
+        # "reset" (loss-averse) — see Tail docs.
+        self.tail = Tail(path or ALERTS, on_shrink="clamp")
         self._armed = False
         self._last: dict[str, float] = {}   # mint -> last nomination t
 
     def mints(self) -> list[str]:
         try:
             if not self._armed:
-                # skip everything already on disk
-                try:
-                    st = os.stat(self.tail.path)
-                    self.tail.offset = st.st_size
-                    self.tail.inode = st.st_ino
-                except FileNotFoundError:
-                    pass
+                # skip everything already on disk; seed the rewrite fingerprint
+                self.tail.arm_to_eof()
                 self._armed = True
                 return []
             now = time.time()
@@ -168,6 +283,12 @@ class AgNominator:
                     continue
                 kind = classify(row)
                 if kind not in NOMINATE_KINDS:
+                    continue
+                # age guard: never nominate a stale call. Fences out reconciler
+                # backfill (old message_at, fresh capture t) and any other
+                # history that reaches the tail — see NOMINATE_MAX_AGE_S.
+                age = _alert_age_s(row, now)
+                if age is None or age > NOMINATE_MAX_AGE_S:
                     continue
                 if now - self._last.get(mint, 0.0) < NOMINATE_COOLDOWN_S:
                     continue

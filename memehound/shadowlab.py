@@ -29,6 +29,7 @@ import statistics
 import time
 
 from .shadow_outcomes import DEAD, PRICED, normalize_mark, outcome_status
+from .shadow_store import unique_export_row
 
 BASELINE_KIND = "green"          # every kind is judged against this bar
 MIN_KIND_N = 30                  # below this a kind has no record, just luck
@@ -47,11 +48,14 @@ def _normalized_rows(path: str):
         fh = open(path, encoding="utf-8")
     except OSError:
         return
+    seen_ids = set()
     with fh:
         for line in fh:
             try:
                 row = json.loads(line)
                 if not isinstance(row, dict):
+                    continue
+                if not unique_export_row(row, seen_ids):
                     continue
                 p0 = float(row.get("p0"))
                 t0 = float(row.get("t0"))

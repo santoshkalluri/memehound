@@ -68,9 +68,16 @@ def make_warden(cfg, rpc, audit=None):
     return PositionWarden(cfg, t, lambda *_: None, audit=audit, rpc=rpc), t
 
 
+def paper_sol(monkeypatch, value=80.0):
+    async def priced():
+        return value
+    monkeypatch.setattr("memehound.positionwarden.S.sol_price", priced)
+
+
 # -- severe: close at market ---------------------------------------------------
 
-def test_authority_reinstated_closes_position(cfg):
+def test_authority_reinstated_closes_position(cfg, monkeypatch):
+    paper_sol(monkeypatch)
     audit = RecordingAudit()
     w, t = make_warden(warden_cfg(cfg),
                        FakeRpc([good_info(freeze_renounced=False)], [20.0]),
@@ -84,7 +91,8 @@ def test_authority_reinstated_closes_position(cfg):
     assert row["evidence"]["freeze_renounced"] is False
 
 
-def test_new_t22_trap_closes_position(cfg):
+def test_new_t22_trap_closes_position(cfg, monkeypatch):
+    paper_sol(monkeypatch)
     audit = RecordingAudit()
     w, t = make_warden(
         warden_cfg(cfg),
@@ -96,7 +104,8 @@ def test_new_t22_trap_closes_position(cfg):
     assert "t22-trap:t22:permanent-delegate" in row["reason"]
 
 
-def test_top10_over_60_closes_even_on_first_pass(cfg):
+def test_top10_over_60_closes_even_on_first_pass(cfg, monkeypatch):
+    paper_sol(monkeypatch)
     audit = RecordingAudit()
     w, t = make_warden(warden_cfg(cfg), FakeRpc([good_info()], [72.0]), audit)
     run(w.check_once())

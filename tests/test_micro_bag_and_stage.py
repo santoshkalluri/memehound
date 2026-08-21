@@ -41,10 +41,10 @@ def test_micro_full_exit_keeps_trailed_bag(cfg):
     assert abs(closed.realized_usd - full * 0.88) < 0.01
 
     # bag rides up, then falls 40% off its peak -> trail close books pnl
-    t._sweep_micro_bags({MINT: 5.0}, 80.0)
+    run(t._sweep_micro_bags({MINT: 5.0}, 80.0))
     assert MINT in t.micro_bags and t.micro_bags[MINT]["peak"] == 5.0
     day0 = t.day_realized_usd
-    t._sweep_micro_bags({MINT: 2.9}, 80.0)          # 42% off peak
+    run(t._sweep_micro_bags({MINT: 2.9}, 80.0))     # 42% off peak
     assert MINT not in t.micro_bags
     assert t.day_realized_usd > day0                # bag banked green
 
@@ -82,7 +82,7 @@ def test_verified_no_route_for_24h_books_dead_at_zero(cfg):
     bag["no_route_since"] = now - 25 * 3600         # no route that whole time
     bag["probe_t"] = now - 60                       # verdict checked a min ago
     day0 = t.day_realized_usd
-    t._sweep_micro_bags({}, 80.0)                   # no print this pass either
+    run(t._sweep_micro_bags({}, 80.0))              # no print this pass either
     assert MINT not in t.micro_bags
     booked = t.day_realized_usd - day0
     # full loss of the bag's basis: fill 0, realized = -entry * qty
@@ -101,8 +101,8 @@ def test_closed_bag_cannot_resurrect_or_double_book_after_restart(cfg):
     run(t.open(micro_tok(), 0.1, "copy:LEAD", "LEAD", 80.0))
     run(t.close(MINT, 2.0, "trailing-stop", 80.0))
     assert MINT in t.micro_bags
-    t._sweep_micro_bags({MINT: 5.0}, 80.0)
-    t._sweep_micro_bags({MINT: 2.9}, 80.0)          # 42% off peak: close
+    run(t._sweep_micro_bags({MINT: 5.0}, 80.0))
+    run(t._sweep_micro_bags({MINT: 2.9}, 80.0))     # 42% off peak: close
     assert MINT not in t.micro_bags
     day_after_close = t.day_realized_usd
     # restart straight off disk (no save() call here — the close itself
@@ -110,7 +110,7 @@ def test_closed_bag_cannot_resurrect_or_double_book_after_restart(cfg):
     t2 = Trader(arm(cfg), cfg.data_dir)
     assert MINT not in t2.micro_bags                # bag did not resurrect
     assert abs(t2.day_realized_usd - day_after_close) < 1e-9
-    t2._sweep_micro_bags({MINT: 2.9}, 80.0)         # nothing left to book
+    run(t2._sweep_micro_bags({MINT: 2.9}, 80.0))    # nothing left to book
     assert abs(t2.day_realized_usd - day_after_close) < 1e-9
 
 
@@ -130,10 +130,10 @@ def test_bag_pnl_visible_without_ledger_and_survives_restart(cfg):
     t = Trader(arm(cfg), cfg.data_dir)
     run(t.open(micro_tok(), 0.1, "copy:LEAD", "LEAD", 80.0))
     run(t.close(MINT, 2.0, "trailing-stop", 80.0))
-    t._sweep_micro_bags({MINT: 5.0}, 80.0)
+    run(t._sweep_micro_bags({MINT: 5.0}, 80.0))
     t._ledger_realized_totals = lambda: None        # retained fallback only
     base = t.pnl_summary({})["realized_usd"]
-    t._sweep_micro_bags({MINT: 2.9}, 80.0)          # bag closes green
+    run(t._sweep_micro_bags({MINT: 2.9}, 80.0))     # bag closes green
     bag_pnl = t.bag_realized_total
     assert bag_pnl > 0
     assert abs(t.pnl_summary({})["realized_usd"]
@@ -228,11 +228,17 @@ class _Quotes:
     def __init__(self, table, control=True):
         self.table, self.control, self.calls = table, control, []
 
-    async def __call__(self, in_mint, out_mint, raw, slippage_bps=250):
+    async def __call__(self, in_mint, out_mint, raw, slippage_bps=250,
+                       *, outcome=None):
         if in_mint.startswith("So1111"):            # the control probe
+            if outcome is not None:
+                outcome["kind"] = "ok" if self.control else "server_error"
             return {"outAmount": "1"} if self.control else None
         self.calls.append((in_mint, raw))
         px = self.table.get(in_mint)
+        # absence models a GENUINE no-route (Jupiter answered), not a failure
+        if outcome is not None:
+            outcome["kind"] = "ok" if px else "no_route"
         return {"outAmount": _lamports(px, raw)} if px else None
 
 
@@ -294,7 +300,7 @@ def test_a_price_absent_bag_needs_a_verified_no_route_before_the_clock_runs(
     # 24h of verified no-route later, it books at zero
     bag["no_route_since"] -= 25 * 3600
     day0 = t.day_realized_usd
-    t._sweep_micro_bags({}, SOL)
+    run(t._sweep_micro_bags({}, SOL))
     assert MINT not in t.micro_bags
     assert t.day_realized_usd < day0                # booked the full basis
 
@@ -320,7 +326,7 @@ def test_a_stale_no_route_verdict_cannot_zero_a_bag_by_itself(cfg):
     now = time.time()
     t.micro_bags[MINT].update(route="dead", no_route_since=now - 40 * 3600,
                               probe_t=now - 10 * 3600)   # checked 10h ago
-    t._sweep_micro_bags({}, SOL)
+    run(t._sweep_micro_bags({}, SOL))
     assert MINT in t.micro_bags
 
 
@@ -332,12 +338,18 @@ def test_the_probe_steps_down_until_a_thin_pool_can_answer(cfg, monkeypatch):
     full = int(bag["qty"] * 10 ** 6)
     calls = []
 
-    async def thin(in_mint, out_mint, raw, slippage_bps=250):
+    async def thin(in_mint, out_mint, raw, slippage_bps=250, *, outcome=None):
         if in_mint.startswith("So1111"):
+            if outcome is not None:
+                outcome["kind"] = "ok"
             return {"outAmount": "1"}
         calls.append(raw)
         if raw >= full:                             # the pool cannot take it
+            if outcome is not None:
+                outcome["kind"] = "no_route"
             return None
+        if outcome is not None:
+            outcome["kind"] = "ok"
         return {"outAmount": _lamports(2.0, raw)}
 
     monkeypatch.setattr("memehound.trader.S.jup_quote", thin)
@@ -439,6 +451,7 @@ def test_bag_prices_reach_the_file_the_viewer_polls(cfg, monkeypatch):
     assert bag["last_px"] > 0
     assert time.time() - bag["last_px_t"] < 60      # a LIVE mark, not stale
     assert bag["route"] == "alive"
+
 
 # ---- creation OFF (owner 2026-08-14, TEST 5 08-13: 1,200 bag closes net
 # -$310.15, close win rate +6.9pts without them). micro_bag_liq_max 0 stops

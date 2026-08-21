@@ -78,6 +78,49 @@ def test_passive_trader_cache_rebuilds_only_on_file_change(cfg):
     assert cache.get() is t2               # and is cached again
 
 
+def test_passive_trader_cache_never_reconciles_or_writes_daemon_state(cfg):
+    """Regression: `top` must not become a second trader-state writer.
+
+    An unresolved close is deliberately left for the watch daemon.  Loading
+    that state for display must change neither the snapshot nor the intent.
+    """
+    from memehound.app import _PassiveTraderCache
+    from memehound.models import Position
+
+    data = cfg.data_dir
+    os.makedirs(data, exist_ok=True)
+    mint = "VIEWER-RACE"
+    pos = Position(mint=mint, symbol="RACE", entry_price=1.0, qty=10.0,
+                   sol_in=0.1, usd_in=10.0, opened=1.0, reason="test")
+    state_path = os.path.join(data, "trader_state.json")
+    intent_path = os.path.join(data, "close-intents.jsonl")
+    ledger_path = os.path.join(data, "ledger.jsonl")
+    with open(state_path, "w", encoding="utf-8") as fh:
+        json.dump({"positions": {mint: pos.as_dict()}, "closed": []}, fh)
+    with open(intent_path, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"id": "close-1", "mint": mint, "t": 2.0})
+                 + "\n")
+    with open(ledger_path, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"kind": "close", "close_id": "close-1",
+                             "mint": mint, "symbol": "RACE",
+                             "fraction": 1.0, "price": 2.0,
+                             "pnl_usd": 10.0, "t": 2.0,
+                             "reason": "test-close"}) + "\n")
+    with open(state_path, "rb") as fh:
+        state_before = fh.read()
+    with open(intent_path, "rb") as fh:
+        intent_before = fh.read()
+
+    shown = _PassiveTraderCache(cfg, data).get()
+
+    assert shown.persist is False
+    assert mint in shown.positions
+    with open(state_path, "rb") as fh:
+        assert fh.read() == state_before
+    with open(intent_path, "rb") as fh:
+        assert fh.read() == intent_before
+
+
 def test_top_keyboard_pending_sees_input_without_consuming_it():
     from memehound.app import _TopKeyboard
 

@@ -7,7 +7,8 @@ Method is the stop-loss audit's counterfactual grid, generalized
 (research/audit-2026-08-03/stop-loss-per-lane-audit.md is the template;
 relook-buy-vs-exit-study.md the precedent):
 
-- INPUT: era-2 rows ONLY (pricing_era >= HONEST_ERA). Era-1 rows never
+- INPUT: era-2 rows ONLY (pricing_era == HONEST_ERA). Era-1 and exact-route
+  era-3 rows never
   enter — their entry prints ran 7-13% rich (pricing-truth-verification),
   so any playbook tuned on them would be tuned on fiction. Episodes are
   open->close joins per mint, exactly brief.lane_split's pop-before-parse
@@ -51,6 +52,7 @@ import time
 from datetime import date
 
 from .eras import HONEST_ERA, ledger_paths
+from .shadow_store import unique_export_row
 
 # ---- conventions (all pinned by tests) ---------------------------------
 SOL_USD = 74.0            # stated basis assumption (relook study convention)
@@ -116,7 +118,7 @@ def iter_era2_rows(paths):
                     era = int(row.get("pricing_era") or 0)
                 except (TypeError, ValueError):
                     era = 0
-                if era >= HONEST_ERA:
+                if era == HONEST_ERA:
                     yield row
 
 
@@ -218,6 +220,7 @@ def build_paths(rows, mints: set, shadow_path: str | None = None) -> dict:
         if p > 0:
             paths.setdefault(mint, []).append((t, p))
     if shadow_path:
+        seen_ids = set()
         try:
             fh = open(shadow_path, encoding="utf-8")
         except OSError:
@@ -228,6 +231,8 @@ def build_paths(rows, mints: set, shadow_path: str | None = None) -> dict:
                     try:
                         row = json.loads(line)
                     except ValueError:
+                        continue
+                    if not unique_export_row(row, seen_ids):
                         continue
                     mint = row.get("mint")
                     if mint not in mints:
@@ -392,15 +397,16 @@ def render(lanes: dict, stats: dict, window: tuple | None,
         w1 = time.strftime("%Y-%m-%d %H:%M", time.gmtime(window[1]))
         days = (window[1] - window[0]) / 86400.0
         win_line = ("**Sample window: %s -> %s UTC (%.1f days of era-2 "
-                    "entries; pricing_era >= %d only — era-1 rows never "
-                    "enter).**" % (w0, w1, days, HONEST_ERA))
+                    "entries; pricing_era == %d only — era-1 and exact-route "
+                    "era-3 rows never enter).**" %
+                    (w0, w1, days, HONEST_ERA))
         if days < 7.0:
             win_line += ("\n\nWindow is under a week — any CANDIDATE "
                          "below is provisional until a full week of "
                          "receipts backs it.")
     else:
         win_line = ("**Sample window: empty — no era-2 episodes yet "
-                    "(pricing_era >= %d only)." % HONEST_ERA)
+                    "(pricing_era == %d only)." % HONEST_ERA)
     lines = [
         "# Lane tuner — %s" % today,
         "",

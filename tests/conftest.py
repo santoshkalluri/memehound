@@ -32,6 +32,15 @@ def _jupiter_meter_offline(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _jupiter_scheduler_offline(monkeypatch):
+    """No test inherits a key or an event-loop-bound worker from another."""
+    from memehound import sources
+    from memehound.jupiter_priority import JupiterPriorityScheduler
+    monkeypatch.setattr(sources, "_JUPITER_SCHEDULER",
+                        JupiterPriorityScheduler())
+
+
+@pytest.fixture(autouse=True)
 def _gmgn_budget_cache_offline(tmp_path, monkeypatch):
     """Tests never read the live GMGN meter files through gmgn_budget, and
     never touch the real data/gmgn-rug-cache.json: both would leak live spend
@@ -57,9 +66,88 @@ def _gmgn_budget_cache_offline(tmp_path, monkeypatch):
 def _offline_prices(monkeypatch):
     """Tests never hit Jupiter: entry price confirmation sees 'no route',
     which is the permissive path. Divergence tests override per-case."""
-    async def none(_mints):
+    async def none(_mints, **_kwargs):
         return {}
     monkeypatch.setattr("memehound.sources.jup_prices", none)
+
+
+@pytest.fixture(autouse=True)
+def _offline_paper_entry_fill(monkeypatch, request):
+    """Unrelated trader tests use a no-network exact-price paper fixture.
+
+    Exact-quote tests opt into the real helper and stub Jupiter explicitly.
+    This prevents hundreds of strategy tests from touching the network while
+    keeping the production fail-closed path covered by dedicated regressions.
+    The default mirrors era 3's no-second-haircut model; a test of historical
+    era-2 math must opt in with ``legacy_paper_entry_fill``.
+    """
+    if request.node.get_closest_marker("real_paper_entry_quote"):
+        return
+
+    async def fill(self, tok, sol, sol_price):
+        price = float(tok.price_usd or 0.0)
+        if not price or not sol_price:
+            return None
+        legacy = request.node.get_closest_marker("legacy_paper_entry_fill")
+        entry = price * (1 + self.cfg.copy.sim_haircut_pct / 100.0) \
+            if legacy else price
+        usd_in = sol * sol_price
+        qty = usd_in / entry
+        return {
+            "qty": qty,
+            "usd_in": usd_in,
+            "entry_price": entry,
+            "evidence": {
+                "source": ("pytest-legacy-paper-fill" if legacy
+                           else "pytest-exact-paper-fill"),
+                "requested_in_raw": int(sol * 1e9),
+                "requested_sol": sol,
+                "out_amount_raw": int(qty * 10 ** tok.decimals),
+                "out_decimals": tok.decimals,
+            },
+        }
+
+    monkeypatch.setattr("memehound.trader.Trader._paper_entry_fill", fill)
+
+
+@pytest.fixture(autouse=True)
+def _offline_paper_exit_quote(monkeypatch, request):
+    """Unrelated strategy tests get deterministic executable PAPER exits.
+
+    Dedicated era-3 tests opt into the real strict Jupiter helper. Historical
+    strategy assertions keep their old simulated fill so this fixture isolates
+    the accounting-boundary change from exit-policy behavior.
+    """
+    if request.node.get_closest_marker("real_paper_exit_quote"):
+        return
+    from memehound.trader import (PaperExitKind, PaperExitQuote,
+                                  _raw_token_qty)
+
+    async def quoted(self, mint, qty, decimals, sol_price,
+                     requested_raw=None, *,
+                     trigger_price=0.0):
+        raw = requested_raw or _raw_token_qty(qty, decimals)
+        sold = raw / (10 ** decimals) if raw else 0.0
+        if not raw or not sol_price:
+            return PaperExitQuote(PaperExitKind.INVALID,
+                                  reason="pytest-invalid-exit")
+        if trigger_price <= 0:
+            return PaperExitQuote(
+                PaperExitKind.NO_ROUTE, requested_raw=raw, sold_qty=sold,
+                reason="pytest-no-route",
+                evidence={"source": "pytest-no-route",
+                          "requested_raw": raw})
+        haircut = self.cfg.copy.sim_haircut_pct / 100.0
+        fill = trigger_price * (1 - haircut)
+        proceeds = fill * sold
+        return PaperExitQuote(
+            PaperExitKind.QUOTE, requested_raw=raw, sold_qty=sold,
+            out_lamports=max(1, int(proceeds / sol_price * 1e9)),
+            proceeds_usd=proceeds, fill_price=fill,
+            evidence={"source": "pytest-exact-paper-exit",
+                      "requested_raw": raw})
+
+    monkeypatch.setattr("memehound.trader.Trader._paper_exit_quote", quoted)
 
 
 @pytest.fixture

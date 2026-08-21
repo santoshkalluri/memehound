@@ -393,7 +393,7 @@ def test_gmgn_deep_does_not_rewind_fresh_pair_market_fields(cfg, monkeypatch):
             "gmgn_signal_types": {7},
         }
 
-    async def none(*_args):
+    async def none(*_args, **_kwargs):
         return None
 
     async def no_trades(*_args):
@@ -483,7 +483,7 @@ def test_scanner_keeps_dex_market_cap_after_gmgn_deep(cfg, monkeypatch):
             "gmgn_holder_count": 888,
         }
 
-    async def none(*_args):
+    async def none(*_args, **_kwargs):
         return None
 
     async def no_trades(*_args):
@@ -586,3 +586,30 @@ def test_gmgn_cannot_vouch_for_authorities(cfg, monkeypatch):
     assert tok.mint_renounced is None            # gmgn can't vouch
     assert tok.freeze_renounced is None
     assert tok.gmgn_rug_ratio == 0.05            # other gmgn fields merge
+
+
+def test_enricher_routes_honeypot_probe_to_candidate_organization(
+        cfg, monkeypatch):
+    from types import SimpleNamespace
+
+    from memehound.jupiter_priority import FREE_CANDIDATES
+
+    async def none(*_args, **_kwargs):
+        return None
+
+    seen = []
+
+    async def roundtrip(_mint, _probe_sol, *, lane, priority):
+        seen.append((lane, priority))
+        return 98.0
+
+    monkeypatch.setattr("memehound.safety.S.rug_summary", none)
+    monkeypatch.setattr("memehound.safety.S.gmgn_token_deep", none)
+    monkeypatch.setattr("memehound.safety.S.roundtrip_pct", roundtrip)
+    enricher = safety.Enricher(SimpleNamespace(mint_info=none), cfg)
+    tok = Token(mint="M", symbol="T")
+
+    asyncio.new_event_loop().run_until_complete(enricher.enrich(tok))
+
+    assert seen == [(FREE_CANDIDATES, "candidate_enrichment")]
+    assert tok.roundtrip_pct == 98.0

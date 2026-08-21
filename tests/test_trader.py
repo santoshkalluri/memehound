@@ -5,7 +5,7 @@ import os
 import time
 
 from memehound.models import Token, WalletEvent
-from memehound.trader import Trader
+from memehound.trader import Trader, TraderStateStatus
 
 
 def make_tok(mint="MINT1", price=1.0, score=80.0):
@@ -162,7 +162,7 @@ def test_live_budget_still_caps_at_daily_sol_budget(cfg):
     assert t._size_sol(make_tok(), False, 80.0) == 0.0
 
 
-def test_state_roundtrip_and_junk_tolerance(cfg):
+def test_partial_state_quarantines_whole_snapshot_without_retaining_rows(cfg):
     t = Trader(cfg, cfg.data_dir)
     run(t.open(make_tok(), 0.1, "test", "", 80.0))
     t.save()
@@ -173,12 +173,18 @@ def test_state_roundtrip_and_junk_tolerance(cfg):
     st["positions"]["OLD"] = {"mint": "OLD", "symbol": "O", "entry_price": 1.0,
                               "qty": 1.0, "sol_in": 0.1, "usd_in": 8.0,
                               "opened": time.time(), "reason": "r"}
-    json.dump(st, open(path, "w"))
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(st, fh)
+    corrupt_snapshot = open(path, "rb").read()
+
     t2 = Trader(cfg, cfg.data_dir)
-    assert "MINT1" in t2.positions and "OLD" in t2.positions
-    assert "JUNK" not in t2.positions
-    assert os.path.exists(path + ".bak")
-    assert t2.last_price_at["MINT1"] > time.time() - 5   # reaper grace seeded
+
+    assert t2.state_load.status is TraderStateStatus.PARTIAL
+    assert t2.state_load.dropped_rows == 1
+    assert not t2.positions
+    assert not t2.closed
+    assert t2.persist is False
+    assert open(t2.state_load.quarantine_path, "rb").read() == corrupt_snapshot
 
 
 def test_overall_spent_migrates_from_ledger_when_state_lacks_totals(cfg):
@@ -237,10 +243,24 @@ def test_total_realized_uses_ledger_when_closed_state_is_truncated(cfg):
     assert summary["realized_usd"] == -3.0
 
 
-def test_dead_token_reaper_books_real_loss(cfg):
+def test_dead_token_reaper_books_real_loss(cfg, monkeypatch):
     t = Trader(cfg, cfg.data_dir)
     run(t.open(make_tok(), 0.1, "test", "", 80.0))
     t.last_price_at["MINT1"] = time.time() - 3600
+
+    # Jupiter is UP and ANSWERS no-route for the token at every size — a
+    # genuine dead coin (deterministic; the suite never hits the network).
+    async def quote(in_mint, out_mint, amount, slippage_bps=250, *,
+                    outcome=None):
+        if in_mint == "MINT1":
+            if outcome is not None:
+                outcome["kind"] = "no_route"
+            return None
+        if outcome is not None:
+            outcome["kind"] = "ok"
+        return {"outAmount": "160000000"}       # control pair still routes
+
+    monkeypatch.setattr("memehound.trader.S.jup_quote", quote)
     run(t.refresh({}, {}, 80.0))                # no price anywhere
     assert not t.positions
     assert t.closed[-1].exit_reason == "dead-token"
@@ -350,15 +370,21 @@ def test_fresh_green_regime_gate_and_reentry_cooldown(cfg):
     # bad regime: 8 scored signals, 1 winner
     now = time.time()
     for i in range(8):
-        t.shadow.marks.append({"mint": f"m{i}", "symbol": "s", "kind": "fresh-green",
-                               "t0": now - i, "p0": 1.0, "p15": 1.0,
-                               "p60": 1.5 if i == 0 else 0.5, "p240": 1.0})
+        mark = t.shadow.mark_price("fresh-green", f"m{i}", "s", 1.0)
+        t.shadow.force_outcome(mark, "p60",
+                               price=1.5 if i == 0 else 0.5,
+                               observed_at=now + 3600)
+        t.shadow.force_outcome(mark, "p240", price=1.0,
+                               observed_at=now + 14400)
     run(t.maybe_fresh_green(tok, 80.0))
     assert "FRESH" not in t.positions           # parked by regime gate
     # good regime -> trades (path-aware: the 4h leg must clear entry too)
-    for m in t.shadow.marks:
-        m["p60"] = 1.5
-        m["p240"] = 1.5
+    for i in range(8):
+        mark = t.shadow.mark_price("fresh-green", f"good{i}", "s", 1.0)
+        t.shadow.force_outcome(mark, "p60", price=1.5,
+                               observed_at=now + 3600)
+        t.shadow.force_outcome(mark, "p240", price=1.5,
+                               observed_at=now + 14400)
     run(t.maybe_fresh_green(tok, 80.0))
     assert "FRESH" in t.positions
     # re-entry cooldown after a close
@@ -373,15 +399,19 @@ def test_fresh_green_requires_minimum_regime_samples(cfg):
     tok.pair_created_ms = int((time.time() - 300) * 1000)
     now = time.time()
     for i in range(cfg.copy.min_regime_samples - 1):
-        t.shadow.marks.append({"mint": f"warm{i}", "symbol": "s",
-                               "kind": "fresh-green", "t0": now - i, "p0": 1.0,
-                               "p15": 1.0, "p60": 2.0, "p240": 2.0})
+        mark = t.shadow.mark_price("fresh-green", f"warm{i}", "s", 1.0)
+        t.shadow.force_outcome(mark, "p60", price=2.0,
+                               observed_at=now + 3600)
+        t.shadow.force_outcome(mark, "p240", price=2.0,
+                               observed_at=now + 14400)
     run(t.maybe_fresh_green(tok, 80.0))
     assert "WARMUP" not in t.positions
 
-    t.shadow.marks.append({"mint": "warm-last", "symbol": "s",
-                           "kind": "fresh-green", "t0": now + 1, "p0": 1.0,
-                           "p15": 1.0, "p60": 2.0, "p240": 2.0})
+    mark = t.shadow.mark_price("fresh-green", "warm-last", "s", 1.0)
+    t.shadow.force_outcome(mark, "p60", price=2.0,
+                           observed_at=now + 3600)
+    t.shadow.force_outcome(mark, "p240", price=2.0,
+                           observed_at=now + 14400)
     run(t.maybe_fresh_green(tok, 80.0))
     assert "WARMUP" in t.positions
 
@@ -445,10 +475,15 @@ def test_stale_scanner_price_cannot_freeze_the_reaper(cfg, monkeypatch):
     tok.seen_at = _t.time() - 3600
     t.last_price_at["MINT1"] = _t.time() - cfg.exits.dead_after_min * 60 - 5
 
-    # Jupiter is UP and says "no route for this token" — genuinely dead
-    async def quote(in_mint, out_mint, amount, slippage_bps=250):
+    # Jupiter is UP and ANSWERS "no route for this token" — genuinely dead
+    async def quote(in_mint, out_mint, amount, slippage_bps=250, *,
+                    outcome=None):
         if in_mint == "MINT1":
+            if outcome is not None:
+                outcome["kind"] = "no_route"
             return None                     # no exit route
+        if outcome is not None:
+            outcome["kind"] = "ok"
         return {"outAmount": "160000000"}   # control pair still routes
 
     monkeypatch.setattr("memehound.trader.S.jup_quote", quote)
@@ -480,7 +515,10 @@ def test_reaper_spares_a_token_jupiter_still_routes(cfg, monkeypatch):
     t.last_price_at["MINT1"] = _t.time() - cfg.exits.dead_after_min * 60 - 5
 
     # feed is dark but Jupiter quotes a healthy exit — token is alive
-    async def quote(in_mint, out_mint, amount, slippage_bps=250):
+    async def quote(in_mint, out_mint, amount, slippage_bps=250, *,
+                    outcome=None):
+        if outcome is not None:
+            outcome["kind"] = "ok"
         return {"outAmount": "100000000"}   # 0.1 SOL for the stack
 
     monkeypatch.setattr("memehound.trader.S.jup_quote", quote)

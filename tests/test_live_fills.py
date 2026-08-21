@@ -45,7 +45,12 @@ class FillExecutor:
 
     async def sell(self, pos, fraction):
         self.sells.append((pos.mint, fraction))
-        return True, "sig-sell", dict(self.sell_fill)
+        fill = dict(self.sell_fill)
+        fill.setdefault("operation_id", "test-live-sell")
+        return True, "sig-sell", fill
+
+    def mark_booked(self, _operation_id):
+        pass
 
 
 def test_live_open_books_chain_fill_not_feed_print(cfg):
@@ -63,7 +68,9 @@ def test_live_open_books_chain_fill_not_feed_print(cfg):
 
 def test_live_close_books_real_proceeds_and_breaker_reads_them(cfg):
     ex = FillExecutor(buy_fill={"qty": 100.0, "sol": 0.09, "src": "chain"},
-                      sell_fill={"qty": 100.0, "sol": 0.2, "src": "chain"})
+                      sell_fill={"qty": 100.0, "sol": 0.2, "src": "chain",
+                                 "wallet_pre_token_raw": 100_000_000,
+                                 "wallet_post_token_raw": 0})
     t = Trader(cfg, cfg.data_dir, executor=ex)
     run(t.open(make_tok(price=1.0), 0.1, "test", "", 80.0))
     # feed claims $5.00 at close; the chain returned 0.2 SOL = $16 for the
@@ -191,9 +198,13 @@ def _tx(pre_sol, post_sol, pre_tok, post_tok, fee=5_000_000):
             "err": None, "fee": fee,
             "preBalances": [pre_sol, 0], "postBalances": [post_sol, 0],
             "preTokenBalances": [{"owner": "MYWALLET", "mint": "MEME",
-                                  "uiTokenAmount": {"uiAmount": pre_tok}}],
+                                  "uiTokenAmount": {
+                                      "uiAmount": pre_tok,
+                                      "amount": str(int(pre_tok * 1_000_000))}}],
             "postTokenBalances": [{"owner": "MYWALLET", "mint": "MEME",
-                                   "uiTokenAmount": {"uiAmount": post_tok}}],
+                                   "uiTokenAmount": {
+                                       "uiAmount": post_tok,
+                                       "amount": str(int(post_tok * 1_000_000))}}],
         },
         "transaction": {"message": {"accountKeys": [
             {"pubkey": "MYWALLET"}, {"pubkey": "POOL"}]}},

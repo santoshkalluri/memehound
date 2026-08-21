@@ -3,6 +3,8 @@ __pycache__/
 *.pyc
 # config.yaml holds your RPC key — start from config.example.yaml
 config.yaml
+config.yaml.bak-*
+*.quarantine-*
 # runtime state
 data/
 nohup.out

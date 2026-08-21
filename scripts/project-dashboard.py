@@ -17,12 +17,16 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "data"
 OUT = DATA / "project-dashboard.html"
+
+sys.path.insert(0, str(ROOT))
+from memehound.shadow_store import unique_export_row  # noqa: E402
 
 # ---------------------------------------------------------------- helpers
 
@@ -300,6 +304,7 @@ def gather():
         if sz is None:
             return None
         n = 0
+        seen_ids = set()
         try:
             with open(path, "rb") as f:
                 f.seek(max(0, sz - 3_000_000))
@@ -309,6 +314,9 @@ def gather():
                     try:
                         r = json.loads(line)
                     except ValueError:
+                        continue
+                    if (path.name == "shadow-scored.jsonl"
+                            and not unique_export_row(r, seen_ids)):
                         continue
                     t = r.get(tkey) or 0
                     if isinstance(t, str):

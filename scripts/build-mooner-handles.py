@@ -24,6 +24,11 @@ import sqlite3
 import sys
 import time
 
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, REPO)
+
+from memehound.shadow_store import unique_export_row  # noqa: E402
+
 ROOT = os.path.join(os.path.dirname(__file__), "..", "data")
 MIN_COINS = 5
 MIN_HIT = 0.50
@@ -36,11 +41,14 @@ ANCHOR_MAX_LAG_S = 3600      # first price point must land within an hour
 
 def price_series():
     series = collections.defaultdict(list)
+    seen_ids = set()
     with open(os.path.join(ROOT, "shadow-scored.jsonl"), encoding="utf-8") as f:
         for line in f:
             try:
                 m = json.loads(line)
             except ValueError:
+                continue
+            if not unique_export_row(m, seen_ids):
                 continue
             mint, t0 = m.get("mint"), m.get("t0")
             if not mint or not t0:

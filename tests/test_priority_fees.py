@@ -87,3 +87,70 @@ def test_dead_fee_api_never_stalls_a_fill(cfg):
     run(go())
     rows = ledger_rows(cfg)
     assert rows[-1]["prio_fee"] is None
+
+
+def _simulating(cfg, priority=100_000):
+    """The unsigned-build probe, explicitly switched on. It is OFF by
+    default since 2026-08-11 — it failed 30/30 in production because the
+    payer funds neither side of the swap — so a test of the probe has to
+    ask for it."""
+    cfg._d["fees"]["paper_network_fees"] = True
+    cfg._d["fees"]["paper_fee_simulate"] = True
+    cfg._d["fees"]["paper_fee_payer"] = "FeePayer"
+    cfg._d["fees"]["paper_base_fee_lamports"] = 5_000
+    cfg._d["fees"]["paper_priority_fee_fallback_lamports"] = priority
+    return cfg
+
+
+def test_paper_network_fee_builder_failure_charges_the_measured_default(
+        cfg, monkeypatch):
+    _simulating(cfg)
+
+    async def unavailable(_body):
+        return None
+
+    monkeypatch.setattr("memehound.trader.S.jup_swap", unavailable)
+    trader = Trader(cfg, cfg.data_dir)
+
+    total, evidence = run(trader._paper_network_fee({"routePlan": []}))
+
+    assert total == 105_000            # 5,000 + the configured 100,000
+    assert evidence["source"] == "measured-default"
+    assert evidence["fee_sol"] == 0.000105
+
+
+def test_paper_network_fee_failed_simulation_cannot_book_zero_priority(
+        cfg, monkeypatch):
+    _simulating(cfg)
+
+    async def failed_simulation(_body):
+        return {
+            "prioritizationFeeLamports": 0,
+            "computeUnitLimit": 1_400_000,
+            "simulationError": {"InstructionError": [0, "Custom"]},
+        }
+
+    monkeypatch.setattr("memehound.trader.S.jup_swap", failed_simulation)
+    trader = Trader(cfg, cfg.data_dir)
+
+    total, evidence = run(trader._paper_network_fee({"routePlan": []}))
+
+    assert total == 105_000
+    assert evidence["source"] == "measured-default"
+    assert evidence["priority_fee_lamports"] == 100_000
+    assert evidence["simulation_error"] is True
+
+
+def test_paper_network_fee_incomplete_build_uses_the_measured_default(
+        cfg, monkeypatch):
+    _simulating(cfg)
+
+    async def incomplete(_body):
+        return {"prioritizationFeeLamports": 1}
+
+    monkeypatch.setattr("memehound.trader.S.jup_swap", incomplete)
+    total, evidence = run(
+        Trader(cfg, cfg.data_dir)._paper_network_fee({"routePlan": []}))
+
+    assert total == 105_000
+    assert evidence["source"] == "measured-default"

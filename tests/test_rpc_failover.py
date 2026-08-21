@@ -63,6 +63,16 @@ def test_get_accounts_chunks_at_100(monkeypatch):
     assert [n for _, _, n in fake.calls] == [100, 100, 50]
 
 
+def test_block_height_reads_integer_rpc_result(monkeypatch):
+    rpc = Rpc("https://helius.example/?api-key=k")
+    fake = FakeHTTP({"helius": {"jsonrpc": "2.0", "result": 12345}})
+    monkeypatch.setattr("memehound.rpc.HTTP", fake)
+
+    assert run(rpc.block_height()) == 12345
+    assert fake.calls == [("https://helius.example/?api-key=k",
+                           "getBlockHeight", None)]
+
+
 def test_transactions_batch_into_one_http_post(monkeypatch):
     rpc = Rpc("https://helius.example/?api-key=k")
 

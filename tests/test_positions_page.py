@@ -11,6 +11,7 @@ file; the daemon answers on ui_replies.jsonl.
 import asyncio
 import json
 import time
+from types import SimpleNamespace
 
 from rich.console import Console
 
@@ -47,9 +48,12 @@ def _pos(mint="M1", symbol="COIN", entry=0.001, qty=1000.0, **kw):
                     reason=kw.pop("reason", "copy:7cVy"), **kw)
 
 
-def _render(trader, prices, width=170, height=34, page="positions",
+def _render(trader, prices, width=170, height=34, page="book",
             search=None, trades_scroll=0, book_selected_mint=None,
             book_scroll=None):
+    if search is None:
+        search = {"active": False, "text": "", "status": "", "card": None,
+                  "pending": ""}
     console = Console(record=True, width=width, height=height)
     console.print(ui.build(
         console, mode=None, daemon=True, ws_live=None, pushes=0, sol=150,
@@ -63,43 +67,50 @@ def _render(trader, prices, width=170, height=34, page="positions",
 
 # ------------------------------------------------------- keys and labels
 
-def test_positions_moved_to_key_two_and_flow_to_eight():
-    """2026-08-05: the book the owner works most took the near key.
-    positions 3->2, ops 2->3, bags NEW on 7, flow 7->8."""
-    assert ui.page_key("2") == "positions"
-    assert ui.page_key("positions") == "positions"
-    assert ui.page_key("p") == "positions"
-    assert ui.page_label("2") == "page 2/8 positions"
-    assert ui.page_key("3") == "intel"
-    assert ui.page_label("3") == "page 3/8 ops"
-    assert ui.page_key("8") == "flow"
-    assert ui.page_key("feed") == "flow"
-    assert ui.page_key("wallets") == "flow"
-    assert ui.page_label("8") == "page 8/8 flow"
-    assert ui.page_key("7") == "bags"
-    assert ui.page_label("7") == "page 7/8 bags"
-    # page 6 keeps its aliases — "book" stays the trades ledger
-    assert ui.page_key("book") == "ledger"
+def test_positions_folds_into_the_book_page():
+    """2026-08-08 (eight become five): positions + bags merged into the
+    BOOK page (key 3). Every legacy positions alias still resolves there,
+    so muscle memory keeps working."""
+    assert ui.page_key("3") == "book"
+    assert ui.page_key("book") == "book"
+    assert ui.page_key("positions") == "book"
+    assert ui.page_key("pos") == "book"
+    assert ui.page_key("p") == "book"
+    assert ui.page_label("3") == "page 3/5 book"
+    # bags fold into the same page
+    assert ui.page_key("bags") == "book"
+    assert ui.page_key("7") == "book"
+    # the other pages, by their new names
+    assert ui.page_label("1") == "page 1/5 radar"
+    assert ui.page_label("2") == "page 2/5 history"
+    assert ui.page_label("4") == "page 4/5 health"
+    assert ui.page_label("5") == "page 5/5 services"
+    # flow became the letter-only WALLETS page (owner ruling 2026-08-09) —
+    # its aliases resolve there now
+    assert ui.page_key("flow") == "wallets"
+    assert ui.page_key("feed") == "wallets"
+    assert ui.page_key("wallets") == "wallets"
 
 
-def test_positions_page_no_longer_rides_the_ledger_offset():
-    # 2026-08-05: the book scrolls by SELECTION (arrows move the cursor,
-    # the viewport follows) — the ledger's shared offset ignores page 3
+def test_book_page_no_longer_rides_the_ledger_offset():
+    # the book scrolls by selection (j/k move the cursor, the viewport
+    # follows) — the ledger's shared offset ignores the book page
     from memehound.app import _top_flow_scrolls_after_key
     for key in ("\x1b[5~", "\x1b[6~", "\x1b[A", "\x1b[B"):
         scrolls, handled = _top_flow_scrolls_after_key(
-            "positions", (0, 0, 0, 0), key, 170, 40)
+            "book", (0, 0, 0, 0), key, 170, 40)
         assert not handled and scrolls == (0, 0, 0, 0)
-    # page 6 keeps its shared offset
+    # page 2 (history/ledger) keeps its shared offset — j / PgDn advance it
     scrolls, handled = _top_flow_scrolls_after_key(
-        "ledger", (0, 0, 0, 0), "\x1b[5~", 170, 40)
+        "ledger", (0, 0, 0, 0), "\x1b[6~", 170, 40)
     assert handled and scrolls[1] > 0
 
 
 def test_book_cursor_moves_and_clamps_at_both_edges():
     from memehound.app import _book_cursor_after_key
-    # j/k move one row; the cursor clamps, never wraps. The ARROWS left
-    # this handler on 2026-08-05 — each one is a fixed page address now.
+    # j/k move one row; the cursor clamps, never wraps. Every arrow is page
+    # navigation and therefore falls through this handler.
+    UP, DOWN = "\x1b[A", "\x1b[B"
     assert _book_cursor_after_key(1, "j", 5) == 2
     assert _book_cursor_after_key(1, "k", 5) == 0
     assert _book_cursor_after_key(0, "k", 5) == 0     # top edge
@@ -109,10 +120,9 @@ def test_book_cursor_moves_and_clamps_at_both_edges():
     assert _book_cursor_after_key(10, "\x1b[5~", 30) == 0
     assert _book_cursor_after_key(3, "\x1b[<64;5;5M", 30) == 2   # wheel up
     assert _book_cursor_after_key(3, "\x1b[<65;5;5M", 30) == 4   # wheel down
-    # not a selection key → None (falls through to page keys)
-    for arrow in ("\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D"):
-        assert _book_cursor_after_key(3, arrow, 30) is None
-    assert _book_cursor_after_key(3, "5", 30) is None
+    # arrows are NOT selection keys → None (fall through to page keys)
+    for key in (UP, DOWN, "\x1b[C", "\x1b[D", "5"):
+        assert _book_cursor_after_key(3, key, 30) is None
     # empty book pins to 0
     assert _book_cursor_after_key(7, "j", 0) == 0
 
@@ -235,99 +245,175 @@ def _book(n_extra=0):
 def test_positions_page_full_rows_and_money_strip():
     t, prices = _book()
     out = _render(t, prices, width=170)
-    assert "page 2/8 positions" in out
+    assert "page 3/5 book" in out
     assert "MONEY" in out                        # money strip identical
-    assert "POSITIONS" in out and "biggest open profit first" in out
+    assert "profit$ high to low" in out
+    # the one-line summary sits at the top so nothing hides below the fold
+    assert "3 open" in out and "on the table" in out
+    # Positions retain their visible sell control inside the common table.
+    assert "25/50/100" in out
     for sym in ("DOGWIF", "CATE", "PONKE"):
         assert sym in out
-    # the drop-ladder's full set at 170
-    for header in ("contract", "conv", "roster+watch", "mcap", "guard",
-                   "flags", "open$", "net$"):
+    # The mixed table has one set of economically comparable columns.
+    for header in ("token", "kind", "source", "age", "basis", "now",
+                   "profit", "profit$", "value$", "next"):
         assert header in out, header
-    assert "whale W" in out
     assert "trail 55%" in out and "floor entry" in out and "rug only" in out
-    assert "golden" in out and "manual" in out and "held" in out
+    assert "convergence" in out and "manual" in out
     # banned-on-screen words stay off this page as well
     for banned in ("honest", "era", "inflated", "fake"):
         assert banned not in out.lower(), banned
 
 
-# --------------------------------------- page 2 = open positions ONLY
-# Owner ruling 2026-08-05: the positions page carries open positions and
-# nothing else; bags live on page 7 and only there. The BAGS summary panel
-# that used to sit under this book is gone, at every width.
+def test_disabled_trader_persistence_is_loud_in_every_page_header():
+    trader, prices = _book()
+    trader.persist = False
+    trader.state_load = SimpleNamespace(
+        status=SimpleNamespace(value="CORRUPT"))
 
-BAG_WORDS = ("BAGS", "bags", "riding", "kept remainders", "YOTS",
-             "third-strike", "kept on", "kept at", "vs kept", "no bags")
-
-
-def _lines_without_the_nav_legend(out: str) -> str:
-    """Everything but the two lines that print the arrow legend.
-
-    `→ bags` names a KEY's destination — the header carries it on every
-    page and the page-2 command bar repeats the short form. That is the
-    one place the word may appear on this page (owner ruling 2026-08-05
-    final: the arrows are fixed destinations again, so the legend names
-    the pages). Bag DATA may still appear nowhere on page 2."""
-    return "\n".join(line for line in out.splitlines()
-                     if "→ bags" not in line)
+    for page in ("trade", "ledger", "book", "diag", "pulse", "growth",
+                 "wallets"):
+        out = _render(trader, prices, width=170, page=page)
+        assert "STATE CORRUPT: PERSISTENCE OFF" in out, page
 
 
-def _assert_no_bag_content(out: str, where: str):
-    body = _lines_without_the_nav_legend(out)
-    for word in BAG_WORDS:
-        assert word not in body, f"{where}: bag content {word!r} on page 2"
-    # and the legend really is the only reason a bag word survives
-    if "bags" in out:
-        assert "→ bags" in out, where
+def test_read_only_dashboard_does_not_report_valid_daemon_persistence_off():
+    """A passive viewer is read-only by design; that is not a daemon fault."""
+    trader, prices = _book()
+    trader.persist = False
+    trader.state_load = SimpleNamespace(status=SimpleNamespace(value="VALID"))
+
+    out = _render(trader, prices, width=170)
+
+    assert "STATE VALID: PERSISTENCE OFF" not in out
 
 
-def test_positions_page_carries_no_bag_content_at_any_width():
+def test_combined_book_rows_rank_positions_and_bags_by_dollar_profit():
+    """One economic ordering, regardless of which storage bucket holds it."""
+    now = time.time()
+    positions = {
+        "PWIN": _pos("PWIN", "POSWIN", entry=1.0, qty=100.0,
+                     usd_in=100.0),
+        "PLOSE": _pos("PLOSE", "POSLOSE", entry=1.0, qty=100.0,
+                      usd_in=100.0),
+    }
+    bags = {
+        "BWIN": {"symbol": "BAGWIN", "qty": 100.0, "keep_px": 1.0,
+                 "peak": 3.0, "last_px": 3.0, "last_px_t": now,
+                 "t": now - 60, "from": "take-profit-half"},
+        "BLOSE": {"symbol": "BAGLOSE", "qty": 100.0, "keep_px": 1.0,
+                  "peak": 1.0, "last_px": 0.9, "last_px_t": now,
+                  "t": now - 60, "from": "leader-exit"},
+    }
+    trader = _Trader(positions, bags)
+    rows = ui.book_holding_rows(
+        trader, {"PWIN": 1.5, "PLOSE": 0.5})
+
+    assert [row["symbol"] for row in rows] == [
+        "BAGWIN", "POSWIN", "BAGLOSE", "POSLOSE"]
+    assert [round(row["profit_usd"], 2) for row in rows] == [
+        200.0, 50.0, -10.0, -50.0]
+    assert [row["kind"] for row in rows] == [
+        "bag", "position", "bag", "position"]
+
+
+def test_combined_book_surfaces_pending_position_and_bag_exits():
+    now = time.time()
+    pos = _pos("POS", "POSITION")
+    pos.evidence["paper_exit_pending"] = {
+        "reason": "stop-loss", "attempts": 3, "detail": "server_error"}
+    bag = {"symbol": "BAG", "qty": 100.0, "keep_px": 1.0,
+           "peak": 1.0, "last_px": 0.8, "last_px_t": now,
+           "t": now - 60, "from": "take-profit-half",
+           "paper_exit_pending": {
+               "reason": "micro-bag-trail", "attempts": 2,
+               "detail": "rate_limit"}}
+
+    rows = ui.book_holding_rows(_Trader({"POS": pos}, {"BAG": bag}),
+                                {"POS": 0.0008})
+    by_symbol = {row["symbol"]: row for row in rows}
+
+    assert "EXIT PENDING" in by_symbol["POSITION"]["next"]
+    assert "stop-loss" in by_symbol["POSITION"]["next"]
+    assert "attempt 3" in by_symbol["POSITION"]["next"]
+    assert "EXIT PENDING" in by_symbol["BAG"]["next"]
+    assert "micro-bag-trail" in by_symbol["BAG"]["next"]
+
+
+def test_page_three_is_one_mixed_table_with_a_permanent_command_field():
     t, prices = _book()
+    out = _render(
+        t, prices, width=170,
+        search={"active": False, "text": "", "status": "", "card": None})
+
+    assert "kind" in out and "profit$" in out
+    assert "OPEN POSITIONS" not in out
+    assert " BAGS" not in out
+    assert "DOGWIF" in out and "YOTS" in out
+    assert "type coin, mint, buy, sell or hold" in out
+    for control in ("[BUY]", "[25]", "[50]", "[100]", "[ALL]", "[HOLD]"):
+        assert control in out
+
+    # DOGWIF is +$5; YOTS is +$0.05 since being kept. The common table must
+    # order them by money, not by storage type or percentage.
+    assert out.index("DOGWIF") < out.index("YOTS")
+
+
+# ------------------------------ book page = open positions + bags (merge)
+# Owner ruling 2026-08-08 (eight become five): the book page carries the
+# open positions in full rows AND the read-only bags as a section beneath
+# them. The old positions/bags split is gone — this is where bags live now.
+
+
+def test_book_page_shows_positions_and_bags_in_one_table_at_every_width():
+    t, prices = _book()          # the fixture keeps one bag (YOTS)
     for width in (208, 170, 120, 100):
-        _assert_no_bag_content(_render(t, prices, width=width), f"w{width}")
+        out = _render(t, prices, width=width)
+        assert "position" in out and "DOGWIF" in out, width
+        assert "bag" in out and "YOTS" in out, width
+        assert "OPEN POSITIONS" not in out and " BAGS" not in out, width
 
 
-def test_positions_page_has_no_bag_content_when_empty_or_searching():
-    _assert_no_bag_content(_render(_Trader(), {}, width=208), "empty book")
+def test_book_page_bag_rows_appear_only_when_bags_exist():
+    empty = _render(_Trader(), {}, width=208)
+    assert "no open" in empty and "no holdings" in empty
     t, prices = _book()
-    _assert_no_bag_content(
-        _render(t, prices, width=208,
-                search={"active": True, "text": "wif", "status": ""}),
-        "search line open")
+    searching = _render(t, prices, width=208,
+                        search={"active": True, "text": "wif", "status": ""})
+    assert "bag" in searching and "YOTS" in searching
 
 
-def test_the_bags_page_still_owns_every_bag():
+def test_the_book_page_owns_every_bag():
     t, prices = _book()
+    # the "bags" alias folds into the book page — same content
     out = _render(t, prices, width=208, page="bags")
-    assert "BAGS" in out and "kept remainders" in out
-    assert "YOTS" in out
+    assert "profit$ high to low" in out and "YOTS" in out
 
 
 def test_positions_page_drop_ladder_narrow_widths():
     t, prices = _book()
     wide = _render(t, prices, width=208)
-    assert "roster+watch" in wide and "net$" in wide
+    assert "age" in wide and "basis" in wide and "now" in wide
     mid = _render(t, prices, width=120)
-    # roster+watch, mcap and net$ pay for themselves only on wide bars
-    assert "roster+watch" not in mid and "net$" not in mid
-    assert "contract" in mid and "guard" in mid
-    # no mid-word chops on the guard words at the tight widths
+    assert "profit$" in mid and "value$" in mid and "next" in mid
+    # Core words and complete sell affordances survive the tight widths.
     for w in (150, 120, 100):
         out = _render(t, prices, width=w)
         assert "floor entry" in out
         assert "floor entr " not in out
-        assert "guard" in out
+        assert "profit$" in out and "value$" in out
+        assert "25/50/100" in out
         # money columns never crop
         assert "+" in out and "▲" in out
     narrow = _render(t, prices, width=100)
-    assert "contract" not in narrow and "flags" not in narrow
+    narrow_cols = [name for name, _, _ in ui.book_holding_cols(100)]
+    assert "basis" not in narrow_cols and "now" not in narrow_cols
 
 
 def test_positions_page_scrolls_and_reports_the_window():
     t, prices = _book(n_extra=20)
     out = _render(t, prices, width=170, height=18, trades_scroll=3)
-    assert "showing 4-" in out and "↑3" in out
+    assert "showing 4-" in out and "row 4" in out
 
 
 def test_positions_page_empty_book_says_so():
@@ -339,7 +425,8 @@ def test_positions_page_search_line_and_card():
     t, prices = _book()
     out = _render(t, prices, width=170,
                   search={"active": True, "text": "buy Abc", "status": ""})
-    assert "find" in out and "buy Abc▌" in out
+    # The explicitly activated search line echoes what is typed.
+    assert "❯ buy Abc▌" in out and "esc clears" in out
     card = {"kind": "card", "mint": "M" * 32, "symbol": "WIFARG",
             "held": False, "bag": False, "price": 0.00042, "mcap": 420000,
             "liq": 136000, "opens": 3, "closes": 3, "pnl": -4.2,
@@ -356,8 +443,8 @@ def test_positions_page_search_line_and_card():
     assert "whales 3 holding" in out and "dev stayed" in out
     assert "buys 3 · closes 3" in out and "$-4.20" in out
     assert "refused: verdict red" in out
-    # the card takes the lower section; bags return when it closes
-    assert "BAGS" not in out
+    # The card and mixed holding rows coexist.
+    assert "YOTS" in out and "bag" in out
 
 
 def test_card_renders_dots_for_unknowns_never_guesses():
@@ -571,40 +658,19 @@ def test_manual_positions_are_never_auto_evicted(cfg):
     assert t._evictable(_pos(reason="fresh-green"))
 
 
-# ------------------------------------------------ the command bar (2026-08-05)
+# ------------------------------ permanent command/search field
 
-def test_command_bar_stays_visible_across_the_width_ladder():
+def test_command_field_is_visible_and_slash_focuses_it():
     t, prices = _book()
     for w in (208, 170, 150, 120, 100):
-        # the attach viewer always hands a search dict — that is what
-        # arms the command verbs, and what shows the bar
         out = _render(t, prices, width=w,
                       search={"active": False, "text": "", "status": ""})
-        assert "/ find coin" in out, w
-        assert "buy <mint|ticker> [sol]" in out, w
-        assert "sell <ticker> [25|50|100%]" in out, w
-        assert "hold <ticker>" in out, w
-        assert "esc close" in out, w
-        if w >= 132:
-            assert "enter starts sell on selected" in out, w
-        if w >= 150:
-            # the arrows stopped moving the row on 2026-08-05, so the bar
-            # has to name what took their place
-            assert "j/k moves the row" in out, w
-        if w >= 170:
-            # ...and where they go instead, by name (2026-08-05 final
-            # ruling: fixed destinations, so the legend can say the page).
-            # The rung is 170 because the full bar measures 170 cells: a
-            # cheaper rung would crop `bags` in half.
-            assert "← positions" in out and "→ bags" in out, w
-            assert "← prev" not in out and "→ next" not in out, w
-            assert ui.positions_command_bar(w).cell_len <= w, w
-        elif w >= 150:
-            assert "→ bags" not in out.splitlines()[-2], w
-    # the bar survives the card and the search line too
+        assert "type coin, mint, buy, sell or hold" in out, w
+        assert "/ to type" in out, w
+    # `/` activation is represented by active=True in the pure renderer.
     out = _render(t, prices, width=100,
                   search={"active": True, "text": "sell CA", "status": ""})
-    assert "sell <ticker> [25|50|100%]" in out
+    assert "❯ sell CA▌" in out and "esc clears" in out
 
 
 def test_card_contextual_verbs_follow_held_state():
@@ -622,44 +688,64 @@ def test_card_contextual_verbs_follow_held_state():
     assert "buy WIF [sol] · buy! forces the soft gates" in out
 
 
-def test_reply_line_renders_visibly_on_the_page():
+def test_explicit_search_line_echoes_typed_text_across_widths():
     t, prices = _book()
     for w in (208, 170, 150, 120, 100):
         out = _render(t, prices, width=w,
-                      search={"active": False,
-                              "status": "sold 50% of CATE @ $0.00080"})
-        assert "sold 50% of CATE" in out, w
+                      search={"active": True, "text": "sell CATE 50",
+                              "status": ""})
+        assert "❯ sell CATE 50▌" in out, w
+
+
+def test_book_text_input_is_permanent_and_shows_focus_state():
+    t, prices = _book()
+    inactive = _render(
+        t, prices, width=170,
+        search={"active": False, "text": "", "status": ""})
+    assert "type coin, mint, buy, sell or hold" in inactive
+    assert "▌" not in inactive
+
+    active = _render(
+        t, prices, width=170,
+        search={"active": True, "text": "CATE", "status": ""})
+    assert "❯ CATE▌" in active
 
 
 # --------------------------------------- selection + follow (2026-08-05)
 
 def test_selected_row_marker_and_window_follow_in_the_render():
     t, prices = _book(n_extra=20)
-    rows = ui.ordered_positions_by_open_pnl(t.positions, prices)
+    t.micro_bags = {}            # no bags → the open book gets the full page
+    # the render sorts by gain now, so pick the selection from the SAME order
+    rows = ui.ordered_positions_by_pnl(t.positions, prices)
     sel = rows[15]
-    # 18-row terminal → 9 book rows (the bags block used to eat six of
-    # them); selection deep below the stored window pulls the viewport
-    # down to it
+    # 18-row terminal -> 7 book rows after the permanent action line;
+    # selection deep
+    # below the stored window pulls the viewport down to it
     out = _render(t, prices, width=170, height=18,
                   book_selected_mint=sel.mint, book_scroll=0)
     assert f">{sel.symbol}" in out
-    assert "showing 8-16" in out
+    assert "showing 10-16" in out
     # and walking back to the top pulls the viewport back up
     top = rows[0]
     out = _render(t, prices, width=170, height=18,
                   book_selected_mint=top.mint, book_scroll=13)
-    assert f">{top.symbol}" in out and "showing 1-9" in out
+    assert f">{top.symbol}" in out and "showing 1-7" in out
 
 
 def test_book_max_rows_formula():
-    # header 3 + borders 2 + table header 3 + command bar 1 = 9. No bags
-    # term any more (2026-08-05): the book keeps those rows.
-    assert ui.positions_book_max_rows(18) == 9
-    assert ui.positions_book_max_rows(34) == 25
-    assert ui.positions_book_max_rows(34, search_line=True) == 24
-    assert ui.positions_book_max_rows(34, card=True) == 18
-    assert ui.positions_book_max_rows(34, card=True, card_status=True) == 17
-    assert ui.positions_book_max_rows(8) == 3     # floor
+    assert ui.book_holdings_max_rows(
+        18, has_positions=True, has_bags=False) == 7
+    assert ui.book_holdings_max_rows(
+        34, has_positions=True, has_bags=False) == 23
+    assert ui.book_holdings_max_rows(
+        34, has_positions=True, has_bags=True) == 23
+    assert ui.book_holdings_max_rows(
+        34, has_positions=True, has_bags=True, search_line=True) == 23
+    assert ui.book_holdings_max_rows(
+        34, has_positions=True, has_bags=False, card=True) == 16
+    assert ui.book_holdings_max_rows(
+        8, has_positions=True, has_bags=False) == 3
 
 
 # --------------------------------------- sell/hold from the command line
@@ -696,6 +782,14 @@ def test_match_held_position_resolves_only_the_open_book():
     assert _match_held_position("B" * 32, positions)[0] == "B" * 32
 
 
+def test_match_held_position_includes_bags_for_manual_sell():
+    from memehound.app import _match_held_position
+
+    bags = {"B" * 32: {"symbol": "TAIL"}}
+    assert _match_held_position("tail", {}, bags) == (
+        "B" * 32, "TAIL", "")
+
+
 # ------------------------------------------- the daemon's sell/hold replies
 
 class _SellTrader:
@@ -711,6 +805,18 @@ class _SellTrader:
                     force=False, price_src=""):
         self.closed.append((mint, price, why, fraction))
         return self._ok
+
+    async def bag_route_price(self, mint, sol_price, min_interval_s):
+        return 0.02
+
+    async def close_micro_bag_fraction(self, mint, price, why, fraction,
+                                       *, sol_price):
+        self.closed.append((mint, price, why, fraction, sol_price))
+        if fraction >= 1:
+            self.micro_bags.pop(mint, None)
+        else:
+            self.micro_bags[mint]["qty"] *= 1 - fraction
+        return True
 
 
 def _sell_app(cfg, trader, prices=None):
@@ -744,6 +850,35 @@ def test_manual_sell_reports_fill_and_refusal_on_the_reply_file(cfg):
     app2 = _sell_app(cfg, t2, {MINT: 0.01})
     assert not asyncio.run(app2.manual_sell_mint(MINT, 1.0, "100"))
     assert "refused the sell" in _replies(cfg)[-1]["msg"]
+
+
+def test_manual_sell_works_on_a_bag_and_preserves_partial_remainder(cfg):
+    t = _SellTrader()
+    t.micro_bags[MINT] = {"symbol": "TAIL", "qty": 100.0,
+                          "last_px": 0.01}
+    app = _sell_app(cfg, t)
+
+    assert asyncio.run(app.manual_sell_mint(MINT, 0.25, "25"))
+    assert t.closed[-1][0:4] == (MINT, 0.02, "manual-bag-25", 0.25)
+    assert t.micro_bags[MINT]["qty"] == 75.0
+    assert "sold 25% of bag TAIL" in _replies(cfg)[-1]["msg"]
+
+
+def test_manual_bag_sell_does_nothing_without_a_fresh_route(cfg):
+    t = _SellTrader()
+    t.micro_bags[MINT] = {"symbol": "TAIL", "qty": 100.0,
+                          "last_px": 99.0}
+
+    async def no_route(*_args, **_kwargs):
+        return 0.0
+
+    t.bag_route_price = no_route
+    app = _sell_app(cfg, t)
+
+    assert not asyncio.run(app.manual_sell_mint(MINT, 1.0, "ALL"))
+    assert t.micro_bags[MINT]["qty"] == 100.0
+    assert t.closed == []
+    assert "no fresh sell route" in _replies(cfg)[-1]["msg"]
 
 
 def test_hold_toggle_answers_on_the_reply_file(cfg):

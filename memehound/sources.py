@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import re
 import shutil
@@ -17,6 +18,14 @@ from datetime import datetime
 
 from . import gmgn_budget, gmgn_cache, gmgn_meter, jupiter_meter
 from .http import HTTP
+from .jupiter_priority import (
+    DEVELOPER,
+    FREE_CANDIDATES,
+    FREE_DUST_A,
+    FREE_DUST_B,
+    JupiterPriorityScheduler,
+    PriceMark,
+)
 from .models import QUOTE_MINTS, SOL_MINT
 
 DEX = "https://api.dexscreener.com"
@@ -31,6 +40,29 @@ JUPITER_KEY_2 = ""  # portal key slot 2 — two free keys round-robin so the
                     # shard pattern). Empty slots = keyless lite tier.
 
 _jup_key_n = 0      # round-robin cursor across the configured key slots
+_JUPITER_SCHEDULER = JupiterPriorityScheduler()
+
+
+def configure_jupiter(keys: dict[str, str] | None = None,
+                      developer_rps: float = 9.0,
+                      free_rps: float = 1.0,
+                      max_in_flight: int = 16) -> None:
+    """Install organization-isolated Jupiter lanes without exposing keys."""
+    global _JUPITER_SCHEDULER
+    _JUPITER_SCHEDULER = JupiterPriorityScheduler(
+        keys, developer_rps=developer_rps, free_rps=free_rps,
+        max_in_flight=max_in_flight)
+
+
+def jupiter_status() -> dict:
+    return _JUPITER_SCHEDULER.snapshot()
+
+
+def jupiter_lane_configured(name: str) -> bool:
+    try:
+        return _JUPITER_SCHEDULER.has_key(name)
+    except KeyError:
+        return False
 
 
 def _jup_keys() -> list[str]:
@@ -55,17 +87,121 @@ def _jup_kw() -> dict:
     _jup_key_n += 1
     return {"headers": {"x-api-key": key}}
 
+
+async def _jup_get(path: str, *, lane: str = DEVELOPER,
+                   priority: str = "background", purpose: str = "other",
+                   outcome: dict | None = None):
+    """One authenticated, independently paced request.
+
+    The legacy two-key path remains available only when every explicit role
+    is empty. Once any role is configured, missing roles fail closed and
+    money-path work cannot rotate onto another organization by accident.
+
+    `outcome`, when passed, is a side-channel the caller reads to learn WHY the
+    request returned nothing (ok / no_route / server_error / rate_limited /
+    ...). The return value stays `dict | None` — no call site changes shape.
+    """
+    scheduler = _JUPITER_SCHEDULER
+    if scheduler.configured():
+        if not scheduler.has_key(lane):
+            raise RuntimeError(
+                f"Jupiter organization lane is not configured: {lane}")
+        chosen = lane
+
+        async def operation():
+            return await HTTP.get_json(
+                JUP_KEYED + path, pace=False,
+                on_rate_limit=lambda: scheduler.note_rate_limits(chosen),
+                outcome=outcome, **scheduler.auth(chosen))
+
+        return await scheduler.request(chosen, priority, operation,
+                                       purpose=purpose)
+    return await HTTP.get_json(_jup(path), outcome=outcome, **_jup_kw())
+
+
+async def jup_swap(payload: dict) -> dict | None:
+    """Build a live swap on the authenticated Developer organization."""
+    scheduler = _JUPITER_SCHEDULER
+    if scheduler.configured():
+        async def operation():
+            return await HTTP.post_json(
+                JUP_KEYED + "/swap/v1/swap", payload,
+                pace=False,
+                on_rate_limit=lambda: scheduler.note_rate_limits(DEVELOPER),
+                **scheduler.auth(DEVELOPER))
+
+        res = await scheduler.request(DEVELOPER, "actual_trade", operation,
+                                      purpose="swap")
+    else:
+        res = await HTTP.post_json(_jup("/swap/v1/swap"), payload,
+                                   **_jup_kw())
+    jupiter_meter.record("swap", swap_outcome(res))
+    return res
+
+
+def swap_outcome(res) -> str:
+    """Meter label for one /swap/v1/swap response.
+
+    Jupiter answers a build it could not make with HTTP 200 and the reason
+    inside the body, so `res is not None` is not evidence of success. For
+    six hours on 2026-08-11 that read every one of 30 failed fee
+    simulations as "ok", and the meter — whose vocabulary was ("ok",
+    "failed") — could not have shown otherwise. Returning a distinct
+    "error" is what makes this class of failure visible; the body itself is
+    still handed back to the caller unchanged.
+    """
+    if res is None:
+        return "failed"
+    if not isinstance(res, dict):
+        return "error"
+    if res.get("simulationError") is not None:
+        return "error"
+    if res.get("error") or res.get("errorCode"):
+        return "error"
+    transaction = res.get("swapTransaction")
+    if not (isinstance(transaction, str) and transaction):
+        return "error"
+    return "ok"
+
+
 JUP_PRICE_TTL_S = 30.0
 JUP_PRICE_MISS_TTL_S = 15.0
 SOL_PRICE_TTL_S = 60.0
 SOL_PRICE_FAIL_RETRY_S = 15.0
 JUP_PRICE_CACHE_MAX = 5000
-_jup_price_cache: dict[str, tuple[float, float]] = {}
+# (price, observed_at, liquidity_usd, decimals, block_id, created_at).
+# Legacy tests and callers may seed the historical two-item shape; readers
+# below intentionally accept both.
+_jup_price_cache: dict[str, tuple] = {}
 _jup_price_miss_cache: dict[str, float] = {}
 _sol_price_cache: tuple[float, float] = (0.0, 0.0)  # (price, fetched_at)
 _sol_price_retry_at = 0.0
+_price_observer = None
 GMGN_CLI = "gmgn-cli"
 GMGN_KEY = ""       # optional; gmgn-cli config also works when already applied
+
+
+def set_price_observer(observer) -> None:
+    """Register the daemon's passive fresh-price sink; `None` disables it."""
+    global _price_observer
+    _price_observer = observer
+
+
+def _emit_fresh_price(mint: str, mark: PriceMark, context: str) -> None:
+    observer = _price_observer
+    if observer is None:
+        return
+    try:
+        observer(
+            mint=mint,
+            price=mark.value,
+            observed_at=mark.observed_at,
+            instrument=mark.source,
+            liquidity_usd=mark.liquidity_usd,
+            context=context,
+        )
+    except Exception:
+        pass                        # evidence can never break price delivery
 GMGN_RATE_PER_S = 4.0
 GMGN_BURST = 8.0
 GMGN_MIN_CALL_INTERVAL_S = 0.35
@@ -1160,7 +1296,71 @@ def _trim_jup_price_cache() -> None:
             _jup_price_miss_cache.pop(mint, None)
 
 
-async def jup_prices(mints: list[str]) -> dict[str, float]:
+def _valid_jupiter_price(row, observed_at: float,
+                         fresh: bool = True) -> PriceMark | None:
+    """Validate and retain the useful fields from one Price V3 row."""
+    if not isinstance(row, dict):
+        return None
+    try:
+        price = float(row.get("usdPrice"))
+    except (TypeError, ValueError):
+        return None
+    if price <= 0 or not math.isfinite(price):
+        return None
+    try:
+        liquidity = float(row.get("liquidity"))
+    except (TypeError, ValueError):
+        liquidity = None
+    if liquidity is not None and (liquidity < 0 or not math.isfinite(liquidity)):
+        liquidity = None
+    decimals = row.get("decimals")
+    if (not isinstance(decimals, int) or isinstance(decimals, bool)
+            or not 0 <= decimals <= 18):
+        decimals = None
+    block_id = row.get("blockId")
+    if (not isinstance(block_id, int) or isinstance(block_id, bool)
+            or block_id < 0):
+        block_id = None
+    created_at = row.get("createdAt")
+    if not isinstance(created_at, str) or not created_at:
+        created_at = None
+    return PriceMark(price, "jupiter-price-v3", observed_at, fresh,
+                     liquidity, decimals, block_id, created_at)
+
+
+def _cache_jupiter_mark(mint: str, mark: PriceMark) -> None:
+    _jup_price_cache[mint] = (
+        mark.value, mark.observed_at, mark.liquidity_usd, mark.decimals,
+        mark.block_id, mark.created_at)
+
+
+def _cached_jupiter_mark(cached: tuple, *, fresh: bool = False
+                         ) -> PriceMark | None:
+    if not isinstance(cached, tuple) or len(cached) < 2:
+        return None
+    row = {"usdPrice": cached[0]}
+    if len(cached) >= 6:
+        row.update({"liquidity": cached[2], "decimals": cached[3],
+                    "blockId": cached[4], "createdAt": cached[5]})
+    return _valid_jupiter_price(row, float(cached[1]), fresh)
+
+
+def jup_price_metadata(mint: str, max_age_s: float | None = None) -> dict:
+    """Latest retained Price V3 metadata without changing float APIs."""
+    cached = _jup_price_cache.get(mint)
+    mark = _cached_jupiter_mark(cached) if cached else None
+    if mark is None:
+        return {}
+    if max_age_s is not None and mark.age_s() > max(0.0, float(max_age_s)):
+        return {}
+    return {"price": mark.value, "observed_at": mark.observed_at,
+            "liquidity_usd": mark.liquidity_usd,
+            "decimals": mark.decimals, "block_id": mark.block_id,
+            "created_at": mark.created_at}
+
+
+async def jup_prices(mints: list[str], *, lane: str = DEVELOPER,
+                     priority: str = "background") -> dict[str, float]:
     out: dict[str, float] = {}
     now = time.time()
     missing: list[str] = []
@@ -1178,22 +1378,97 @@ async def jup_prices(mints: list[str]) -> dict[str, float]:
             missing.append(mint)
     for i in range(0, len(missing), 50):
         batch = missing[i:i + 50]
-        res = await HTTP.get_json(_jup(f"/price/v3?ids={','.join(batch)}"),
-                                  **_jup_kw())
+        res = await _jup_get(f"/price/v3?ids={','.join(batch)}", lane=lane,
+                             priority=priority, purpose="price")
         jupiter_meter.record("price", "ok" if res is not None else "failed")
         seen = set()
         for mint, row in (res or {}).items():
             if isinstance(row, dict):
-                price = _f(row.get("usdPrice"))
-                if price:
-                    out[mint] = price
-                    _jup_price_cache[mint] = (price, time.time())
+                mark = _valid_jupiter_price(row, time.time())
+                if mark is not None:
+                    out[mint] = mark.value
+                    _cache_jupiter_mark(mint, mark)
+                    _emit_fresh_price(mint, mark, f"{lane}:{priority}")
                     _jup_price_miss_cache.pop(mint, None)
                     seen.add(mint)
         at = time.time()
         for mint in batch:
             if mint not in seen:
                 _jup_price_miss_cache[mint] = at
+    _trim_jup_price_cache()
+    return out
+
+
+async def jup_position_marks(mints: list[str], *,
+                             priority: str = "position_mark",
+                             now: float | None = None) -> dict[str, PriceMark]:
+    """Fresh Price V3 marks for the whole open book, never cache-served.
+
+    A missing or invalid item remains unknown.  If a prior valid observation
+    exists it is returned with ``fresh=False`` and its original timestamp;
+    callers can display it with an age, but must not treat it as a new mark.
+    """
+    requested = list(dict.fromkeys(m for m in mints if m))[:50]
+    marks: dict[str, PriceMark] = {}
+    observed = time.time() if now is None else float(now)
+    seen: set[str] = set()
+    for i in range(0, len(requested), 50):
+        batch = requested[i:i + 50]
+        res = await _jup_get(f"/price/v3?ids={','.join(batch)}",
+                             lane=DEVELOPER, priority=priority,
+                             purpose="price")
+        jupiter_meter.record("price", "ok" if res is not None else "failed")
+        for mint, row in (res or {}).items():
+            if mint not in batch or not isinstance(row, dict):
+                continue
+            mark = _valid_jupiter_price(row, time.time() if now is None
+                                        else observed)
+            if mark is None:
+                continue
+            marks[mint] = mark
+            _cache_jupiter_mark(mint, mark)
+            _emit_fresh_price(mint, mark, f"{DEVELOPER}:{priority}")
+            if mint == SOL_MINT:
+                global _sol_price_cache, _sol_price_retry_at
+                _sol_price_cache = (mark.value, mark.observed_at)
+                _sol_price_retry_at = 0.0
+            _jup_price_miss_cache.pop(mint, None)
+            seen.add(mint)
+        miss_at = time.time() if now is None else observed
+        for mint in batch:
+            if mint not in seen:
+                _jup_price_miss_cache[mint] = miss_at
+    for mint in requested:
+        if mint in marks:
+            continue
+        cached = _jup_price_cache.get(mint)
+        mark = _cached_jupiter_mark(cached) if cached else None
+        if mark is not None:
+            marks[mint] = mark
+    _trim_jup_price_cache()
+    return marks
+
+
+async def jup_fresh_prices(mints: list[str], *, lane: str,
+                           priority: str = "background") -> dict[str, float]:
+    """Uncached Price V3 batches for one explicitly named organization."""
+    requested = list(dict.fromkeys(m for m in mints if m))
+    out: dict[str, float] = {}
+    for i in range(0, len(requested), 50):
+        batch = requested[i:i + 50]
+        res = await _jup_get(f"/price/v3?ids={','.join(batch)}", lane=lane,
+                             priority=priority, purpose="price")
+        jupiter_meter.record("price", "ok" if res is not None else "failed")
+        for mint, row in (res or {}).items():
+            if mint not in batch or not isinstance(row, dict):
+                continue
+            mark = _valid_jupiter_price(row, time.time())
+            if mark is None:
+                continue
+            out[mint] = mark.value
+            _cache_jupiter_mark(mint, mark)
+            _emit_fresh_price(mint, mark, f"{lane}:{priority}")
+            _jup_price_miss_cache.pop(mint, None)
     _trim_jup_price_cache()
     return out
 
@@ -1206,7 +1481,14 @@ async def sol_price() -> float:
         return price
     if now < _sol_price_retry_at:
         return price
-    p = (await jup_prices([SOL_MINT])).get(SOL_MINT, 0.0)
+    if _JUPITER_SCHEDULER.has_key(FREE_CANDIDATES):
+        lane, priority = FREE_CANDIDATES, "candidate_enrichment"
+    elif _JUPITER_SCHEDULER.has_key(DEVELOPER):
+        lane, priority = DEVELOPER, "urgent_position"
+    else:
+        lane, priority = DEVELOPER, "background"
+    p = (await jup_prices(
+        [SOL_MINT], lane=lane, priority=priority)).get(SOL_MINT, 0.0)
     if p:
         _sol_price_cache = (p, time.time())
         _sol_price_retry_at = 0.0
@@ -1216,27 +1498,56 @@ async def sol_price() -> float:
 
 
 async def jup_quote(in_mint: str, out_mint: str, amount_raw: int,
-                    slippage_bps: int = 250) -> dict | None:
-    res = await HTTP.get_json(
-        _jup(f"/swap/v1/quote?inputMint={in_mint}&outputMint={out_mint}"
-             f"&amount={amount_raw}&slippageBps={slippage_bps}"),
-        **_jup_kw())
+                    slippage_bps: int = 250, *,
+                    lane: str = DEVELOPER,
+                    priority: str = "normal_position",
+                    outcome: dict | None = None) -> dict | None:
+    """Return the quote dict, or `None` on any failure or no-route.
+
+    Pass `outcome={}` to learn WHY `None` came back: a genuine no-route
+    (`outcome["kind"] == "no_route"`) is a real "this token cannot be sold",
+    while server_error / rate_limited / transport mean "Jupiter never decided"
+    and callers MUST defer rather than book the position at $0. A 200 response
+    without a positive integer `outAmount` is `bad_payload`, not a route
+    decision."""
+    res = await _jup_get(
+        f"/swap/v1/quote?inputMint={in_mint}&outputMint={out_mint}"
+        f"&amount={amount_raw}&slippageBps={slippage_bps}",
+        lane=lane, priority=priority, purpose="quote", outcome=outcome)
+    if res is not None:
+        value = res.get("outAmount") if isinstance(res, dict) else None
+        valid_amount = (
+            isinstance(value, int) and not isinstance(value, bool)
+            and 0 < value <= 2 ** 64 - 1
+        ) or (
+            isinstance(value, str) and len(value) <= 20
+            and value.isascii() and value.isdigit()
+            and 0 < int(value) <= 2 ** 64 - 1
+        )
+        if not valid_amount:
+            if outcome is not None:
+                outcome["kind"] = "bad_payload"
+            res = None
     jupiter_meter.record("quote", "ok" if res is not None else "failed")
     return res
 
 
-async def roundtrip_pct(mint: str, probe_sol: float = 0.05) -> float | None:
+async def roundtrip_pct(mint: str, probe_sol: float = 0.05, *,
+                        lane: str = DEVELOPER,
+                        priority: str = "normal_position") -> float | None:
     """Honeypot probe using quotes only (nothing is traded, nothing is signed).
 
     Returns % of SOL retained after a hypothetical instant buy+sell.
     None = token not routable yet (unknown), 0 = you could buy but NOT sell.
     """
     lamports = int(probe_sol * 1e9)
-    buy = await jup_quote(SOL_MINT, mint, lamports)
+    buy = await jup_quote(
+        SOL_MINT, mint, lamports, lane=lane, priority=priority)
     out_amount = int(_f((buy or {}).get("outAmount")))
     if not out_amount:
         return None
-    sell = await jup_quote(mint, SOL_MINT, out_amount)
+    sell = await jup_quote(
+        mint, SOL_MINT, out_amount, lane=lane, priority=priority)
     back = int(_f((sell or {}).get("outAmount")))
     if not back:
         return 0.0

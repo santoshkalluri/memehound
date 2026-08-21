@@ -5,15 +5,15 @@ ghost-vs-real A/B scoreboard, the wave radar and its verdicts, the three
 credit governors, and the experiment ledger — everything the strategy
 review reads, live.
 
-Truly passive by construction (audit H3/H4): reads only published files —
-trader_state, ghost_state, waves.json, wave-book, carry files, watch.log
-tail. Never constructs the engine, never opens the ledger history, never
-touches SQLite. One frame costs a handful of small file reads.
+Truly passive by construction (audit H3/H4): reads published files and opens
+the shadow-evidence SQLite authority read-only. It never constructs the engine,
+migrates evidence, or writes trading state.
 """
 from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import time
 
 from rich import box
@@ -238,7 +238,7 @@ def _bar(frac: float, width: int = 12) -> Text:
 
 # ------------------------------------------------------------------ panels
 def _header(data_dir: str, cfg) -> Panel:
-    from .eras import PNL_LABEL, realized_split
+    from .eras import realized_split
     st = _json(os.path.join(data_dir, "trader_state.json"), {})
     day = st.get("day_realized_usd") or 0.0
     pos = st.get("positions") or {}
@@ -247,18 +247,19 @@ def _header(data_dir: str, cfg) -> Panel:
     t.add_column(justify="left")
     t.add_column(justify="center")
     t.add_column(justify="right")
-    # ONE pnl number (owner ruling, final 2026-08-05): the era-2 running
-    # total, labeled simply `pnl`. No dates, no split — the pre-cut book
-    # lives only on page 6's `prior book` line; the why lives in
-    # CHANGELOG/research, never in dashboard copy.
+    # Era 2 used mark-style fills; era 3 books exact route quotes. Keep those
+    # rulers visible as separate totals instead of presenting a blended score.
+    # The pre-cut book still lives only on page 6's `prior book` line.
     split = realized_split(data_dir)
     left = Text.assemble("day ", _money(day))
     if split is None:
         left.append_text(Text.assemble(
             "   lifetime ", _money(_lifetime_realized(data_dir))))
     else:
-        left.append(f"   {PNL_LABEL} ")
-        left.append_text(_money(split["honest_usd"]))
+        left.append("   era2 ")
+        left.append_text(_money(split["era2_usd"]))
+        left.append("   exact ")
+        left.append_text(_money(split["exact_route_usd"]))
     left.append(f"   equity ${eq:,.0f}")
     mid = Text(f"positions {len(pos)}   spent "
                f"{st.get('day_spent_sol', 0):.2f}/"
@@ -330,7 +331,12 @@ def _governors(data_dir: str, cfg) -> Panel:
     # Jupiter: record-only meter, no cap — outside `worst` and the credit
     # estimate (its pool is separate). The middle cell shows the split so a
     # route-stop quote creep is visible at a glance.
-    jup = _json(os.path.join(data_dir, "jupiter-spent.json"), {})
+    # v2 is isolated from any pre-lock process still writing the legacy file.
+    # Keep the fallback only so an older data directory remains readable.
+    jup_v2_path = os.path.join(data_dir, "jupiter-spent-v2.json")
+    jup = _json(jup_v2_path, {})
+    if not os.path.exists(jup_v2_path):
+        jup = _json(os.path.join(data_dir, "jupiter-spent.json"), {})
     if jup.get("calls"):
         jp = jup.get("purposes") or {}
 
@@ -414,9 +420,22 @@ def _waves(data_dir: str, max_rows: int = 6) -> Panel:
 def _experiments(data_dir: str, top_n: int = 12) -> Panel:
     # hit60 alone flatters spike-then-dump signals (inflow showed "70%"
     # while losing 88% of its trades, 2026-07-12): hit4h is the path truth
-    st = _json(os.path.join(data_dir, "trader_state.json"), {})
+    from .shadow_store import ACTIVE_EVIDENCE_ERA, ShadowEvidenceStore
+
+    db_path = os.path.join(data_dir, "shadow-evidence.sqlite")
+    export_path = os.path.join(data_dir, "shadow-scored.jsonl")
+    store = None
+    marks = []
+    try:
+        store = ShadowEvidenceStore(db_path, export_path, writable=False)
+        marks = store.recent_marks(1000, evidence_era=ACTIVE_EVIDENCE_ERA)
+    except (OSError, ValueError, sqlite3.Error):
+        marks = []
+    finally:
+        if store is not None:
+            store.close()
     kinds: dict[str, list] = {}
-    for m in st.get("shadow") or []:
+    for m in marks:
         if m.get("p60") is not None and m.get("p0"):
             kinds.setdefault(m["kind"], []).append(
                 (m["p60"] / m["p0"],
@@ -545,11 +564,12 @@ def service_health_panel(snapshot, scroll: int = 0,
     scroll = max(0, min(int(scroll or 0), max(0, total - limit)))
     shown = rows[scroll:scroll + limit]
     for row in shown:
+        status = str(row.severity).upper()
         table.add_row(
             str(row.name), str(row.expected), str(row.actual),
             str(row.restarts),
             _service_output_age(snapshot.checked_at, row.last_output_at),
-            Text(f"{str(row.severity).upper()}  {row.reason}",
+            Text(f"{status}  {row.reason}",
                  style=status_style.get(row.severity, "white")),
         )
     return Panel(
@@ -560,8 +580,8 @@ def service_health_panel(snapshot, scroll: int = 0,
 
 
 # ------------------------------------------------------------------ frame
-def build_pulse(data_dir: str, cfg, height: int | None = None, health=None,
-                service_scroll: int = 0) -> Layout:
+def build_pulse(data_dir: str, cfg, height: int | None = None,
+                health=None, service_scroll: int = 0) -> Layout:
     """height = console rows; the low panels stretch to fill them so the
     page doesn't render as two islands in a sea of blank space."""
     height = int(height or 42)
@@ -570,7 +590,8 @@ def build_pulse(data_dir: str, cfg, height: int | None = None, health=None,
     root = Layout()
     rows = [Layout(_header(data_dir, cfg), name="header", size=3)]
     if health is not None:
-        rows.append(Layout(service_health_banner(health), name="health", size=1))
+        rows.append(Layout(service_health_banner(health), name="health",
+                           size=1))
         visible = service_viewport_rows(height)
         rows.append(Layout(service_health_panel(
             health, scroll=service_scroll, max_rows=visible),

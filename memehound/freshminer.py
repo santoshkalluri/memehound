@@ -138,10 +138,7 @@ class FreshMiner:
                         price_usd=price, score=55.0, safety=50.0,
                         momentum=55.0)
             tok.sources.add("fresh-cluster")
-            self.trader.shadow.mark("fresh-cluster", tok)
-            m = self.trader.shadow.marks[-1]
-            if m.get("mint") == mint and m["kind"] == "fresh-cluster":
-                m["f"].update(evidence)
+            self.trader.shadow.mark("fresh-cluster", tok, extra=evidence)
         self.log(f"🌱 fresh-cluster {l.symbol or mint}: "
                  f"{dp['fresh']}/{dp['checked']} fresh buyers, "
                  f"{fp['n']} buyers {fp['sol']} SOL in {fp['span_s']:.0f}s")

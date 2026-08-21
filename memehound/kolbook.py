@@ -484,13 +484,13 @@ class KolBook:
             # Never infer success from len(shadow.marks): a full window
             # evicts one row per append, so the length stays flat — that
             # inference silently dropped every attribution for weeks.
-            m = shadow.mark("kol-call", tok)
+            extra = {"kol": handle}
+            xf = self._xfirst_meta.get(mint)
+            if xf:                      # exp 5 join key on the scored mark
+                extra["x_first"] = True
+                extra["x_first_min"] = round((now - xf["t"]) / 60, 1)
+            m = shadow.mark("kol-call", tok, extra=extra)
             if m is not None:
-                m["f"]["kol"] = handle
-                xf = self._xfirst_meta.get(mint)
-                if xf:                  # exp 5 join key on the scored mark
-                    m["f"]["x_first"] = True
-                    m["f"]["x_first_min"] = round((now - xf["t"]) / 60, 1)
                 marked += 1
                 self.calls_marked += 1
                 if audit is not None:

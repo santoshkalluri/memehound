@@ -361,9 +361,10 @@ def test_fresh_green_unaffected_by_armed_knobs(cfg):
     t = make_trader(cfg, tok)
     now = time.time()
     for i in range(8):                       # regime gate: seed a hot streak
-        t.shadow.marks.append({"mint": f"SEED{i}", "symbol": "S",
-                               "kind": "fresh-green", "t0": now - 20000 - i,
-                               "p0": 1.0, "p15": 1.0, "p60": 2.0,
-                               "p240": 2.0, "f": {}})
+        mark = t.shadow.mark_price("fresh-green", f"SEED{i}", "S", 1.0)
+        t.shadow.force_outcome(mark, "p60", price=2.0,
+                               observed_at=now + 3600)
+        t.shadow.force_outcome(mark, "p240", price=2.0,
+                               observed_at=now + 14400)
     run(t.maybe_fresh_green(tok, 80.0))
     assert t.positions["CONV"].reason == "fresh-green"

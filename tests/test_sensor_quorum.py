@@ -28,6 +28,15 @@ def buy(wallet, ts=None, mint="CONV"):
                        token_amount=0.0, sol_amount=1.0, sig="s", ts=ts)
 
 
+def gmgn_buy(wallet, ts=None, mint="CONV", *, sol_amount=999.0,
+             token_amount=999.0):
+    return WalletEvent(
+        wallet=wallet, side="BUY", mint=mint,
+        token_amount=token_amount, sol_amount=sol_amount,
+        sig=f"gmgn-{wallet}", ts=ts, source="gmgn_feed",
+    )
+
+
 def make_trader(cfg, chg_m5=0.0):
     async def resolve(_mint):
         return make_tok(chg_m5=chg_m5)
@@ -52,6 +61,76 @@ def test_sensor_completes_pair_with_a_roster_leader(cfg):
     assert pos.reason == "convergence"
     assert pos.sensor_assisted is True
     assert pos.leader == "ROSTER"                # copied under the proven wallet
+
+
+def test_gmgn_vote_records_pair_but_only_chain_event_can_trigger(cfg):
+    cfg.as_dict()["copy"]["sensor_quorum"] = True
+    t = make_trader(cfg, chg_m5=100.0)
+    now = time.time()
+    run(t.on_wallet_event(buy("ROSTER", now - 60), 80.0,
+                          copy_allowed=True))
+
+    run(t.on_wallet_event(gmgn_buy("WATCH", now), 80.0,
+                          copy_allowed=True, observed_role="roster"))
+
+    assert not t.positions
+    assert t.sensor_buys["CONV"]["WATCH"][1] == 0.0
+    assert t.sensor_roles["CONV"]["WATCH"] == "watcher"
+
+    # The registered GMGN vote may second a later chain-truth roster event.
+    run(t.on_wallet_event(buy("ROSTER", now + 1), 80.0,
+                          copy_allowed=True))
+    assert t.positions["CONV"].leader == "ROSTER"
+    assert t.positions["CONV"].reason == "convergence"
+
+
+def test_gmgn_vote_cannot_open_without_a_roster_leader_even_via_pile_in(cfg):
+    cfg.as_dict()["copy"]["sensor_quorum"] = True
+    cfg.as_dict()["copy"]["conviction_wallets"] = 1
+    cfg.as_dict()["copy"]["conviction_min_roster"] = 0
+    t = make_trader(cfg)
+
+    run(t.on_wallet_event(gmgn_buy("WATCH", time.time()), 80.0,
+                          copy_allowed=True, observed_role="roster"))
+
+    assert not t.positions
+    assert "WATCH" in t.sensor_buys["CONV"]
+
+
+def test_gmgn_vote_does_not_resolve_or_mutate_non_vote_books(cfg):
+    cfg.as_dict()["copy"]["sensor_quorum"] = True
+    calls = []
+
+    async def resolve(mint):
+        calls.append(mint)
+        return make_tok(mint=mint)
+
+    t = Trader(cfg, cfg.data_dir, resolve_token=resolve)
+    run(t.on_wallet_event(gmgn_buy("WATCH", time.time()), 80.0,
+                          copy_allowed=True, observed_role="roster"))
+
+    assert calls == []
+    assert t.sensor_buys["CONV"] == {"WATCH": (t.sensor_buys["CONV"]["WATCH"][0], 0.0)}
+    assert not t.conviction_buys
+    assert not t._hold_flow
+    assert not t._leader_buy_tokens
+
+
+def test_gmgn_sell_cannot_operate_the_exit_ladder(cfg):
+    cfg.as_dict()["copy"]["sensor_quorum"] = True
+    t = make_trader(cfg)
+    now = time.time()
+    run(t.on_wallet_event(buy("ROSTER", now), 80.0, copy_allowed=True))
+    assert "CONV" in t.positions
+    sell = WalletEvent(
+        wallet="ROSTER", side="SELL", mint="CONV", token_amount=1_000,
+        sol_amount=50, sig="gmgn-sell", ts=now + 1, source="gmgn_feed",
+    )
+
+    run(t.on_wallet_event(sell, 80.0, copy_allowed=True,
+                          observed_role="roster"))
+
+    assert "CONV" in t.positions
 
 
 def test_two_sensors_record_but_never_enter(cfg):

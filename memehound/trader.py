@@ -8,36 +8,85 @@ the executor (live.py) — same logic, real fills.
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from decimal import Decimal, InvalidOperation, ROUND_DOWN
 from datetime import date
+from enum import Enum
 
 from .audit import NullAudit, token_snapshot
 from . import learnscore
 from . import moonerscore
 from . import sources as S
+from . import fees as FeesModule
 from .launch import launch_taint
 from .conviction import LIQ_RUG_RATIO, ConvictionEngine
 from .ghost import BLOWOFF_BR, BLOWOFF_TREND, BLOWOFF_VOL5, FEAT_FRESH_S
+from .jupiter_priority import DEVELOPER
 from .models import (Position, SOL_MINT, Token, USDC_MINT, WalletEvent,
                      hands_for_row, is_curve_dex, wallet_tier)
 from .shadow_outcomes import (CHECKPOINTS, DEAD, LIVE_MAX_LATE_S, PENDING,
                               PRICED, UNKNOWN, mark_terminal, normalize_mark,
                               outcome_status, set_outcome,
                               valid_dead_provenance, valid_price)
+from .shadow_store import (ACTIVE_EVIDENCE_ERA, TERMINAL_RETENTION_S,
+                           ShadowEvidenceStore, load_export_tail)
 from .v2gate import BlockedGate
 
 LEDGER = "ledger.jsonl"
 STATE = "trader_state.json"
-# Pricing era (honest-pricing fix, 2026-08-04 — see
-# research/audit-2026-08-03/pricing-truth-verification.md). Era 2: entries
-# book the routed Jupiter price (dual-stamped beside the feed print) and
-# leader-sold/leader-exit closes refresh their price at close time. Every
-# new ledger row carries this stamp; historical rows are labeled by its
-# ABSENCE — history is never rewritten. Era-1 P&L is inflated (entries
-# booked aggregator prints 7-13% below routable on fresh coins).
+
+
+class TraderStateStatus(Enum):
+    VALID = "VALID"
+    MISSING = "MISSING"
+    CORRUPT = "CORRUPT"
+    PARTIAL = "PARTIAL"
+
+
+@dataclass(frozen=True)
+class TraderStateLoad:
+    status: TraderStateStatus
+    detail: str = ""
+    dropped_rows: int = 0
+    quarantine_path: str = ""
+
+
+class PaperExitKind(Enum):
+    """What Jupiter proved for one exact PAPER sell quantity."""
+
+    QUOTE = "quote"
+    NO_ROUTE = "no_route"
+    UNKNOWN = "unknown"
+    INVALID = "invalid"
+
+
+@dataclass(frozen=True)
+class PaperExitQuote:
+    kind: PaperExitKind
+    requested_raw: int = 0
+    sold_qty: float = 0.0
+    out_lamports: int = 0
+    proceeds_usd: float = 0.0
+    fill_price: float = 0.0
+    fee_debit_usd: float = 0.0
+    reason: str = ""
+    evidence: dict | None = None
+# Generic pricing/accounting events remain era 2. Era 3 is component-specific:
+# only a successful PAPER open backed by an exact-size Jupiter quote carries
+# PAPER_ENTRY_PRICING_ERA. Exits, bags, LIVE and non-pricing journal events
+# must not be relabeled by an entry-only change.
 PRICING_ERA = 2
+PAPER_ENTRY_PRICING_ERA = 3
+PAPER_EXIT_PRICING_ERA = 3
+PAPER_EXIT_PROBE_FRACS = (1, 8, 64, 512)
+PAPER_EXIT_RETRY_BASE_S = 30.0
+PAPER_EXIT_RETRY_MAX_S = 15 * 60.0
+LIVE_EXIT_RETRY_BASE_S = 30.0
+LIVE_EXIT_RETRY_MAX_S = 15 * 60.0
+LIVE_EXIT_RETRY_MAX_ATTEMPTS = 8
 SHADOW_MAX = 1000
 # Bag route-probe (money-path fix, 2026-08-05 — Jupiter `/price/v3` does not
 # index most micro-caps, so an absent price was being read as a dead coin and
@@ -59,6 +108,33 @@ STRIKE_WINDOW_S = 7 * 86400
 LEADER_EXIT_FRAC = 0.50         # leader-keep: a >=50% sell of what the leader
                                # bought since our entry = "leader exited"
                                # (mirrors ghost.LEADER_EXIT_FRAC)
+# STALLED MARKET (measured 2026-08-11, the wedged book: 40/40 seats full, no
+# entry in 3h, 382 `no-evictable-slot` refusals). 30 of the 40 positions had
+# ONE distinct price across every sample taken since the daemon came up.
+# Jupiter `/price/v3` returned those exact figures on a read-only check, with
+# `blockId` up to ~10 days behind head and no `priceChange24h` field at all:
+# the pools had genuinely stopped trading. Every judgment exit in the ladder
+# is a function of price, so on a price that cannot move, none of them can
+# ever fire — the 6h max-hold clock removed on 2026-08-09 had been the only
+# thing recycling those seats.
+#
+# This is NOT that clock coming back. An AMM price is a function of the pool's
+# reserves and every swap moves them, so two observations at the IDENTICAL
+# price are evidence that no trade happened in between, exactly as a moving
+# price is evidence that one did. A coin that still trades never accumulates a
+# window here no matter how long it is held; a coin abandoned an hour after we
+# bought it accumulates one immediately. The exit is on the market's death.
+#
+# 12h: the longest quiet spell among the ten positions in that same book whose
+# price WAS still moving was 5.7h (MANLET), so the default sits at ~2.1x the
+# longest observed silence on a coin that later traded. Set exits.stall_exit_h
+# to 0 to switch the rule off entirely.
+STALL_EXIT_H = 12.0
+STALL_EXIT_MIN_SAMPLES = 12     # a proven window needs real observations, not
+                               # two lonely reads either side of a long dark
+STALL_EXIT_MAX_GAP_H = 6.0      # an observation gap wider than this ends the
+                               # walk: past it the silence may be ours, not
+                               # the market's (daemon down, feed lost)
 MAX_UNVALIDATED_EXIT_PRICE_RATIO = 20.0
 GMGN_RUG_RATIO_SOFT = 0.3
 RUGCHECK_SOFT_SCORE = 60.0
@@ -103,6 +179,89 @@ RUG_EXIT_REASONS = frozenset({"rug-risk", "liquidity-rug", "warden-rug",
 # pre-sell stack is dust rounding and closes as before; above it, the
 # tokens are real money and the position stays alive to govern them
 PARTIAL_REMAINDER_MIN_FRAC = 0.005
+
+
+def _strict_uint(value) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) \
+        and value >= 0 else None
+
+
+def _strict_positive_u64(value) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        parsed = value
+    elif (isinstance(value, str) and value.isascii() and value.isdigit()
+          and len(value) <= 20):
+        parsed = int(value)
+    else:
+        return None
+    return parsed if 0 < parsed <= 2 ** 64 - 1 else None
+
+
+def _raw_token_qty(qty: float, decimals: int, *, full: bool = True) -> int:
+    """Convert a held token quantity to the integer Jupiter actually sells."""
+    if (not isinstance(decimals, int) or isinstance(decimals, bool)
+            or not 0 <= decimals <= 18):
+        return 0
+    try:
+        amount = Decimal(str(qty)) * (Decimal(10) ** decimals)
+        if not amount.is_finite() or amount <= 0:
+            return 0
+        rounding = None if full else ROUND_DOWN
+        raw = int(amount.to_integral_value(rounding=rounding))
+    except (InvalidOperation, TypeError, ValueError, OverflowError):
+        return 0
+    return raw if 0 < raw <= 2 ** 64 - 1 else 0
+
+
+def _unique_legacy_raw(qty: float, decimals: int) -> int:
+    """Recover raw units only when one integer can encode the legacy float."""
+    raw = _raw_token_qty(qty, decimals)
+    if raw <= 0:
+        return 0
+    try:
+        qty_float = float(qty)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if not math.isfinite(qty_float):
+        return 0
+    scale = 10 ** decimals
+    if raw / scale != qty_float:
+        return 0
+    # Near the IEEE-754 precision boundary, multiple adjacent raw integers
+    # collapse to the same stored quantity. No choice between them is truth.
+    if raw > 1 and (raw - 1) / scale == qty_float:
+        return 0
+    if raw < 2 ** 64 - 1 and (raw + 1) / scale == qty_float:
+        return 0
+    return raw
+
+
+def _paper_exit_urgency(why: str, fraction: float) -> tuple[int, float]:
+    """Order pending PAPER exits without weakening single-flight closes."""
+    try:
+        fraction = float(fraction)
+    except (TypeError, ValueError, OverflowError):
+        return (0, 0.0)
+    if not math.isfinite(fraction) or fraction <= 0:
+        return (0, 0.0)
+    why = str(why or "")
+    full = fraction >= 1.0
+    if full and why.startswith("manual-"):
+        return (4, 1.0)
+    if full and (why in RUG_EXIT_REASONS or why == "micro-bag-dead"):
+        return (3, 1.0)
+    if full and why == "stop-loss":
+        return (2, 1.0)
+    return (1 if full else 0, min(1.0, fraction))
+
+
+def _paper_exit_supersedes(pending: dict, why: str, fraction: float) -> bool:
+    if not isinstance(pending, dict):
+        return True
+    return _paper_exit_urgency(why, fraction) > _paper_exit_urgency(
+        str(pending.get("reason") or ""), pending.get("fraction") or 0.0)
 
 
 def relook_arm_for(mint: str) -> str:
@@ -175,9 +334,20 @@ def record_path(pos, now: float, price: float):
 class Shadow:
     """Phantom-tracks every signal so the tool can prove (or disprove) itself."""
 
-    def __init__(self, persist_path: str | None = None):
-        self.marks: list[dict] = []
+    def __init__(self, persist_path: str | None = None, *, persist: bool = True):
         self.persist_path = persist_path
+        self.persist = bool(persist)
+        self.passive = bool(persist_path and not self.persist)
+        self.db_path = (os.path.join(os.path.dirname(persist_path),
+                                     "shadow-evidence.sqlite")
+                        if persist_path else None)
+        self.store = (ShadowEvidenceStore(self.db_path, persist_path,
+                                          writable=True)
+                      if persist_path and self.persist else None)
+        self.marks: list[dict] = (
+            self.store.recent_marks(SHADOW_MAX) if self.store
+            else load_export_tail(persist_path, SHADOW_MAX)
+            if self.passive else [])
         # optional Token -> dict provider (Trader.coin_stamps): composite
         # record-only stamps merged into every mark's features. Fail-open —
         # a stamper error must never cost the mark itself.
@@ -193,6 +363,9 @@ class Shadow:
         """Append a finished mark to the evidence file. The RAM window spans
         ~9h at live volume (SHADOW_MAX) — without this, every non-launch
         kind's track record evaporated before weekly reviews could read it."""
+        if self.store is not None:
+            self.store.flush_exports()
+            return
         if not self.persist_path or m.get("_saved"):
             return
         m["_saved"] = 1
@@ -203,15 +376,23 @@ class Shadow:
             pass                    # evidence write never blocks trading
 
     def mark(self, kind: str, tok: Token,
-             extra: dict | None = None) -> dict | None:
+             extra: dict | None = None,
+             observed_at: float | None = None) -> dict | None:
         """Returns the appended mark, or None (dedupe / no price). Callers
         must use the return value — `len(self.marks)` is NOT a success
         signal, because a full window evicts one row per append and the
         length never grows (the kolbook lost every attribution to that)."""
-        now = time.time()
-        for m in self.marks:
-            if m["mint"] == tok.mint and m["kind"] == kind and now - m["t0"] < 6 * 3600:
+        if self.passive:
+            return None
+        now = time.time() if observed_at is None else float(observed_at)
+        if self.store is not None:
+            if not self.persist or self.store.is_duplicate(tok.mint, kind, now):
                 return None
+        else:
+            for m in self.marks:
+                if (m["mint"] == tok.mint and m["kind"] == kind
+                        and now - m["t0"] < 6 * 3600):
+                    return None
         if tok.price_usd:
             # full feature snapshot rides along: this is the training data the
             # learned scorer fits on — recorded from day one
@@ -255,28 +436,41 @@ class Shadow:
                  "p15": None, "p60": None, "p240": None,
                  "f": f}
             normalize_mark(m)
+            if self.store is not None:
+                m = self.store.insert_mark(m)
+                if m is None:
+                    return None
             self.marks.append(m)
             self._evict_if_full()
             return m
         return None
 
     def mark_price(self, kind: str, mint: str, symbol: str, price: float,
-                   extra: dict | None = None) -> dict | None:
+                   extra: dict | None = None,
+                   observed_at: float | None = None) -> dict | None:
         """Bare mark for post-exit paths (no Token in hand): p0 is the given
         price, so p15/p60/p240 vs p0 read directly as 'what happened after
         we sold'. Same dedupe, eviction and return contract as mark()."""
-        if not price:
+        if self.passive or not price:
             return None
-        now = time.time()
-        for m in self.marks:
-            if (m["mint"] == mint and m["kind"] == kind
-                    and now - m["t0"] < 6 * 3600):
+        now = time.time() if observed_at is None else float(observed_at)
+        if self.store is not None:
+            if not self.persist or self.store.is_duplicate(mint, kind, now):
                 return None
+        else:
+            for m in self.marks:
+                if (m["mint"] == mint and m["kind"] == kind
+                        and now - m["t0"] < 6 * 3600):
+                    return None
         m = {"mint": mint, "symbol": symbol, "kind": kind,
              "t0": now, "p0": price,
              "p15": None, "p60": None, "p240": None,
              "f": dict(extra or {})}
         normalize_mark(m)
+        if self.store is not None:
+            m = self.store.insert_mark(m)
+            if m is None:
+                return None
         self.marks.append(m)
         self._evict_if_full()
         return m
@@ -290,9 +484,20 @@ class Shadow:
         marks never rebased carry no p0_src (absence = feed print, same
         labeling convention as the era stamp). Checkpoint fills (p15/p60/
         p240) stay feed-based — they are comparative, all kinds share them."""
-        if not jup_price:
-            return
+        if self.passive or not jup_price:
+            return 0
         now = time.time()
+        if self.store is not None:
+            changed = self.store.rebase(mint, jup_price, now, window_s)
+            changed_set = set(changed)
+            for idx, mark in enumerate(self.marks):
+                if mark.get("mark_id") in changed_set:
+                    refreshed = self.store.get_mark(mark["mark_id"])
+                    mark.clear()
+                    mark.update(refreshed)
+                    self.marks[idx] = mark
+            return len(changed)
+        changed = 0
         for m in self.marks:
             if (m["mint"] == mint and now - m["t0"] <= window_s
                     and m["p15"] is None
@@ -300,9 +505,16 @@ class Shadow:
                 m["f"]["p0_feed"] = m["p0"]
                 m["f"]["p0_src"] = "jup"
                 m["p0"] = jup_price
+                changed += 1
+        return changed
 
     def _evict_if_full(self):
         if len(self.marks) > SHADOW_MAX:
+            if self.store is not None:
+                # SQLite owns every pending checkpoint. RAM is only a recent
+                # compatibility view, so count eviction cannot lose evidence.
+                del self.marks[0]
+                return
             # evict fully-scored oldest first — an unscored mark is the
             # ledger's future evidence and must reach +4h before dropping
             done = [i for i, m in enumerate(self.marks)
@@ -314,17 +526,31 @@ class Shadow:
                 del self.marks[0]
 
     def pending_mints(self) -> set[str]:
+        if self.store is not None:
+            return self.store.pending_mints()
         return {m["mint"] for m in self.marks
                 if any(outcome_status(m, key) == PENDING
                        for key in CHECKPOINTS)}
 
     def fill(self, prices: dict[str, float], *, attempted_mints=None,
              dead_mints=None, source="scanner", observed_at=None) -> int:
+        if self.passive:
+            return 0
         now = time.time() if observed_at is None else float(observed_at)
         attempted = set(prices if attempted_mints is None else attempted_mints)
         dead = set(dead_mints or ())
         if dead and not valid_dead_provenance(source, "verified-no-route"):
             raise ValueError("dead outcomes require verified router provenance")
+        if self.store is not None:
+            if not self.persist:
+                return 0
+            changed = self.store.fill(
+                prices, attempted_mints=attempted, dead_mints=dead,
+                source=source, observed_at=now)
+            self.marks = self.store.recent_marks(SHADOW_MAX)
+            if changed:
+                self.store.flush_exports()
+            return changed
         changed = 0
         for m in self.marks:
             normalize_mark(m)
@@ -365,8 +591,12 @@ class Shadow:
         lands on the spike of a spike-then-dump and held the fresh-green gate
         open at "75%" through the 2026-07-12 relaunch bleed; requiring the 4h
         checkpoint too costs sample lag but reads the path, not the instant."""
+        if self.store is not None:
+            return self.store.recent_hit_rate(kinds, lookback, path_aware)
         rows = sorted((m for m in self.marks
                        if m["kind"] in kinds
+                       and (not self.passive or m.get("evidence_era")
+                            == ACTIVE_EVIDENCE_ERA)
                        and outcome_status(m, "p60") in (PRICED, DEAD)
                        and (not path_aware or outcome_status(m, "p240")
                             in (PRICED, DEAD))),
@@ -381,9 +611,14 @@ class Shadow:
         return hits / len(rows), len(rows)
 
     def stats(self) -> dict:
+        if self.store is not None:
+            return self.store.stats()
         out = {}
-        for kind in sorted({m["kind"] for m in self.marks}):
-            rows = [m for m in self.marks
+        eligible = [m for m in self.marks
+                    if not self.passive or m.get("evidence_era")
+                    == ACTIVE_EVIDENCE_ERA]
+        for kind in sorted({m["kind"] for m in eligible}):
+            rows = [m for m in eligible
                     if m["kind"] == kind
                     and outcome_status(m, "p60") in (PRICED, DEAD)]
             if not rows:
@@ -397,20 +632,148 @@ class Shadow:
             }
         return out
 
+    def amend(self, mark: dict | str | None, extra: dict) -> bool:
+        if self.passive or mark is None:
+            return False
+        mark_id = mark if isinstance(mark, str) else mark.get("mark_id")
+        if self.store is None:
+            if isinstance(mark, dict):
+                mark.setdefault("f", {}).update(extra)
+                return True
+            return False
+        if not mark_id or not self.store.amend(mark_id, extra):
+            return False
+        for idx, cached in enumerate(self.marks):
+            if cached.get("mark_id") == mark_id:
+                refreshed = self.store.get_mark(mark_id)
+                self.marks[idx] = refreshed
+                if isinstance(mark, dict):
+                    mark.clear()
+                    mark.update(refreshed)
+                break
+        return True
+
+    def get_mark(self, mark_id: str) -> dict | None:
+        if self.store is not None:
+            return self.store.get_mark(mark_id)
+        return next((m for m in self.marks if m.get("mark_id") == mark_id), None)
+
+    def get_latest(self, mint: str, kind: str) -> dict | None:
+        if self.store is not None:
+            return self.store.get_latest(mint, kind)
+        rows = [m for m in self.marks
+                if m.get("mint") == mint and m.get("kind") == kind]
+        return max(rows, key=lambda m: m.get("t0", 0)) if rows else None
+
+    def has_recent(self, mint: str, kind: str, since: float) -> bool:
+        if self.store is not None:
+            return self.store.has_recent(mint, kind, since)
+        return any(m.get("mint") == mint and m.get("kind") == kind
+                   and float(m.get("t0") or 0) >= since
+                   and (not self.passive or m.get("evidence_era")
+                        == ACTIVE_EVIDENCE_ERA)
+                   for m in self.marks)
+
+    def migrate_state(self, marks: list[dict]) -> int:
+        if self.passive:
+            return 0
+        if self.store is None:
+            self.marks = [normalize_mark(m) for m in marks][-SHADOW_MAX:]
+            return len(self.marks)
+        if not self.persist:
+            return 0
+        inserted = self.store.migrate_state(marks)
+        self.marks = self.store.recent_marks(SHADOW_MAX)
+        return inserted
+
+    def claim_due(self, *, now: float | None = None, limit: int = 50,
+                  lane: str = "shadow"):
+        if self.store is None:
+            return None
+        return self.store.claim_due(time.time() if now is None else now,
+                                    limit=limit, lane=lane)
+
+    def fill_claim(self, claim_id: str, prices: dict[str, float], *,
+                   attempted_mints=None, dead_mints=None, source="scanner",
+                   observed_at=None) -> int:
+        if self.store is None or not self.persist:
+            return 0
+        now = time.time() if observed_at is None else float(observed_at)
+        changed = self.store.fill_claim(
+            claim_id, prices, attempted_mints=attempted_mints,
+            dead_mints=dead_mints, source=source, observed_at=now)
+        self.marks = self.store.recent_marks(SHADOW_MAX)
+        if changed:
+            self.store.flush_exports()
+        if changed:
+            self.store.prune_terminal(now, TERMINAL_RETENTION_S,
+                                      daily_throttle=True)
+        return changed
+
+    def expire_unattempted(self, *, now: float | None = None) -> int:
+        if self.store is None or not self.persist:
+            return 0
+        now = time.time() if now is None else float(now)
+        changed = self.store.expire_unattempted(now)
+        if changed:
+            self.marks = self.store.recent_marks(SHADOW_MAX)
+            self.store.flush_exports()
+        return changed
+
+    def force_outcome(self, mark: dict | str, checkpoint: str, *, price: float,
+                      observed_at: float) -> bool:
+        if self.passive:
+            return False
+        mark_id = mark if isinstance(mark, str) else mark.get("mark_id")
+        if self.store is None or not mark_id:
+            if isinstance(mark, dict):
+                set_outcome(mark, checkpoint, PRICED, price=price,
+                            source="test", observed_at=observed_at)
+                return True
+            return False
+        ok = self.store.force_outcome(mark_id, checkpoint, price=price,
+                                      observed_at=observed_at)
+        self.marks = self.store.recent_marks(SHADOW_MAX)
+        return ok
+
+    def flush_exports(self) -> int:
+        return self.store.flush_exports() if self.store is not None else 0
+
+    def prune_terminal(self, *, now: float | None = None,
+                       retention_s: float = TERMINAL_RETENTION_S) -> int:
+        if self.store is None or not self.persist:
+            return 0
+        return self.store.prune_terminal(
+            time.time() if now is None else float(now), retention_s)
+
+    def close(self):
+        if self.store is not None:
+            self.store.close()
+
 
 class Trader:
     def __init__(self, cfg, data_dir: str, executor=None,
-                 resolve_token=None, log=None, clusters=None, audit=None):
+                 resolve_token=None, log=None, clusters=None, audit=None,
+                 *, persist: bool = True):
         self.cfg = cfg
+        # Must be known BEFORE _load(): a passive dashboard may observe crash
+        # intents, but only the watch daemon is allowed to reconcile or write.
+        self.persist = bool(persist)
         self.executor = executor            # None = paper trading
         self.resolve_token = resolve_token  # async mint -> Token (deep check)
+        # App wires Rpc.mint_info. Legacy bags without a captured decimals
+        # stamp must resolve this authoritatively; guessing 6 can quote the
+        # wrong quantity by 1,000x.
+        self.mint_info = None
+        self.price_observer = None       # daemon-only passive candle sink
         self.log = log or (lambda *_: None)
         self.clusters = clusters            # Clusters or None
         self.audit = audit or NullAudit()
         self.data_dir = data_dir
         self.positions: dict[str, Position] = {}
         self.closed: list[Position] = []
-        self.shadow = Shadow(os.path.join(data_dir, "shadow-scored.jsonl"))
+        self.shadow = Shadow(os.path.join(data_dir, "shadow-scored.jsonl"),
+                             persist=self.persist)
         from .insiderflow import InsiderFlow     # holder-table flow tracker
         self.insiderflow = InsiderFlow(
             os.path.join(data_dir, "insider-flow.json"))
@@ -441,7 +804,7 @@ class Trader:
         # (mooner_score / whale_flow / launch_taint / pro_buyers_30m) —
         # one injection point instead of touching each mark call site
         self.shadow.stamper = self.coin_stamps
-        if getattr(cfg.exits, "whale_contract", False):
+        if self.persist and getattr(cfg.exits, "whale_contract", False):
             # two-contract exit system clock: starts the first time the
             # daemon runs with the flag on. The verdict date is FIXED at
             # 2026-08-18 — aligned with the pre-registered mooner re-run
@@ -490,6 +853,9 @@ class Trader:
         # Jupiter quote, cached so an event-driven close moments later reuses
         # the freshest realizable price instead of a second fetch (era 2)
         self._route_px: dict[str, tuple[float, float]] = {}
+        # Whole-position quotes supplied by the Jupiter priority loop. The
+        # route-stop consumes these only when quantity and age still match.
+        self._primed_route_quotes: dict[str, tuple[int, dict, float]] = {}
         self.recently_closed: dict[str, float] = {}
         # post-rug re-buy ban: mint -> [close_ts, exit_reason]. A rug-class
         # exit (RUG_EXIT_REASONS) bans re-buying the mint for
@@ -559,7 +925,10 @@ class Trader:
         # classes separately (total keeps carrying BOTH for equity math)
         self.bag_realized_third_strike = 0.0
         self._hold_flow: dict[str, dict] = {}   # mint -> wallet -> [bought, net]
-        self.persist = True         # False = CLI one-shot beside the daemon          # mint -> closed ts
+        # Stable live-operation IDs already reflected in trader_state.json.
+        # This is the exactly-once fence for a restart after state save but
+        # before the operation journal's final `booked` fsync.
+        self._live_booked_ops: set[str] = set()
         self._regime_ok = True                                # log transitions once
         self.conv_scores: dict[str, float] = {}              # mint -> live conviction
         self.equity: list = []                                # [(ts, total pnl usd)]
@@ -586,11 +955,13 @@ class Trader:
         self.day = str(date.today())
         self.day_spent_sol = 0.0
         self.day_realized_usd = 0.0
+        # Included in PAPER reporting, excluded from the LIVE loss breaker.
+        self.day_paper_bag_realized_usd = 0.0
         self.overall_spent_sol = 0.0
         self.overall_spent_usd = 0.0
         self.consec_losses = 0
         self.cooldown_until = 0.0
-        self._load()
+        self.state_load = self._load()
 
     # ------------------------------------------------------------ persistence
 
@@ -656,42 +1027,299 @@ class Trader:
         wallets = getattr(self.cfg.copy, "banned_leaders", None) or ()
         return bool(wallet) and wallet in wallets
 
-    def _load(self):
+    def _quarantine_state(self, path: str, detail: str,
+                          status: TraderStateStatus,
+                          dropped_rows: int = 0) -> TraderStateLoad:
+        writer = self.persist
+        stamp = time.strftime("%Y%m%d%H%M%S") + f"-{time.time_ns() % 1_000_000_000:09d}"
+        quarantine = path + ".quarantine-" + stamp
+        if writer:
+            try:
+                with open(path, "rb") as src:
+                    payload = src.read()
+                fd = os.open(quarantine,
+                             os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    with os.fdopen(fd, "wb") as dst:
+                        dst.write(payload)
+                        dst.flush()
+                        os.fsync(dst.fileno())
+                except BaseException:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    raise
+                os.chmod(quarantine, 0o600)
+            except OSError:
+                quarantine = ""
+        else:
+            quarantine = ""
+        self.persist = False
+        warning = (f"STATE INTEGRITY {status.value}: {detail}; "
+                   "PERSISTENCE DISABLED until deliberate acknowledgement")
+        self.log(f"⛔ {warning}")
+        if writer:
+            try:
+                os.makedirs(self.data_dir, exist_ok=True)
+                warning_path = os.path.join(
+                    self.data_dir, "state-integrity-warnings.jsonl")
+                fd = os.open(warning_path,
+                             os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                with os.fdopen(fd, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"t": round(time.time(), 3),
+                                         "status": status.value,
+                                         "detail": detail,
+                                         "warning": warning,
+                                         "quarantine": os.path.basename(
+                                             quarantine) if quarantine else "",
+                                         "persistence": "disabled"}) + "\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.chmod(warning_path, 0o600)
+            except OSError:
+                pass
+        return TraderStateLoad(status, detail, dropped_rows, quarantine)
+
+    def _warn_missing_state(self) -> TraderStateLoad:
+        detail = f"{STATE} is missing; paper mode starts fresh"
+        warning = (f"STATE INTEGRITY MISSING: {detail}; live trading remains "
+                   "blocked until deliberate initialization")
+        self.log(f"⚠ {warning}")
+        if self.persist:
+            try:
+                os.makedirs(self.data_dir, exist_ok=True)
+                path = os.path.join(self.data_dir,
+                                    "state-integrity-warnings.jsonl")
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+                             0o600)
+                with os.fdopen(fd, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"t": round(time.time(), 3),
+                                         "status": "MISSING",
+                                         "detail": detail,
+                                         "warning": warning,
+                                         "persistence":
+                                         "enabled-paper-only"}) + "\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+        return TraderStateLoad(TraderStateStatus.MISSING, detail)
+
+    @staticmethod
+    def _position_row_valid(row, *, closed: bool = False) -> bool:
+        if not isinstance(row, dict):
+            return False
+        try:
+            mint = str(row["mint"])
+            entry = float(row["entry_price"])
+            qty = float(row["qty"])
+            sol = float(row["sol_in"])
+            usd = float(row["usd_in"])
+            decimals = int(row.get("decimals", 6))
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return False
+        return bool(mint and all(math.isfinite(value)
+                                 for value in (entry, qty, sol, usd))
+                    and entry > 0 and qty >= (0 if closed else 0)
+                    and (closed or qty > 0) and sol >= 0 and usd >= 0
+                    and 0 <= decimals <= 18)
+
+    @staticmethod
+    def _finite_state_number(value) -> bool:
+        return (isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and math.isfinite(float(value)))
+
+    @classmethod
+    def _malformed_auxiliary_state(cls, st: dict) -> list[str]:
+        """Validate persisted governor state before any of it is hydrated.
+
+        These collections feed timestamp comparisons and arithmetic during
+        construction. Treating one malformed nested value as a harmless
+        default can retain a position while silently losing its safety state,
+        so the whole snapshot is partial instead.
+        """
+        bad = []
+
+        def values_are_numbers(name: str) -> None:
+            value = st.get(name)
+            if value is not None and any(
+                    not cls._finite_state_number(item)
+                    for item in value.values()):
+                bad.append(name)
+
+        for name in ("conv", "relook_last", "conviction_last",
+                     "fresh_symbol_block"):
+            values_are_numbers(name)
+
+        explore = st.get("explore_counts")
+        if explore is not None and any(
+                not isinstance(value, int) or isinstance(value, bool)
+                or value < 0 for value in explore.values()):
+            bad.append("explore_counts")
+
+        for name in ("strike_opens", "fade_losses"):
+            groups = st.get(name)
+            if groups is not None and any(
+                    not isinstance(rows, list)
+                    or any(not cls._finite_state_number(item) for item in rows)
+                    for rows in groups.values()):
+                bad.append(name)
+
+        holder_hist = st.get("holder_hist")
+        if holder_hist is not None and any(
+                not isinstance(rows, list)
+                or any(not isinstance(row, list) or len(row) != 2
+                       or not cls._finite_state_number(row[0])
+                       or not isinstance(row[1], int)
+                       or isinstance(row[1], bool) or row[1] < 0
+                       for row in rows)
+                for rows in holder_hist.values()):
+            bad.append("holder_hist")
+
+        leader_stats = st.get("leader_stats")
+        if leader_stats is not None and any(
+                not isinstance(rows, list)
+                or any(not isinstance(row, list) or len(row) != 2
+                       or not cls._finite_state_number(row[0])
+                       or not cls._finite_state_number(row[1])
+                       for row in rows)
+                for rows in leader_stats.values()):
+            bad.append("leader_stats")
+
+        rug_banned = st.get("rug_banned")
+        if rug_banned is not None and any(
+                not isinstance(row, list) or len(row) != 2
+                or not cls._finite_state_number(row[0])
+                or not isinstance(row[1], str)
+                for row in rug_banned.values()):
+            bad.append("rug_banned")
+
+        live_ops = st.get("live_booked_ops")
+        if live_ops is not None and any(
+                not isinstance(operation_id, str) or not operation_id
+                for operation_id in live_ops):
+            bad.append("live_booked_ops")
+
+        equity = st.get("equity")
+        if equity is not None and any(
+                not isinstance(row, list) or len(row) != 2
+                or not cls._finite_state_number(row[0])
+                or not cls._finite_state_number(row[1])
+                for row in equity):
+            bad.append("equity")
+
+        shadow = st.get("shadow")
+        if shadow is not None and any(not isinstance(row, dict)
+                                      for row in shadow):
+            bad.append("shadow")
+
+        integer_fields = ("relook_count", "conviction_count", "accum_count",
+                          "consec_losses")
+        for name in integer_fields:
+            value = st.get(name)
+            if (value is not None
+                    and (not isinstance(value, int) or isinstance(value, bool)
+                         or value < 0)):
+                bad.append(name)
+        numeric_fields = ("day_spent_sol", "day_realized_usd",
+                          "day_paper_bag_realized_usd",
+                          "overall_spent_sol", "overall_spent_usd",
+                          "cooldown_until", "bag_realized_total",
+                          "bag_realized_third_strike")
+        for name in numeric_fields:
+            value = st.get(name)
+            if value is not None and not cls._finite_state_number(value):
+                bad.append(name)
+
+        return sorted(set(bad))
+
+    def _load(self) -> TraderStateLoad:
         path = os.path.join(self.data_dir, STATE)
         if not os.path.exists(path):
-            return
+            return self._warn_missing_state()
         try:
             with open(path, encoding="utf-8") as f:
                 st = json.load(f)
-        except (OSError, ValueError):
-            return
+        except OSError as exc:
+            return self._quarantine_state(
+                path, f"state read failed: {exc}", TraderStateStatus.CORRUPT)
+        except (TypeError, ValueError, json.JSONDecodeError) as exc:
+            return self._quarantine_state(
+                path, f"invalid JSON: {exc}", TraderStateStatus.CORRUPT)
+        if not isinstance(st, dict):
+            return self._quarantine_state(
+                path, "state top-level value is not an object",
+                TraderStateStatus.CORRUPT)
+        if "positions" not in st or "closed" not in st:
+            return self._quarantine_state(
+                path, "state must explicitly contain positions and closed",
+                TraderStateStatus.PARTIAL, 1)
+        raw_positions = st["positions"]
+        raw_closed = st["closed"]
+        if not isinstance(raw_positions, dict) or not isinstance(raw_closed, list):
+            return self._quarantine_state(
+                path, "positions must be an object and closed must be an array",
+                TraderStateStatus.PARTIAL, 1)
+        dict_fields = ("conv", "explore_counts", "relook_last",
+                       "conviction_last", "micro_bags", "strike_opens",
+                       "holder_hist", "leader_stats", "fresh_symbol_block",
+                       "fade_losses", "rug_banned")
+        list_fields = ("shadow", "equity", "live_booked_ops")
+        malformed_aux = [name for name in dict_fields
+                         if name in st and not isinstance(st[name], dict)]
+        malformed_aux += [name for name in list_fields
+                          if name in st and not isinstance(st[name], list)]
+        if not malformed_aux:
+            malformed_aux = self._malformed_auxiliary_state(st)
+        if malformed_aux:
+            return self._quarantine_state(
+                path, "malformed state field(s): " + ",".join(malformed_aux),
+                TraderStateStatus.PARTIAL, len(malformed_aux))
         bad = 0
-        for m, p in (st.get("positions") or {}).items():
+        for m, p in raw_positions.items():
             try:
+                if not self._position_row_valid(p) or str(p.get("mint")) != str(m):
+                    raise ValueError("invalid position row")
                 self.positions[m] = Position.from_dict(p)
             except (TypeError, ValueError):
                 bad += 1
-        for p in (st.get("closed") or [])[-200:]:
+        parsed_closed = []
+        for p in raw_closed:
             try:
-                self.closed.append(Position.from_dict(p))
+                if not self._position_row_valid(p, closed=True):
+                    raise ValueError("invalid closed row")
+                parsed_closed.append(Position.from_dict(p))
             except (TypeError, ValueError):
                 bad += 1
         if bad:
-            # keep evidence before any save() overwrites the file
-            try:
-                import shutil
-                shutil.copyfile(path, path + ".bak")
-            except OSError:
-                pass
-            self.log(f"⚠️ {bad} unreadable row(s) in trader state — backed up "
-                     f"to {STATE}.bak")
-        self.shadow.marks = [normalize_mark(m)
-                             for m in st.get("shadow", []) or []]
+            self.positions.clear()
+            self.closed.clear()
+            load = self._quarantine_state(
+                path, f"{bad} unreadable position or closed row(s)",
+                TraderStateStatus.PARTIAL, bad)
+            return load
+        else:
+            self.closed.extend(parsed_closed[-200:])
+            load = TraderStateLoad(TraderStateStatus.VALID,
+                                   "state parsed with zero dropped rows")
+        # SQLite is authoritative. Legacy state rows are imported once by
+        # fingerprint; passive dashboards never migrate or write.
+        self.shadow.migrate_state(st.get("shadow", []) or [])
         self.equity = st.get("equity", []) or []
         self.conv_scores = st.get("conv", {}) or {}
+        self._live_booked_ops = set(st.get("live_booked_ops") or [])
+        day_bag_split_missing = (
+            st.get("day") == str(date.today())
+            and "day_paper_bag_realized_usd" not in st)
         if st.get("day") == str(date.today()):
             self.day_spent_sol = st.get("day_spent_sol", 0.0)
             self.day_realized_usd = st.get("day_realized_usd", 0.0)
+            if "day_paper_bag_realized_usd" in st:
+                self.day_paper_bag_realized_usd = float(
+                    st.get("day_paper_bag_realized_usd") or 0.0)
             # daily probe budgets only carry over WITHIN the same day — a
             # fresh day resets them (handled in _rollover for a live roll)
             self.relook_count = int(st.get("relook_count", 0) or 0)
@@ -769,7 +1397,17 @@ class Trader:
         self.rug_banned = {m: v for m, v in self.rug_banned.items()
                            if self.rug_ban_left_s(m) > 0}
         # heal any close that crashed between its ledger row and save()
-        self._reconcile_close_intents()
+        if self.persist and self.executor is None:
+            self._reconcile_close_intents()
+        if day_bag_split_missing:
+            self.day_paper_bag_realized_usd = \
+                self._paper_bag_realized_for_day(self.day)
+        migrated = (self._migrate_legacy_paper_inventory()
+                    if self.persist and self.executor is None else False)
+        if (self.persist and self.executor is None
+                and (migrated or day_bag_split_missing)):
+            self.save()
+        return load
 
     def save(self):
         """Atomic: write tmp + rename, so a crash mid-write can never leave a
@@ -779,11 +1417,11 @@ class Trader:
         os.makedirs(self.data_dir, exist_ok=True)
         st = {"positions": {m: p.as_dict() for m, p in self.positions.items()},
               "closed": [p.as_dict() for p in self.closed[-200:]],
-              "shadow": self.shadow.marks,
               "equity": self.equity[-288:],
               "conv": self.conv_scores,
               "day": self.day, "day_spent_sol": self.day_spent_sol,
               "day_realized_usd": self.day_realized_usd,
+              "day_paper_bag_realized_usd": self.day_paper_bag_realized_usd,
               "overall_spent_sol": self.overall_spent_sol,
               "overall_spent_usd": self.overall_spent_usd,
               "consec_losses": self.consec_losses,
@@ -810,13 +1448,24 @@ class Trader:
               "accum_count": self.accum_count,
               "holder_hist": {m: v for m, v in self.holder_hist.items()
                               if m in self.positions and v},
+              "live_booked_ops": sorted(self._live_booked_ops),
               "rug_banned": {m: v for m, v in self.rug_banned.items()
                              if self.rug_ban_left_s(m) > 0}}
         path = os.path.join(self.data_dir, STATE)
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(st, f, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, path)
+        try:
+            dfd = os.open(self.data_dir, os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass
         self.insiderflow.save()         # holder-flow state, own file
 
 
@@ -931,6 +1580,23 @@ class Trader:
             found = found or f_found
         return (total, today_total) if found else None
 
+    def _paper_bag_realized_for_day(self, day: str) -> float:
+        """Recover the PAPER-bag share of a legacy mixed daily accumulator."""
+        total = 0.0
+        for row in self._iter_ledger_rows():
+            if (row.get("kind") != "close" or row.get("mode") != "PAPER"
+                    or not row.get("bag_kind")):
+                continue
+            try:
+                ts = float(row.get("t") or 0.0)
+                pnl = float(row.get("pnl_usd_exact",
+                                    row.get("pnl_usd") or 0.0))
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if ts and time.strftime("%Y-%m-%d", time.localtime(ts)) == day:
+                total += pnl
+        return total
+
     def _ledger_trade_rows(self) -> list[dict]:
         """All open/close rows across ledger files, per-file cached on
         (mtime, size) — the dashboard asks for these every frame and was
@@ -1012,6 +1678,13 @@ class Trader:
         even when a scan-cycle timeout cancels us on the fee await — the
         position is already booked, and a booked trade with no ledger row
         permanently undercounts lifetime realized P&L."""
+        # A confirmed live fill has already changed the wallet.  From the first
+        # local mutation through ledger + state + operation fence there may be
+        # no await point where task cancellation can persist half the booking.
+        # Priority-fee telemetry is optional; chain fee is already in the fill.
+        if fields.get("operation_id"):
+            self.journal(kind, prio_fee=None, **fields)
+            return
         import asyncio
         try:
             fee = await self._prio_fee()
@@ -1032,6 +1705,25 @@ class Trader:
             return await asyncio.wait_for(self.fees.recommended(), timeout=2.5)
         except Exception:
             return None
+
+    async def _paper_network_fee(self, quote: dict) -> tuple[int, dict | None]:
+        """Chain fee for one PAPER leg. Policy lives in fees.PaperFeeModel.
+
+        By default nothing is built and nothing is sent: the unsigned-build
+        probe cannot succeed (the payer funds neither side of the swap) and
+        failed on 30 of 30 live attempts, so the leg is charged the measured
+        constant. The probe is still available behind
+        `fees.paper_fee_simulate`, and a real build still wins when it works.
+        """
+        model = FeesModule.PaperFeeModel(self.cfg)
+        payload = model.simulation_payload(quote)
+        if payload is None:
+            return model.charge()
+        try:
+            built = await S.jup_swap(payload)
+        except Exception as exc:
+            built = {"simulationError": f"{type(exc).__name__}: {exc}"}
+        return model.charge(built, attempted=True)
 
     def _cohort_stamp(self, leader: str) -> str:
         """The leader's source cohort for the ledger row (C5), or "".
@@ -1059,10 +1751,24 @@ class Trader:
         # era boundary (2026-08-04): every row written after the honest-
         # pricing cut carries the era stamp; prior rows are labeled by its
         # absence. History is never rewritten.
+        # fee stamp (2026-08-11): pricing_era was being read as the fee
+        # discriminator and is 86% wrong for it — era 3 opened at 03:29 and
+        # fees at 14:36, so 119 of 139 era-3 closes never paid one. Rows
+        # written while the fee model is active say so themselves. Stamped
+        # only when active, so rows from a fee-free deployment keep their
+        # exact historical shape. History is never rewritten.
         row = {"t": round(time.time(), 1), "kind": kind,
-               "pricing_era": PRICING_ERA, **fields}
+               "pricing_era": PRICING_ERA,
+               **({"fee_era": FeesModule.FEE_MODEL}
+                  if FeesModule.PaperFeeModel(self.cfg).enabled else {}),
+               **fields}
         with open(path, "a", encoding="utf-8") as f:
             f.write(json.dumps(row) + "\n")
+            if (fields.get("operation_id")
+                    or fields.get("exit_pricing_era")
+                    == PAPER_EXIT_PRICING_ERA):
+                f.flush()
+                os.fsync(f.fileno())
         self.audit.write("trade", kind, decision=kind, **fields)
 
     # ------------------------------------------- close-intent crash journal
@@ -1070,21 +1776,24 @@ class Trader:
     def _intent_path(self) -> str:
         return os.path.join(self.data_dir, "close-intents.jsonl")
 
-    def _intent_open(self, close_id: str, mint: str):
+    def _intent_open(self, close_id: str, mint: str,
+                     entity: str = "position") -> bool:
         """Durable marker BEFORE the ledger append (go-live gate #3): a
         crash between the ledger row and save() leaves this unresolved, and
         startup reconciles the close exactly-once instead of letting the
         stale position book a second time."""
         if not self.persist:
-            return
+            return True
         try:
             with open(self._intent_path(), "a", encoding="utf-8") as f:
                 f.write(json.dumps({"id": close_id, "mint": mint,
+                                    "entity": entity,
                                     "t": round(time.time(), 1)}) + "\n")
                 f.flush()
                 os.fsync(f.fileno())
+            return True
         except OSError:
-            pass                  # bookkeeping must never block a close
+            return False
 
     def _intent_done(self, close_id: str):
         if not self.persist:
@@ -1132,26 +1841,149 @@ class Trader:
             for cid, intent in unresolved.items():
                 row = rows_by_id.get(cid)
                 mint = intent.get("mint")
+                if (row is not None and not row.get("operation_id")
+                        and row.get("exit_pricing_era")
+                        != PAPER_EXIT_PRICING_ERA):
+                    # Exact PAPER replay begins at era 3. Older rows lack the
+                    # raw-unit evidence needed to distinguish before/after
+                    # state and must never mutate either positions or bags.
+                    continue
+                if intent.get("entity") == "bag":
+                    if row is None:
+                        continue
+                    bag = self.micro_bags.get(mint)
+                    remaining = float(row.get("remaining_qty") or 0.0)
+                    pre_qty = float(row.get("pre_qty") or 0.0)
+                    # Atomic state is either entirely before or entirely after
+                    # the ledger row. A matching remainder proves save() won
+                    # and only the done marker was lost.
+                    if bag is None:
+                        continue
+                    current = float(bag.get("qty") or 0.0)
+                    row_pre_raw = _strict_uint(row.get("pre_raw"))
+                    row_remaining_raw = _strict_uint(row.get("remaining_raw"))
+                    current_raw = _strict_uint(bag.get("qty_raw"))
+                    already_applied = (
+                        current_raw is not None and row_remaining_raw is not None
+                        and current_raw == row_remaining_raw)
+                    before_state = (
+                        current_raw is not None and row_pre_raw is not None
+                        and current_raw == row_pre_raw)
+                    if already_applied or (
+                            current_raw is None
+                            and math.isclose(current, remaining, rel_tol=0,
+                                             abs_tol=1e-12)):
+                        continue
+                    if not before_state and not (
+                            current_raw is None
+                            and math.isclose(current, pre_qty, rel_tol=0,
+                                             abs_tol=1e-12)):
+                        self.log(f"⛔ bag close reconcile mismatch {mint}: "
+                                 f"state={current} pre={pre_qty} "
+                                 f"remaining={remaining}")
+                        continue
+                    pnl = float(row.get("pnl_usd_exact",
+                                        row.get("pnl_usd") or 0.0))
+                    if remaining <= 0:
+                        self.micro_bags.pop(mint, None)
+                    else:
+                        bag["qty"] = remaining
+                        if row_remaining_raw is not None:
+                            bag["qty_raw"] = row_remaining_raw
+                        bag.pop("paper_exit_pending", None)
+                    self.bag_realized_total += pnl
+                    if row.get("bag_kind") == "third-strike":
+                        self.bag_realized_third_strike += pnl
+                    row_day = time.strftime(
+                        "%Y-%m-%d", time.localtime(float(row.get("t") or 0)))
+                    if row_day == self.day:
+                        self.day_realized_usd += pnl
+                        self.day_paper_bag_realized_usd += pnl
+                    healed += 1
+                    self.log(f"🩹 reconciled crashed bag close "
+                             f"{row.get('symbol')} ({cid}): booked once")
+                    continue
                 pos = self.positions.get(mint)
                 if row is None or pos is None:
                     continue
-                pnl = float(row.get("pnl_usd") or 0.0)
+                operation_id = str(row.get("operation_id") or "")
+                if operation_id and operation_id in self._live_booked_ops:
+                    # State save won the race; only the non-fsynced done marker
+                    # was lost. The durable operation fence proves this close is
+                    # already reflected, so replaying it would double-sell.
+                    continue
+                if row.get("exit_pricing_era") == PAPER_EXIT_PRICING_ERA:
+                    try:
+                        pre_qty = float(row["pre_qty"])
+                        remaining_qty = float(row["remaining_qty"])
+                        current_qty = float(pos.qty)
+                    except (KeyError, TypeError, ValueError, OverflowError):
+                        self.log(f"⛔ PAPER close reconcile lacks exact "
+                                 f"quantity evidence {mint} ({cid})")
+                        continue
+                    row_pre_raw = _strict_uint(row.get("pre_raw"))
+                    row_remaining_raw = _strict_uint(row.get("remaining_raw"))
+                    evidence = (pos.evidence
+                                if isinstance(pos.evidence, dict) else {})
+                    current_raw = _strict_uint(evidence.get("paper_qty_raw"))
+                    already_applied = (
+                        current_raw is not None and row_remaining_raw is not None
+                        and current_raw == row_remaining_raw)
+                    before_state = (
+                        current_raw is not None and row_pre_raw is not None
+                        and current_raw == row_pre_raw)
+                    if already_applied or (
+                            current_raw is None
+                            and math.isclose(current_qty, remaining_qty,
+                                             rel_tol=0, abs_tol=1e-12)):
+                        # State save won; only the non-fsynced done marker was
+                        # lost. Replaying filled_qty would sell it twice.
+                        continue
+                    if not before_state and not (
+                            current_raw is None
+                            and math.isclose(current_qty, pre_qty, rel_tol=0,
+                                             abs_tol=1e-12)):
+                        self.log(f"⛔ PAPER close reconcile mismatch {mint}: "
+                                 f"state={current_qty} pre={pre_qty} "
+                                 f"remaining={remaining_qty}")
+                        continue
+                pnl = float(row.get("pnl_usd_exact",
+                                    row.get("pnl_usd") or 0.0))
                 frac = float(row.get("fraction") or 1.0)
                 fill = float(row.get("price") or 0.0)
                 pos.realized_usd += pnl
-                if frac >= 1.0:
+                exact_qty = (row.get("filled_qty")
+                             if (row.get("operation_id")
+                                 or row.get("exit_pricing_era")
+                                 == PAPER_EXIT_PRICING_ERA) else None)
+                booked_full = row.get("booked_full")
+                if booked_full is True or (exact_qty is None and frac >= 1.0):
                     pos.qty = 0.0
                     pos.closed = float(row.get("t") or time.time())
                     pos.exit_price = fill
                     pos.exit_reason = row.get("reason") or "reconciled"
                     self.closed.append(self.positions.pop(mint))
                     self.recently_closed[mint] = pos.closed
+                elif exact_qty is not None:
+                    pos.qty = max(0.0, pos.qty - float(exact_qty))
+                    if (row.get("exit_pricing_era") == PAPER_EXIT_PRICING_ERA
+                            and isinstance(pos.evidence, dict)):
+                        remaining_raw = _strict_uint(row.get("remaining_raw"))
+                        if remaining_raw is not None:
+                            pos.evidence["paper_qty_raw"] = remaining_raw
                 else:
                     pos.qty *= max(0.0, 1.0 - frac)
+                bag_snapshot = row.get("bag_snapshot")
+                if (row.get("exit_pricing_era") == PAPER_EXIT_PRICING_ERA
+                        and isinstance(bag_snapshot, dict)
+                        and bag_snapshot.get("mint") == mint):
+                    self.micro_bags[mint] = dict(bag_snapshot)
                 row_day = time.strftime(
                     "%Y-%m-%d", time.localtime(float(row.get("t") or 0)))
-                if row_day == str(date.today()):
+                if row_day == self.day:
                     self.day_realized_usd += pnl
+                if operation_id:
+                    self._live_booked_ops.add(operation_id)
                 healed += 1
                 self.log(f"🩹 reconciled crashed close "
                          f"{row.get('symbol')} ({cid}): booked once, "
@@ -1160,15 +1992,158 @@ class Trader:
                                  decision="healed",
                                  reason=row.get("reason") or "",
                                  evidence={"close_id": cid, "pnl_usd": pnl,
-                                           "fraction": frac})
+                                           "fraction": frac,
+                                           "filled_qty": exact_qty})
+        # State must become durable BEFORE the only replay instruction is
+        # removed. A second crash between heal and save must leave the intent
+        # available for the next restart, never resurrect already-ledgered qty.
+        if healed:
+            self.save()
         if self.persist and (opened or done):
             try:                       # compact: everything above is handled
                 with open(self._intent_path(), "w", encoding="utf-8") as f:
                     f.write("")
+                    f.flush()
+                    os.fsync(f.fileno())
             except OSError:
                 pass
-        if healed:
-            self.save()
+
+    def _ledger_has_operation(self, operation_id: str) -> bool:
+        return any(row.get("operation_id") == operation_id
+                   for row in self._iter_ledger_rows())
+
+    async def recover_live_operation(self, operation: dict) -> bool:
+        """Apply one confirmed chain fill to the book exactly once.
+
+        The executor has already verified the signature and parsed wallet
+        balance deltas from the confirmed transaction.  This method owns only
+        the local ledger/state half of the transaction.
+        """
+        operation_id = str(operation.get("id") or "")
+        if not operation_id or operation.get("state") != "confirmed":
+            return False
+        if operation_id in self._live_booked_ops:
+            # A close-intent restart healer may have applied the ledger row to
+            # state before the executor sees the still-confirmed operation.
+            # Advance the immutable wallet post-state before it can be marked
+            # booked; this is idempotent when the baseline already won.
+            if (self.executor is not None
+                    and hasattr(self.executor, "advance_integrity")):
+                self.executor.advance_integrity(operation_id)
+            return True
+        fill = operation.get("observed_fill")
+        context = operation.get("context")
+        if not isinstance(fill, dict) or not isinstance(context, dict):
+            return False
+        try:
+            qty = float(fill["qty"])
+            sol = float(fill["sol"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return False
+        if (fill.get("src") != "chain" or not math.isfinite(qty) or qty <= 0
+                or not math.isfinite(sol) or sol < 0):
+            return False
+        if operation.get("side") == "SELL":
+            mint = str(operation.get("mint") or "")
+            pos = self.positions.get(mint)
+            if pos is None:
+                return False
+            recovered_fill = {**fill, "operation_id": operation_id}
+            if self._live_sell_fill_error(
+                    recovered_fill, pos, operation, require_operation=True):
+                return False
+        if (self.executor is not None
+                and hasattr(self.executor, "validate_integrity_transition")):
+            self.executor.validate_integrity_transition(operation_id)
+        if operation.get("side") == "BUY":
+            return self._recover_live_buy(operation, qty, sol)
+        if operation.get("side") == "SELL":
+            return await self._close(
+                mint, context.get("price"),
+                str(context.get("why") or "live-recovery"),
+                float(context.get("sol_price") or 0.0),
+                float(context.get("fraction") or 1.0),
+                bool(context.get("force", False)),
+                str(context.get("price_src") or "chain"),
+                _recovery_operation=operation)
+        return False
+
+    def _recover_live_buy(self, operation: dict, qty: float, sol: float) -> bool:
+        operation_id = str(operation["id"])
+        mint = str(operation.get("mint") or "")
+        context = operation["context"]
+        try:
+            sol_price = float(context.get("sol_price") or 0.0)
+            usd_in = sol * sol_price
+            entry = usd_in / qty if qty else 0.0
+            symbol = str(context.get("symbol") or mint[:8])
+        except (TypeError, ValueError):
+            return False
+        if not mint or entry <= 0:
+            return False
+        existing = self.positions.get(mint)
+        try:
+            wallet_token_raw = _strict_uint(
+                operation["observed_fill"]["wallet_post_token_raw"])
+        except (KeyError, TypeError):
+            return False
+        if wallet_token_raw is None:
+            return False
+        if existing is not None:
+            total = existing.qty + qty
+            existing.entry_price = (
+                existing.entry_price * existing.qty + usd_in) / total
+            existing.qty = total
+            existing.sol_in += sol
+            existing.usd_in += usd_in
+            existing.evidence["live_operation_id"] = operation_id
+            existing.evidence["wallet_token_raw"] = wallet_token_raw
+        else:
+            evidence = dict(context.get("evidence") or {})
+            evidence["live_operation_id"] = operation_id
+            evidence["wallet_token_raw"] = wallet_token_raw
+            self.positions[mint] = Position(
+                mint=mint, symbol=symbol, entry_price=entry,
+                feed_price=float(context.get("feed_price") or 0.0),
+                price_src=str(context.get("price_src") or "live-fill"),
+                qty=qty, sol_in=sol, usd_in=usd_in,
+                opened=float(operation.get("created_at") or time.time()),
+                reason=str(context.get("reason") or "live-recovery"),
+                leader=str(context.get("leader") or ""), peak_price=entry,
+                decimals=int(context.get("decimals") or 6),
+                pair_address=str(context.get("pair_address") or ""),
+                entry_liq=float(context.get("entry_liq") or 0.0),
+                entry_score=float(context.get("entry_score") or 0.0),
+                entry_confluence=int(context.get("entry_confluence") or 0),
+                entry_confl=str(context.get("entry_confl") or ""),
+                size_mult=float(context.get("size_mult") or 1.0),
+                evidence=evidence,
+                relook_arm=str(context.get("relook_arm") or ""))
+        operation_t = float((operation.get("observed_fill") or {}).get(
+                            "block_time")
+                            or operation.get("confirmed_at")
+                            or operation.get("created_at") or time.time())
+        operation_day = time.strftime("%Y-%m-%d", time.localtime(operation_t))
+        if operation_day == self.day:
+            self.day_spent_sol += sol
+        self.overall_spent_sol += sol
+        self.overall_spent_usd += usd_in
+        if not self._ledger_has_operation(operation_id):
+            self.journal(
+                "open", mint=mint, symbol=symbol, sol=sol, price=entry,
+                qty=qty, reason=str(context.get("reason") or "live-recovery"),
+                feed_price=float(context.get("feed_price") or 0.0),
+                price_src="live-fill", mode="LIVE", fill_src="chain",
+                signature=operation.get("signature") or "",
+                operation_id=operation_id, recovered=True, t=operation_t)
+        self._live_booked_ops.add(operation_id)
+        if (self.executor is not None
+                and hasattr(self.executor, "advance_integrity")):
+            self.executor.advance_integrity(operation_id)
+        self.save()
+        self.log(f"🩹 reconciled live BUY {symbol} ({operation_id[:8]}): "
+                 "wallet, ledger and position now agree")
+        return True
 
     def _graveyard_append(self, mint: str, symbol: str, qty: float,
                           booked_usd: float, why: str):
@@ -1196,6 +2171,7 @@ class Trader:
             self.day = today
             self.day_spent_sol = 0.0
             self.day_realized_usd = 0.0
+            self.day_paper_bag_realized_usd = 0.0
             self.relook_count = 0          # daily probe budgets reset with
             self.explore_counts = {}       # the trading day
             self.conviction_count = 0
@@ -1217,7 +2193,9 @@ class Trader:
             # be measured — halt entries instead of trading with the meter off
             # (feeds die during exactly the market stress that needs the limit)
             return "sol price unavailable"
-        if self.day_realized_usd / sol_price <= -b.max_daily_loss_sol:
+        live_day_realized = (self.day_realized_usd
+                             - self.day_paper_bag_realized_usd)
+        if live_day_realized / sol_price <= -b.max_daily_loss_sol:
             return "daily loss limit hit"
         if self.consec_losses >= b.max_consecutive_losses:
             return "consecutive losses"
@@ -1250,7 +2228,7 @@ class Trader:
         c = self.cfg.copy
         live = int(getattr(c, "max_open_positions", 6))
         if self.executor is None:
-            return int(getattr(c, "paper_max_open_positions", live))
+            return min(live, int(getattr(c, "paper_max_open_positions", live)))
         return live
 
     # ------------------------------------------------------------ sizing
@@ -2015,9 +2993,8 @@ class Trader:
                 "dev_still_holding": dev.get("still_holding"),
                 "x_mentions_1h": xh.get("mentions_1h"),
                 "x_authors_1h": xh.get("authors_1h"),
-                "x_heat": xh.get("x_heat")})
-            if self.shadow.marks:
-                self.shadow.marks[-1]["f"]["hold_share"] = round(share, 2)
+                "x_heat": xh.get("x_heat"),
+                "hold_share": round(share, 2)})
             # ---- refusal-only entry gates (2026-07-29; knob 0 = off) ----
             # The mark above stays: the signal keeps being scored so the
             # gates' counterfactual is measurable against the audit skips.
@@ -2449,25 +3426,115 @@ class Trader:
             self.strike_opens.pop(mint, None)
         return len(hits) >= n
 
-    def _evict_strike_bags_for(self, mint: str):
+    def _paper_bag_choice(self, pos: Position, why: str,
+                          fraction: float) -> tuple[float, str] | None:
+        """Choose a retained bag without mutating the position."""
+        if (fraction < 1.0 or why in RUG_EXIT_REASONS
+                or pos.mint in self.micro_bags or pos.qty <= 0):
+            return None
+        ecfg = self.cfg.exits
+        bag_liq = float(getattr(ecfg, "micro_bag_liq_max", 0) or 0)
+        micro_ok = (bag_liq > 0
+                    and (getattr(pos, "entry_liq", 0) or 0) < bag_liq)
+        ts_frac = float(getattr(ecfg, "third_strike_bag_frac", 0) or 0)
+        strike_ok = (ts_frac > 0 and why != "stop-loss"
+                     and self.third_strike_flagged(pos.mint))
+        if not micro_ok and not strike_ok:
+            return None
+        micro_frac = float(getattr(ecfg, "micro_bag_frac", 0.12))
+        if strike_ok and (not micro_ok or ts_frac >= micro_frac):
+            frac, kind = ts_frac, "third-strike"
+        else:
+            frac, kind = micro_frac, "micro"
+        return (frac, kind) if 0 < frac < 1 else None
+
+    @staticmethod
+    def _normalize_position_paper_raw(pos: Position) -> tuple[int, bool]:
+        if (not isinstance(pos.decimals, int) or isinstance(pos.decimals, bool)
+                or not 0 <= pos.decimals <= 18):
+            return 0, False
+        evidence = pos.evidence if isinstance(pos.evidence, dict) else {}
+        exact = _strict_positive_u64(evidence.get("paper_qty_raw"))
+        if exact is not None:
+            normalized = exact / (10 ** pos.decimals)
+            changed = pos.qty != normalized
+            pos.qty = normalized
+            return exact, changed
+        raw = _raw_token_qty(pos.qty, pos.decimals, full=False)
+        if raw <= 0:
+            return 0, False
+        if not isinstance(pos.evidence, dict):
+            pos.evidence = {}
+        pos.evidence["paper_qty_raw"] = raw
+        pos.qty = raw / (10 ** pos.decimals)
+        return raw, True
+
+    @staticmethod
+    def _normalize_bag_paper_raw(bag: dict, decimals: int) -> tuple[int, bool]:
+        if (not isinstance(decimals, int) or isinstance(decimals, bool)
+                or not 0 <= decimals <= 18):
+            return 0, False
+        exact = _strict_positive_u64(bag.get("qty_raw"))
+        if exact is not None:
+            normalized = exact / (10 ** decimals)
+            changed = float(bag.get("qty") or 0.0) != normalized
+            bag["qty"] = normalized
+            return exact, changed
+        raw = _raw_token_qty(float(bag.get("qty") or 0.0), decimals,
+                             full=False)
+        if raw <= 0:
+            return 0, False
+        bag["qty_raw"] = raw
+        bag["qty"] = raw / (10 ** decimals)
+        return raw, True
+
+    def _migrate_legacy_paper_inventory(self) -> bool:
+        if self.executor is not None:
+            return False
+        changed = False
+        for pos in self.positions.values():
+            evidence = pos.evidence if isinstance(pos.evidence, dict) else {}
+            if (evidence.get("live_operation_id")
+                    or _strict_uint(evidence.get("wallet_token_raw")) is not None):
+                continue
+            _raw, migrated = self._normalize_position_paper_raw(pos)
+            changed = changed or migrated
+        for bag in self.micro_bags.values():
+            decimals = bag.get("decimals")
+            if (not isinstance(decimals, int) or isinstance(decimals, bool)
+                    or not 0 <= decimals <= 18):
+                continue
+            _raw, migrated = self._normalize_bag_paper_raw(bag, decimals)
+            changed = changed or migrated
+        return changed
+
+    def _position_paper_raw(self, pos: Position) -> int:
+        raw, migrated = self._normalize_position_paper_raw(pos)
+        if migrated:
+            self.save()
+        return raw
+
+    async def _evict_strike_bags_for(self, mint: str,
+                                     sol_price: float) -> bool:
         """Cap the third-strike bag population before keeping a new one:
         at exits.third_strike_max_bags, the lowest-marked bag (tie: oldest)
         books out at its last print so the population can't balloon."""
         cap = int(getattr(self.cfg.exits, "third_strike_max_bags", 25) or 0)
         if cap <= 0:
-            return
-        haircut = self.cfg.copy.sim_haircut_pct / 100.0
+            return True
         while True:
             strikes = [(m, b) for m, b in self.micro_bags.items()
                        if b.get("kind") == "third-strike" and m != mint]
             if len(strikes) < cap:
-                return
+                return True
             m, b = min(strikes, key=lambda kv: (
                 float(kv[1].get("qty") or 0.0)
                 * float(kv[1].get("last_px") or 0.0),
                 float(kv[1].get("t") or 0.0)))
-            self._close_micro_bag(m, float(b.get("last_px") or 0.0),
-                                  "micro-bag-evicted", haircut)
+            if not await self.close_micro_bag_fraction(
+                    m, float(b.get("last_px") or 0.0),
+                    "micro-bag-evicted", 1.0, sol_price=sol_price):
+                return False
 
     def fade_churn_blocked(self, mint: str) -> bool:
         """True when this mint has eaten fade_churn_max_losses losing
@@ -2746,6 +3813,12 @@ class Trader:
         """Returns True when a position was actually booked (or a live race
         merged) — callers audit their `enter` on the RESULT, so a gate
         refusal in here can no longer print phantom enter rows."""
+        if (self.executor is not None
+                and getattr(self.executor, "integrity_verified", True) is False):
+            self._log_once(("live-integrity-entry", tok.mint),
+                           f"⛔ live entry blocked {tok.symbol}: state "
+                           "integrity has not been verified")
+            return False
         self._rollover()
         # post-rug re-buy ban — FIRST, above every override: a mint that
         # exited via a rug-class reason may not be re-bought by ANY lane
@@ -2812,6 +3885,102 @@ class Trader:
             self._opening.discard(tok.mint)
             self.day_reserved_sol = max(0.0, self.day_reserved_sol - sol)
 
+    async def _paper_entry_fill(self, tok: Token, sol: float,
+                                sol_price: float) -> dict | None:
+        """Price one PAPER buy from a fresh quote for its exact SOL size."""
+        requested_raw = int(sol * 1e9)
+        if requested_raw <= 0 or not sol_price:
+            return None
+        outcome = {}
+        quote = await S.jup_quote(
+            SOL_MINT, tok.mint, requested_raw,
+            self.cfg.copy.slippage_bps, lane=DEVELOPER,
+            priority="actual_trade", outcome=outcome)
+        if not isinstance(quote, dict):
+            self.log(f"⛔ PAPER BUY skipped {tok.symbol}: exact Jupiter quote "
+                     f"unavailable ({outcome.get('kind', 'unknown')})")
+            self.audit.write(
+                "trade", "paper_entry_quote_unavailable", mint=tok.mint,
+                decision="skip", reason=outcome.get("kind", "unknown"),
+                evidence={"requested_in_raw": requested_raw,
+                          "requested_sol": sol})
+            return None
+
+        def raw_amount(value) -> int | None:
+            if isinstance(value, int) and not isinstance(value, bool):
+                return value if 0 < value <= 2 ** 64 - 1 else None
+            if (isinstance(value, str) and len(value) <= 20
+                    and value.isascii() and value.isdigit()):
+                parsed = int(value)
+                return parsed if 0 < parsed <= 2 ** 64 - 1 else None
+            return None
+
+        quoted_in = raw_amount(quote.get("inAmount"))
+        out_raw = raw_amount(quote.get("outAmount"))
+        decimals = tok.decimals
+        if (quoted_in != requested_raw or out_raw is None
+                or not isinstance(decimals, int) or isinstance(decimals, bool)
+                or not 0 <= decimals <= 18):
+            self.log(f"⛔ PAPER BUY skipped {tok.symbol}: invalid exact-quote "
+                     "evidence")
+            self.audit.write(
+                "trade", "paper_entry_quote_invalid", mint=tok.mint,
+                decision="skip", reason="invalid-quote-evidence",
+                evidence={"requested_in_raw": requested_raw,
+                          "quoted_in_raw": quoted_in,
+                          "out_amount_raw": out_raw,
+                          "decimals": decimals})
+            return None
+
+        fee_lamports, fee_evidence = await self._paper_network_fee(quote)
+        qty = out_raw / (10 ** decimals)
+        sol_in = sol + fee_lamports / 1e9
+        usd_in = sol_in * sol_price
+        entry = usd_in / qty if qty else 0.0
+        if not qty or not entry or not math.isfinite(entry):
+            return None
+
+        route_labels = []
+        for leg in quote.get("routePlan") or []:
+            if not isinstance(leg, dict):
+                continue
+            swap = leg.get("swapInfo")
+            if not isinstance(swap, dict):
+                continue
+            label = swap.get("label") or swap.get("ammKey")
+            if isinstance(label, str) and label and label not in route_labels:
+                route_labels.append(label[:128])
+            if len(route_labels) >= 16:
+                break
+
+        evidence = {
+            "source": "jupiter-swap-v1-quote",
+            "quoted_at": round(time.time(), 3),
+            "requested_in_raw": requested_raw,
+            "requested_sol": sol,
+            "out_amount_raw": out_raw,
+            "out_decimals": decimals,
+            "slippage_bps": self.cfg.copy.slippage_bps,
+        }
+        impact = quote.get("priceImpactPct")
+        if isinstance(impact, (str, int, float)) and not isinstance(impact, bool):
+            evidence["price_impact_pct"] = str(impact)[:64]
+        if route_labels:
+            evidence["route_labels"] = route_labels
+        context_slot = quote.get("contextSlot")
+        if isinstance(context_slot, int) and not isinstance(context_slot, bool):
+            evidence["context_slot"] = context_slot
+        time_taken = quote.get("timeTaken")
+        if (isinstance(time_taken, (int, float))
+                and not isinstance(time_taken, bool)
+                and math.isfinite(float(time_taken))):
+            evidence["time_taken"] = float(time_taken)
+        if fee_evidence is not None:
+            evidence["network_fee"] = fee_evidence
+        return {"qty": qty, "sol_in": sol_in, "usd_in": usd_in,
+                "entry_price": entry,
+                "evidence": evidence}
+
     async def _open(self, tok: Token, sol: float, reason: str,
                     leader: str, sol_price: float) -> bool:
         # v2 seam #1: rug-lineage vetoes are token-level and shared by EVERY
@@ -2837,7 +4006,9 @@ class Trader:
         price = feed_price
         price_src = "feed-fallback"
         if price:
-            jup = (await S.jup_prices([tok.mint])).get(tok.mint, 0.0)
+            jup = (await S.jup_prices(
+                [tok.mint], lane=DEVELOPER,
+                priority="actual_trade")).get(tok.mint, 0.0)
             # parasite guard, unchanged: a parasite pool's fantasy tick must
             # never become an entry (observed: feed $1.43 vs real $0.0004 —
             # a 3600x phantom that booked a guaranteed "loss")
@@ -2863,6 +4034,7 @@ class Trader:
                 # same honest base (their src stamped; feed p0 kept beside)
                 self.shadow.rebase_entry_mark(tok.mint, jup)
         fill = None
+        wallet_post_raw = None
         if self.executor is not None:
             # fail CLOSED: real money never buys a mint whose authorities we
             # could not affirmatively verify — an RPC outage must not read as
@@ -2877,11 +4049,38 @@ class Trader:
                                  evidence={"entry_reason": reason,
                                            "token": token_snapshot(tok)})
                 return False
-            ok, detail, fill = await self.executor.buy(tok, sol)
+            live_context = {
+                "symbol": tok.symbol, "reason": reason, "leader": leader,
+                "sol_price": sol_price, "feed_price": feed_price or 0.0,
+                "price_src": price_src, "decimals": tok.decimals,
+                "pair_address": tok.pair_address,
+                "entry_liq": tok.liquidity_usd, "entry_score": tok.score,
+                "entry_confluence": tok.confluence,
+                "entry_confl": tok.confl,
+                "size_mult": self.lane_size_mult(
+                    reason == "convergence", leader),
+                "evidence": {"token": token_snapshot(tok)},
+            }
+            if hasattr(self.executor, "journal"):
+                ok, detail, fill = await self.executor.buy(
+                    tok, sol, context=live_context)
+            else:
+                ok, detail, fill = await self.executor.buy(tok, sol)
             if not ok:
                 self.log(f"❌ live buy failed {tok.symbol}: {detail}")
                 self.journal("live_buy_failed", mint=tok.mint, error=str(detail))
                 return False
+            operation_id = str((fill or {}).get("operation_id") or "")
+            wallet_post_raw = _strict_uint(
+                (fill or {}).get("wallet_post_token_raw"))
+            if operation_id and wallet_post_raw is None:
+                self.log(f"⛔ live buy evidence invalid {tok.symbol}: exact "
+                         "post-token balance is required")
+                return False
+            if (operation_id
+                    and hasattr(self.executor,
+                                "validate_integrity_transition")):
+                self.executor.validate_integrity_transition(operation_id)
             if tok.mint in self.positions:
                 # lost a race during the buy (unreachable via open()'s
                 # _inflight guard) — merge the real fill, never orphan tokens
@@ -2895,16 +4094,31 @@ class Trader:
                 pos.qty = total
                 pos.sol_in += fill["sol"]
                 pos.usd_in += add_usd
+                if wallet_post_raw is not None:
+                    pos.evidence["wallet_token_raw"] = wallet_post_raw
                 self.day_spent_sol += fill["sol"]
                 self.overall_spent_sol += fill["sol"]
                 self.overall_spent_usd += add_usd
                 self.log(f"⚠️ duplicate {tok.symbol} entry race — merged fill "
                          f"into open position")
                 self.journal("live_buy_merged", mint=tok.mint, sig=detail,
-                             qty=fill["qty"], sol=fill["sol"])
+                             qty=fill["qty"], sol=fill["sol"],
+                             **({"operation_id": fill.get("operation_id")}
+                                if fill.get("operation_id") else {}))
+                operation_id = str(fill.get("operation_id") or "")
+                if operation_id:
+                    self._live_booked_ops.add(operation_id)
+                    if hasattr(self.executor, "advance_integrity"):
+                        self.executor.advance_integrity(operation_id)
                 self.save()
+                if operation_id:
+                    try:
+                        self.executor.mark_booked(operation_id)
+                    except Exception as exc:
+                        self.log(f"⚠ live BUY merge booked but recovery "
+                                 f"journal remains pending: {exc}")
                 return True
-        haircut = self.cfg.copy.sim_haircut_pct / 100.0
+        entry_quote = None
         if fill is not None:
             # LIVE: cost basis is the chain truth — what was actually paid for
             # what actually arrived. The feed print and sim haircut stay out
@@ -2916,17 +4130,32 @@ class Trader:
             if not usd_in and price:      # SOL price feed down: routed price
                 usd_in = qty * price      # is the best USD basis left
             entry = usd_in / qty if qty else 0.0
+        elif self.executor is None:
+            paper_fill = await self._paper_entry_fill(tok, sol, sol_price)
+            if paper_fill is None:
+                return False
+            paper_sol_in = paper_fill.get("sol_in", sol)
+            fee_sol = max(0.0, paper_sol_in - sol)
+            projected = self.day_spent_sol + self.day_reserved_sol + fee_sol
+            if projected > self._day_budget_allowance() + 1e-12:
+                self.audit.write(
+                    "trade", "paper_entry_fee_over_budget", mint=tok.mint,
+                    decision="skip", reason="network-fee-exceeds-headroom",
+                    evidence={"total_sol": paper_sol_in,
+                              "projected_sol": projected,
+                              "day_spent_sol": self.day_spent_sol,
+                              "budget_sol": self._day_budget_allowance()})
+                return False
+            sol = paper_sol_in
+            qty = paper_fill["qty"]
+            usd_in = paper_fill["usd_in"]
+            entry = paper_fill["entry_price"]
+            entry_quote = paper_fill["evidence"]
+            price_src = "jupiter-exact-quote"
         else:
-            # PAPER: the haircut stays ON TOP of the routed price. jup_prices
-            # is Jupiter's small-notional routed price, not an our-size
-            # quote, so the 1.5% still covers exactly what it always claimed
-            # to: our size impact, fees and fill latency (the slippage study
-            # measured our round-trip AMM cost under the 3% both-sides
-            # envelope). No double count — the routed print contains none of
-            # our own impact.
-            entry = price * (1 + haircut)
-            usd_in = sol * sol_price
-            qty = usd_in / entry if entry else 0.0
+            # A live executor returning success without a chain fill is not a
+            # paper trade. The real executor rejects this before reaching here.
+            return False
         if not qty or not entry:
             return False
         # evidence-card blob: what was KNOWN at this moment, persisted so the
@@ -2958,12 +4187,24 @@ class Trader:
             # that n=12 sample toward a possible exit-evidence leg
             "x_heat": self.xheat.snapshot(tok.mint) or None,
         }
+        if entry_quote is not None:
+            evidence["entry_quote"] = entry_quote
+            evidence["entry_pricing_era"] = PAPER_ENTRY_PRICING_ERA
+            # Float qty is display/accounting convenience, not token-unit
+            # authority. Preserve Jupiter's integer output for every future
+            # partial, bag split, crash replay, and exact-size sell quote.
+            evidence["paper_qty_raw"] = entry_quote["out_amount_raw"]
+        operation_id = str((fill or {}).get("operation_id") or "")
+        if operation_id:
+            evidence["live_operation_id"] = operation_id
+            evidence["wallet_token_raw"] = wallet_post_raw
         # composite record-only stamps (mooner score / whale flow / launch
         # taint / pro buyers) — same provider the shadow marks ride
         evidence.update(self.coin_stamps(tok))
         pos = Position(mint=tok.mint, symbol=tok.symbol, entry_price=entry,
                        feed_price=feed_price or 0.0, price_src=price_src,
-                       qty=qty, sol_in=sol, usd_in=usd_in, opened=time.time(),
+                       qty=qty, sol_in=sol, usd_in=usd_in,
+                       opened=float((fill or {}).get("block_time") or time.time()),
                        reason=reason, leader=leader, peak_price=entry,
                        decimals=tok.decimals, pair_address=tok.pair_address,
                        entry_liq=tok.liquidity_usd, entry_score=tok.score,
@@ -3000,7 +4241,10 @@ class Trader:
                            leader=leader,
                            hands=leader_hands,
                            leader_tokens=seed[0])
-        self.day_spent_sol += sol
+        fill_t = float((fill or {}).get("block_time") or time.time())
+        fill_day = time.strftime("%Y-%m-%d", time.localtime(fill_t))
+        if fill is None or fill_day == self.day:
+            self.day_spent_sol += sol
         self.overall_spent_sol += sol
         self.overall_spent_usd += usd_in
         mode = "LIVE" if self.executor else "PAPER"
@@ -3013,10 +4257,17 @@ class Trader:
                  f"{sol:.3f} SOL @ ${entry:.8f} ({reason})")
         await self._journal_trade("open", mint=tok.mint, symbol=tok.symbol,
                                   sol=sol, price=entry, qty=qty, reason=reason,
-                                  # dual stamp (era 2): booked beside the old
-                                  # print, with how the booking was sourced
+                                  # Keep the feed/source audit pair; only a
+                                  # proven PAPER exact quote overrides the
+                                  # generic era with its entry component era.
                                   feed_price=feed_price or 0.0,
                                   price_src=price_src,
+                                  **({"entry_quote": entry_quote,
+                                      "entry_pricing_era":
+                                      PAPER_ENTRY_PRICING_ERA,
+                                      "pricing_era":
+                                      PAPER_ENTRY_PRICING_ERA}
+                                     if entry_quote is not None else {}),
                                   # C5: the leader's source cohort rides
                                   # every copy open row (verdict instrument)
                                   **({"leader": leader,
@@ -3027,11 +4278,303 @@ class Trader:
                                   # eat the experiment again
                                   **({"x_first": True} if pos.x_first
                                      else {}),
-                                  mode=mode, fill_src=(fill or {}).get("src"))
+                                  mode=mode, fill_src=(fill or {}).get("src"),
+                                  **({"operation_id": operation_id,
+                                      "signature": detail,
+                                      **({"t": fill_t}
+                                         if (fill or {}).get("block_time")
+                                         else {})}
+                                     if operation_id else {}))
+        if operation_id:
+            self._live_booked_ops.add(operation_id)
+            if hasattr(self.executor, "advance_integrity"):
+                self.executor.advance_integrity(operation_id)
         self.save()
+        if operation_id:
+            try:
+                self.executor.mark_booked(operation_id)
+            except Exception as exc:
+                self.log(f"⚠ live BUY booked but recovery journal remains "
+                         f"pending: {exc}")
         return True
 
     # ------------------------------------------------------------ exits
+
+    @staticmethod
+    def _quote_route_evidence(quote: dict) -> dict:
+        labels = []
+        for leg in quote.get("routePlan") or []:
+            swap = leg.get("swapInfo") if isinstance(leg, dict) else None
+            if not isinstance(swap, dict):
+                continue
+            label = swap.get("label") or swap.get("ammKey")
+            if isinstance(label, str) and label and label not in labels:
+                labels.append(label[:128])
+            if len(labels) >= 16:
+                break
+        evidence = {}
+        if labels:
+            evidence["route_labels"] = labels
+        impact = quote.get("priceImpactPct")
+        if isinstance(impact, (str, int, float)) and not isinstance(impact, bool):
+            evidence["price_impact_pct"] = str(impact)[:64]
+        slot = quote.get("contextSlot")
+        if isinstance(slot, int) and not isinstance(slot, bool) and slot >= 0:
+            evidence["context_slot"] = slot
+        return evidence
+
+    async def _paper_exit_quote(self, mint: str, qty: float, decimals: int,
+                                sol_price: float, requested_raw: int | None = None,
+                                *, trigger_price: float = 0.0) -> PaperExitQuote:
+        """Return executable truth for exactly ``qty`` PAPER tokens.
+
+        A smaller successful rung proves only that the coin is thin. It never
+        prices the requested larger sale. Zero is allowed only after every
+        descending rung returns Jupiter's typed no-route answer and a strict
+        SOL->USDC control quote proves the service itself is healthy.
+        """
+        del trigger_price  # display/decision context, never execution truth
+        try:
+            sol_price = float(sol_price)
+        except (TypeError, ValueError, OverflowError):
+            sol_price = 0.0
+        if (not isinstance(decimals, int) or isinstance(decimals, bool)
+                or not 0 <= decimals <= 18):
+            return PaperExitQuote(
+                PaperExitKind.INVALID, reason="invalid-token-decimals",
+                evidence={"qty": qty, "decimals": decimals})
+        if requested_raw is None:
+            requested_raw = _raw_token_qty(qty, decimals)
+        else:
+            requested_raw = _strict_positive_u64(requested_raw) or 0
+        if (requested_raw <= 0 or not math.isfinite(sol_price)
+                or sol_price <= 0):
+            return PaperExitQuote(
+                PaperExitKind.INVALID, requested_raw=requested_raw,
+                reason="invalid-quantity-decimals-or-sol-price",
+                evidence={"qty": qty, "decimals": decimals,
+                          "sol_price": sol_price})
+
+        attempted = []
+        for divisor in PAPER_EXIT_PROBE_FRACS:
+            raw = requested_raw if divisor == 1 else requested_raw // divisor
+            if raw <= 0 or raw in attempted:
+                continue
+            attempted.append(raw)
+            outcome = {}
+            try:
+                quote = await S.jup_quote(
+                    mint, SOL_MINT, raw, self.cfg.copy.slippage_bps,
+                    lane=DEVELOPER, priority="actual_trade", outcome=outcome)
+            except Exception as exc:
+                return PaperExitQuote(
+                    PaperExitKind.UNKNOWN, requested_raw=requested_raw,
+                    reason=f"quote-exception:{type(exc).__name__}",
+                    evidence={"requested_raw": requested_raw,
+                              "attempted_raw": attempted})
+
+            if isinstance(quote, dict):
+                quoted_in = _strict_positive_u64(quote.get("inAmount"))
+                out = _strict_positive_u64(quote.get("outAmount"))
+                if quoted_in != raw or out is None:
+                    return PaperExitQuote(
+                        PaperExitKind.INVALID, requested_raw=requested_raw,
+                        reason="invalid-quote-evidence",
+                        evidence={"requested_raw": requested_raw,
+                                  "rung_raw": raw,
+                                  "quoted_in_raw": quoted_in,
+                                  "out_amount_lamports": out,
+                                  "outcome": str(outcome.get("kind") or "")})
+                fee_lamports, fee_evidence = \
+                    await self._paper_network_fee(quote)
+                sold_qty = raw / (10 ** decimals)
+                net_out = out - fee_lamports
+                proceeds = max(0, net_out) / 1e9 * sol_price
+                fee_debit = max(0, -net_out) / 1e9 * sol_price
+                fill = proceeds / sold_qty
+                if (not math.isfinite(sold_qty) or sold_qty <= 0
+                        or not math.isfinite(proceeds) or proceeds < 0
+                        or not math.isfinite(fee_debit) or fee_debit < 0
+                        or not math.isfinite(fill) or fill < 0):
+                    return PaperExitQuote(
+                        PaperExitKind.INVALID, requested_raw=requested_raw,
+                        reason="nonfinite-derived-quote-values")
+                evidence = {
+                    "source": "jupiter-swap-v1-quote",
+                    "quoted_at": round(time.time(), 3),
+                    "requested_raw": raw,
+                    "in_amount_raw": quoted_in,
+                    "out_amount_lamports": out,
+                    "net_out_lamports": net_out,
+                    "fee_debit_usd": fee_debit,
+                    "decimals": decimals,
+                    "sol_price": sol_price,
+                    "slippage_bps": self.cfg.copy.slippage_bps,
+                    **self._quote_route_evidence(quote),
+                }
+                if fee_evidence is not None:
+                    evidence["network_fee"] = fee_evidence
+                if net_out <= 0:
+                    # price 0.0 has meant "dead coin / no route" for the whole
+                    # life of this ledger, and analysis reads it that way. A
+                    # dust exit whose gross proceeds are below the fee books
+                    # the same 0.0 for an unrelated reason — 3 of the first 20
+                    # fee-bearing closes did, one on 10 lamports of gross. Say
+                    # which is which in the row itself.
+                    evidence["zero_price_reason"] = "fee-exceeds-proceeds"
+                if raw != requested_raw:
+                    evidence["original_requested_raw"] = requested_raw
+                    evidence["partial_route"] = True
+                    evidence["attempted_raw"] = attempted
+                return PaperExitQuote(
+                    PaperExitKind.QUOTE, requested_raw=raw,
+                    sold_qty=sold_qty, out_lamports=out,
+                    proceeds_usd=proceeds, fill_price=fill,
+                    fee_debit_usd=fee_debit,
+                    evidence=evidence)
+
+            if outcome.get("kind") != "no_route":
+                return PaperExitQuote(
+                    PaperExitKind.UNKNOWN, requested_raw=requested_raw,
+                    reason=str(outcome.get("kind") or "quote-unavailable"),
+                    evidence={"requested_raw": requested_raw,
+                              "attempted_raw": attempted})
+
+        control_raw = 10 ** 9
+        control_outcome = {}
+        try:
+            control = await S.jup_quote(
+                SOL_MINT, USDC_MINT, control_raw,
+                self.cfg.copy.slippage_bps, lane=DEVELOPER,
+                priority="actual_trade", outcome=control_outcome)
+        except Exception as exc:
+            control = None
+            control_outcome["kind"] = f"exception:{type(exc).__name__}"
+        control_in = (_strict_positive_u64(control.get("inAmount"))
+                      if isinstance(control, dict) else None)
+        control_out = (_strict_positive_u64(control.get("outAmount"))
+                       if isinstance(control, dict) else None)
+        if control_in != control_raw or control_out is None:
+            return PaperExitQuote(
+                PaperExitKind.UNKNOWN, requested_raw=requested_raw,
+                reason="control-unhealthy-or-invalid",
+                evidence={"requested_raw": requested_raw,
+                          "attempted_raw": attempted,
+                          "control_kind": control_outcome.get("kind"),
+                          "control_in_raw": control_in,
+                          "control_out_raw": control_out})
+        return PaperExitQuote(
+            PaperExitKind.NO_ROUTE, requested_raw=requested_raw,
+            sold_qty=requested_raw / (10 ** decimals),
+            reason="verified-no-route",
+            evidence={"source": "jupiter-verified-no-route",
+                      "quoted_at": round(time.time(), 3),
+                      "requested_raw": requested_raw,
+                      "attempted_raw": attempted,
+                      "decimals": decimals,
+                      "control_in_raw": control_in,
+                      "control_out_raw": control_out,
+                      "proof": "all-rungs-no-route-control-ok"})
+
+    @staticmethod
+    def _quote_clears_its_fee(quote: PaperExitQuote) -> bool | None:
+        """Did this quote's gross proceeds cover the fee to execute it?
+
+        None when the question does not apply — a no-route or unknown answer
+        carries no fee evidence to test. The comparison is always against the
+        fee ON THIS QUOTE, never a lamport constant, so the floor keeps
+        meaning the same thing as the fee model is retuned.
+        """
+        if quote.kind is not PaperExitKind.QUOTE:
+            return None
+        evidence = quote.evidence if isinstance(quote.evidence, dict) else {}
+        net = evidence.get("net_out_lamports")
+        if not isinstance(net, (int, float)) or isinstance(net, bool):
+            return None
+        return net > 0
+
+    @staticmethod
+    def _retired_below_fee(quote: PaperExitQuote, whole_raw: int,
+                           decimals: int) -> PaperExitQuote:
+        """The same quote, rewritten as a zero-proceeds retirement.
+
+        The holding leaves the book without being sold: no fee is charged for
+        a sale we did not make, and the whole stack is booked at the value the
+        pool will actually return for it net of the cost of touching it, which
+        is nothing. The observed gross and the negative net stay in the
+        evidence, so the row still says exactly what was quoted.
+        """
+        evidence = dict(quote.evidence or {})
+        evidence.update({"below_fee_floor": True,
+                         "requested_raw": whole_raw,
+                         "retired_raw": whole_raw})
+        return PaperExitQuote(
+            PaperExitKind.QUOTE, requested_raw=whole_raw,
+            sold_qty=whole_raw / (10 ** decimals),
+            out_lamports=quote.out_lamports, proceeds_usd=0.0,
+            fill_price=0.0, fee_debit_usd=0.0, reason="below-fee-floor",
+            evidence=evidence)
+
+    def _invalidate_exit_quote(self, mint: str) -> None:
+        self._route_px.pop(mint, None)
+        self._primed_route_quotes.pop(mint, None)
+
+    def _record_paper_exit_pending(self, holder: dict, *, why: str,
+                                   fraction: float, trigger_price: float,
+                                   trigger_src: str,
+                                   outcome: PaperExitQuote,
+                                   mint: str = "", symbol: str = "") -> None:
+        now = time.time()
+        old = holder.get("paper_exit_pending")
+        old = old if isinstance(old, dict) else {}
+        superseded = bool(old) and _paper_exit_supersedes(old, why, fraction)
+        if superseded:
+            old = {}
+        try:
+            attempts = max(0, int(old.get("attempts") or 0)) + 1
+        except (TypeError, ValueError, OverflowError):
+            attempts = 1
+        delay = min(PAPER_EXIT_RETRY_MAX_S, PAPER_EXIT_RETRY_BASE_S
+                    * (2 ** min(attempts - 1, 5)))
+        try:
+            last_alert_at = float(old.get("last_alert_at") or 0.0)
+        except (TypeError, ValueError, OverflowError):
+            last_alert_at = 0.0
+        try:
+            first_at = float(old.get("first_at") or now)
+        except (TypeError, ValueError, OverflowError):
+            first_at = now
+        should_alert = not last_alert_at or now - last_alert_at >= 3600.0
+        holder["paper_exit_pending"] = {
+            "reason": str(why), "fraction": float(fraction),
+            "trigger_price": float(trigger_price or 0.0),
+            "trigger_src": str(trigger_src or ""),
+            "outcome": outcome.kind.value, "detail": outcome.reason,
+            "attempts": attempts,
+            "first_at": first_at, "last_at": now,
+            "retry_at": now + delay,
+            "retry_exhausted": False,
+            "last_alert_at": now if should_alert else last_alert_at,
+        }
+        if should_alert and self.persist:
+            row = {
+                "t": now, "kind": "paper-exit-pending", "mint": str(mint),
+                "symbol": str(symbol), "reason": str(why),
+                "error": str(outcome.reason or outcome.kind.value),
+                "outcome": outcome.kind.value, "fraction": float(fraction),
+                "attempts": attempts, "age_s": max(0.0, now - first_at),
+                "retry_at": now + delay,
+                "retry_exhausted": False,
+            }
+            try:
+                os.makedirs(self.data_dir, exist_ok=True)
+                with open(self._alerts_path, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(row) + "\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            except OSError:
+                pass
+        self.save()
 
     async def _fresh_close_price(self, mint: str) -> tuple[float | None, str]:
         """Honest close mark for the event-driven leader exits (era 2).
@@ -3048,16 +4591,223 @@ class Trader:
         if px > 0 and time.time() - at <= 60.0:
             return px, "route-quote"
         try:
-            px = (await S.jup_prices([mint])).get(mint, 0.0)
+            px = (await S.jup_prices(
+                [mint], lane=DEVELOPER,
+                priority="actual_trade")).get(mint, 0.0)
         except Exception:
             px = 0.0
         if px:
             return px, "jup"
         return None, ""
 
+    def _record_live_exit_blocked(self, pos: Position, why: str, detail,
+                                  fraction: float, force: bool) -> None:
+        """Persist a failed LIVE exit without changing the held quantity.
+
+        A failed swap means the wallet still owns the tokens.  The retry state
+        therefore belongs on the open position, while the ledger and Discord
+        alert make the operational failure visible.  Alerts are rate-limited
+        per position so an exit ladder retry cannot flood the channel.
+        """
+        now = time.time()
+        if not isinstance(pos.evidence, dict):
+            pos.evidence = {}
+        previous = pos.evidence.get("live_exit_blocked")
+        previous = previous if isinstance(previous, dict) else {}
+        error = str(detail or "live sell failed")
+        try:
+            first_at = float(previous.get("first_at") or now)
+        except (TypeError, ValueError, OverflowError):
+            first_at = now
+        try:
+            attempts = max(0, int(previous.get("attempts") or 0)) + 1
+        except (TypeError, ValueError, OverflowError):
+            attempts = 1
+        try:
+            last_alert_at = float(previous.get("last_alert_at") or 0.0)
+        except (TypeError, ValueError, OverflowError):
+            last_alert_at = 0.0
+        retry_delay = min(LIVE_EXIT_RETRY_MAX_S,
+                          LIVE_EXIT_RETRY_BASE_S
+                          * (2 ** min(attempts - 1, 5)))
+        exhausted = attempts >= LIVE_EXIT_RETRY_MAX_ATTEMPTS
+        blocked = {
+            "first_at": first_at,
+            "last_at": now,
+            "attempts": attempts,
+            "reason": str(why or ""),
+            "error": error,
+            "fraction": float(fraction),
+            "force": bool(force),
+            "retry_at": 0.0 if exhausted else now + retry_delay,
+            "retry_exhausted": exhausted,
+            "last_alert_at": last_alert_at,
+        }
+        should_alert = (now - blocked["last_alert_at"] >= 3600.0
+                        or (exhausted
+                            and not previous.get("retry_exhausted")))
+        if should_alert:
+            blocked["last_alert_at"] = now
+        pos.evidence["live_exit_blocked"] = blocked
+        self.journal("live_exit_blocked", mint=pos.mint, symbol=pos.symbol,
+                     reason=why, error=error, fraction=float(fraction),
+                     force=bool(force), attempts=blocked["attempts"],
+                     retry_exhausted=exhausted)
+        if should_alert and self.persist:
+            row = {"t": now, "kind": "live-exit-blocked", "mint": pos.mint,
+                   "symbol": pos.symbol, "reason": why, "error": error,
+                   "fraction": float(fraction), "force": bool(force),
+                   "attempts": blocked["attempts"],
+                   "retry_at": blocked["retry_at"],
+                   "retry_exhausted": exhausted}
+            try:
+                os.makedirs(self.data_dir, exist_ok=True)
+                with open(self._alerts_path, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(row) + "\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            except OSError:
+                pass
+        self.audit.write(
+            "trade", "live_exit_blocked", mint=pos.mint,
+            decision=("manual-required" if exhausted else "retry"),
+            reason=why,
+            evidence={"error": error, "fraction": float(fraction),
+                      "force": bool(force), "attempts": blocked["attempts"],
+                      "retry_at": blocked["retry_at"],
+                      "retry_exhausted": exhausted},
+        )
+        self.save()
+        action = ("automatic retry limit reached; manual action required"
+                  if exhausted else "position retained for retry")
+        self.log(f"⛔ live exit blocked {pos.symbol}: {error} — {action}")
+
+    @staticmethod
+    def _live_sell_fill_error(fill_info, pos: Position | None = None,
+                              operation: dict | None = None,
+                              *, require_operation: bool = False) -> str:
+        """Return why LIVE sell evidence cannot mutate or recover the book."""
+        if not isinstance(fill_info, dict):
+            return "valid chain fill is required"
+        operation_id = fill_info.get("operation_id")
+        if not isinstance(operation_id, str) or not operation_id.strip():
+            return "nonempty operation_id is required for a live sell"
+        if fill_info.get("src") != "chain":
+            return "chain-sourced fill is required for a live sell"
+        try:
+            qty = float(fill_info.get("qty"))
+            sol = float(fill_info.get("sol"))
+        except (TypeError, ValueError, OverflowError):
+            return "finite positive quantity and nonnegative proceeds are required"
+        if (not math.isfinite(qty) or qty <= 0 or not math.isfinite(sol)
+                or sol < 0):
+            return "finite positive quantity and nonnegative proceeds are required"
+        pre_raw = fill_info.get("wallet_pre_token_raw")
+        post_raw = fill_info.get("wallet_post_token_raw")
+        if (not isinstance(pre_raw, int) or isinstance(pre_raw, bool)
+                or not isinstance(post_raw, int) or isinstance(post_raw, bool)
+                or pre_raw < 0 or post_raw < 0 or post_raw >= pre_raw):
+            return "exact decreasing pre/post token balances are required"
+        filled_raw = pre_raw - post_raw
+        if pos is not None:
+            decimals = getattr(pos, "decimals", None)
+            if (not isinstance(decimals, int) or isinstance(decimals, bool)
+                    or not 0 <= decimals <= 18):
+                return "valid position decimals are required"
+            scale = 10 ** decimals
+            expected_qty = filled_raw / scale
+            tolerance = max(math.ulp(qty), math.ulp(expected_qty),
+                            0.5 / scale)
+            if not math.isclose(qty, expected_qty, rel_tol=0.0,
+                                abs_tol=tolerance):
+                return "live sell quantity does not match raw wallet delta"
+            try:
+                position_qty = float(pos.qty)
+            except (TypeError, ValueError, OverflowError):
+                return "finite position quantity is required"
+            if not math.isfinite(position_qty) or position_qty <= 0:
+                return "finite position quantity is required"
+            expected_pre_qty = pre_raw / scale
+            pre_tolerance = max(math.ulp(position_qty),
+                                math.ulp(expected_pre_qty), 0.5 / scale)
+            if not math.isclose(position_qty, expected_pre_qty, rel_tol=0.0,
+                                abs_tol=pre_tolerance):
+                return "position quantity does not match pre-sell wallet balance"
+            evidence = pos.evidence if isinstance(pos.evidence, dict) else {}
+            persisted_raw = _strict_uint(evidence.get("wallet_token_raw"))
+            if persisted_raw is not None and persisted_raw != pre_raw:
+                return "persisted wallet balance does not match sell pre-state"
+            if require_operation and persisted_raw is None:
+                return "persisted wallet balance is required for sell recovery"
+        if operation is None:
+            if require_operation:
+                return "durable sell operation evidence is required"
+            return ""
+        requested_raw = _strict_uint(operation.get("requested_raw"))
+        if requested_raw is None or requested_raw <= 0:
+            return "positive requested_raw is required for a live sell"
+        if filled_raw > requested_raw or requested_raw > pre_raw:
+            return "raw sell delta exceeds the durable request or wallet balance"
+        try:
+            requested_fraction = float(operation.get("requested_fraction"))
+            context_fraction = float(
+                (operation.get("context") or {}).get("fraction"))
+        except (TypeError, ValueError, OverflowError):
+            return "finite requested sell fraction is required"
+        if (not math.isfinite(requested_fraction)
+                or not math.isfinite(context_fraction)
+                or not 0 < requested_fraction <= 1
+                or not 0 < context_fraction <= 1
+                or not math.isclose(requested_fraction, context_fraction,
+                                    rel_tol=0.0, abs_tol=1e-15)):
+            return "durable and booking sell fractions do not agree"
+        expected_request = int((Decimal(pre_raw)
+                                * Decimal(str(requested_fraction)))
+                               .to_integral_value(rounding=ROUND_DOWN))
+        if requested_raw != expected_request:
+            return "requested_raw does not match wallet balance and fraction"
+        return ""
+
     async def close(self, mint: str, price: float | None, why: str,
                     sol_price: float, fraction: float = 1.0,
-                    force: bool = False, price_src: str = "") -> bool:
+                    force: bool = False, price_src: str = "",
+                    _pending_retry: bool = False) -> bool:
+        try:
+            fraction = float(fraction)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if not math.isfinite(fraction) or not 0 < fraction <= 1:
+            return False
+        pos = self.positions.get(mint)
+        pending = (pos.evidence.get("paper_exit_pending")
+                   if pos is not None and isinstance(pos.evidence, dict)
+                   else None)
+        if (self.executor is None and isinstance(pending, dict)
+                and not _pending_retry
+                and not _paper_exit_supersedes(pending, why, fraction)):
+            return False
+        live_blocked = (pos.evidence.get("live_exit_blocked")
+                        if pos is not None and isinstance(pos.evidence, dict)
+                        else None)
+        if (self.executor is not None
+                and not str(why or "").startswith("manual-")
+                and isinstance(live_blocked, dict)):
+            if live_blocked.get("retry_exhausted"):
+                return False
+            try:
+                retry_at = float(live_blocked.get("retry_at") or 0.0)
+            except (TypeError, ValueError, OverflowError):
+                retry_at = 0.0
+            if (time.time() < retry_at
+                    and not _paper_exit_supersedes(
+                        live_blocked, why, fraction)):
+                return False
+        if (self.executor is not None
+                and getattr(self.executor, "integrity_verified", True) is False):
+            self._log_once(("live-integrity-exit", mint),
+                           f"⛔ live exit blocked {mint}: state integrity "
+                           "has not been verified")
+            return False
         if mint in self._inflight:            # tick + sweep can race a mint
             return False
         self._inflight.add(mint)
@@ -3069,11 +4819,13 @@ class Trader:
 
     async def _close(self, mint: str, price: float | None, why: str,
                      sol_price: float, fraction: float = 1.0,
-                     force: bool = False, price_src: str = "") -> bool:
+                     force: bool = False, price_src: str = "",
+                     _recovery_operation: dict | None = None) -> bool:
         pos = self.positions.get(mint)
         if not pos:
             return False
         if (getattr(pos, "hold", False) and not force
+                and _recovery_operation is None
                 and why not in HOLD_EXEMPT_REASONS
                 and not why.startswith("manual-")):
             return False    # operator HOLD: backstop for direct close()
@@ -3093,23 +4845,222 @@ class Trader:
                          f"recorded — booking at entry")
                 price = pos.entry_price
                 price_src = "entry-fallback"
-        fill_info = None
-        written_off = False
+        fill_info = ((_recovery_operation or {}).get("observed_fill")
+                     if _recovery_operation else None)
         pre_qty = pos.qty          # stack before this close touches anything
-        if self.executor is not None:
-            ok, detail, fill_info = await self.executor.sell(pos, fraction)
-            if not ok and not force:
-                self.log(f"❌ live sell failed {pos.symbol}: {detail}")
-                self.journal("live_sell_failed", mint=mint, error=str(detail))
+        trigger_price = float(price or 0.0)
+        trigger_price_src = price_src
+        if self.executor is not None and _recovery_operation is None:
+            sell_context = {
+                "why": why, "sol_price": sol_price, "fraction": fraction,
+                "force": force, "price": price, "price_src": price_src,
+            }
+            try:
+                if hasattr(self.executor, "journal"):
+                    ok, detail, fill_info = await self.executor.sell(
+                        pos, fraction, context=sell_context)
+                else:
+                    ok, detail, fill_info = await self.executor.sell(pos, fraction)
+            except Exception as exc:
+                self._record_live_exit_blocked(
+                    pos, why, f"{type(exc).__name__}: {exc}", fraction, force)
                 return False
-            if not ok and force:      # dead token: book the loss, stop pretending
-                # (owner 2026-08-04: the write-off STAYS — stranded tokens are
-                # a free dead-cat lottery, never auto-retried — but every
-                # corpse goes in the graveyard so a revival is claimable)
-                written_off = True
-                self.log(f"💀 {pos.symbol} unsellable — written off")
+            if not ok:
+                self._record_live_exit_blocked(
+                    pos, why, detail, fraction, force)
+                return False
+            operation = None
+            if hasattr(self.executor, "journal"):
+                try:
+                    operation = self.executor.journal.operations().get(
+                        str((fill_info or {}).get("operation_id") or ""))
+                except Exception:
+                    operation = None
+            fill_error = self._live_sell_fill_error(
+                fill_info, pos, operation,
+                require_operation=hasattr(self.executor, "journal"))
+            if fill_error:
+                self._record_live_exit_blocked(
+                    pos, why, fill_error, fraction, force)
+                return False
+            operation_id = str(fill_info["operation_id"]).strip()
+            if (operation_id
+                    and hasattr(self.executor,
+                                "validate_integrity_transition")):
+                try:
+                    self.executor.validate_integrity_transition(operation_id)
+                except Exception as exc:
+                    self._record_live_exit_blocked(
+                        pos, why, f"integrity transition rejected: {exc}",
+                        fraction, force)
+                    return False
+        paper_exit = None
+        paper_close_id = ""
+        paper_bag_plan = self._paper_bag_choice(pos, why, fraction) \
+            if (self.executor is None and _recovery_operation is None) else None
+        paper_bag_qty = 0.0
+        paper_pre_raw = 0
+        paper_sold_raw = 0
+        paper_remaining_raw = 0
+        paper_bag_raw = 0
+        if self.executor is None and _recovery_operation is None:
+            decimals = getattr(pos, "decimals", None)
+            paper_pre_raw = self._position_paper_raw(pos)
+            if paper_pre_raw <= 0:
+                paper_exit = PaperExitQuote(
+                    PaperExitKind.INVALID,
+                    reason="exact-position-raw-unavailable")
+            else:
+                if paper_bag_plan is not None:
+                    bag_frac, _bag_kind = paper_bag_plan
+                    paper_bag_raw = int(
+                        Decimal(paper_pre_raw) * Decimal(str(bag_frac)))
+                    paper_bag_raw = max(
+                        0, min(paper_pre_raw - 1, paper_bag_raw))
+                    paper_sold_raw = paper_pre_raw - paper_bag_raw
+                    paper_bag_qty = paper_bag_raw / (10 ** decimals)
+                    paper_remaining_raw = 0
+                else:
+                    paper_sold_raw = (
+                        paper_pre_raw if fraction >= 1.0 else
+                        int(Decimal(paper_pre_raw)
+                            * Decimal(str(float(fraction)))))
+                    paper_remaining_raw = paper_pre_raw - paper_sold_raw
+                sold_qty = (paper_sold_raw / (10 ** decimals)
+                            if paper_sold_raw > 0 else 0.0)
+                paper_exit = await self._paper_exit_quote(
+                    mint, sold_qty, decimals, sol_price,
+                    requested_raw=paper_sold_raw,
+                    trigger_price=trigger_price)
+                if (paper_exit.kind is PaperExitKind.QUOTE
+                        and paper_exit.requested_raw != paper_sold_raw):
+                    # Jupiter proved a smaller rung. Sell exactly that rung and
+                    # leave every other raw unit governed by this position.
+                    paper_bag_plan = None
+                    paper_bag_raw = 0
+                    paper_bag_qty = 0.0
+                    paper_sold_raw = paper_exit.requested_raw
+                    paper_remaining_raw = paper_pre_raw - paper_sold_raw
+                elif paper_exit.kind is PaperExitKind.NO_ROUTE:
+                    # No route down to the smallest rung means the holding is
+                    # dead, not merely the requested fraction. Never retain an
+                    # "alive" bag or leave the other fraction on the book.
+                    evidence = dict(paper_exit.evidence or {})
+                    evidence["probe_requested_raw"] = paper_exit.requested_raw
+                    evidence["dead_holding_raw"] = paper_pre_raw
+                    evidence["requested_raw"] = paper_pre_raw
+                    paper_bag_plan = None
+                    paper_bag_raw = 0
+                    paper_bag_qty = 0.0
+                    paper_sold_raw = paper_pre_raw
+                    paper_remaining_raw = 0
+                    paper_exit = PaperExitQuote(
+                        PaperExitKind.NO_ROUTE,
+                        requested_raw=paper_pre_raw,
+                        sold_qty=paper_pre_raw / (10 ** decimals),
+                        reason=paper_exit.reason, evidence=evidence)
+            # ECONOMIC FLOOR (2026-08-11): a sale whose gross proceeds are
+            # below the fee to make it destroys value by executing. 3 of the
+            # first 20 fee-bearing closes did exactly that — one sold 10
+            # lamports of a coin to pay 105,000.
+            if self._quote_clears_its_fee(paper_exit) is False:
+                floor_evidence = {
+                    "exit_reason": why,
+                    "fraction": float(fraction),
+                    "out_lamports": paper_exit.out_lamports,
+                    "net_out_lamports": (paper_exit.evidence or {}).get(
+                        "net_out_lamports"),
+                    "holding_raw": paper_pre_raw,
+                }
+                if fraction < 1.0:
+                    # A partial. Refuse: paying a fee to move dust off a
+                    # position that stays open is the pure-loss case, and the
+                    # position keeps every unit and every full-close rule.
+                    self.audit.write(
+                        "trade", "exit-below-fee-floor", mint=mint,
+                        symbol=pos.symbol, decision="skip",
+                        reason="fee-exceeds-proceeds",
+                        evidence=floor_evidence)
+                    return False
+                # A full close. The seat still has to come back, so the
+                # position leaves the book — it just is not SOLD. Refusing
+                # here instead would make a bag that can never be sold
+                # profitably immortal, which is precisely the disease the
+                # stalled-market exit exists to cure.
+                paper_bag_plan = None
+                paper_bag_raw = 0
+                paper_bag_qty = 0.0
+                paper_sold_raw = paper_pre_raw
+                paper_remaining_raw = 0
+                paper_exit = self._retired_below_fee(
+                    paper_exit, paper_pre_raw, decimals)
+                self.log(f"🪙 {pos.symbol} retired unsold — the stack quotes "
+                         f"below the fee to sell it ({why})")
+                self.audit.write(
+                    "trade", "exit-below-fee-floor", mint=mint,
+                    symbol=pos.symbol, decision="retire",
+                    reason="fee-exceeds-proceeds", evidence=floor_evidence)
+            if paper_exit.kind not in (PaperExitKind.QUOTE,
+                                       PaperExitKind.NO_ROUTE):
+                if not isinstance(pos.evidence, dict):
+                    pos.evidence = {}
+                self._record_paper_exit_pending(
+                    pos.evidence, why=why, fraction=fraction,
+                    trigger_price=trigger_price,
+                    trigger_src=trigger_price_src, outcome=paper_exit,
+                    mint=mint, symbol=pos.symbol)
+                self.audit.write(
+                    "trade", "paper_exit_deferred", mint=mint,
+                    decision="retry", reason=paper_exit.reason,
+                    evidence={"exit_reason": why,
+                              "outcome": paper_exit.kind.value,
+                              "requested_raw": paper_exit.requested_raw})
+                return False
+            if paper_bag_plan is not None and paper_bag_plan[1] == "third-strike":
+                if not await self._evict_strike_bags_for(mint, sol_price):
+                    pending = PaperExitQuote(
+                        PaperExitKind.UNKNOWN,
+                        requested_raw=paper_exit.requested_raw,
+                        reason="third-strike-cap-eviction-pending")
+                    self._record_paper_exit_pending(
+                        pos.evidence, why=why, fraction=fraction,
+                        trigger_price=trigger_price,
+                        trigger_src=trigger_price_src, outcome=pending,
+                        mint=mint, symbol=pos.symbol)
+                    return False
+            paper_close_id = f"paper-{mint[:8]}-{time.time_ns()}"
+            if not self._intent_open(paper_close_id, mint):
+                pending = PaperExitQuote(
+                    PaperExitKind.UNKNOWN,
+                    requested_raw=paper_exit.requested_raw,
+                    reason="close-intent-fsync-failed")
+                self._record_paper_exit_pending(
+                    pos.evidence, why=why, fraction=fraction,
+                    trigger_price=trigger_price,
+                    trigger_src=trigger_price_src, outcome=pending,
+                    mint=mint, symbol=pos.symbol)
+                return False
+            if isinstance(pos.evidence, dict):
+                pos.evidence.pop("paper_exit_pending", None)
         haircut = self.cfg.copy.sim_haircut_pct / 100.0
+        raw_fill = None
         if fill_info is not None:
+            pre_raw = fill_info.get("wallet_pre_token_raw")
+            post_raw = fill_info.get("wallet_post_token_raw")
+            if (not isinstance(pre_raw, int) or isinstance(pre_raw, bool)
+                    or not isinstance(post_raw, int)
+                    or isinstance(post_raw, bool) or pre_raw < 0
+                    or post_raw < 0 or post_raw >= pre_raw):
+                self.log(f"⛔ live sell evidence invalid {pos.symbol}: exact "
+                         "pre/post token balances are required")
+                return False
+            raw_fill = {
+                "wallet_pre_token_raw": pre_raw,
+                "wallet_post_token_raw": post_raw,
+                "filled_raw": pre_raw - post_raw,
+            }
+            if _recovery_operation is None and isinstance(pos.evidence, dict):
+                pos.evidence.pop("live_exit_blocked", None)
             # LIVE: realized PnL is what the chain actually returned, not a
             # feed print minus a paper haircut — the daily-loss breaker reads
             # this number, so it must be real money
@@ -3118,37 +5069,22 @@ class Trader:
             proceeds_usd = fill_info["sol"] * px
             fill = proceeds_usd / sell_qty if sell_qty else pos.entry_price
         else:
-            fill = price * (1 - haircut)
+            # Era 3 PAPER: the route output already includes route depth and
+            # AMM/platform fees. Applying sim_haircut again would charge the
+            # same execution friction twice.
+            if paper_exit is not None:
+                fill = (paper_exit.fill_price
+                        if paper_exit.kind is PaperExitKind.QUOTE else 0.0)
+            else:
+                fill = price * (1 - haircut)
             # MICRO-BAG (backtest 2026-07-24: +28% book P&L, red rate ~flat):
             # a micro-cap full exit keeps a small trailed remainder — 14/106
             # sub-$25k-pool exits ran 3x+ AFTER we sold everything (max 283x).
             # Bags that just sit LOSE (-$111); the 40% peak-trail flips them
             # (+$144). Paper only; rug-reflex exits keep nothing.
-            ecfg = self.cfg.exits
-            bag_liq = float(getattr(ecfg, "micro_bag_liq_max", 0) or 0)
-            micro_ok = (bag_liq > 0
-                        and (getattr(pos, "entry_liq", 0) or 0) < bag_liq)
-            # THIRD-STRIKE (owner-approved 2026-08-04 at 30%): a mint the
-            # bot opened >=N times in a week keeps a bag on every normal
-            # full exit, ANY pool size — the repeat-visit tell (CATE/YOTS).
-            # Stop-loss keeps nothing: a stopped print is a loser reading,
-            # not a runner tell. Rug-class exits keep nothing (shared gate
-            # below).
-            ts_frac = float(getattr(ecfg, "third_strike_bag_frac", 0) or 0)
-            strike_ok = (ts_frac > 0 and why != "stop-loss"
-                         and self.third_strike_flagged(mint))
-            if (fraction >= 1.0 and (micro_ok or strike_ok)
-                    and why not in RUG_EXIT_REASONS
-                    and mint not in self.micro_bags and pos.qty > 0):
-                micro_frac = float(getattr(ecfg, "micro_bag_frac", 0.12))
-                # one bag per mint per close: both triggers firing keeps the
-                # LARGER fraction and files the bag third-strike
-                if strike_ok and (not micro_ok or ts_frac >= micro_frac):
-                    frac, kind = ts_frac, "third-strike"
-                    self._evict_strike_bags_for(mint)
-                else:
-                    frac, kind = micro_frac, "micro"
-                bag_qty = pos.qty * frac
+            if paper_bag_plan is not None:
+                frac, kind = paper_bag_plan
+                bag_qty = paper_bag_qty
                 pos.qty -= bag_qty
                 now_t = time.time()
                 self.micro_bags[mint] = {
@@ -3157,9 +5093,11 @@ class Trader:
                     "peak": fill, "last_px": fill, "last_px_t": now_t,
                     "t": now_t, "from": why, "kind": kind,
                     # the route probe quotes in raw units — it needs the
-                    # same decimals the position sold at (legacy bags with
-                    # no stamp fall back to 6, the pump.fun standard)
-                    "decimals": int(getattr(pos, "decimals", 6) or 6),
+                    # Exact position decimals become authoritative bag
+                    # evidence. Legacy bags without this field resolve RPC
+                    # mint data before any later quote; they never guess 6.
+                    "decimals": int(pos.decimals),
+                    "qty_raw": paper_bag_raw,
                     # the pool address the position was tick-priced on: the
                     # bag inherits it, so a bag that earns the fast feed
                     # subscribes instantly instead of waiting on a lookup
@@ -3178,11 +5116,33 @@ class Trader:
                 self.journal("bag_kept", mint=mint, symbol=pos.symbol,
                              qty=bag_qty, price=fill, exit_reason=why,
                              bag_kind=kind)
-            sell_qty = pos.qty * fraction
+            sell_qty = (paper_exit.sold_qty if paper_exit is not None
+                        else pos.qty * fraction)
         realized = (fill - pos.entry_price) * sell_qty
+        if (paper_exit is not None
+                and paper_exit.kind is PaperExitKind.QUOTE):
+            realized -= paper_exit.fee_debit_usd
         pos.realized_usd += realized
         pos.qty -= sell_qty
-        self.day_realized_usd += realized
+        if paper_exit is not None:
+            # Raw units are authoritative; chained float subtraction can
+            # otherwise leave a tiny negative quantity after a full bag exit.
+            pos.qty = paper_remaining_raw / (10 ** decimals)
+        if (paper_exit is not None and mint in self.positions
+                and isinstance(pos.evidence, dict)):
+            pos.evidence["paper_qty_raw"] = paper_remaining_raw
+        if fill_info is not None and pos.qty > 0:
+            pos.evidence["wallet_token_raw"] = int(
+                fill_info["wallet_post_token_raw"])
+        recovery_t = float((fill_info or {}).get("block_time")
+                           or (_recovery_operation or {}).get("confirmed_at")
+                           or (_recovery_operation or {}).get("created_at")
+                           or time.time())
+        recovery_day = time.strftime("%Y-%m-%d", time.localtime(recovery_t))
+        if ((_recovery_operation is None and recovery_day == self.day)
+                or (_recovery_operation is not None
+                    and recovery_day == self.day)):
+            self.day_realized_usd += realized
         # LIVE partial fill on a full close: the chain sold LESS than the
         # stack. The remainder is real tokens and must stay a governed
         # position (stops/trails/reaper) — never orphaned in the wallet.
@@ -3190,6 +5150,9 @@ class Trader:
         live_partial = (fill_info is not None and fraction >= 1.0
                         and pos.qty > max(pre_qty * PARTIAL_REMAINDER_MIN_FRAC,
                                           1e-12))
+        paper_partial = (paper_exit is not None
+                         and paper_exit.kind is PaperExitKind.QUOTE
+                         and paper_remaining_raw > 0)
         if why in RUG_EXIT_REASONS:
             # arm the post-rug re-buy ban; the clock starts at THIS close
             self.rug_banned[mint] = [time.time(), why]
@@ -3197,7 +5160,8 @@ class Trader:
                 oldest = min(self.rug_banned,
                              key=lambda m: self.rug_banned[m][0])
                 del self.rug_banned[oldest]
-        if (fraction >= 1.0 or pos.qty < 1e-12) and not live_partial:
+        if ((fraction >= 1.0 or pos.qty < 1e-12)
+                and not live_partial and not paper_partial):
             pos.closed = time.time()
             pos.exit_price = fill
             pos.exit_reason = why
@@ -3255,9 +5219,9 @@ class Trader:
             self.journal("live_partial_fill", mint=mint, symbol=pos.symbol,
                          requested_qty=pre_qty, filled_qty=sell_qty,
                          remainder_qty=pos.qty, reason=why)
-        if written_off and sell_qty > 0:
-            self._graveyard_append(mint, pos.symbol, sell_qty, realized, why)
-        mode = "LIVE" if self.executor else "PAPER"
+        operation_id = str((fill_info or {}).get("operation_id") or
+                           (_recovery_operation or {}).get("id") or "")
+        mode = "LIVE" if (self.executor or _recovery_operation) else "PAPER"
         pct = (fill / pos.entry_price - 1) * 100 if pos.entry_price else 0
         sell_part = f"{fraction:.0%}"
         if fraction < 1.0:
@@ -3270,43 +5234,96 @@ class Trader:
         filled_frac = fraction
         if fill_info is not None and pre_qty > 0:
             filled_frac = round(sell_qty / pre_qty, 4)
+        elif paper_exit is not None and paper_pre_raw > 0:
+            filled_frac = round(paper_sold_raw / paper_pre_raw, 4)
         # close-intent journal (go-live gate #3): durable intent BEFORE the
         # ledger append, resolved AFTER save() — a crash in between leaves
         # an unresolved intent that startup reconciles exactly-once
-        close_id = f"{mint[:8]}-{int(time.time() * 1000)}"
-        self._intent_open(close_id, mint)
-        await self._journal_trade(
-            "close", mint=mint, symbol=pos.symbol, fraction=filled_frac,
-            price=fill, pnl_usd=round(realized, 2), reason=why,
-            entry_price=pos.entry_price,      # page-6 % column
-            mode=mode, close_id=close_id,
-            # era-2 src stamp: how this close's price was sourced. "" =
-            # caller-priced (the tick/sweep mark the exit ladder passed in)
-            **({"price_src": price_src} if price_src else {}),
-            # C5: the cohort stamped at open rides every close row of
-            # the position — the $/copy split is a ledger filter, not
-            # archaeology (the plan's pre-registered verdict metric)
-            **({"leader": pos.leader, "cohort": pos.cohort}
-               if getattr(pos, "cohort", "") else {}),
-            risk_flags=getattr(pos, "risk_flags", []) or [],
-            # re-look exit A/B: the arm on every close row so the ledger
-            # splits into control-vs-contract without position archaeology
-            **({"relook_arm": pos.relook_arm}
-               if getattr(pos, "relook_arm", "") else {}),
-            # exp 5 REBUILD: the x-first stamp from open rides every
-            # close row — the 3-day readout is a ledger filter, not
-            # position archaeology
-            **({"x_first": True}
-               if getattr(pos, "x_first", False) else {}),
-            # two-contract A/B: every close row of a QUALIFIED position
-            # carries its arm + the contract in force at this close, so
-            # the W-vs-C readout is a ledger filter, not archaeology
-            **({"whale_arm": pos.whale_arm,
-                "contract": pos.contract or "normal",
-                "whale_key": getattr(pos, "whale_key", "")}
-               if getattr(pos, "whale_arm", "") else {}))
+        close_id = (operation_id or paper_close_id
+                    or f"{mint[:8]}-{int(time.time() * 1000)}")
+        if not paper_close_id:
+            self._intent_open(close_id, mint)
+        if not operation_id or not self._ledger_has_operation(operation_id):
+            await self._journal_trade(
+                "close", mint=mint, symbol=pos.symbol, fraction=filled_frac,
+                price=fill, pnl_usd=round(realized, 2), reason=why,
+                entry_price=pos.entry_price,      # page-6 % column
+                mode=mode, close_id=close_id,
+                **({"operation_id": operation_id,
+                    "signature": (_recovery_operation or {}).get(
+                        "signature", "") or (
+                            detail if (_recovery_operation is None
+                                       and operation_id) else ""),
+                    "pre_qty": pre_qty,
+                    "filled_qty": sell_qty,
+                    "booked_full": mint not in self.positions,
+                    "pnl_usd_exact": realized,
+                    **(raw_fill or {}),
+                    **({"t": recovery_t}
+                       if (fill_info or {}).get("block_time") else {})}
+                   if operation_id else {}),
+                **({"pricing_era": PAPER_EXIT_PRICING_ERA,
+                    "exit_pricing_era": PAPER_EXIT_PRICING_ERA,
+                    "pre_qty": pre_qty,
+                    "filled_qty": sell_qty,
+                    "remaining_qty": max(0.0, pos.qty),
+                    "booked_full": mint not in self.positions,
+                    "pnl_usd_exact": realized,
+                    "pre_raw": paper_pre_raw,
+                    "filled_raw": paper_sold_raw,
+                    "remaining_raw": paper_remaining_raw,
+                    "trigger_price": trigger_price,
+                    "trigger_price_src": trigger_price_src,
+                    "exit_quote": dict(paper_exit.evidence or {}),
+                    **({"bag_snapshot": dict(self.micro_bags[mint])}
+                       if mint in self.micro_bags else {})}
+                   if paper_exit is not None else {}),
+                # era-2 src stamp: how this close's price was sourced. "" =
+                # caller-priced (the tick/sweep mark the exit ladder passed in)
+                **({"price_src": (
+                    "jupiter-exact-quote"
+                    if paper_exit is not None
+                    and paper_exit.kind is PaperExitKind.QUOTE
+                    else "jupiter-verified-no-route"
+                    if paper_exit is not None else price_src)}
+                   if (paper_exit is not None or price_src) else {}),
+                # C5: the cohort stamped at open rides every close row of
+                # the position — the $/copy split is a ledger filter, not
+                # archaeology (the plan's pre-registered verdict metric)
+                **({"leader": pos.leader, "cohort": pos.cohort}
+                   if getattr(pos, "cohort", "") else {}),
+                risk_flags=getattr(pos, "risk_flags", []) or [],
+                # re-look exit A/B: the arm on every close row so the ledger
+                # splits into control-vs-contract without position archaeology
+                **({"relook_arm": pos.relook_arm}
+                   if getattr(pos, "relook_arm", "") else {}),
+                # exp 5 REBUILD: the x-first stamp from open rides every
+                # close row — the 3-day readout is a ledger filter, not
+                # position archaeology
+                **({"x_first": True}
+                   if getattr(pos, "x_first", False) else {}),
+                # two-contract A/B: every close row of a QUALIFIED position
+                # carries its arm + the contract in force at this close, so
+                # the W-vs-C readout is a ledger filter, not archaeology
+                **({"whale_arm": pos.whale_arm,
+                    "contract": pos.contract or "normal",
+                    "whale_key": getattr(pos, "whale_key", "")}
+                   if getattr(pos, "whale_arm", "") else {}))
+        if operation_id:
+            self._live_booked_ops.add(operation_id)
+            if (self.executor is not None
+                    and hasattr(self.executor, "advance_integrity")):
+                self.executor.advance_integrity(operation_id)
+        if paper_exit is not None:
+            self._invalidate_exit_quote(mint)
         self.save()
         self._intent_done(close_id)
+        if operation_id and _recovery_operation is None:
+            try:
+                self.executor.mark_booked(operation_id)
+            except Exception as exc:
+                self.log(f"⚠ live SELL booked but recovery journal remains "
+                         f"pending: {exc}")
         return True
 
     def _wave_verdict(self, symbol: str, now: float) -> str | None:
@@ -3506,10 +5523,45 @@ class Trader:
             return 1.0
         return 0.5
 
+    async def _retry_pending_exit(self, mint: str, pos: Position,
+                                  sol_price: float, now: float) -> bool:
+        """Re-offer one deferred PAPER exit that is due. True if it booked.
+
+        A pending exit blocks every other close on the position, so a retry
+        that never runs freezes it forever. This used to live inside
+        `_exit_ladder`, which a position with no price never reaches — one
+        live position sat 10.5h on a stop-loss with 626 `reaper_deferred`
+        rows behind it. The sweep now calls this on the price-less path too.
+
+        It re-offers the ORIGINAL decision's own trigger price and never
+        invents one: the exit is re-priced from a fresh Jupiter quote inside
+        `close`, so nothing here can book a mark we did not observe.
+        """
+        pending = (pos.evidence.get("paper_exit_pending")
+                   if isinstance(pos.evidence, dict) else None)
+        if not isinstance(pending, dict):
+            return False
+        try:
+            due = float(pending.get("retry_at") or 0.0)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if now < due:
+            return False
+        return await self.close(
+            mint, float(pending.get("trigger_price") or 0.0),
+            str(pending.get("reason") or "paper-exit-retry"),
+            sol_price, float(pending.get("fraction") or 1.0),
+            force=(str(pending.get("reason") or "") in RUG_EXIT_REASONS),
+            price_src=str(pending.get("trigger_src") or ""),
+            _pending_retry=True)
+
     async def _exit_ladder(self, mint: str, pos: Position, tok: Token | None,
-                           price: float, sol_price: float, now: float):
+                           price: float, sol_price: float, now: float,
+                           allow_route_fetch: bool = True):
         """One position through the full exit decision — shared by the scan
         sweep (45s) and the tick feed (~2s on pool activity)."""
+        if await self._retry_pending_exit(mint, pos, sol_price, now):
+            return
         e = self.cfg.exits
         record_path(pos, now, price)
         cond = veto = feats = mcap = None
@@ -3534,7 +5586,9 @@ class Trader:
         # leave while the door is still open, and every rule below waits on
         # a print that arrives after the liquidity is gone. Self-rate-limited
         # and a no-op unless exits.route_stop is on.
-        if await self._route_stop_check(mint, pos, price, sol_price, now):
+        if await self._route_stop_check(
+                mint, pos, price, sol_price, now,
+                allow_route_fetch=allow_route_fetch):
             return
         pnl = pos.pnl_pct(price)
         held_min = (now - pos.opened) / 60
@@ -3560,8 +5614,15 @@ class Trader:
             # trails tight (ghost keep 0.75), never wider than the lane trail
             trail_pct = min(trail_pct,
                             float(getattr(e, "blowoff_trail_pct", 25)))
-        max_hold_min = (float(getattr(e, "slow_max_hold_h", 72)) * 60
-                        if is_slow else e.max_hold_min)
+        # max-hold CLOCK: 0 / None / absent => NO time limit (never exit on
+        # the clock — a position leaves only on evidence). Any positive value
+        # keeps the timer. slow lane is expressed in hours. The `_raw_hold and`
+        # guard is load-bearing: without it, 0 would fall through to
+        # `held_min >= 0` below and instantly close every position.
+        _raw_hold = (getattr(e, "slow_max_hold_h", 72) if is_slow
+                     else e.max_hold_min)
+        max_hold_min = ((float(_raw_hold) * 60 if is_slow else float(_raw_hold))
+                        if _raw_hold else 0.0)
         # revival-lane stop, GRADUATED 2026-08-12 from the re-look exit A/B
         # (armed 2026-08-04, verdict read 2026-08-11 READABLE-WITH-CAVEATS):
         # revival coins (re-look AND second-look — exactly the entries the
@@ -3712,7 +5773,9 @@ class Trader:
                 if mint in self.positions:
                     self.positions[mint].conv_trim = True
                     self.save()
-        elif held_min >= max_hold_min:
+        elif max_hold_min and held_min >= max_hold_min:
+            # `max_hold_min` truthy: a 0/None clock (max_hold_min disabled) can
+            # never reach here, so it never exits on time.
             if self._leader_keep_active(pos):
                 # borrowed patience: a 💎 leader still holds, so the CLOCK
                 # stands down (every judgment exit above already ran). Log +
@@ -3751,6 +5814,97 @@ class Trader:
               and tok.sells_m5 > tok.buys_m5 * 1.5
               and tok.buys_m5 + tok.sells_m5 >= 10):
             await self.close(mint, price, "momentum-fade", sol_price)
+        else:
+            # STALLED MARKET — the last rung, so every rule above keeps the
+            # priority it already had. The coin has not traded for
+            # exits.stall_exit_h: no exit rule above can ever fire, because
+            # each one reads a price that cannot move. See STALL_EXIT_H.
+            #
+            # This deliberately does NOT defer to leader-keep. Leader-keep
+            # borrows patience from a 💎 leader who is observably still in,
+            # and suppresses the CLOCK on that basis. Here there is no tape to
+            # observe: nobody has traded this pool in half a day, so "the
+            # leader still holds" is not evidence of conviction — it is the
+            # only thing anyone in the pool can do. Operator HOLD still wins
+            # (it returned above), and so does every rug reflex.
+            stalled, stall_h, samples = self._market_stalled(pos, now)
+            if stalled:
+                self.log(f"🧊 {pos.symbol} market stalled — no trade in "
+                         f"{stall_h:.1f}h, releasing the seat")
+                self.audit.write(
+                    "trade", "market-stalled",
+                    mint=mint,
+                    symbol=pos.symbol,
+                    decision="close",
+                    reason="no-trade-window",
+                    evidence={"stall_h": round(stall_h, 2),
+                              "samples": samples,
+                              "price": price,
+                              "pnl_pct": round(pnl, 1),
+                              "held_min": round(held_min),
+                              "lane": pos.reason.split(":", 1)[0]},
+                )
+                await self.close(mint, price, "market-stalled", sol_price)
+
+    def _market_stall(self, pos: Position, now: float) -> tuple[float, int]:
+        """(proven no-trade seconds, observations backing it) for one position.
+
+        Walks back through the position's own recorded price path while the
+        price is unchanged. Two samples at the identical price bracket a span
+        in which the pool's reserves did not move, i.e. nobody traded; the
+        walk stops at the first different price, and also at any observation
+        gap wider than `exits.stall_exit_max_gap_h`, because across a gap that
+        wide the silence may be our blindness rather than the market's.
+
+        Returns (0.0, n) whenever nothing is proven — an empty path, a single
+        sample, or a price of zero (which is an absence, not an observation).
+        """
+        path = getattr(pos, "path", None) or []
+        if len(path) < 2:
+            return 0.0, len(path)
+        last_px = path[-1][1]
+        if not last_px:
+            return 0.0, 0
+        try:
+            max_gap = float(getattr(self.cfg.exits, "stall_exit_max_gap_h",
+                                    STALL_EXIT_MAX_GAP_H)) * 3600.0
+        except (TypeError, ValueError):
+            max_gap = STALL_EXIT_MAX_GAP_H * 3600.0
+        if now - path[-1][0] > max_gap:
+            # The NEWEST sample is already older than one observation gap, so
+            # the most recent stretch of this "no-trade window" is time we
+            # simply were not watching. The walk below only rejects gaps
+            # BETWEEN samples; without this, a position whose feed died would
+            # have its own dark period credited to it as proven market
+            # silence. Live callers price immediately before asking, so this
+            # costs them nothing.
+            return 0.0, 0
+        i = len(path) - 1
+        while i > 0:
+            prev_t, prev_px = path[i - 1]
+            if prev_px != last_px or path[i][0] - prev_t > max_gap:
+                break
+            i -= 1
+        samples = len(path) - i
+        if samples < 2:
+            return 0.0, samples
+        return max(0.0, now - path[i][0]), samples
+
+    def _market_stalled(self, pos: Position,
+                        now: float) -> tuple[bool, float, int]:
+        """Has this coin's market demonstrably stopped? (verdict, hours, n)"""
+        e = self.cfg.exits
+        try:
+            need_h = float(getattr(e, "stall_exit_h", STALL_EXIT_H))
+            need_n = int(getattr(e, "stall_exit_min_samples",
+                                 STALL_EXIT_MIN_SAMPLES))
+        except (TypeError, ValueError):
+            need_h, need_n = STALL_EXIT_H, STALL_EXIT_MIN_SAMPLES
+        stall_s, samples = self._market_stall(pos, now)
+        stall_h = stall_s / 3600.0
+        if need_h <= 0:
+            return False, stall_h, samples
+        return (stall_h >= need_h and samples >= need_n), stall_h, samples
 
     def _fresh_feed_exit_price(self, pos: Position, tok: Token | None,
                                now: float) -> float:
@@ -3777,17 +5931,94 @@ class Trader:
                 return 0.0
         return price
 
+    async def _probe_exit_route(self, mint: str, qty: float, decimals: int,
+                                sol_price: float) -> tuple[str, float]:
+        """Descending-fraction exit probe with TYPED transport failure — the
+        single primitive behind the route stop, the reaper, and the bag reaper.
+
+        Walks BAG_PROBE_FRACS from the whole stack down and takes the first
+        size that routes: the largest fill the pool will actually give, which
+        is also the most honest price. Returns:
+
+          ("alive", $/token)  Jupiter routed a sell at some size
+          ("dead", 0.0)       Jupiter ANSWERED no-route at every attempted size
+                              AND the SOL/USDC control confirms Jupiter is up
+          ("unknown", 0.0)    a transport / server / 429 / client failure hit a
+                              size we could not clear, or the control itself
+                              failed: NEVER book a total loss on our blindness
+
+        This is the fix for the 2026-08-06 LARP write-off. A target 5xx used to
+        collapse to the same `None` a genuine no-route returns; the live
+        SOL/USDC control (the most liquid pair on Jupiter) answered, so a
+        transient server error was booked as a dead route at $0. `jup_quote`
+        now reports WHY it returned nothing (`outcome["kind"]`), so only a real
+        `no_route`/`ok` answer can zero a position; any failure defers.
+
+        WHY THE LADDER (measured 2026-08-05 on 26 dark bags, back-ported here
+        from the bag path): a single whole-stack quote cannot tell "no route"
+        from "not this much" — full stack alone calls a thin-but-live coin dead
+        whenever the pool cannot eat the whole bag. 23/26 answered at full size,
+        3 at no size at all, 1.35 quotes each on average, so the extra rungs are
+        spent ONLY on the coins that fail at full size."""
+        if sol_price <= 0:
+            return "unknown", 0.0        # can't value anything: defer
+        if qty <= 0:
+            return "dead", 0.0           # nothing to sell (dust / vanished)
+        saw_failure = False
+        for frac in BAG_PROBE_FRACS:
+            slice_qty = qty * frac
+            raw = int(slice_qty * 10 ** decimals)
+            if raw <= 0:
+                continue
+            oc: dict = {}
+            quote = await S.jup_quote(mint, SOL_MINT, raw,
+                                      self.cfg.copy.slippage_bps, outcome=oc)
+            out = float((quote or {}).get("outAmount") or 0) / 1e9
+            if out > 0 and slice_qty > 0:
+                return "alive", out * sol_price / slice_qty
+            # Only Jupiter's documented 4xx no-route codes prove this rung has
+            # no route. A 200 without a positive outAmount violates the quote
+            # schema; it is blindness, just like a 5xx, timeout, 429 or client
+            # error, and must never become a dead-token verdict.
+            if oc.get("kind") != "no_route":
+                saw_failure = True
+        if saw_failure:
+            return "unknown", 0.0
+        # every attempted size got a clean no-route. Confirm Jupiter itself is
+        # up before booking a total loss (a whole-market outage is not a dead
+        # coin) — the reaper's original control probe, kept where it is correct.
+        control = await S.jup_quote(SOL_MINT, USDC_MINT, 10 ** 9)
+        if not (control or {}).get("outAmount"):
+            return "unknown", 0.0
+        return "dead", 0.0
+
+    def _observe_existing_price(self, mint: str, price: float,
+                                observed_at: float, *, instrument: str,
+                                roles=(), context: str = "",
+                                amount_raw: int | None = None) -> None:
+        observer = self.price_observer
+        if observer is None:
+            return
+        try:
+            observer(mint=mint, price=price, observed_at=observed_at,
+                     instrument=instrument, roles=roles, context=context,
+                     amount_raw=amount_raw)
+        except Exception:
+            pass                        # research storage never affects exits
+
     async def _route_retention(self, pos: Position, price: float,
-                               sol_price: float) -> tuple[str, float]:
+                               sol_price: float,
+                               allow_fetch: bool = True) -> tuple[str, float]:
         """What fraction of the PRINTED mark the real exit route still returns.
 
-        Quotes the whole stack out to SOL and compares the realizable price
+        Quotes the exit out to SOL (whole stack, then a descending ladder if
+        the whole stack will not route) and compares the realizable price
         against the feed print. Liquidity dies before price prints, so this
         sees the door shrinking while the tape still looks fine — the 31%
         of stop-outs already past -35% by the time price confirmed.
 
-        ("quoted", pct)  — Jupiter answered; pct 0 means no route at all
-        ("unknown", 0.0) — Jupiter unreachable: never judge on an outage
+        ("quoted", pct)  — Jupiter answered; pct 0 means no route at ANY size
+        ("unknown", 0.0) — Jupiter unreachable/failed: never judge on an outage
         """
         # snapshot the stack: tick, sweep and scan all run the exit ladder,
         # so a concurrent close can zero pos.qty while we await the quote
@@ -3798,22 +6029,48 @@ class Trader:
         raw = int(qty * 10 ** pos.decimals)
         if raw <= 0:
             return "unknown", 0.0
-        quote = await S.jup_quote(pos.mint, SOL_MINT, raw,
-                                  self.cfg.copy.slippage_bps)
-        out_sol = float((quote or {}).get("outAmount") or 0) / 1e9
-        if out_sol <= 0:
-            # no route for THIS token, or Jupiter itself is down. Same
-            # control probe the reaper uses — a feed outage must never be
-            # booked as a collapsed route.
-            control = await S.jup_quote(SOL_MINT, USDC_MINT, 10 ** 9)
-            if not (control or {}).get("outAmount"):
+        primed = self._primed_route_quotes.get(pos.mint)
+        if primed and primed[0] == raw and time.time() - primed[2] <= 5.0:
+            out_sol = float((primed[1] or {}).get("outAmount") or 0) / 1e9
+            if out_sol > 0:
+                return "quoted", 100.0 * (out_sol * sol_price / qty) / price
+            # the primed WHOLE-STACK quote says zero. Only a live laddered
+            # fetch can tell "gone" from "too big for the pool"; a mark-driven
+            # check (no fetch) must not book on a whole-stack zero alone.
+            if not allow_fetch:
                 return "unknown", 0.0
+        elif not allow_fetch:
+            return "unknown", 0.0
+        status, px = await self._probe_exit_route(
+            pos.mint, qty, pos.decimals, sol_price)
+        if status == "alive":
+            return "quoted", 100.0 * px / price
+        if status == "dead":
             return "quoted", 0.0
-        realizable = out_sol * sol_price / qty
-        return "quoted", 100.0 * realizable / price
+        return "unknown", 0.0
+
+    def prime_route_quote(self, pos: Position, amount_raw: int,
+                          quote: dict | None, sol_price: float,
+                          observed_at: float) -> None:
+        """Accept a fresh amount-specific quote from the rotation loop."""
+        if self.positions.get(pos.mint) is not pos or amount_raw <= 0:
+            return
+        if not isinstance(quote, dict):
+            return                            # transport failure stays unknown
+        self._primed_route_quotes[pos.mint] = (
+            amount_raw, quote, float(observed_at))
+        out_sol = float(quote.get("outAmount") or 0.0) / 1e9
+        if out_sol > 0 and sol_price > 0 and pos.qty > 0:
+            route_price = out_sol * sol_price / pos.qty
+            self._route_px[pos.mint] = (route_price, float(observed_at))
+            self._observe_existing_price(
+                pos.mint, route_price, float(observed_at),
+                instrument="jupiter-route-position", roles=("position",),
+                context="priority-scheduler", amount_raw=amount_raw)
 
     async def _route_stop_check(self, mint: str, pos: Position, price: float,
-                                sol_price: float, now: float) -> bool:
+                                sol_price: float, now: float,
+                                allow_route_fetch: bool = True) -> bool:
         """Route-health exit — fires when the exit door shrinks, before the
         price stop notices. Returns True when the position was closed.
 
@@ -3832,8 +6089,18 @@ class Trader:
         # dust is not worth a quote call (and its route is always thin)
         if price * pos.qty < float(getattr(e, "route_min_pos_usd", 5.0) or 0.0):
             return False
+        if not allow_route_fetch:
+            raw = int(pos.qty * 10 ** pos.decimals)
+            primed = self._primed_route_quotes.get(mint)
+            if (raw <= 0 or not primed or primed[0] != raw
+                    or time.time() - primed[2] > 5.0):
+                # Mark-driven checks share the position quote rotation. Do
+                # not stamp a miss: the next mark retries after rotation has
+                # supplied fresh, amount-specific route evidence.
+                return False
         self.last_route_check[mint] = now
-        status, retention = await self._route_retention(pos, price, sol_price)
+        status, retention = await self._route_retention(
+            pos, price, sol_price, allow_fetch=allow_route_fetch)
         if self.positions.get(mint) is not pos or pos.qty <= 0:
             return False        # closed while we awaited the quote —
                                 # nothing left to stop, log or strike
@@ -3881,28 +6148,23 @@ class Trader:
     async def _reaper_verdict(self, pos: Position,
                               sol_price: float) -> tuple[str, float]:
         """A dead-token verdict needs live evidence. Returns:
-        ("alive", $/token or 0)  — Jupiter still quotes an exit for the stack
-        ("dead", 0)              — Jupiter reachable, no route: really dead
-        ("unknown", 0)           — Jupiter itself unreachable: feed outage,
-                                   never book a fake -100% on one of those."""
+        ("alive", $/token or 0)  — Jupiter still quotes an exit at some size
+        ("dead", 0)              — Jupiter answered no-route at every size:
+                                   really dead (control confirms Jupiter is up)
+        ("unknown", 0)           — Jupiter unreachable/failed: feed outage,
+                                   never book a fake -100% on one of those.
+
+        Now uses the descending-fraction probe (back-ported from the bag
+        reaper): a coin the pool can still sell at a SMALLER size is NOT dead,
+        and a transient server error no longer masquerades as a dead route."""
         raw = int(pos.qty * 10 ** pos.decimals)
         if raw <= 0:
             return "dead", 0.0
-        quote = await S.jup_quote(pos.mint, SOL_MINT, raw,
-                                  self.cfg.copy.slippage_bps)
-        out = float((quote or {}).get("outAmount") or 0) / 1e9
-        if out > 0:
-            px = (out * sol_price / pos.qty) if (sol_price and pos.qty) else 0.0
-            return "alive", px
-        # control probe on a guaranteed-routable pair separates "no route for
-        # this token" from "Jupiter/network is down"
-        control = await S.jup_quote(SOL_MINT, USDC_MINT, 10 ** 9)
-        if not (control or {}).get("outAmount"):
-            return "unknown", 0.0
-        return "dead", 0.0
+        return await self._probe_exit_route(
+            pos.mint, pos.qty, pos.decimals, sol_price)
 
     async def tick(self, mint: str, price: float, tok: Token | None,
-                   sol_price: float):
+                   sol_price: float, *, allow_route_fetch: bool = True):
         """Tick-path exit check: fired by on-chain pool activity within
         seconds, instead of waiting for the next scan."""
         pos = self.positions.get(mint)
@@ -3910,7 +6172,9 @@ class Trader:
             return
         now = time.time()
         self.last_price_at[mint] = now
-        await self._exit_ladder(mint, pos, tok, price, sol_price, now)
+        await self._exit_ladder(
+            mint, pos, tok, price, sol_price, now,
+            allow_route_fetch=allow_route_fetch)
 
     async def _bag_route_price(self, b: dict,
                                sol_price: float) -> tuple[str, float]:
@@ -3935,28 +6199,16 @@ class Trader:
         number under investigation, and sizing the probe by it turned a
         99%-collapsed coin's slice into dust and mislabelled 20 live
         coins `no-route`. The probe must not lean on the figure it exists
-        to replace."""
-        qty = float(b.get("qty") or 0.0)
-        dec = int(b.get("decimals") or 6)
-        if qty <= 0:
-            return "dead", 0.0
-        for frac in BAG_PROBE_FRACS:
-            slice_qty = qty * frac
-            raw = int(slice_qty * 10 ** dec)
-            if raw <= 0:
-                continue
-            quote = await S.jup_quote(b["mint"], SOL_MINT, raw,
-                                      self.cfg.copy.slippage_bps)
-            out = float((quote or {}).get("outAmount") or 0) / 1e9
-            if out > 0 and sol_price and slice_qty > 0:
-                return "alive", out * sol_price / slice_qty
-        # control probe on a guaranteed-routable pair separates "no route for
-        # this token" from "Jupiter/network is down" — same rule the position
-        # reaper uses, because the same -100% is on the table
-        control = await S.jup_quote(SOL_MINT, USDC_MINT, 10 ** 9)
-        if not (control or {}).get("outAmount"):
+        to replace.
+
+        Delegates to `_probe_exit_route`, the shared primitive the position
+        route stop and the dead-token reaper now use too, so a transient
+        Jupiter failure defers everywhere instead of zeroing a live coin."""
+        decimals = await self._bag_decimals(b)
+        if decimals is None:
             return "unknown", 0.0
-        return "dead", 0.0
+        return await self._probe_exit_route(
+            b["mint"], float(b.get("qty") or 0.0), decimals, sol_price)
 
     async def _fill_bag_prices(self, prices: dict, sol_price: float) -> dict:
         """Every bag the feeds missed gets a ROUTE price attempt.
@@ -4019,7 +6271,7 @@ class Trader:
                           "no_route": no_route, "budget": budget})
         return out
 
-    def _sweep_micro_bags(self, prices: dict, sol_price: float):
+    async def _sweep_micro_bags(self, prices: dict, sol_price: float):
         """Trail the kept remainders: sell a bag when it falls
         micro_bag_trail_pct off its post-keep peak; a bag whose SELL ROUTE
         has been verifiably gone for 24h books at ZERO (never rides blind,
@@ -4034,21 +6286,22 @@ class Trader:
         Jupiter outage ("unknown") clears it rather than advancing it."""
         now = time.time()
         for mint in list(self.micro_bags):
-            self._mark_bag(mint, prices.get(mint) or 0.0, now)
+            await self._mark_bag(mint, prices.get(mint) or 0.0, now,
+                                 sol_price)
 
-    def _bag_rules(self) -> tuple[float, float, float]:
-        """(trail fraction, sim haircut, dead-clock seconds) — read once so
+    def _bag_rules(self) -> tuple[float, float]:
+        """(trail fraction, dead-clock seconds) — read once so
         the sweep and the pool-tick path judge on identical numbers."""
         e = self.cfg.exits
         trail = float(getattr(e, "micro_bag_trail_pct", 40)) / 100.0
-        haircut = self.cfg.copy.sim_haircut_pct / 100.0
         try:
             dead_s = float(getattr(e, "bag_dead_after_h", 24)) * 3600.0
         except (TypeError, ValueError):
             dead_s = 24 * 3600.0
-        return trail, haircut, dead_s
+        return trail, dead_s
 
-    def _mark_bag(self, mint: str, px: float, now: float) -> bool:
+    async def _mark_bag(self, mint: str, px: float, now: float,
+                        sol_price: float) -> bool:
         """Mark ONE bag on ONE price and run its trail / dead rule.
 
         This is the single copy of the bag verdict. The periodic sweep loops
@@ -4062,7 +6315,17 @@ class Trader:
         b = self.micro_bags.get(mint)
         if b is None:
             return False
-        trail, haircut, dead_s = self._bag_rules()
+        pending = b.get("paper_exit_pending")
+        if isinstance(pending, dict):
+            if now >= float(pending.get("retry_at") or 0.0):
+                retried = await self.close_micro_bag_fraction(
+                    mint, float(pending.get("trigger_price") or px or 0.0),
+                    str(pending.get("reason") or "bag-exit-retry"),
+                    float(pending.get("fraction") or 1.0),
+                    sol_price=sol_price, _pending_retry=True)
+                if retried:
+                    return True
+        trail, dead_s = self._bag_rules()
         px = float(px or 0.0)
         if px > 0:
             b["peak"] = max(b["peak"], px)
@@ -4070,8 +6333,8 @@ class Trader:
             b["route"] = "alive"
             b.pop("no_route_since", None)
             if px <= b["peak"] * (1 - trail):
-                self._close_micro_bag(mint, px, "micro-bag-trail", haircut)
-                return True
+                return await self._close_micro_bag(
+                    mint, px, "micro-bag-trail", sol_price)
         elif (b.get("route") == "dead"
               and b.get("no_route_since")
               and now - float(b["no_route_since"]) > dead_s
@@ -4082,11 +6345,12 @@ class Trader:
             # 24h of VERIFIED no route = the exit is gone — book at ZERO
             # (reaper semantics), never at the last print: a bag whose
             # coin rugged must not book its stale pre-rug price
-            self._close_micro_bag(mint, 0.0, "micro-bag-dead", haircut)
-            return True
+            return await self._close_micro_bag(
+                mint, 0.0, "micro-bag-dead", sol_price)
         return False
 
-    def bag_tick(self, mint: str, price: float) -> bool:
+    async def bag_tick(self, mint: str, price: float,
+                       sol_price: float) -> bool:
         """Fast-path bag mark, fired by on-chain pool activity within seconds
         — the bag half of `tick()`.
 
@@ -4101,7 +6365,7 @@ class Trader:
         Returns True if the bag closed on this tick."""
         if mint not in self.micro_bags:
             return False
-        return self._mark_bag(mint, price, time.time())
+        return await self._mark_bag(mint, price, time.time(), sol_price)
 
     def _record_route_verdict(self, b: dict, verdict: str, px: float) -> None:
         """File one router verdict on a bag (probe stamp, route, dead clock).
@@ -4113,6 +6377,10 @@ class Trader:
         if verdict == "alive" and px > 0:
             b.pop("no_route_since", None)
             b["route"] = "alive"
+            self._observe_existing_price(
+                str(b.get("mint") or ""), px, b["probe_t"],
+                instrument="jupiter-route-bag", roles=("bag",),
+                context="descending-size-unknown")
         elif verdict == "dead":
             b["route"] = "dead"
             # the clock starts at the FIRST verified no-route and keeps
@@ -4147,16 +6415,185 @@ class Trader:
         self._record_route_verdict(b, verdict, px)
         return px if (verdict == "alive" and px > 0) else 0.0
 
-    def _close_micro_bag(self, mint: str, px: float, why: str,
-                         haircut: float):
+    async def _close_micro_bag(self, mint: str, px: float, why: str,
+                               sol_price: float) -> bool:
+        return await self.close_micro_bag_fraction(
+            mint, px, why, 1.0, sol_price=sol_price)
+
+    async def _bag_decimals(self, b: dict) -> int | None:
+        value = b.get("decimals") if "decimals" in b else None
+        if (isinstance(value, int) and not isinstance(value, bool)
+                and 0 <= value <= 18):
+            self._normalize_bag_paper_raw(b, value)
+            return value
+        if self.mint_info is None:
+            return None
+        try:
+            info = await self.mint_info(str(b.get("mint") or ""))
+        except Exception:
+            return None
+        value = info.get("decimals") if isinstance(info, dict) else None
+        if (not isinstance(value, int) or isinstance(value, bool)
+                or not 0 <= value <= 18):
+            return None
+        b["decimals"] = value
+        self._normalize_bag_paper_raw(b, value)
+        self.save()
+        return value
+
+    @staticmethod
+    def _bag_paper_raw(b: dict, decimals: int) -> int:
+        exact = _strict_positive_u64(b.get("qty_raw"))
+        if exact is not None:
+            return exact
+        return 0
+
+    async def close_micro_bag_fraction(
+            self, mint: str, px: float, why: str, fraction: float, *,
+            sol_price: float,
+            _pending_retry: bool = False) -> bool:
+        """Serialize every bag sale from lookup through durable mutation."""
+        bag = self.micro_bags.get(mint)
+        if (isinstance(bag, dict)
+                and isinstance(bag.get("paper_exit_pending"), dict)
+                and not _pending_retry
+                and not _paper_exit_supersedes(
+                    bag["paper_exit_pending"], why, fraction)):
+            return False
+        if mint in self._inflight:
+            return False
+        self._inflight.add(mint)
+        try:
+            return await self._close_micro_bag_fraction(
+                mint, px, why, fraction, sol_price=sol_price)
+        finally:
+            self._inflight.discard(mint)
+
+    async def _close_micro_bag_fraction(
+            self, mint: str, px: float, why: str, fraction: float, *,
+            sol_price: float) -> bool:
+        """Book a manual or automatic sale of a riding bag.
+
+        `fraction` is of the quantity held immediately before this sale. A
+        partial sale leaves the remainder in `micro_bags`; a full sale removes
+        it. The same realized-P&L accumulators and journal used by the automatic
+        bag exit remain authoritative.
+        """
+        try:
+            fraction = float(fraction)
+            px = float(px)
+        except (TypeError, ValueError):
+            return False
+        if not 0 < fraction <= 1 or px < 0:
+            return False
         self._rollover()      # a bag closing after midnight books into the
                               # NEW day, same as every position close
-        b = self.micro_bags.pop(mint, None)
+        b = self.micro_bags.get(mint)
         if not b:
-            return
-        fill = px * (1 - haircut)
-        realized = (fill - b["entry_price"]) * b["qty"]
+            return False
+        qty_before = float(b.get("qty") or 0.0)
+        if qty_before <= 0:
+            return False
+        decimals = await self._bag_decimals(b)
+        if decimals is None:
+            result = PaperExitQuote(PaperExitKind.INVALID,
+                                    reason="bag-decimals-unavailable")
+            self._record_paper_exit_pending(
+                b, why=why, fraction=fraction, trigger_price=px,
+                trigger_src="bag-trigger", outcome=result,
+                mint=mint, symbol=str(b.get("symbol") or ""))
+            return False
+        pre_raw = self._bag_paper_raw(b, decimals)
+        if pre_raw <= 0:
+            result = PaperExitQuote(
+                PaperExitKind.INVALID, reason="exact-bag-raw-unavailable")
+            self._record_paper_exit_pending(
+                b, why=why, fraction=fraction, trigger_price=px,
+                trigger_src="bag-trigger", outcome=result,
+                mint=mint, symbol=str(b.get("symbol") or ""))
+            return False
+        sold_raw = (pre_raw if fraction >= 1.0 else
+                    int(Decimal(pre_raw) * Decimal(str(fraction))))
+        sold_qty = sold_raw / (10 ** decimals) if sold_raw > 0 else 0.0
+        result = await self._paper_exit_quote(
+            mint, sold_qty, decimals, sol_price, requested_raw=sold_raw,
+            trigger_price=px)
+        if result.kind not in (PaperExitKind.QUOTE, PaperExitKind.NO_ROUTE):
+            self._record_paper_exit_pending(
+                b, why=why, fraction=fraction, trigger_price=px,
+                trigger_src="bag-trigger", outcome=result,
+                mint=mint, symbol=str(b.get("symbol") or ""))
+            return False
+        if result.kind is PaperExitKind.NO_ROUTE:
+            evidence = dict(result.evidence or {})
+            evidence["probe_requested_raw"] = result.requested_raw
+            evidence["dead_holding_raw"] = pre_raw
+            evidence["requested_raw"] = pre_raw
+            sold_raw = pre_raw
+            result = PaperExitQuote(
+                PaperExitKind.NO_ROUTE, requested_raw=pre_raw,
+                sold_qty=pre_raw / (10 ** decimals), reason=result.reason,
+                evidence=evidence)
+        else:
+            sold_raw = result.requested_raw
+        # ECONOMIC FLOOR (2026-08-11) — the same rule `close` applies to a
+        # position. Every one of the live value-destroying closes was a bag
+        # trail: a micro stack quoting a few lamports, sold for a fee three
+        # orders of magnitude larger. Judged on the fee ON THIS QUOTE, never a
+        # lamport constant, so it keeps meaning the same thing as the fee model
+        # is retuned.
+        if self._quote_clears_its_fee(result) is False:
+            floor_evidence = {
+                "exit_reason": why,
+                "fraction": float(fraction),
+                "out_lamports": result.out_lamports,
+                "net_out_lamports": (result.evidence or {}).get(
+                    "net_out_lamports"),
+                "holding_raw": pre_raw,
+                "bag_kind": b.get("kind") or "micro",
+            }
+            if fraction < 1.0:
+                # A partial trail. Refuse: the bag keeps every unit and every
+                # full-close rule, and no fee is paid to move dust off a
+                # holding that stays on the book.
+                self.audit.write(
+                    "trade", "exit-below-fee-floor", mint=mint,
+                    symbol=str(b.get("symbol") or ""), decision="skip",
+                    reason="fee-exceeds-proceeds", evidence=floor_evidence)
+                return False
+            # A full close. The bag still leaves the book — it just is not
+            # SOLD. Refusing here would make a stack that can never be sold
+            # profitably immortal, which is the wedge disease.
+            sold_raw = pre_raw
+            result = self._retired_below_fee(result, pre_raw, decimals)
+            self.log(f"🪙 {b.get('symbol')} bag retired unsold — the stack "
+                     f"quotes below the fee to sell it ({why})")
+            self.audit.write(
+                "trade", "exit-below-fee-floor", mint=mint,
+                symbol=str(b.get("symbol") or ""), decision="retire",
+                reason="fee-exceeds-proceeds", evidence=floor_evidence)
+        remaining_raw = pre_raw - sold_raw
+        effective_fraction = sold_raw / pre_raw
+        close_id = f"bag-{mint[:8]}-{time.time_ns()}"
+        if not self._intent_open(close_id, mint, entity="bag"):
+            pending = PaperExitQuote(
+                PaperExitKind.UNKNOWN, requested_raw=result.requested_raw,
+                reason="close-intent-fsync-failed")
+            self._record_paper_exit_pending(
+                b, why=why, fraction=fraction, trigger_price=px,
+                trigger_src="bag-trigger", outcome=pending,
+                mint=mint, symbol=str(b.get("symbol") or ""))
+            return False
+        b.pop("paper_exit_pending", None)
+        sold_qty = result.sold_qty
+        remaining_qty = remaining_raw / (10 ** decimals)
+        fill = (result.fill_price
+                if result.kind is PaperExitKind.QUOTE else 0.0)
+        realized = (fill - b["entry_price"]) * sold_qty
+        if result.kind is PaperExitKind.QUOTE:
+            realized -= result.fee_debit_usd
         self.day_realized_usd += realized
+        self.day_paper_bag_realized_usd += realized
         self.bag_realized_total += realized
         kind = b.get("kind") or "micro"
         if kind == "third-strike":
@@ -4164,11 +6601,34 @@ class Trader:
             # so equity math is untouched
             self.bag_realized_third_strike += realized
         mult = fill / b["keep_px"] if b["keep_px"] else 0
-        self.log(f"🎒 {kind} bag close {b['symbol']}: ${realized:+.2f} "
+        if remaining_raw <= 0:
+            self.micro_bags.pop(mint, None)
+            verb = "close"
+        else:
+            b["qty"] = remaining_qty
+            b["qty_raw"] = remaining_raw
+            verb = f"sell {effective_fraction:.0%}"
+        self.log(f"🎒 {kind} bag {verb} {b['symbol']}: ${realized:+.2f} "
                  f"({mult:.2f}x the kept price, {why})")
-        self.journal("close", mint=mint, symbol=b["symbol"], fraction=1.0,
+        self.journal("close", mint=mint, symbol=b["symbol"],
+                     fraction=effective_fraction,
                      price=fill, pnl_usd=round(realized, 2), reason=why,
                      entry_price=b["entry_price"], mode="PAPER",
+                     close_id=close_id,
+                     pricing_era=PAPER_EXIT_PRICING_ERA,
+                     exit_pricing_era=PAPER_EXIT_PRICING_ERA,
+                     pre_qty=qty_before, filled_qty=sold_qty,
+                     remaining_qty=remaining_qty,
+                     booked_full=remaining_qty <= 0,
+                     pnl_usd_exact=realized,
+                     pre_raw=pre_raw, filled_raw=sold_raw,
+                     remaining_raw=remaining_raw,
+                     trigger_price=px,
+                     trigger_price_src="bag-trigger",
+                     price_src=("jupiter-exact-quote"
+                                if result.kind is PaperExitKind.QUOTE
+                                else "jupiter-verified-no-route"),
+                     exit_quote=dict(result.evidence or {}),
                      bag_kind=kind,
                      **({"whale_arm": b["whale_arm"]}
                         if b.get("whale_arm") else {}),
@@ -4179,9 +6639,15 @@ class Trader:
                          evidence={"pnl_usd": round(realized, 2),
                                    "kept_at": b["keep_px"], "peak": b["peak"],
                                    "from": b.get("from"),
-                                   "bag_kind": kind})
-        self.save()           # a restart must not resurrect the closed bag
+                                   "bag_kind": kind,
+                                   "fraction": effective_fraction,
+                                   "sold_qty": sold_qty,
+                                   "remaining_qty": remaining_qty})
+        self._invalidate_exit_quote(mint)
+        self.save()           # a restart must not resurrect sold quantity
                               # and book its pnl twice
+        self._intent_done(close_id)
+        return True
 
     async def refresh(self, prices: dict[str, float],
                       tokens: dict[str, Token], sol_price: float):
@@ -4190,8 +6656,8 @@ class Trader:
         now = time.time()
         # bags the feeds missed get a ROUTE price before the sweep judges
         # them — the sweep must never read our own blindness as a dead coin
-        self._sweep_micro_bags(await self._fill_bag_prices(prices, sol_price),
-                               sol_price)
+        await self._sweep_micro_bags(
+            await self._fill_bag_prices(prices, sol_price), sol_price)
         for mint in list(self.positions):
             pos = self.positions.get(mint)
             if pos is None:     # closed mid-sweep by tick/warden/manual —
@@ -4201,6 +6667,13 @@ class Trader:
             if not price:
                 price = self._fresh_feed_exit_price(pos, tok, now)
             if not price:
+                # A due retry must not be gated on having a price: the retry
+                # used to live inside `_exit_ladder`, which the `continue`
+                # below skips, so a position that needed one could never get
+                # one. It re-offers the stored trigger price and re-quotes
+                # through Jupiter — no price is invented here.
+                if await self._retry_pending_exit(mint, pos, sol_price, now):
+                    continue
                 # dead-token reaper: no price/route for too long = the exit is
                 # gone. But a feed outage is not a dead token — before booking
                 # -100%, ask Jupiter directly whether an exit still routes.
@@ -4236,6 +6709,9 @@ class Trader:
         for m in list(self._route_px):
             if m not in self.positions:
                 self._route_px.pop(m, None)
+        for m in list(self._primed_route_quotes):
+            if m not in self.positions:
+                self._primed_route_quotes.pop(m, None)
         # GC the convergence windows so multi-day runs don't accrete mints
         cutoff = now - self.cfg.copy.convergence_window_min * 60
         for m in list(self.recent_buys):
@@ -4681,8 +7157,7 @@ class Trader:
             return "cleaned"
         # survivor: a big-dev-buy launch we binned that outlived the rug
         # window (insider-survivor recorder) and is green now
-        if any(m["mint"] == tok.mint and m["kind"] == "insider-survivor"
-               for m in self.shadow.marks):
+        if self.shadow.has_recent(tok.mint, "insider-survivor", cut):
             return "survivor"
         # stack: several sure-shot families lit, still young, not distributing
         max_age_h = float(getattr(c, "re_look_stack_max_age_h", 6))

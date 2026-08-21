@@ -40,10 +40,11 @@ def green(tape_organic=None, **over):
 def seed_regime(t, kind="fresh-green", n=8):
     now = time.time()
     for i in range(n):
-        t.shadow.marks.append({"mint": f"SEED{i}", "symbol": "S",
-                               "kind": kind, "t0": now - 20000 - i,
-                               "p0": 1.0, "p15": 1.0, "p60": 2.0,
-                               "p240": 2.0, "f": {}})
+        mark = t.shadow.mark_price(kind, f"SEED{i}", "S", 1.0)
+        t.shadow.force_outcome(mark, "p60", price=2.0,
+                               observed_at=now + 3600)
+        t.shadow.force_outcome(mark, "p240", price=2.0,
+                               observed_at=now + 14400)
 
 
 def lane(a):

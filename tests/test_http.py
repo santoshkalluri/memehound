@@ -17,6 +17,7 @@ def test_http_fast_fail_429_stops_after_short_retry(monkeypatch):
 
     calls = []
     sleeps = []
+    rate_limits = []
 
     class Response:
         status_code = 429
@@ -39,8 +40,11 @@ def test_http_fast_fail_429_stops_after_short_retry(monkeypatch):
     monkeypatch.setattr(H.random, "random", lambda: 0.0)
     monkeypatch.setitem(H.FAST_FAIL_429, "api.geckoterminal.com", 0.5)
 
-    got = run(h.get_json("https://api.geckoterminal.com/api/v2/networks/solana"))
+    got = run(h.get_json(
+        "https://api.geckoterminal.com/api/v2/networks/solana",
+        on_rate_limit=lambda: rate_limits.append("hit")))
 
     assert got is None
     assert len(calls) == 1
     assert sleeps == []
+    assert rate_limits == ["hit"]

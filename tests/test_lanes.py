@@ -74,10 +74,13 @@ def test_lane_reason_cache_reads_once_per_ttl(cfg, tmp_path):
 def _seed_marks(trader, kind, n, winners=True):
     now = time.time()
     for i in range(n):
-        trader.shadow.marks.append({
-            "mint": f"{kind}{i}", "symbol": "s", "kind": kind,
-            "t0": now - i, "p0": 1.0, "p15": 1.0,
-            "p60": 2.0 if winners else 0.5, "p240": 1.0})
+        mint = f"{kind}-{'win' if winners else 'loss'}-{i}"
+        mark = trader.shadow.mark_price(kind, mint, "s", 1.0)
+        price = 2.0 if winners else 0.5
+        trader.shadow.force_outcome(mark, "p60", price=price,
+                                    observed_at=now + 3600)
+        trader.shadow.force_outcome(mark, "p240", price=price,
+                                    observed_at=now + 14400)
 
 
 def test_lanes_snapshot_states(cfg, tmp_path):
@@ -95,8 +98,7 @@ def test_lanes_snapshot_states(cfg, tmp_path):
     _seed_marks(t, "fresh-green", 8, winners=False)
     snap = lanes_snapshot(cfg, t)
     assert {r["lane"]: r for r in snap["rows"]}["fresh-green"]["state"] == "parked"
-    for m in t.shadow.marks:
-        m["p60"] = 2.0
+    _seed_marks(t, "fresh-green", 8, winners=True)
     snap = lanes_snapshot(cfg, t)
     rows = {r["lane"]: r for r in snap["rows"]}
     assert rows["fresh-green"]["state"] == "hunting"
@@ -116,7 +118,7 @@ def test_lanes_panel_renders_states_and_book(cfg, tmp_path):
     assert "fresh-green" in out
     assert "launch-sm" in out
     assert "hunting" in out
-    assert "book" in out and "0/6 open" in out
+    assert "book" in out and "0/40 open" in out
 
 
 def test_build_shows_lanes_panel_only_when_wide(cfg, tmp_path):

@@ -14,7 +14,7 @@ import time
 from memehound import discordbot
 from memehound.discordbot import (COLOR_BUY, COLOR_INFO, COLOR_LOSS,
                                   COLOR_WIN, EMBED_FIELD, EMBED_TOTAL,
-                                  LedgerTail, embed_holdings, embed_trade,
+                                  LedgerTail, embed_alert, embed_holdings, embed_trade,
                                   format_batch, pack_embeds,
                                   positions_footer, run_pusher)
 
@@ -75,6 +75,46 @@ def test_close_embed_color_by_outcome_and_move():
 def test_close_without_pnl_is_silent():
     assert embed_trade({"kind": "close", "symbol": "X"}) is None
     assert embed_trade({"kind": "copy_rejected"}) is None
+
+
+def test_systemd_drift_and_recovery_render_as_loud_alerts():
+    drift = embed_alert({
+        "kind": "systemd-unit-drift", "status": "drift",
+        "units": ["memehound.service"],
+        "issues": {"memehound.service": ["content-drift"]},
+    })
+    clear = embed_alert({
+        "kind": "systemd-unit-drift", "status": "clear", "units": [],
+    })
+    assert "SYSTEMD UNIT DRIFT" in drift["title"]
+    assert "memehound.service" in drift["description"]
+    assert "content-drift" in drift["description"]
+    assert drift["color"] == COLOR_LOSS
+    assert "SYSTEMD UNITS HEALTHY" in clear["title"]
+    assert clear["color"] == COLOR_WIN
+
+
+def test_paper_exit_pending_renders_as_actionable_alert():
+    pending = embed_alert({
+        "kind": "paper-exit-pending", "mint": "MINT", "symbol": "PEND",
+        "reason": "stop-loss", "error": "server_error", "attempts": 4,
+        "first_at": time.time() - 125,
+    })
+    assert pending["title"] == "PAPER EXIT PENDING — PEND"
+    assert "stop-loss" in pending["description"]
+    assert "server_error" in pending["description"]
+    assert "attempts: **4**" in pending["description"]
+    assert "pending for:" in pending["description"]
+
+
+def test_exhausted_live_exit_alert_requires_manual_action():
+    blocked = embed_alert({
+        "kind": "live-exit-blocked", "mint": "MINT", "symbol": "STOP",
+        "reason": "stop-loss", "error": "server error", "attempts": 8,
+        "retry_exhausted": True,
+    })
+    assert "automatic retries stopped" in blocked["description"]
+    assert "manual sell" in blocked["description"]
 
 
 def test_tiny_price_keeps_sig_figs():
@@ -197,6 +237,31 @@ def test_tail_pushes_only_new_rows_and_survives_rotation(tmp_path):
     assert [r["symbol"] for r in got] == ["NEW", "FRESH"]  # drained + new
 
 
+def test_failed_delivery_restores_full_tail_cursor_across_rotation(tmp_path):
+    d = _data(tmp_path)
+    base = os.path.join(d, "ledger.jsonl")
+    _write(base, [{"kind": "open", "symbol": "SEEN", "mint": "MS",
+                   "price": 1.0, "sol": 0.1, "reason": "copy:X"}])
+    tail = LedgerTail(d)
+    _write(base, [{"kind": "close", "symbol": "OLD-PENDING", "mint": "MS",
+                   "price": 2.0, "pnl_usd": 1.0, "fraction": 1.0,
+                   "reason": "stop-loss"}])
+    os.replace(base, base + ".1")
+    _write(base, [{"kind": "open", "symbol": "NEW-FIRST", "mint": "M1",
+                   "price": 1.0, "sol": 0.1, "reason": "copy:X"},
+                  {"kind": "open", "symbol": "NEW-SECOND", "mint": "M2",
+                   "price": 1.0, "sol": 0.1, "reason": "copy:X"}])
+
+    cursor = tail.snapshot()
+    first = tail.poll()
+    tail.restore(cursor)
+    retried = tail.poll()
+
+    expected = ["OLD-PENDING", "NEW-FIRST", "NEW-SECOND"]
+    assert [row["symbol"] for row in first] == expected
+    assert [row["symbol"] for row in retried] == expected
+
+
 def test_tail_state_survives_restart(tmp_path):
     d = _data(tmp_path)
     base = os.path.join(d, "ledger.jsonl")
@@ -264,6 +329,60 @@ def test_once_cycle_posts_embeds_and_heartbeat(tmp_path, cfg, monkeypatch):
     hb = sent[0]["embeds"][0]
     assert hb["title"] == "📊 holdings"
     assert "heartbeat" in hb["footer"]["text"]
+
+
+def test_failed_alert_webhook_replays_without_advancing_cursor(
+        tmp_path, cfg, monkeypatch):
+    d = _data(tmp_path)
+    cfg._d["data_dir"] = d
+    cfg._d["discord"]["webhook_url"] = "https://discord.example/webhook"
+    alert_path = os.path.join(d, "discord-alerts.jsonl")
+    state_path = os.path.join(d, "discord-alert-state.json")
+    json.dump({"offset": 0}, open(state_path, "w"))
+    _write(alert_path, [{"kind": "live-exit-blocked", "mint": "MA",
+                         "symbol": "A", "reason": "stop-loss",
+                         "error": "server error", "attempts": 1}])
+
+    sent = []
+    monkeypatch.setattr(discordbot, "post_webhook",
+                        lambda url, payload: sent.append(payload) and False)
+    run_pusher(cfg, once=True)
+    assert json.load(open(state_path))["offset"] == 0
+
+    monkeypatch.setattr(discordbot, "post_webhook",
+                        lambda url, payload: sent.append(payload) or True)
+    run_pusher(cfg, once=True)
+    alert_sends = [payload for payload in sent
+                   if payload["embeds"][0]["title"].startswith(
+                       "LIVE EXIT BLOCKED")]
+    assert len(alert_sends) == 2
+    assert json.load(open(state_path))["offset"] == os.path.getsize(alert_path)
+
+
+def test_failed_trade_webhook_replays_without_advancing_cursor(
+        tmp_path, cfg, monkeypatch):
+    d = _data(tmp_path)
+    cfg._d["data_dir"] = d
+    cfg._d["discord"]["webhook_url"] = "https://discord.example/webhook"
+    base = os.path.join(d, "ledger.jsonl")
+    tail = LedgerTail(d)
+    tail.offset = 0
+    tail.save()
+    _write(base, [{"kind": "open", "symbol": "A", "mint": "MA",
+                   "price": 1.0, "sol": 0.1, "reason": "copy:X"}])
+
+    sent = []
+    monkeypatch.setattr(discordbot, "post_webhook",
+                        lambda url, payload: sent.append(payload) and False)
+    run_pusher(cfg, once=True)
+    assert json.load(open(os.path.join(d, discordbot.STATE_FILE)))["offset"] == 0
+
+    monkeypatch.setattr(discordbot, "post_webhook",
+                        lambda url, payload: sent.append(payload) or True)
+    run_pusher(cfg, once=True)
+    assert len(sent) == 2
+    assert json.load(open(os.path.join(d, discordbot.STATE_FILE)))["offset"] == \
+        os.path.getsize(base)
 
 
 # ------------------------------------------------------- leader tier+hands badge

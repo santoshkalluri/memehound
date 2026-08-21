@@ -12,6 +12,8 @@ import os
 import time
 from datetime import date
 
+from .shadow_store import unique_export_row
+
 # lanes whose entries come from proven-wallet actions; everything else is
 # a paper experiment buying evidence, and their P&L must never blend
 EARNING_LANES = ("copy", "convergence")
@@ -228,12 +230,15 @@ def _second_chance(cfg, liq_min: float = 15000.0,
     now = time.time()
     day_cut = now - 86400
     skips, rejected = [], []
+    seen_ids = set()
     try:
         with open(path, encoding="utf-8") as fh:
             for line in fh:
                 try:
                     m = json.loads(line)
                 except ValueError:
+                    continue
+                if not unique_export_row(m, seen_ids):
                     continue
                 kind = m.get("kind")
                 if kind not in ("copy-skipped", "safety-rejected"):

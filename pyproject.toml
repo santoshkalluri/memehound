@@ -18,6 +18,11 @@ telegram = ["telethon>=1.36"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests", "v2/tests"]
+markers = [
+    "real_paper_entry_quote: exercise Trader's real exact-size paper quote path",
+    "real_paper_exit_quote: exercise Trader's real exact-size paper exit quote path",
+    "legacy_paper_entry_fill: explicitly retain the pre-era-3 paper haircut in a test",
+]
 
 [tool.setuptools]
 packages = ["memehound"]

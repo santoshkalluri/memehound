@@ -105,7 +105,8 @@ def _future_seconds(timestamp: float, now: float) -> float | None:
 
 
 def probe_gmgn_collector(db_path: str | Path, *,
-                         now: float | None = None) -> WorkProbeResult:
+                         now: float | None = None,
+                         watch_path: str | Path | None = None) -> WorkProbeResult:
     """Read successful-request coverage, never quiet business-event arrival."""
     now = time.time() if now is None else now
     path = Path(db_path)
@@ -120,18 +121,51 @@ def probe_gmgn_collector(db_path: str | Path, *,
                 return WorkProbeResult(
                     None, "warn",
                     "coverage unavailable (old schema); migration readiness")
-            wallet_count, wallet_min, wallet_max = con.execute(
-                "select count(*), min(last_successful_request_ms), "
-                "max(last_successful_request_ms) from wallet_coverage"
-            ).fetchone()
-            (group_count, covered_groups, group_min, group_max,
-             group_errors) = con.execute(
-                "select count(*), count(last_successful_coverage_ms), "
-                "min(last_successful_coverage_ms), "
-                "max(last_successful_coverage_ms), "
-                "sum(case when last_error is not null then 1 else 0 end) "
-                "from collector_groups"
-            ).fetchone()
+            coverage_rows = con.execute(
+                "select wallet, group_id, last_successful_request_ms "
+                "from wallet_coverage").fetchall()
+            if watch_path is not None:
+                try:
+                    expected = {
+                        line.strip() for line in Path(watch_path).read_text(
+                            encoding="utf-8").splitlines() if line.strip()}
+                except (OSError, UnicodeError):
+                    return WorkProbeResult(
+                        None, "fail", "collector watch export unreadable")
+                if not expected:
+                    return WorkProbeResult(
+                        None, "fail", "collector watch export empty")
+                by_wallet = {row[0]: row for row in coverage_rows}
+                missing = expected - set(by_wallet)
+                if missing:
+                    return WorkProbeResult(
+                        None, "fail",
+                        f"collector missing {len(missing)} export wallets")
+                coverage_rows = [by_wallet[wallet] for wallet in expected]
+            wallet_count = len(coverage_rows)
+            wallet_times = [row[2] for row in coverage_rows]
+            wallet_min = min(wallet_times, default=None)
+            wallet_max = max(wallet_times, default=None)
+            active_groups = {row[1] for row in coverage_rows}
+            group_rows = {
+                row[0]: row for row in con.execute(
+                    "select group_id, last_successful_coverage_ms, last_error "
+                    "from collector_groups")
+                if row[0] in active_groups}
+            missing_groups = active_groups - set(group_rows)
+            if missing_groups:
+                return WorkProbeResult(
+                    None, "fail",
+                    f"collector missing {len(missing_groups)} active groups")
+            group_count = len(group_rows)
+            covered_groups = sum(
+                row[1] is not None for row in group_rows.values())
+            group_times = [row[1] for row in group_rows.values()
+                           if row[1] is not None]
+            group_min = min(group_times, default=None)
+            group_max = max(group_times, default=None)
+            group_errors = sum(
+                row[2] is not None for row in group_rows.values())
     except sqlite3.Error as exc:
         return WorkProbeResult(
             None, "fail", f"collector db unreadable: {type(exc).__name__}")
@@ -517,7 +551,9 @@ WorkProbe = Callable[[Path, float], WorkProbeResult]
 
 
 def _collector_work(_root: Path, now: float) -> WorkProbeResult:
-    return probe_gmgn_collector(GMGN_COLLECTOR_DB, now=now)
+    return probe_gmgn_collector(
+        GMGN_COLLECTOR_DB, now=now,
+        watch_path=_root / "data/gmgn-watch-wallets.txt")
 
 
 def _wallet_bridge_work(root: Path, now: float) -> WorkProbeResult:

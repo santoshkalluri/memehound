@@ -9,6 +9,7 @@ and .bak trap files are never summed.
 """
 import json
 
+import pytest
 from rich.console import Console
 
 from memehound import eras, ui
@@ -36,8 +37,22 @@ def _rows():
 def test_realized_split_splits_on_the_era_stamp(tmp_path):
     _write_ledger(tmp_path, rows=_rows())
     s = eras.realized_split(str(tmp_path))
+    # the fee_* keys are a SECOND, independent split of the same closes:
+    # `pricing_era == 3` was being read as "this row paid a chain fee" and is
+    # 86% wrong for it, so a close now answers from its own exit quote.
+    # None of these rows carries one, so every close is fee-free.
     assert s == {"honest_usd": 2.0, "honest_closes": 2,
-                 "pre_usd": 75.0, "pre_closes": 2}
+                 "era2_usd": 2.0, "era2_closes": 2,
+                 "exact_route_usd": 0.0, "exact_route_closes": 0,
+                 "pre_usd": 75.0, "pre_closes": 2,
+                 "fee_usd": 0.0, "fee_closes": 0,
+                 "fee_free_usd": 77.0, "fee_free_closes": 4}
+    # invariant: the fee split must partition exactly the same book as the
+    # era split — same money, same number of closes, counted a second way.
+    assert (s["fee_usd"] + s["fee_free_usd"]
+            == pytest.approx(s["honest_usd"] + s["pre_usd"]))
+    assert (s["fee_closes"] + s["fee_free_closes"]
+            == s["honest_closes"] + s["pre_closes"])
 
 
 def test_realized_split_spans_rotations_but_never_bak_traps(tmp_path):
@@ -157,9 +172,10 @@ def test_pulse_header_carries_the_era_split(tmp_path):
     console = Console(record=True, width=200)
     console.print(build_pulse(str(tmp_path), cfg))
     out = console.export_text()
-    # pulse header: day · pnl (era-2 total) · equity — one pnl number,
-    # no prior book here (page 6 is its one place)
-    assert "pnl +2.00$" in out
+    # Pulse keeps the era-2 and exact-route rulers separate. There is still no
+    # prior book here (page 6 is its one place).
+    assert "era2 +2.00$" in out
+    assert "exact +0.00$" in out
     assert "+75.00$" not in out and "closes)" not in out
     for banned in ("honest", "inflated", "fake", "pricing note",
                    "since 08-", "before 08-", "prior book"):

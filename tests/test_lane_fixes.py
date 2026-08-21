@@ -27,10 +27,11 @@ def seed_regime(t, kind="fresh-green", n=8, good=True):
     for i in range(n):
         p60 = 2.0 if good else 0.5
         p240 = 2.0 if good else 0.5
-        t.shadow.marks.append({"mint": f"SEED{i}", "symbol": "S",
-                               "kind": kind, "t0": now - 20000 - i,
-                               "p0": 1.0, "p15": 1.0, "p60": p60,
-                               "p240": p240, "f": {}})
+        mark = t.shadow.mark_price(kind, f"SEED{i}", "S", 1.0)
+        t.shadow.force_outcome(mark, "p60", price=p60,
+                               observed_at=now + 3600)
+        t.shadow.force_outcome(mark, "p240", price=p240,
+                               observed_at=now + 14400)
 
 
 # ---------------------------------------------------------- ticker cooldown
@@ -79,10 +80,11 @@ def test_path_aware_hit_needs_the_4h_checkpoint_too(cfg):
     now = time.time()
     # spike-then-dump: up at 60m, dead by 4h — the 07-12 signature
     for i in range(8):
-        t.shadow.marks.append({"mint": f"S{i}", "symbol": "S",
-                               "kind": "fresh-green", "t0": now - 30000 - i,
-                               "p0": 1.0, "p15": 1.5, "p60": 1.4,
-                               "p240": 0.2, "f": {}})
+        mark = t.shadow.mark_price("fresh-green", f"S{i}", "S", 1.0)
+        t.shadow.force_outcome(mark, "p60", price=1.4,
+                               observed_at=now + 3600)
+        t.shadow.force_outcome(mark, "p240", price=0.2,
+                               observed_at=now + 14400)
     rate60, n = t.shadow.recent_hit_rate(kinds=("fresh-green",))
     rate_path, n_path = t.shadow.recent_hit_rate(kinds=("fresh-green",),
                                                  path_aware=True)
@@ -95,15 +97,14 @@ def test_dead_scored_marks_count_as_misses_not_missing(cfg):
     t = Trader(cfg, cfg.data_dir)
     now = time.time()
     for i, p60 in enumerate((2.0, 0.0, 0.0, 0.0)):   # 0.0 = scored dead
-        m = {"mint": f"D{i}", "symbol": "D", "kind": "fresh-green",
-             "t0": now - 30000 - i, "p0": 1.0, "p15": None,
-             "p60": p60, "p240": None, "f": {}}
+        mark = t.shadow.mark_price("fresh-green", f"D{i}", "D", 1.0,
+                                   observed_at=now - 3600)
         if p60 == 0.0:
-            m["outcomes"] = {"p60": {"status": "dead",
-                                        "source": "jupiter-route",
-                                        "observed_at": now,
-                                        "reason": "verified-no-route"}}
-        t.shadow.marks.append(m)
+            t.shadow.fill({}, dead_mints={f"D{i}"}, source="jupiter-route",
+                          observed_at=now)
+        else:
+            t.shadow.force_outcome(mark, "p60", price=p60,
+                                   observed_at=now)
     rate, n = t.shadow.recent_hit_rate(kinds=("fresh-green",))
     assert n == 4                        # truthiness used to hide the dead
     assert rate == 0.25

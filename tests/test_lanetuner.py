@@ -59,7 +59,8 @@ def test_era_gate_survives_junk_era_values(tmp_path):
     _write_ledger(str(led), [
         _row(t=T0, kind="open", mint="J", price=1.0, sol=0.06,
              reason="copy:abc", pricing_era="garbage"),
-        _open(mint="OK", era=3),            # future eras stay honest
+        _open(mint="EXACT", era=3),         # exact-route is a separate ruler
+        _open(mint="OK", era=2),
     ])
     rows = list(lt.iter_era2_rows([str(led)]))
     assert [r["mint"] for r in rows] == ["OK"]
@@ -239,7 +240,7 @@ def test_report_states_its_own_sample_window(tmp_path):
     text = open(os.path.join(out, "report-20260805.md")).read()
     assert "Sample window:" in text
     assert "2026-08-05" in text                      # actual dates, stated
-    assert "era-1 rows never enter" in text
+    assert "era-1 and exact-route era-3 rows never enter" in text
     assert "lane tuner:" in line
 
 

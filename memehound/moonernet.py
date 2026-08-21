@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import json
 import os
+from .shadow_store import unique_export_row
 import sqlite3
 import time
 
@@ -61,6 +62,7 @@ def _scored_mooners(scored_path: str, since: float) -> dict[str, tuple]:
     """
     best: dict[str, float] = {}
     anchor: dict[str, float] = {}
+    seen_ids = set()
     try:
         size = os.path.getsize(scored_path)
         with open(scored_path, "rb") as fh:
@@ -71,6 +73,8 @@ def _scored_mooners(scored_path: str, since: float) -> dict[str, tuple]:
                 try:
                     r = json.loads(raw)
                 except ValueError:
+                    continue
+                if not unique_export_row(r, seen_ids):
                     continue
                 t0 = float(r.get("t0") or 0.0)
                 p0 = float(r.get("p0") or 0.0)

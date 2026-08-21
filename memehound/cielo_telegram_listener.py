@@ -17,7 +17,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from .cielo_mint import resolve_mint
 from .cielo_telegram_bot import (
@@ -33,6 +33,7 @@ from .cielo_telegram_bot import (
 DEFAULT_JSONL = "data/gmgn_telegram_adapter.jsonl"
 DEFAULT_STATE = "data/cielo_telegram_listener_state.json"
 DEFAULT_SESSION = "data/telegram-cielo-listener.session"
+DEFAULT_HEALTH = "data/cielo-listener-health.json"
 DEFAULT_KNOWN_WALLETS = (
     "data/v2/cielo-wallets.txt",
     "data/v2/warden-cielo.json",
@@ -140,6 +141,52 @@ def load_known_wallets(paths: Sequence[str | Path]) -> list[str]:
     return list(dict.fromkeys(wallets))
 
 
+class KnownWalletRosterError(ValueError):
+    """The configured local roster cannot safely drive a label-map swap."""
+
+
+def load_known_wallet_roster(paths: Sequence[str | Path]) -> list[str]:
+    """Load a complete roster, rejecting transient or malformed snapshots.
+
+    The older ``load_known_wallets`` helper remains permissive for offline
+    callers. The live refresh path uses this strict loader so a file being
+    replaced, truncated, or partially written cannot erase a working map.
+    """
+    if not paths:
+        raise KnownWalletRosterError("no known-wallet roster configured")
+
+    wallets: list[str] = []
+    for raw_path in paths:
+        path = Path(raw_path)
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            raise KnownWalletRosterError(
+                f"known-wallet roster unavailable: {path}"
+            ) from exc
+
+        if path.suffix.lower() == ".json":
+            try:
+                value = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise KnownWalletRosterError(
+                    f"known-wallet roster is invalid JSON: {path}"
+                ) from exc
+            found = list(_walk_json_addresses(value))
+        else:
+            found = [match.group(0) for match in ADDRESS_RE.finditer(text)]
+        if not found:
+            raise KnownWalletRosterError(
+                f"known-wallet roster is empty: {path}"
+            )
+        wallets.extend(found)
+
+    unique = list(dict.fromkeys(wallets))
+    if not unique:
+        raise KnownWalletRosterError("known-wallet roster has no valid addresses")
+    return unique
+
+
 def build_cielo_alert_row(
     message: Any,
     *,
@@ -221,6 +268,67 @@ def append_jsonl(path: str | Path, row: Mapping[str, Any]) -> None:
         fh.write("\n")
 
 
+class ListenerHealth:
+    """Small atomic diagnostic state kept separately from the heartbeat."""
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self.data: dict[str, Any] = {
+            "label_refresh_failures": 0,
+            "unmapped_label_alerts": 0,
+        }
+        try:
+            loaded = json.loads(self.path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                self.data.update(loaded)
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    def _persist(self) -> bool:
+        self.data["updated_at"] = datetime.now(timezone.utc).isoformat()
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+            tmp.write_text(
+                json.dumps(self.data, sort_keys=True),
+                encoding="utf-8",
+            )
+            os.replace(tmp, self.path)
+            return True
+        except OSError:
+            return False
+
+    def note_refresh_success(self, *, labels: int, known_wallets: int) -> bool:
+        self.data.update({
+            "label_map_status": "current",
+            "labels": labels,
+            "known_wallets": known_wallets,
+            "last_label_refresh_at": datetime.now(timezone.utc).isoformat(),
+            "last_label_refresh_error": None,
+        })
+        return self._persist()
+
+    def note_refresh_failure(self, reason: str) -> tuple[int, bool]:
+        count = int(self.data.get("label_refresh_failures", 0)) + 1
+        self.data.update({
+            "label_refresh_failures": count,
+            "label_map_status": "retained_after_failure",
+            "last_label_refresh_failure_at": datetime.now(timezone.utc).isoformat(),
+            "last_label_refresh_error": reason,
+        })
+        return count, self._persist()
+
+    def note_unmapped(self, *, label: str, message_id: int) -> tuple[int, bool]:
+        count = int(self.data.get("unmapped_label_alerts", 0)) + 1
+        self.data.update({
+            "unmapped_label_alerts": count,
+            "last_unmapped_label": label,
+            "last_unmapped_message_id": message_id,
+            "last_unmapped_at": datetime.now(timezone.utc).isoformat(),
+        })
+        return count, self._persist()
+
+
 class SeenMessageStore:
     def __init__(self, path: str | Path):
         self.path = Path(path)
@@ -293,6 +401,162 @@ async def refresh_label_map(
     return labels, max_seen
 
 
+def _stdout_log(line: str) -> None:
+    print(line, flush=True)
+
+
+def _log_sample(count: int) -> bool:
+    """Log initial failures and sparse milestones while counters remain exact."""
+    return count <= 3 or count % 100 == 0
+
+
+class LabelMapRefresher:
+    """Own the last known-good map and replace it only from complete inputs."""
+
+    def __init__(
+        self,
+        known_wallet_paths: Sequence[str | Path],
+        *,
+        wait_seconds: float,
+        limit: int,
+        health: ListenerHealth,
+        heartbeat: str | Path | None = None,
+        logger: Callable[[str], None] = _stdout_log,
+    ):
+        self.known_wallet_paths = tuple(known_wallet_paths)
+        self.wait_seconds = wait_seconds
+        self.limit = limit
+        self.health = health
+        self.heartbeat = heartbeat
+        self.logger = logger
+        self.labels: dict[str, str] = {}
+
+    def _failed(self, reason: str) -> bool:
+        count, persisted = self.health.note_refresh_failure(reason)
+        if _log_sample(count):
+            self.logger(json.dumps({
+                "status": "label_map_refresh_failed",
+                "reason": reason,
+                "failures": count,
+                "health_persisted": persisted,
+                "retained_labels": len(self.labels),
+            }, sort_keys=True))
+        return False
+
+    async def refresh(self, client: Any, entity: Any) -> bool:
+        try:
+            known_wallets = load_known_wallet_roster(self.known_wallet_paths)
+        except KnownWalletRosterError as exc:
+            return self._failed(str(exc))
+
+        try:
+            labels, _max_seen = await refresh_label_map(
+                client,
+                entity,
+                known_wallets=known_wallets,
+                wait_seconds=self.wait_seconds,
+                limit=self.limit,
+            )
+        except Exception as exc:
+            return self._failed(
+                f"Cielo /list refresh failed: {type(exc).__name__}: {exc}"
+            )
+        if not labels:
+            return self._failed("Cielo /list produced an empty label map")
+
+        # One asyncio task performs this assignment without yielding. Readers
+        # therefore see either the prior complete dict or this complete dict.
+        self.labels = dict(labels)
+        persisted = self.health.note_refresh_success(
+            labels=len(self.labels),
+            known_wallets=len(known_wallets),
+        )
+        if self.heartbeat is not None:
+            write_heartbeat(self.heartbeat)
+        self.logger(json.dumps({
+            "status": "label_map_refreshed",
+            "labels": len(self.labels),
+            "known_wallets": len(known_wallets),
+            "health_persisted": persisted,
+        }, sort_keys=True))
+        return True
+
+
+def _unmapped_label_only_alert(
+    message: Any,
+    label_to_wallet: Mapping[str, str],
+) -> str | None:
+    raw = getattr(message, "raw_text", "") or ""
+    if ADDRESS_RE.search(raw):
+        return None
+    match = re.match(r"\s*#([A-Za-z0-9_.-]+)\b", raw)
+    if not match:
+        return None
+    label = match.group(1)
+    if label in label_to_wallet or f"#{label}" in label_to_wallet:
+        return None
+    # Reuse the authoritative grammar so malformed/non-swap messages are not
+    # misclassified as map misses.
+    if parse_cielo_wallet_alert(raw, label_to_wallet={label: "1" * 32}) is None:
+        return None
+    return label
+
+
+def process_cielo_message(
+    message: Any,
+    *,
+    label_to_wallet: Mapping[str, str],
+    seen: SeenMessageStore,
+    jsonl: str | Path,
+    heartbeat: str | Path,
+    health: ListenerHealth,
+    logger: Callable[[str], None] = _stdout_log,
+    observed_at: str | datetime | None = None,
+    bot: str = DEFAULT_BOT,
+    channel_title: str = DEFAULT_CHANNEL_TITLE,
+    db_path: str | Path | None = None,
+) -> str:
+    message_id = int(getattr(message, "id", 0) or 0)
+    if not seen.should_accept(message_id):
+        return "duplicate"
+    row = build_cielo_alert_row(
+        message,
+        label_to_wallet=label_to_wallet,
+        observed_at=observed_at or datetime.now(timezone.utc),
+        bot=bot,
+        channel_title=channel_title,
+        db_path=db_path,
+    )
+    if row is None:
+        label = _unmapped_label_only_alert(message, label_to_wallet)
+        if label is None:
+            return "ignored"
+        count, persisted = health.note_unmapped(
+            label=label,
+            message_id=message_id,
+        )
+        if _log_sample(count):
+            logger(json.dumps({
+                "status": "unmapped_cielo_label_alert",
+                "label": label,
+                "message_id": message_id,
+                "count": count,
+                "health_persisted": persisted,
+            }, sort_keys=True))
+        return "unmapped_label"
+
+    append_jsonl(jsonl, row)
+    seen.mark_seen(message_id)
+    write_heartbeat(heartbeat)
+    logger(json.dumps({
+        "source_key": row["source_key"],
+        "wallet": row.get("wallet"),
+        "side": row.get("side"),
+        "symbol": row.get("symbol"),
+    }, sort_keys=True))
+    return "written"
+
+
 async def _run_live(args: argparse.Namespace) -> int:
     if not args.enable_live and os.getenv("MEMEHOUND_CIELO_LISTENER_ENABLED") != "1":
         print(json.dumps({
@@ -313,9 +577,15 @@ async def _run_live(args: argparse.Namespace) -> int:
     if not api_id or not api_hash:
         raise SystemExit("TELEGRAM_API_ID and TELEGRAM_API_HASH are required")
 
-    known_wallets = load_known_wallets(args.known_wallets or DEFAULT_KNOWN_WALLETS)
     seen = SeenMessageStore(args.state)
-    label_to_wallet: dict[str, str] = {}
+    health = ListenerHealth(args.health)
+    label_refresher = LabelMapRefresher(
+        args.known_wallets or DEFAULT_KNOWN_WALLETS,
+        wait_seconds=args.list_wait_seconds,
+        limit=args.list_limit,
+        health=health,
+        heartbeat=args.heartbeat,
+    )
 
     async with TelegramClient(resolve_session(args.session), int(api_id), api_hash) as client:
         if not await client.is_user_authorized():
@@ -323,48 +593,25 @@ async def _run_live(args: argparse.Namespace) -> int:
         entity = await client.get_entity(_bot_name(args.bot))
 
         async def sync_labels() -> None:
-            labels, _max_seen = await refresh_label_map(
-                client,
-                entity,
-                known_wallets=known_wallets,
-                wait_seconds=args.list_wait_seconds,
-                limit=args.list_limit,
-            )
-            label_to_wallet.update(labels)
-            write_heartbeat(args.heartbeat)     # a real TG round trip
-            print(json.dumps({
-                "status": "label_map_refreshed",
-                "labels": len(label_to_wallet),
-                "known_wallets": len(known_wallets),
-            }, sort_keys=True), flush=True)
+            await label_refresher.refresh(client, entity)
 
         if args.sync_list:
             await sync_labels()
 
         async def on_message(event: Any) -> None:
             message = event.message
-            message_id = int(getattr(message, "id", 0) or 0)
-            if not seen.should_accept(message_id):
-                return
-            row = build_cielo_alert_row(
+            process_cielo_message(
                 message,
-                label_to_wallet=label_to_wallet,
+                label_to_wallet=label_refresher.labels,
+                seen=seen,
+                jsonl=args.jsonl,
+                heartbeat=args.heartbeat,
+                health=health,
                 observed_at=datetime.now(timezone.utc),
                 bot=args.bot,
                 channel_title=args.channel_title,
                 db_path=args.mint_db,
             )
-            if row is None:
-                return
-            append_jsonl(args.jsonl, row)
-            seen.mark_seen(message_id)
-            write_heartbeat(args.heartbeat)
-            print(json.dumps({
-                "source_key": row["source_key"],
-                "wallet": row.get("wallet"),
-                "side": row.get("side"),
-                "symbol": row.get("symbol"),
-            }, sort_keys=True), flush=True)
 
         client.add_event_handler(on_message, events.NewMessage(chats=entity))
 
@@ -412,6 +659,7 @@ def build_parser() -> argparse.ArgumentParser:
                              "(ticker + market cap + time); '' disables")
     parser.add_argument("--heartbeat",
                         default="data/cielo-listener-heartbeat.json")
+    parser.add_argument("--health", default=DEFAULT_HEALTH)
     return parser
 
 

@@ -65,40 +65,52 @@ def _trader(*bags):
 
 def _render(trader, width=170, height=34, prices=None, **kw):
     console = Console(record=True, width=width, height=height)
+    # the attach viewer always hands a search dict — that is what arms the
+    # book page's command bar (verbs live on this page now)
+    kw.setdefault("search", {"active": False, "text": "", "status": "",
+                             "card": None, "pending": ""})
     console.print(ui.build(
         console, mode=None, daemon=True, ws_live=None, pushes=0, sol=150,
         scan_n=1, scan_s=1.0, scan_age=1.0, tokens=[], trader=trader,
         prices=prices or {}, feed=[], n_wallets=1, roster={}, breaker="",
-        attach_mode=True, page="bags", **kw))
+        attach_mode=True, page="book", **kw))
     return console.export_text()
 
 
 # --------------------------------------------------------- key and label
 
-def test_bags_page_is_key_seven_and_flow_moved_to_eight():
-    assert ui.page_key("7") == "bags"
-    assert ui.page_key("bags") == "bags"
-    assert ui.page_key("tails") == "bags"
-    assert ui.page_key("g") == "bags"
-    assert ui.page_label("7") == "page 7/8 bags"
-    # the flow board it displaced is still reachable, one key over
-    assert ui.page_key("8") == "flow"
-    assert ui.page_label("8") == "page 8/8 flow"
+def test_bags_fold_into_the_book_page():
+    """2026-08-08 (eight become five): bags are a read-only section on the
+    BOOK page (key 3) now. Every legacy bags alias resolves there."""
+    assert ui.page_key("3") == "book"
+    assert ui.page_key("bags") == "book"
+    assert ui.page_key("tails") == "book"
+    assert ui.page_key("7") == "book"
+    assert ui.page_label("3") == "page 3/5 book"
+    # `g` is no longer a bags alias (owner ruling 2026-08-09) — letter page
+    # jumps are s/d/e only, so a bare g falls home to the radar
+    assert ui.page_key("g") == "trade"
+    # the old flow board became the letter-only WALLETS page (key e)
+    assert ui.page_key("8") == "wallets"
+    assert ui.page_key("flow") == "wallets"
 
 
-def test_bags_answers_to_key_seven_and_to_the_right_arrow_from_anywhere():
-    """The bags page keeps its own keys (`7`/`g`), and since the final
-    2026-08-05 ruling → is its second address: one keypress from any page,
-    including from the bags page itself, where it simply stays."""
+def test_book_answers_to_key_three_and_to_the_right_arrow_from_the_radar():
+    """The book page answers to key `3` (and every legacy positions/bags
+    alias) from anywhere, and to → FROM THE RADAR (hub-and-spoke). From a
+    spoke → does nothing unless it is the reverse that walks home."""
     from memehound.app import _top_page_after_key
-    for page in ("trade", "positions", "intel", "diag", "pulse", "ledger",
-                 "bags", "flow"):
-        assert _top_page_after_key(page, "7") == ("bags", False)
-        assert _top_page_after_key(page, "g") == ("bags", False)
-        assert _top_page_after_key(page, "\x1b[C") == ("bags", False), page
-    # ← never lands here, from either neighbour: it addresses page 2
-    assert _top_page_after_key("flow", "\x1b[D") == ("positions", False)
-    assert _top_page_after_key("ledger", "\x1b[D") == ("positions", False)
+    for page in ("trade", "ledger", "book", "diag", "pulse"):
+        assert _top_page_after_key(page, "3") == ("book", False)
+    # → reaches the book from the radar; the reverse (←) walks it home
+    assert _top_page_after_key("trade", "\x1b[C") == ("book", False)
+    assert _top_page_after_key("book", "\x1b[D") == ("trade", False)
+    # letter jumps are gone: g/p no longer navigate
+    assert _top_page_after_key("trade", "g") == ("trade", False)
+    assert _top_page_after_key("ledger", "p") == ("ledger", False)
+    # a non-reverse arrow on a spoke does nothing
+    assert _top_page_after_key("book", "\x1b[C") == ("book", False)
+    assert _top_page_after_key("ledger", "\x1b[D") == ("ledger", False)
 
 
 # ------------------------------------------------------ the mark, honestly
@@ -220,38 +232,35 @@ def test_total_line_on_an_empty_book():
 
 # ------------------------------------------------------------- rendering
 
-def test_bags_page_renders_every_column_in_words():
+def test_bags_section_renders_every_column_in_words():
     t = _trader(_bag(symbol="TAILCOIN", why="leader-exit", qty=80_300.0,
                      keep=0.001, peak=0.004, last=0.003, kept_ago_h=20.0))
     out = _render(t)
-    assert "page 7/8 bags" in out
-    for header in ("token", "kept on", "age", "qty", "worth", "vs kept",
-                   "peak", "next", "mark", "lane"):
+    assert "page 3/5 book" in out
+    assert "1 bags" in out
+    for header in ("token", "kind", "source", "age", "basis", "now",
+                   "profit", "profit$", "value$", "next"):
         assert header in out, header
     assert "TAILCOIN" in out and "leader-exit" in out
-    assert "80.3k" in out            # kept qty, compacted not cropped
     assert "$240.90" in out          # value at mark
-    assert "3.00x" in out and "4.00x" in out   # now / peak multiples
+    assert "▲ 200%" in out
     assert "trail 40%" in out
-    assert "1 riding" in out
-    # words, not letters: no cryptic single-character column codes
-    assert "j/k or wheel moves the row" in out
+    assert "type coin, mint, buy, sell or hold" in out
 
 
-def test_bags_page_states_the_arrow_map_on_screen():
-    """In WORDS, and naming the page each arrow goes to — which is exactly
-    what the 2026-08-05 final ruling made possible: the destinations are
-    fixed, so the legend can print them instead of saying prev/next."""
-    out = _render(_trader(_bag()))
-    assert "←/↓ positions" in out and "→ bags" in out
-    assert "↑ page 1" in out and "1-8 pages" in out
+def test_book_page_states_the_arrow_map_on_screen():
+    """The page-specific navigation hint names the working destinations."""
+    hint = ui.nav_hint("book")
+    assert "← radar" in hint
+    assert "1-5 pages" in hint
     # the words of the rejected walk are gone from the screen
-    assert "← prev" not in out and "→ next" not in out
+    assert "← prev" not in hint and "→ next" not in hint
 
 
-def test_bags_page_empty_book_says_so():
+def test_book_page_empty_book_says_so():
+    # no positions and no bags -> one honest empty row
     out = _render(_Trader())
-    assert "no bags" in out and "no bags riding" in out
+    assert "no open" in out and "no holdings" in out
 
 
 def test_bags_page_never_crops_a_word_at_any_width():
@@ -262,17 +271,17 @@ def test_bags_page_never_crops_a_word_at_any_width():
                   for i in range(6)])
     for width in (208, 170, 150, 120, 100):
         out = _render(t, width=width)
-        assert "page 7/8 bags" in out, width
+        assert "page 3/5 book" in out, width
+        assert "6 bags" in out, width
         # every rendered line fits its terminal
         for line in out.splitlines():
             assert len(line) <= width, (width, len(line), line)
-        # core columns survive every rung, spelled in full
-        for header in ("token", "kept on", "age", "worth", "next"):
+        # Common economic columns survive every rung, spelled in full.
+        for header in ("token", "kind", "source", "profit", "profit$",
+                       "value$", "next"):
             assert header in out, (width, header)
-        assert "vs kept" in out, width          # never "vs ke"
         assert "momentum-fade" in out, width
         assert "trail 40%" in out, width
-        assert "1,000 riding" not in out
 
 
 def test_bags_book_width_ladder_stays_under_budget():
@@ -302,8 +311,9 @@ def _mints(t):
 
 
 def test_selection_follows_the_cursor_past_both_edges():
-    """Same list-follow discipline as the positions book: the window only
-    shifts when the cursor walks past an edge, and it never loses it."""
+    """The shared list-follow mechanic (the open book uses it too): ↑/↓ and
+    PgUp/PgDn move the cursor, and the window only shifts when the cursor
+    walks past an edge, never losing it."""
     from memehound.app import _book_cursor_after_key
     t = _trader(*[_bag(mint=f"B{i:02d}", symbol=f"T{i}",
                        qty=(40 - i) * 100.0, last=0.001) for i in range(40)])
@@ -328,21 +338,32 @@ def test_selection_follows_the_cursor_past_both_edges():
     assert min(seen_scrolls) == 0
 
 
-def test_selected_row_is_marked_and_the_window_shows_it():
+def test_selected_bag_row_is_marked_in_the_shared_viewport():
+    t = _trader(*[_bag(mint=f"B{i:02d}", symbol=f"TAIL{i}",
+                       qty=(30 - i) * 100.0, last=0.001) for i in range(30)])
+    mints = _mints(t)                      # ranked by value at mark, desc
+    out = _render(t, height=40, bag_selected_mint=mints[2])
+    assert ">TAIL2" in out
+    assert "showing top" not in out
+
+
+def test_book_is_one_window_and_every_bag_is_reachable_by_shared_scroll():
     t = _trader(*[_bag(mint=f"B{i:02d}", symbol=f"TAIL{i}",
                        qty=(30 - i) * 100.0, last=0.001) for i in range(30)])
     mints = _mints(t)
-    out = _render(t, height=18, bag_selected_mint=mints[25], bag_scroll=20)
-    assert ">TAIL25" in out
-    assert "showing 21-" in out
+    out = _render(t, height=18, book_scroll=29,
+                  book_selected_mint=mints[-1])
+    assert ">TAIL29" in out
+    assert "showing top" not in out
+    assert sum(line.startswith("╭─") for line in out.splitlines()) == 1
 
 
-def test_short_terminal_still_shows_the_total_and_the_command_bar():
+def test_short_terminal_shows_all_bags_count_and_the_input_bar():
     t = _trader(*[_bag(mint=f"B{i:02d}", qty=100.0, last=0.001)
                   for i in range(30)])
     out = _render(t, width=150, height=18)
-    assert "30 riding" in out
-    assert "j/k or wheel moves the row" in out
+    assert "30 bags" in out
+    assert "type coin, mint, buy, sell or hold" in out
     assert ui.bags_book_max_rows(18) == 8
 
 

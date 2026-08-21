@@ -1,20 +1,34 @@
-"""Honest pricing, era 2 (2026-08-04 — pricing-truth-verification.md).
+"""Honest pricing across era 2 exits and era 3 exact-quote entries.
 
-Entry truth: the entry BOOKS the routed Jupiter price it always fetched
-(dual-stamped beside the old feed print); feed is an honest fallback, never
-a blocker. Exit truth: leader-sold/leader-exit refresh their price at close
-time (route-quote reuse -> one jup call -> path print -> entry, src stamped)
-instead of reading resolve_token's frozen cache. resolve_token freshness is
-seen_at AGE, not the roundtrip_pct honeypot stamp. Every new ledger row
-carries pricing_era=2; history is labeled by the stamp's absence.
+Entry truth: PAPER books the token outAmount from a fresh quote for the exact
+SOL size, without a second haircut; no quote means no booking. Exit truth:
+leader-sold/leader-exit refresh their price at close time.
 """
 import asyncio
 import json
 import os
 import time
 
-from memehound.models import Position, Token, WalletEvent
+import pytest
+
+from memehound.models import Position, SOL_MINT, Token, WalletEvent
 from memehound.trader import Trader
+
+
+pytestmark = pytest.mark.real_paper_entry_quote
+
+
+@pytest.fixture(autouse=True)
+def _default_exact_entry_quote(monkeypatch):
+    async def quote(in_mint, out_mint, amount_raw, _slippage_bps=250,
+                    **_kwargs):
+        if in_mint != SOL_MINT:
+            return None
+        out_raw = int(amount_raw / 1e9 * 80.0 / 1.0 * 1e6)
+        return {"inAmount": str(amount_raw), "outAmount": str(out_raw),
+                "routePlan": []}
+
+    monkeypatch.setattr("memehound.sources.jup_quote", quote)
 
 
 def run(coro):
@@ -42,10 +56,20 @@ def ledger_rows(t: Trader, kind=None):
 def jup_stub(monkeypatch, table):
     calls = []
 
-    async def jup(mints):
+    async def jup(mints, **_kwargs):
         calls.append(list(mints))
         return {m: table[m] for m in mints if table.get(m)}
+
+    async def quote(in_mint, out_mint, amount_raw, _slippage_bps=250,
+                    **_kwargs):
+        if in_mint != SOL_MINT or not table.get(out_mint):
+            return None
+        out_raw = int(amount_raw / 1e9 * 80.0 / table[out_mint] * 1e6)
+        return {"inAmount": str(amount_raw), "outAmount": str(out_raw),
+                "routePlan": []}
+
     monkeypatch.setattr("memehound.sources.jup_prices", jup)
+    monkeypatch.setattr("memehound.sources.jup_quote", quote)
     return calls
 
 
@@ -55,34 +79,58 @@ HAIRCUT = None  # filled per-test from cfg
 # --------------------------------------------------------------- entry truth
 
 def test_entry_books_jup_price_with_dual_stamp(cfg, monkeypatch):
-    # feed says $1.00, Jupiter routes $0.93 — the entry books the ROUTED
-    # price (plus the unchanged sim haircut), and both prints are stamped
+    # feed says $1.00; the exact-size quote yields tokens at $0.93. Entry
+    # basis comes from that outAmount with no second paper haircut.
     jup_stub(monkeypatch, {"MINT1": 0.93})
     t = Trader(cfg, cfg.data_dir)
     assert run(t.open(make_tok(price=1.0), 0.1, "test", "", 80.0))
     pos = t.positions["MINT1"]
-    hc = cfg.copy.sim_haircut_pct / 100.0
-    assert abs(pos.entry_price - 0.93 * (1 + hc)) < 1e-9
+    assert abs(pos.entry_price - 0.93) < 1e-6
     assert pos.feed_price == 1.0
-    assert pos.price_src == "jup"
+    assert pos.price_src == "jupiter-exact-quote"
     row = ledger_rows(t, "open")[-1]
-    assert row["price_src"] == "jup"
+    assert row["price_src"] == "jupiter-exact-quote"
     assert row["feed_price"] == 1.0
-    assert abs(row["price"] - 0.93 * (1 + hc)) < 1e-9
+    assert abs(row["price"] - 0.93) < 1e-6
+    assert row["entry_quote"]["requested_in_raw"] == 100_000_000
 
 
-def test_entry_feed_fallback_never_blocks(cfg):
-    # conftest's offline stub returns {} — jup absent books the feed print
-    # with an honest src stamp; pricing must never refuse an entry
+def test_entry_and_close_price_truth_use_execution_priority(cfg, monkeypatch):
+    from memehound.jupiter_priority import DEVELOPER
+
+    calls = []
+
+    async def jup(mints, **kwargs):
+        calls.append((list(mints), kwargs))
+        return {mint: 0.93 for mint in mints}
+
+    monkeypatch.setattr("memehound.sources.jup_prices", jup)
+    trader = Trader(cfg, cfg.data_dir)
+
+    assert run(trader.open(make_tok(), 0.1, "test", "", 80.0))
+    trader._route_px.clear()
+    assert run(trader._fresh_close_price("MINT1")) == (0.93, "jup")
+
+    assert calls == [
+        (["MINT1"], {"lane": DEVELOPER, "priority": "actual_trade"}),
+        (["MINT1"], {"lane": DEVELOPER, "priority": "actual_trade"}),
+    ]
+
+
+def test_price_v3_miss_does_not_block_an_exact_quote(cfg, monkeypatch):
+    async def quote(_in, _out, amount_raw, _slippage_bps=250, **_kwargs):
+        return {"inAmount": str(amount_raw), "outAmount": "4000000",
+                "routePlan": []}
+
+    monkeypatch.setattr("memehound.sources.jup_quote", quote)
     t = Trader(cfg, cfg.data_dir)
     assert run(t.open(make_tok(price=2.0), 0.1, "test", "", 80.0))
     pos = t.positions["MINT1"]
-    hc = cfg.copy.sim_haircut_pct / 100.0
-    assert abs(pos.entry_price - 2.0 * (1 + hc)) < 1e-9
+    assert abs(pos.entry_price - 2.0) < 1e-9
     assert pos.feed_price == 2.0
-    assert pos.price_src == "feed-fallback"
+    assert pos.price_src == "jupiter-exact-quote"
     row = ledger_rows(t, "open")[-1]
-    assert row["price_src"] == "feed-fallback"
+    assert row["price_src"] == "jupiter-exact-quote"
 
 
 def test_parasite_guard_still_rejects_on_feed_divergence(cfg, monkeypatch):
@@ -100,7 +148,8 @@ def test_position_roundtrip_keeps_dual_stamp_and_old_rows_load(cfg, monkeypatch)
     t = Trader(cfg, cfg.data_dir)
     run(t.open(make_tok(price=1.0), 0.1, "test", "", 80.0))
     reborn = Position.from_dict(t.positions["MINT1"].as_dict())
-    assert reborn.feed_price == 1.0 and reborn.price_src == "jup"
+    assert reborn.feed_price == 1.0 \
+        and reborn.price_src == "jupiter-exact-quote"
     # a pre-era-2 state row (no stamps) still loads: absence = era 1
     old = Position.from_dict({"mint": "OLD", "symbol": "O", "entry_price": 1.0,
                               "qty": 1.0, "sol_in": 0.1, "usd_in": 8.0,
@@ -110,12 +159,18 @@ def test_position_roundtrip_keeps_dual_stamp_and_old_rows_load(cfg, monkeypatch)
 
 # ---------------------------------------------------------------- era stamp
 
-def test_every_new_ledger_row_carries_era_2(cfg):
+def test_exact_quote_paper_open_and_exit_have_component_era_3(cfg):
     t = Trader(cfg, cfg.data_dir)
     run(t.open(make_tok(), 0.1, "test", "", 80.0))
     run(t.close("MINT1", 2.0, "test-exit", 80.0))
     rows = ledger_rows(t)
-    assert rows and all(r.get("pricing_era") == 2 for r in rows)
+    opened = [row for row in rows if row.get("kind") == "open"][-1]
+    closed = [row for row in rows if row.get("kind") == "close"][-1]
+    assert opened["pricing_era"] == 3
+    assert opened["entry_pricing_era"] == 3
+    assert closed["pricing_era"] == 3
+    assert closed["exit_pricing_era"] == 3
+    assert "entry_pricing_era" not in closed
 
 
 # ---------------------------------------------------------------- exit truth
@@ -159,7 +214,8 @@ def test_leader_exit_books_refreshed_price_not_entry_mark(cfg, monkeypatch):
     assert abs(t.closed[-1].exit_price - 1.5 * (1 - hc)) < 1e-9
     row = ledger_rows(t, "close")[-1]
     assert row["reason"] == "leader-exit"
-    assert row["price_src"] == "jup"
+    assert row["price_src"] == "jupiter-exact-quote"
+    assert row["trigger_price_src"] == "jup"
     # the old bug's fingerprint must be gone: exit != entry * 0.985/1.015
     assert abs(row["price"] / row["entry_price"] - (1 - hc) / (1 + hc)) > 0.01
 
@@ -183,7 +239,8 @@ def test_leader_sold_reuses_fresh_route_quote(cfg, monkeypatch):
     assert not calls                                 # reused, not refetched
     row = ledger_rows(t, "close")[-1]
     assert row["reason"] == "leader-sold"
-    assert row["price_src"] == "route-quote"
+    assert row["price_src"] == "jupiter-exact-quote"
+    assert row["trigger_price_src"] == "route-quote"
 
 
 def test_stale_route_quote_is_ignored_and_jup_fetched(cfg, monkeypatch):
@@ -196,7 +253,9 @@ def test_stale_route_quote_is_ignored_and_jup_fetched(cfg, monkeypatch):
     leader_dump(t, tok)
     hc = cfg.copy.sim_haircut_pct / 100.0
     assert abs(t.closed[-1].exit_price - 1.2 * (1 - hc)) < 1e-9
-    assert ledger_rows(t, "close")[-1]["price_src"] == "jup"
+    row = ledger_rows(t, "close")[-1]
+    assert row["price_src"] == "jupiter-exact-quote"
+    assert row["trigger_price_src"] == "jup"
 
 
 def test_close_last_resorts_stamp_their_src(cfg):
@@ -208,7 +267,8 @@ def test_close_last_resorts_stamp_their_src(cfg):
     t.positions["MINT1"].path.append((time.time(), 0.4))
     leader_dump(t, tok)
     row = ledger_rows(t, "close")[-1]
-    assert row["price_src"] == "path-print"
+    assert row["price_src"] == "jupiter-exact-quote"
+    assert row["trigger_price_src"] == "path-print"
     hc = cfg.copy.sim_haircut_pct / 100.0
     assert abs(row["price"] - 0.4 * (1 - hc)) < 1e-9
     # ...and with no print ever recorded, entry is the honest last resort
@@ -219,16 +279,19 @@ def test_close_last_resorts_stamp_their_src(cfg):
                      token_amount=600.0, sol_amount=0.06, sig="s2",
                      ts=time.time(), symbol="T")
     run(t2.on_wallet_event(ev, 80.0))
-    assert ledger_rows(t2, "close")[-1]["price_src"] == "entry-fallback"
+    row = ledger_rows(t2, "close")[-1]
+    assert row["price_src"] == "jupiter-exact-quote"
+    assert row["trigger_price_src"] == "entry-fallback"
 
 
 def test_route_stop_check_caches_realizable_quote(cfg, monkeypatch):
-    async def quote(_in, _out, _raw, *_a):
-        return {"outAmount": str(int(0.09 * 1e9))}   # 0.09 SOL out
-    monkeypatch.setattr("memehound.sources.jup_quote", quote)
     cfg._d["exits"]["route_stop"] = True
     t = Trader(cfg, cfg.data_dir)
     assert run(t.open(make_tok(price=1.0), 0.1, "test", "", 80.0))
+
+    async def quote(_in, _out, _raw, *_a, **_k):
+        return {"outAmount": str(int(0.09 * 1e9))}   # 0.09 SOL out
+    monkeypatch.setattr("memehound.sources.jup_quote", quote)
     pos = t.positions["MINT1"]
     now = time.time()
     run(t._route_stop_check("MINT1", pos, 1.0, 80.0, now))

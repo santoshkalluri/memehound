@@ -229,7 +229,7 @@ def test_b_bag_rows_inherit_arm_and_key(cfg):
     bag = t.micro_bags[m]
     assert bag["whale_arm"] == "w" and bag["whale_key"] == "b"
     bag["peak"] = 10.0
-    t._sweep_micro_bags({m: 1.0}, 80.0)
+    run(t._sweep_micro_bags({m: 1.0}, 80.0))
     row = ledger_rows(cfg, "close")[-1]
     assert row["whale_arm"] == "w" and row["whale_key"] == "b"
 

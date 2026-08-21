@@ -138,10 +138,12 @@ def seed_slow_regime(t, n=8, good=True):
     now = time.time()
     for i in range(n):
         p = 2.0 if good else 0.5
-        t.shadow.marks.append({"mint": f"SEED{i}", "symbol": "S",
-                               "kind": "slow-copy", "t0": now - 20000 - i,
-                               "p0": 1.0, "p15": 1.0, "p60": p,
-                               "p240": p, "f": {}})
+        mark = t.shadow.mark_price(
+            "slow-copy", f"SEED-{'good' if good else 'bad'}-{i}", "S", 1.0)
+        t.shadow.force_outcome(mark, "p60", price=p,
+                               observed_at=now + 3600)
+        t.shadow.force_outcome(mark, "p240", price=p,
+                               observed_at=now + 14400)
 
 
 def make_trader(cfg, enabled=True):
@@ -215,6 +217,21 @@ def test_slow_exits_ride_the_day_clock(cfg):
     run(t._exit_ladder("SMINT", pos, None, 1.0, 80.0, time.time()))
     assert "SMINT" not in t.positions
     assert t.closed[-1].exit_reason == "max-hold"
+
+
+def test_slow_copy_clock_disabled_never_exits_on_time(cfg):
+    """Owner decision 2026-08-08: slow_max_hold_h=0 disables the day-scale
+    clock too (same principle — a timer is not evidence). A slow-copy position
+    aged past the old 72h stays open; it still leaves on leader-sell / rug /
+    stop / the wide trail, none of which fire here."""
+    cfg._d["exits"]["slow_max_hold_h"] = 0
+    t = make_trader(cfg)
+    seed_slow_regime(t)
+    run(t.on_slow_event(buy_ev(), 80.0))
+    pos = t.positions["SMINT"]
+    pos.opened = time.time() - 100 * 3600            # well past the old 72h clock
+    run(t._exit_ladder("SMINT", pos, slow_tok(), 1.05, 80.0, time.time()))
+    assert "SMINT" in t.positions                    # no clock -> still riding
 
 
 def test_slow_trail_is_wider(cfg):

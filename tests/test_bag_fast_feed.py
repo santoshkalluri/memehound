@@ -65,6 +65,7 @@ def arm(cfg, min_usd=2.0, cap=24):
 
 def app_with(cfg, feed=None):
     app = App(cfg)
+    app.sol = 80.0
     app.poolfeed = feed if feed is not None else FakeFeed()
     return app
 
@@ -256,7 +257,7 @@ def test_trail_fires_on_the_tick_price_in_the_same_pass(cfg, monkeypatch):
     b = add_bag(app, BAG, qty=100.0, px=0.05, pair="BPOOL1")
     b["peak"] = 0.05
 
-    async def fake_prices(mints):
+    async def fake_prices(mints, **_kwargs):
         return {BAG: 0.029}                      # 42% off peak
 
     monkeypatch.setattr(S, "jup_prices", fake_prices)
@@ -272,7 +273,7 @@ def test_tick_marks_the_peak_without_selling_when_the_bag_runs(cfg,
     app = app_with(arm(cfg))
     add_bag(app, BAG, qty=100.0, px=0.05, pair="BPOOL1")
 
-    async def fake_prices(mints):
+    async def fake_prices(mints, **_kwargs):
         return {BAG: 0.5}                        # 10x, no trail breach
 
     monkeypatch.setattr(S, "jup_prices", fake_prices)
@@ -291,7 +292,7 @@ def test_tick_asks_the_router_when_the_price_api_has_no_row(cfg, monkeypatch):
     b["peak"] = 0.05
     asked = []
 
-    async def fake_prices(mints):
+    async def fake_prices(mints, **_kwargs):
         return {}
 
     async def fake_route(bag, sol_price):
@@ -312,7 +313,7 @@ def test_route_quote_is_throttled_per_mint(cfg, monkeypatch):
     add_bag(app, BAG, qty=100.0, px=0.05, pair="BPOOL1")
     asked = []
 
-    async def fake_prices(mints):
+    async def fake_prices(mints, **_kwargs):
         return {}
 
     async def fake_route(bag, sol_price):
@@ -331,7 +332,7 @@ def test_tick_on_an_unheld_mint_does_nothing(cfg, monkeypatch):
     app = app_with(arm(cfg))
     called = []
 
-    async def fake_prices(mints):
+    async def fake_prices(mints, **_kwargs):
         called.append(mints)
         return {}
 
@@ -412,8 +413,8 @@ def test_sweep_and_tick_share_one_verdict_body(cfg):
             "last_px_t": time.time(), "t": time.time(), "from": "test",
             "kind": "micro", "decimals": 6, "route": "alive", "probe_t": 0.0}
     said_a, said_b = bag_closes(a), bag_closes(b)
-    a._sweep_micro_bags({BAG: 0.029}, 80.0)
-    b.bag_tick(BAG, 0.029)
+    run(a._sweep_micro_bags({BAG: 0.029}, 80.0))
+    run(b.bag_tick(BAG, 0.029, 80.0))
     assert BAG not in a.micro_bags and BAG not in b.micro_bags
     assert any("micro-bag-trail" in m for m in said_a)
     assert any("micro-bag-trail" in m for m in said_b)
@@ -431,7 +432,7 @@ def test_bag_tick_can_book_a_verified_dead_bag_at_zero(cfg):
         "t": now, "from": "test", "kind": "micro", "decimals": 6,
         "route": "dead", "probe_t": now, "no_route_since": now - 25 * 3600}
     said = bag_closes(t)
-    assert t.bag_tick(BAG, 0.0) is True
+    assert run(t.bag_tick(BAG, 0.0, 80.0)) is True
     assert any("micro-bag-dead" in m for m in said)
     assert t.bag_realized_total == -0.05 * 100.0    # booked at ZERO
 
@@ -439,7 +440,40 @@ def test_bag_tick_can_book_a_verified_dead_bag_at_zero(cfg):
 def test_bag_tick_ignores_a_mint_that_is_not_a_bag(cfg):
     from memehound.trader import Trader
     t = Trader(arm(cfg), cfg.data_dir)
-    assert t.bag_tick(BAG, 1.0) is False
+    assert run(t.bag_tick(BAG, 1.0, 80.0)) is False
+
+
+def test_manual_partial_bag_close_books_only_the_sold_fraction(cfg):
+    """A page-3 25% sell leaves 75% riding and books 25% exactly once."""
+    from memehound.trader import Trader
+    t = Trader(arm(cfg), cfg.data_dir)
+    b = add_bag(type("BagApp", (), {"trader": t})(), BAG,
+                qty=100.0, px=0.05)
+    b["kind"] = "third-strike"
+
+    assert run(t.close_micro_bag_fraction(
+        BAG, 0.08, "manual-bag-25", 0.25, sol_price=80.0)) is True
+    assert t.micro_bags[BAG]["qty"] == pytest.approx(75.0)
+    fill = 0.08 * (1 - t.cfg.copy.sim_haircut_pct / 100)
+    expected = (fill - 0.05) * 25
+    assert t.day_realized_usd == pytest.approx(expected)
+    assert t.bag_realized_total == pytest.approx(expected)
+    assert t.bag_realized_third_strike == pytest.approx(expected)
+
+    # Restart truth: the sold quantity cannot reappear and the realized PnL
+    # cannot vanish when the watch daemon reloads state.
+    t = Trader(arm(cfg), cfg.data_dir)
+    assert t.micro_bags[BAG]["qty"] == pytest.approx(75.0)
+    assert t.day_realized_usd == pytest.approx(expected)
+    assert t.bag_realized_total == pytest.approx(expected)
+
+    assert run(t.close_micro_bag_fraction(
+        BAG, 0.08, "manual-bag-all", 1.0, sol_price=80.0)) is True
+    assert BAG not in t.micro_bags
+    assert t.day_realized_usd == pytest.approx((fill - 0.05) * 100)
+    t = Trader(arm(cfg), cfg.data_dir)
+    assert BAG not in t.micro_bags
+    assert t.day_realized_usd == pytest.approx((fill - 0.05) * 100)
 
 
 def test_new_bags_inherit_the_position_pool(cfg):

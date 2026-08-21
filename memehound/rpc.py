@@ -14,6 +14,17 @@ STABLES = {USDC_MINT, USDT_MINT}
 
 
 PUBLIC_RPC = "https://api.mainnet-beta.solana.com"
+TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+TOKEN_2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+
+
+def _rpc_uint(value) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value if value >= 0 else None
+    if isinstance(value, str) and value.isdigit() \
+            and (value == "0" or not value.startswith("0")):
+        return int(value)
+    return None
 
 
 class Rpc:
@@ -422,8 +433,81 @@ class Rpc:
         except (TypeError, KeyError, IndexError):
             return None
 
+    async def block_height(self) -> int | None:
+        """Confirmed block height used to prove a signed tx has expired."""
+        return _rpc_uint(await self.call(
+            "getBlockHeight", [{"commitment": "confirmed"}]))
 
-TOKEN_2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+    async def wallet_balances(self, wallet: str, mint: str) -> dict | None:
+        """Current wallet SOL and mint balance in exact base units.
+
+        Recovery compares these values to the confirmed transaction's post
+        state before changing the local book.  None is deliberately distinct
+        from an empty token-account list, which is an exact zero balance.
+        """
+        sol = await self.call("getBalance", [wallet, {"commitment": "confirmed"}])
+        tokens = await self.call("getTokenAccountsByOwner", [
+            wallet, {"mint": mint},
+            {"encoding": "jsonParsed", "commitment": "confirmed"},
+        ])
+        if not isinstance(sol, dict) or not isinstance(tokens, dict):
+            return None
+        try:
+            lamports = _rpc_uint(sol["value"])
+            if lamports is None:
+                return None
+            token_raw = 0
+            for row in tokens.get("value") or []:
+                info = row["account"]["data"]["parsed"]["info"]
+                amount = _rpc_uint(info["tokenAmount"]["amount"])
+                if amount is None:
+                    return None
+                token_raw += amount
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
+        return {"lamports": lamports, "token_raw": token_raw}
+
+    async def wallet_holdings(self, wallet: str) -> dict | None:
+        """Wallet-wide SOL and nonzero SPL balances in exact base units."""
+        sol = await self.call("getBalance", [wallet,
+                                              {"commitment": "confirmed"}])
+        token_results = []
+        for program_id in (TOKEN_PROGRAM, TOKEN_2022):
+            token_results.append(await self.call("getTokenAccountsByOwner", [
+                wallet, {"programId": program_id},
+                {"encoding": "jsonParsed", "commitment": "confirmed"},
+            ]))
+        if not isinstance(sol, dict) or any(
+                not isinstance(result, dict) for result in token_results):
+            return None
+        try:
+            lamports = _rpc_uint(sol["value"])
+            if lamports is None:
+                return None
+            tokens: dict[str, dict[str, int]] = {}
+            for result in token_results:
+                for row in result.get("value") or []:
+                    info = row["account"]["data"]["parsed"]["info"]
+                    mint = str(info["mint"])
+                    amount = info["tokenAmount"]
+                    raw = _rpc_uint(amount["amount"])
+                    decimals = _rpc_uint(amount["decimals"])
+                    if (not mint or raw is None or decimals is None
+                            or decimals > 18):
+                        return None
+                    previous = tokens.get(mint)
+                    if previous and previous["decimals"] != decimals:
+                        return None
+                    if previous:
+                        previous["raw"] += raw
+                    else:
+                        tokens[mint] = {"raw": raw, "decimals": decimals}
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
+        return {"lamports": lamports,
+                "tokens": {mint: value for mint, value in tokens.items()
+                           if value["raw"] != 0}}
+
 
 # Token-2022 extensions that are time-bomb honeypots: an instant buy+sell
 # probe passes today, then the creator seizes / blocks / freezes tomorrow.

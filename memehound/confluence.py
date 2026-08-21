@@ -25,6 +25,8 @@ from __future__ import annotations
 
 import time
 
+from .shadow_store import ACTIVE_EVIDENCE_ERA
+
 FRESH_S = 30 * 60          # a family counts while its evidence is this young
 WHALE_NET_MIN_SOL = 5.0    # net whale flow that counts without a single print
 
@@ -56,7 +58,9 @@ def kol_calls(shadow_marks: list, now: float | None = None) -> dict:
     now = now or time.time()
     out: dict = {}
     for m in shadow_marks:
-        if m.get("kind") == "kol-call" and now - m.get("t0", 0) <= FRESH_S:
+        if (m.get("evidence_era") == ACTIVE_EVIDENCE_ERA
+                and m.get("kind") == "kol-call"
+                and now - m.get("t0", 0) <= FRESH_S):
             t0 = m["t0"]
             if t0 > out.get(m["mint"], 0):
                 out[m["mint"]] = t0

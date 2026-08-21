@@ -203,8 +203,73 @@ COLOR_ALERT = 0xE67E22          # orange: insider-flow warning on a held coin
 
 
 def embed_alert(row: dict) -> dict | None:
-    """An alert-tail row (data/discord-alerts.jsonl): insider-flow warning
-    or a mooner flag."""
+    """Render one supported row from data/discord-alerts.jsonl."""
+    if row.get("kind") == "paper-exit-pending":
+        sym = row.get("symbol") or (row.get("mint") or "?")[:8]
+        mint = row.get("mint") or ""
+        reason = str(row.get("reason") or "unknown")
+        error = str(row.get("error") or row.get("detail") or
+                    "executable quote unavailable")
+        try:
+            attempts = max(1, int(row.get("attempts") or 1))
+        except (TypeError, ValueError, OverflowError):
+            attempts = 1
+        try:
+            age_s = max(0, int(time.time() - float(row.get("first_at") or 0)))
+        except (TypeError, ValueError, OverflowError):
+            age_s = 0
+        age = f"{age_s // 60}m {age_s % 60}s"
+        desc = [f"**{reason}** is waiting for executable price truth.",
+                f"error: `{error}`", f"attempts: **{attempts}**",
+                f"pending for: **{age}**"]
+        links = _chart_links(mint)
+        if links:
+            desc.append(links)
+        return {"title": _clip(f"PAPER EXIT PENDING — {sym}", EMBED_TITLE),
+                "color": COLOR_ALERT,
+                "description": _clip("\n".join(desc), EMBED_DESC),
+                "fields": []}
+    if row.get("kind") == "live-exit-blocked":
+        sym = row.get("symbol") or (row.get("mint") or "?")[:8]
+        mint = row.get("mint") or ""
+        reason = str(row.get("reason") or "unknown")
+        error = str(row.get("error") or "live sell failed")
+        try:
+            attempts = max(1, int(row.get("attempts") or 1))
+        except (TypeError, ValueError, OverflowError):
+            attempts = 1
+        action = ("Position retained; automatic retries stopped. "
+                  "A manual sell or operator review is required."
+                  if row.get("retry_exhausted") else
+                  "Position retained; the exit ladder may retry.")
+        desc = [f"**{reason}** could not sell the on-chain position.",
+                f"error: `{error}`", f"attempts: **{attempts}**", action]
+        links = _chart_links(mint)
+        if links:
+            desc.append(links)
+        return {"title": _clip(f"LIVE EXIT BLOCKED — {sym}", EMBED_TITLE),
+                "color": COLOR_LOSS,
+                "description": _clip("\n".join(desc), EMBED_DESC),
+                "fields": []}
+    if row.get("kind") == "systemd-unit-drift":
+        if row.get("status") == "clear":
+            return {"title": "SYSTEMD UNITS HEALTHY",
+                    "color": COLOR_WIN,
+                    "description": "Repository, installed and loaded unit "
+                                   "definitions agree again.",
+                    "fields": []}
+        issues = row.get("issues") or {}
+        units = row.get("units") or list(issues)
+        lines = []
+        for name in units[:20]:
+            detail = ", ".join(str(v) for v in (issues.get(name) or []))
+            lines.append(f"`{name}`: {detail or 'drift'}")
+        if len(units) > 20:
+            lines.append(f"...and {len(units) - 20} more")
+        return {"title": "SYSTEMD UNIT DRIFT",
+                "color": COLOR_LOSS,
+                "description": _clip("\n".join(lines), EMBED_DESC),
+                "fields": []}
     if row.get("kind") == "pulse":
         detail = row.get("detail") or {}
         lines = [f"`{name}`: {detail.get(name) or 'failed'}"
@@ -456,6 +521,14 @@ class LedgerTail:
         except OSError as e:
             print(f"discordbot: state save failed: {e}")
 
+    def snapshot(self) -> tuple:
+        """In-memory delivery cursor; webhook failure restores it atomically."""
+        return self.ino, self.offset, dict(self.entries), self.last_hb
+
+    def restore(self, snapshot: tuple) -> None:
+        self.ino, self.offset, entries, self.last_hb = snapshot
+        self.entries = dict(entries)
+
     def _read_from(self, path: str, offset: int) -> tuple[list[dict], int]:
         rows = []
         try:
@@ -581,25 +654,42 @@ def run_pusher(cfg, once: bool = False) -> int:
     print(f"discordbot: pushing trades to webhook (heartbeat every {hb_h}h)")
     while True:
         try:
+            alert_start = alerts.offset
             arows = alerts.poll()            # insider-flow alerts first
+            alerts_delivered = True
             if arows:
                 aembeds = [e for e in (embed_alert(r) for r in arows) if e]
                 for group in pack_embeds(aembeds):
-                    post_webhook(url, {"embeds": group})
+                    if not post_webhook(url, {"embeds": group}):
+                        alerts_delivered = False
+                        break
+            if alerts_delivered:
                 alerts.save()
+            else:
+                alerts.offset = alert_start
+
+            tail_start = tail.snapshot()
             rows = tail.poll()
+            trades_delivered = True
             if rows:
                 embeds = format_batch(rows, data_dir, tail.entries)
                 for group in pack_embeds(embeds):
-                    post_webhook(url, {"embeds": group})
-                if embeds:
+                    if not post_webhook(url, {"embeds": group}):
+                        trades_delivered = False
+                        break
+                if embeds and trades_delivered:
                     tail.last_hb = time.time()   # batch carries the footer
             elif hb_h and time.time() - tail.last_hb > hb_h * 3600:
                 stamp = dt.datetime.now().strftime("%H:%M")
                 hb = embed_holdings(data_dir, note=f"heartbeat {stamp}")
-                post_webhook(url, {"embeds": [hb]})
-                tail.last_hb = time.time()
-            tail.save()
+                if post_webhook(url, {"embeds": [hb]}):
+                    tail.last_hb = time.time()
+                else:
+                    trades_delivered = False
+            if trades_delivered:
+                tail.save()
+            else:
+                tail.restore(tail_start)
         except Exception as e:           # the pusher must never die
             print(f"discordbot: push cycle error: {e}")
         if once:

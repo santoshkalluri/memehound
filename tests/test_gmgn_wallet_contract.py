@@ -5,7 +5,9 @@ import pytest
 from memehound.gmgn_wallet_contract import (
     SOL_QUOTES,
     normalize_trade,
+    to_vote,
 )
+from memehound.models import WalletEvent
 
 
 WSOL = "So11111111111111111111111111111111111111112"
@@ -27,6 +29,26 @@ def _row(**overrides):
     "kind", ["burn", "launch", "claim_fee", "add", "remove", "", None, "wat"])
 def test_non_trade_kinds_are_rejected(kind):
     assert normalize_trade(_row(event_type=kind)) is None
+    assert to_vote(_row(event_type=kind)) is None
+
+
+@pytest.mark.parametrize("event_type, side", [("buy", "BUY"), ("sell", "SELL")])
+def test_vote_is_literal_and_size_blind_for_every_quote_currency(event_type, side):
+    assert to_vote(_row(
+        event_type=event_type,
+        quote_address=USDC,
+        quote_amount="999999999",
+    )) == {"side": side}
+
+
+def test_wallet_event_preserves_observed_provider_lag():
+    event = WalletEvent(
+        wallet="W", side="BUY", mint="M", token_amount=0.0,
+        sol_amount=0.0, sig="S", ts=1000.0, source="gmgn_feed",
+        source_lag_s=12.5,
+    )
+
+    assert event.as_dict()["source_lag_s"] == 12.5
 
 
 def test_sol_quote_is_auditable_but_non_sol_is_size_blind():

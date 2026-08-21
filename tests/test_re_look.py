@@ -87,10 +87,7 @@ def test_cleaned_requires_authorities_now_burned(cfg):
 def test_survivor_branch_enters_on_insider_mark(cfg):
     t = Trader(cfg, cfg.data_dir)
     tok = green_tok(confluence=0, confl="")
-    t.shadow.marks.append({"mint": "RL", "symbol": "RUN",
-                           "kind": "insider-survivor", "t0": time.time(),
-                           "p0": 1.0, "p15": None, "p60": None,
-                           "p240": None, "f": {}})
+    t.shadow.mark_price("insider-survivor", "RL", "RUN", 1.0)
     run(t.maybe_re_look(tok, 80.0))
     assert t.positions["RL"].reason == "re-look:survivor"
 

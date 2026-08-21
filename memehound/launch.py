@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import math
 import struct
 import time
 from dataclasses import dataclass, field
@@ -131,7 +132,34 @@ def parse_curve(b64_data: str) -> dict | None:
     price_sol = (v_sol / 1e9) / (v_tok / 1e6)     # SOL per token
     return {"price_sol": price_sol,
             "sol_raised": r_sol / 1e9,
+            "supply_tokens": supply / 1e6,
             "complete": bool(complete)}
+
+
+def curve_sample(launch, state: dict, sol_usd: float | None,
+                 observed_at: float | None = None) -> list:
+    """Compact, self-describing-on-disk curve mark; never an execution quote."""
+    observed_at = time.time() if observed_at is None else float(observed_at)
+    try:
+        sol_usd = float(sol_usd)
+    except (TypeError, ValueError):
+        sol_usd = None
+    if sol_usd is not None and (not math.isfinite(sol_usd) or sol_usd <= 0):
+        sol_usd = None
+    price_sol = float(state["price_sol"])
+    supply = float(state.get("supply_tokens") or 0.0)
+    market_cap = (price_sol * supply * sol_usd
+                  if sol_usd is not None and supply > 0 else None)
+    return [
+        round(observed_at, 3),
+        max(0, round(observed_at - float(launch.t0))),
+        float(state["sol_raised"]),
+        price_sol,
+        sol_usd,
+        supply,
+        round(market_cap, 2) if market_cap is not None else None,
+        int(bool(state.get("complete"))),
+    ]
 
 
 @dataclass
@@ -150,6 +178,7 @@ class Launch:
     marked: bool = False
     checked: float = 0.0
     history: list = field(default_factory=list)   # (age_s, sol_raised)
+    curve_history: list = field(default_factory=list)  # rich local evidence
     peak_sol: float = 0.0
     funder: str | None = None
     outcome_recorded: bool = False
@@ -427,10 +456,13 @@ class LaunchLane:
         self._wave_hot = HotFeed(cfg)   # TG-ignition map (empty if flag off)
         self.radar_tape_wants = None  # injected by app: () -> [mint] leaders
         from .freshminer import FreshMiner
+        from .launch_history import LaunchHistoryStore
         miner_url = getattr(cfg.launch, "miner_rpc_url", "") or ""
         self.freshminer = FreshMiner(
             Rpc(miner_url) if miner_url else rpc, trader, log, self.audit,
             deep_per_hour=getattr(cfg.launch, "miner_deep_per_hour", 0))
+        self.history_store = LaunchHistoryStore(cfg.data_dir, log)
+        self._history_checkpoint_at = 0.0
         self.launches: dict[str, Launch] = {}
         self.book = CreatorBook(cfg.data_dir)
         self._lane_ok = False
@@ -738,6 +770,11 @@ class LaunchLane:
                 pass
         self.book.record(launch.creator, outcome, launch.funder)
         self._record_outcome(launch, outcome)
+        try:
+            self.history_store.finalize(launch, outcome)
+        except Exception as exc:
+            # Evidence storage is deliberately outside the trading contract.
+            self.log(f"launch history finalize failed: {exc}")
         if outcome == "graduated" and launch.buyers:
             # the tape's gift: wallets that bought BEFORE graduation —
             # early conviction, but not bundle-timed (t < 2s = sniper
@@ -909,6 +946,7 @@ class LaunchLane:
             watch = [l for l in watch if l.age_s < 600 or l.marked
                      or l.mint in self.trader.positions]
         if not watch:
+            self._checkpoint_history(now)
             return
         accounts = await self.rpc.get_accounts_b64([l.curve for l in watch])
         solp = await S.sol_price()
@@ -922,9 +960,13 @@ class LaunchLane:
             launch.peak_sol = max(launch.peak_sol, launch.sol_raised)
             launch.price_sol = state["price_sol"]
             launch.complete = state["complete"]
+            observed_at = time.time()
+            sample = curve_sample(launch, state, solp, observed_at)
+            if observed_at - launch.t0 <= horizon:
+                launch.curve_history.append(sample)
+            launch.history.append((sample[1], launch.sol_raised))
             if launch.complete:
                 await self._finalize(launch)      # graduation books instantly
-            launch.history.append((round(launch.age_s), launch.sol_raised))
             self.freshminer.consider(launch)     # watch-only, budget-gated
             self._insider_watch_note(launch, lcfg)
             price_usd = launch.price_sol * solp if solp else 0.0
@@ -954,20 +996,17 @@ class LaunchLane:
                              score=60.0, safety=50.0, momentum=60.0,
                              verdict="🟡")
                 stok.sources.add("pump-launch")
-                self.trader.shadow.mark("launch-smart", stok)
-                sm = self.trader.shadow.marks[-1]
-                if sm.get("mint") == launch.mint and sm["kind"] == "launch-smart":
-                    sm["f"].update({
-                        "dev_buy": round(launch.dev_buy_sol, 3),
-                        "mayhem": int(launch.mayhem),
-                        "velocity": round(launch.velocity, 2),
-                        "sol_raised": round(launch.sol_raised, 2),
-                        "smart_buyers": len(launch.smart_buyers),
-                        "smart_proven": sum(1 for t in launch.smart_buyers
-                                            .values() if t == "proven"),
-                        "smart_insiders": sum(1 for t in launch.smart_buyers
-                                              .values() if t == "insider"),
-                        "smart_sol": round(launch.smart_sol, 2)})
+                self.trader.shadow.mark("launch-smart", stok, extra={
+                    "dev_buy": round(launch.dev_buy_sol, 3),
+                    "mayhem": int(launch.mayhem),
+                    "velocity": round(launch.velocity, 2),
+                    "sol_raised": round(launch.sol_raised, 2),
+                    "smart_buyers": len(launch.smart_buyers),
+                    "smart_proven": sum(1 for t in launch.smart_buyers.values()
+                                        if t == "proven"),
+                    "smart_insiders": sum(1 for t in launch.smart_buyers.values()
+                                          if t == "insider"),
+                    "smart_sol": round(launch.smart_sol, 2)})
                 srate, sn = self.trader.shadow.recent_hit_rate(
                     kinds=("launch-smart",), lookback=lcfg.regime_lookback)
                 open_launch = sum(1 for p in self.trader.positions.values()
@@ -1078,20 +1117,18 @@ class LaunchLane:
                         pair_created_ms=int(launch.t0 * 1000),
                         score=55.0, safety=50.0, momentum=60.0, verdict="🟡")
             tok.sources.add("pump-launch")
-            self.trader.shadow.mark("launch", tok)
-            m = self.trader.shadow.marks[-1]
-            if m.get("mint") == launch.mint:      # extend the training row
-                m["f"].update({"dev_buy": round(launch.dev_buy_sol, 3),
-                               "mayhem": int(launch.mayhem),
-                               "wave": launch.name_wave,
-                               "smart_buyers": len(launch.smart_buyers),
-                               "smart_sol": round(launch.smart_sol, 2),
-                               "velocity": round(launch.velocity, 2),
-                               "sol_raised": round(launch.sol_raised, 2),
-                               "creator_age_d": launch.creator_age_days,
-                               "creator_txs": launch.creator_txs,
-                               **{f"taint_{k}": v for k, v in taint.items()},
-                               **intel})
+            self.trader.shadow.mark("launch", tok, extra={
+                "dev_buy": round(launch.dev_buy_sol, 3),
+                "mayhem": int(launch.mayhem),
+                "wave": launch.name_wave,
+                "smart_buyers": len(launch.smart_buyers),
+                "smart_sol": round(launch.smart_sol, 2),
+                "velocity": round(launch.velocity, 2),
+                "sol_raised": round(launch.sol_raised, 2),
+                "creator_age_d": launch.creator_age_days,
+                "creator_txs": launch.creator_txs,
+                **{f"taint_{k}": v for k, v in taint.items()},
+                **intel})
             self.log(f"🚀 qualifier: {launch.symbol or launch.mint} "
                      f"{launch.velocity:.1f} SOL/min, "
                      f"{launch.sol_raised:.1f} raised, "
@@ -1195,32 +1232,48 @@ class LaunchLane:
             await self.freshminer.tick(self.launches, solp)
         except Exception:
             pass                        # measurement never breaks the sweep
+        self._checkpoint_history()
+
+    def _checkpoint_history(self, now: float | None = None) -> None:
+        now = time.time() if now is None else float(now)
+        if now - self._history_checkpoint_at < 60.0:
+            return
+        self._history_checkpoint_at = now
+        try:
+            self.history_store.checkpoint(self.launches, now=now)
+        except Exception as exc:
+            self.log(f"launch history checkpoint failed: {exc}")
 
     async def run(self, stop: asyncio.Event):
-        if self.trader.executor is not None:
-            self.log("🚀 launch lane is paper-only — refusing to arm in live mode")
-            return
-        while not stop.is_set():
-            # drain create queue with pacing
-            try:
-                sig = self.createq.get_nowait()
-                gap = CREATE_FETCH_MIN_GAP - (time.monotonic() - self._last_fetch)
-                if gap > 0:
-                    await asyncio.sleep(gap)
-                self._last_fetch = time.monotonic()
-                try:
-                    await self._handle_create(sig)
-                except Exception:
-                    pass
-                continue
-            except asyncio.QueueEmpty:
-                pass
-            try:
-                await self._sweep()
-            except Exception as e:
-                self.log(f"🚀 sweep error: {e!r}")
-            try:
-                await asyncio.wait_for(stop.wait(), timeout=20)
+        try:
+            if self.trader.executor is not None:
+                self.log("🚀 launch lane is paper-only — refusing to arm in live mode")
                 return
-            except asyncio.TimeoutError:
-                pass
+            while not stop.is_set():
+                # drain create queue with pacing
+                try:
+                    sig = self.createq.get_nowait()
+                    gap = CREATE_FETCH_MIN_GAP - (time.monotonic() - self._last_fetch)
+                    if gap > 0:
+                        await asyncio.sleep(gap)
+                    self._last_fetch = time.monotonic()
+                    try:
+                        await self._handle_create(sig)
+                    except Exception:
+                        pass
+                    continue
+                except asyncio.QueueEmpty:
+                    pass
+                try:
+                    await self._sweep()
+                except Exception as e:
+                    self.log(f"🚀 sweep error: {e!r}")
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=20)
+                    return
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            if self.launches:
+                self.history_store.checkpoint(self.launches)
+            self.history_store.close()

@@ -19,9 +19,8 @@ def read(path):
 def test_fully_scored_mark_is_banked_once(tmp_path):
     path = tmp_path / "shadow-scored.jsonl"
     sh = Shadow(str(path))
-    sh.mark("green", tok())
     observed_at = time.time()
-    sh.marks[0]["t0"] = observed_at - 4 * 3600
+    sh.mark("green", tok(), observed_at=observed_at - 4 * 3600)
     sh.fill({"M1": 2.0}, observed_at=observed_at)
     rows = read(path)
     assert len(rows) == 1 and rows[0]["kind"] == "green"
@@ -33,16 +32,16 @@ def test_fully_scored_mark_is_banked_once(tmp_path):
 def test_dead_token_zero_score_is_banked(tmp_path):
     path = tmp_path / "shadow-scored.jsonl"
     sh = Shadow(str(path))
-    sh.mark("copy-taken", tok("DEAD"))
     observed_at = time.time()
-    sh.marks[0]["t0"] = observed_at - 14400
+    sh.mark("copy-taken", tok("DEAD"),
+            observed_at=observed_at - 14400)
     sh.fill({}, dead_mints={"DEAD"}, source="jupiter-route",
             observed_at=observed_at)
     rows = read(path)
     assert rows[0]["p240"] == 0.0
 
 
-def test_overflow_evicted_unscored_mark_is_banked(tmp_path):
+def test_overflow_pending_mark_is_not_written_off_or_exported(tmp_path):
     path = tmp_path / "shadow-scored.jsonl"
     sh = Shadow(str(path))
     now = time.time()
@@ -51,9 +50,7 @@ def test_overflow_evicted_unscored_mark_is_banked(tmp_path):
                          "t0": now, "p0": 1.0,
                          "p15": None, "p60": None, "p240": None, "f": {}})
     sh.mark("green", tok("OVERFLOW"))
-    rows = read(path)
-    assert len(rows) == 1 and rows[0]["mint"] == "m0"
-    assert rows[0]["evicted_unscored"] == 1
+    assert not path.exists()
     assert len(sh.marks) == SHADOW_MAX
 
 
@@ -86,19 +83,18 @@ def test_monster_conditions_strict_and_veto():
 
 def test_unattempted_late_mark_is_unknown_not_dead(tmp_path):
     sh = Shadow(str(tmp_path / "shadow-scored.jsonl"))
-    sh.mark("fresh-green", tok())
-    sh.marks[0]["t0"] = time.time() - 5 * 3600
-    sh.fill({})
+    sh.mark("fresh-green", tok(), observed_at=time.time() - 5 * 3600)
+    sh.expire_unattempted()
     assert sh.marks[0]["p60"] is None and sh.marks[0]["p240"] is None
     assert sh.marks[0]["outcomes"]["p240"]["status"] == "unknown"
+    assert sh.marks[0]["outcomes"]["p240"]["reason"] == "scheduler-backlog"
 
 
 def test_verified_dead_token_still_scores_zero(tmp_path):
     path = tmp_path / "shadow-scored.jsonl"
     sh = Shadow(str(path))
-    sh.mark("fresh-green", tok())
     observed_at = time.time()
-    sh.marks[0]["t0"] = observed_at - 14400
+    sh.mark("fresh-green", tok(), observed_at=observed_at - 14400)
     sh.fill({}, dead_mints={"M1"}, source="jupiter-route",
             observed_at=observed_at)
     assert read(path)[0]["p240"] == 0.0              # survivor-bias kill kept

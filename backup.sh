@@ -19,7 +19,7 @@ mkdir -p "$DST"
 mkdir -p "$STAGE/db-snapshots"
 PY="$(dirname "$SRC")/.venv/bin/python"
 [ -x "$PY" ] || PY=python3
-for db in "$SRC"/*.db; do
+for db in "$SRC"/*.db "$SRC"/*.sqlite; do
     [ -e "$db" ] || continue
     if ! "$PY" - "$db" "$STAGE/db-snapshots/$(basename "$db")" <<'PYEOF'
 import sqlite3, sys
@@ -29,6 +29,7 @@ with sqlite3.connect(f"file:{src}?mode=ro", uri=True) as s, sqlite3.connect(dst)
 PYEOF
     then
         echo "backup.sh: sqlite backup failed for $db" >&2
+        exit 1
     fi
 done
 
@@ -38,6 +39,9 @@ tar -czf "$DST/data-$STAMP.tar.gz" \
     --exclude='data/*.db' \
     --exclude='data/*.db-wal' \
     --exclude='data/*.db-shm' \
+    --exclude='data/*.sqlite' \
+    --exclude='data/*.sqlite-wal' \
+    --exclude='data/*.sqlite-shm' \
     --exclude='data/*.pre-wynn*' \
     --exclude='data/*.bak-*' \
     --warning=no-file-changed \

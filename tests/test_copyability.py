@@ -155,7 +155,7 @@ def test_parasite_pool_cannot_upgrade_with_fantasy_price(cfg):
 
 
 def test_entry_rejected_when_feed_disagrees_with_jupiter(cfg, monkeypatch):
-    async def jup(_mints):
+    async def jup(_mints, **_kwargs):
         return {"MINT1": 0.0004}
     monkeypatch.setattr("memehound.sources.jup_prices", jup)
     t = Trader(cfg, cfg.data_dir)

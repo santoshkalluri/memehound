@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import os
 import re
 import sqlite3
@@ -25,9 +26,17 @@ from .audit import AuditTrail, token_snapshot
 from .clusters import Clusters
 from .eventbus import set_default_bus
 from .http import HTTP
-from .live import LiveExecutor
+from .jupiter_priority import (
+    DEVELOPER, FREE_CANDIDATES, FREE_DUST_A, FREE_DUST_B,
+    developer_background_batches, prioritize_dust, prioritize_positions,
+    record_quote_observation, select_position_quotes,
+)
+from .live import LiveExecutor, live_recovery_loop
+from .live_integrity import (acknowledge_corrupt_state,
+                             initialize_live_state)
 from .logdb import db_file_size
 from .models import Token, WalletEvent
+from .shadow_outcomes import PENDING, outcome_status
 from .rpc import Rpc
 from .scanner import Scanner, price_values
 from .servicehealth import ServiceHealthMonitor
@@ -36,7 +45,6 @@ from .tracker import Tracker, wallet_history
 from .trader import Trader, trade_label
 from .ws import WsFeed
 
-from .shadow_outcomes import PENDING, outcome_status
 console = Console()
 
 # lines with these prefixes are pushed to the webhook (if configured)
@@ -237,6 +245,7 @@ def acquire_watch_lock(data_dir: str) -> int:
     stale lock; the pid inside the file is a courtesy note, not the guard.
     """
     import fcntl
+    os.makedirs(data_dir, exist_ok=True)
     fd = os.open(os.path.join(data_dir, "watch.lock"),
                  os.O_RDWR | os.O_CREAT, 0o644)
     try:
@@ -372,62 +381,39 @@ def _repo_root() -> str:
 
 def _top_page_after_key(page: str | int | None,
                         key: str) -> tuple[str, bool]:
-    """Return (page, quit_viewer) after one top-viewer keypress."""
+    """Return (page, quit_viewer) after one top-viewer keypress.
+
+    Page 1 is the four-arrow hub: Left history, Right book, Up health and
+    Down services.  The reverse arrow returns from each numbered spoke.
+    Lists use j/k, PgUp/PgDn and the mouse wheel."""
     current = ui.page_key(page)
     if key in ("q", "Q"):
         return current, True
-    # THE MAP (owner ruling 2026-08-05). Numbers 1-8 address every page;
-    # letters follow their page wherever it moves.
-    if key in ("1", "t", "T"):
+    numbers = {"1": "trade", "2": "ledger", "3": "book",
+               "4": "diag", "5": "pulse"}
+    if key in numbers:
+        return numbers[key], False
+    if key in ("s", "S"):
+        return "trade", False               # Home, from anywhere
+    if key in ("d", "D"):
+        return "growth", False              # the growth board (letter-only)
+    if key in ("e", "E"):
+        return "wallets", False             # wallet intel (letter-only)
+    if current == "trade":
+        spokes = {"\x1b[D": "ledger", "\x1b[C": "book",
+                  "\x1b[A": "diag", "\x1b[B": "pulse"}
+        if key in spokes:
+            return spokes[key], False
+    reverse = {("ledger", "\x1b[C"), ("book", "\x1b[D"),
+               ("diag", "\x1b[B"), ("pulse", "\x1b[A")}
+    if (current, key) in reverse:
         return "trade", False
-    if key in ("2", "p", "P"):
-        return "positions", False
-    if key in ("3", "i", "I"):
-        return "intel", False
-    if key in ("4", "d", "D"):
-        return "diag", False
-    if key == "5":
-        return "pulse", False
-    # 's' opens the TRADES page (all my buys & sells). On page 1, 's' arms the
-    # manual-sell two-key action and is consumed before this handler runs, so
-    # here it only fires on pages 2-8 — the user's "press s to see my trades".
-    if key in ("6", "s", "S"):
-        return "ledger", False
-    if key in ("7", "g", "G"):
-        return "bags", False
-    if key in ("8", "f", "F"):
-        return "flow", False
-    # THE ARROWS (owner ruling 2026-08-05, FINAL — this supersedes the
-    # prev/next walk of 13b7741, which the owner ran and rejected). Every
-    # arrow is a FIXED DESTINATION and answers the same from all eight
-    # pages, in the orientation the owner named:
-    #
-    #   ←  the open positions book (page 2)
-    #   →  the bags (page 7)
-    #   ↑  home (page 1)
-    #   ↓  the open positions book too — the address it has always had
-    #
-    # So ← twice still leaves you on positions, and ← then → is positions
-    # then bags. A destination cannot depend on where you stood, which is
-    # the whole point: the surprise this arrow thread has been about was a
-    # key landing somewhere that varied. ↓ is KEPT rather than dropped
-    # (owner left the choice open): it has pointed at page 2 since the map
-    # was drawn, and a key that silently does nothing teaches worse than a
-    # key that repeats its neighbour. The number keys 1-8 remain the way
-    # to reach the other five pages directly.
-    #
-    # Everything else from f80368f/13b7741 stands: the escape-sequence
-    # reader, the handler guards below, and the search line.
-    if key == "\x1b[A":
-        return "trade", False               # up    → page 1, from anywhere
-    if key in ("\x1b[D", "\x1b[B"):
-        return "positions", False           # left/down → the open book (2)
-    if key == "\x1b[C":
-        return "bags", False                # right → the bags (page 7)
-    if key == "\t":
-        # unchanged by the 08-05 move: tab still toggles trade ↔ ops, which
-        # now reads 1 ↔ 3 instead of 1 ↔ 2
-        return ("intel" if current == "trade" else "trade"), False
+    # Preserve the existing arrow behavior of the two letter-only pages.
+    if current in ("growth", "wallets"):
+        letter_dest = {"\x1b[D": "ledger", "\x1b[C": "book",
+                       "\x1b[A": "trade", "\x1b[B": "ledger"}
+        if key in letter_dest:
+            return letter_dest[key], False
     return current, False
 
 
@@ -439,10 +425,10 @@ def _top_page_after_key(page: str | int | None,
 #   page 2 with `/` open   ← → ↑ did nothing at all — the search line ate
 #                            every key that was not printable
 #   page 6 (trades)        ↑ and ↓ scrolled the columns instead of leaving
-#   page 2 after enter     the sell prefill opened the search line, same
+#   page 3 after enter     the sell prefill opened the search line, same
 #                            swallow as `/`
 #
-# Row movement lives on j/k, PgUp/PgDn and the wheel — never on an arrow.
+# Row movement lives on j/k, PgUp/PgDn and the wheel, never on an arrow.
 ARROW_KEYS = ("\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D")
 
 
@@ -533,76 +519,48 @@ def _top_flow_scrolls_after_key(page: str | int | None, scrolls, key: str,
                                 width: int,
                                 height: int) -> tuple[tuple[int, int, int, int],
                                                       bool]:
-    """Return page-8 flow panel scroll offsets after one key or mouse event."""
+    """Scroll offsets after one j/k, PgUp/PgDn or wheel event.
+
+    - history (ledger): one shared offset (trades_scroll) scrolls both the
+      winning and losing columns together,
+    - growth: rides feed_scroll,
+    - wallets: rides wallets_scroll.
+
+    Every other page ignores it, and arrows are page navigation that never
+    reach here. Returns (scrolls, handled)."""
     feed_scroll, trades_scroll, memehound_scroll, wallets_scroll = (
         _normal_flow_scrolls(scrolls)
     )
-    if ui.page_key(page) == "ledger":
-        # page 6: one shared offset scrolls both the PROFITS and LOSSES
-        # columns (wheel anywhere on the page, or PgUp/PgDn). Page 3
-        # stopped riding this offset 2026-08-05: the book scrolls by
-        # SELECTION now (arrows/wheel move the cursor, viewport follows).
-        wheel = _mouse_wheel_event(key)
-        delta = wheel[0] if wheel is not None \
-            else _top_scroll_delta_after_key(key)
-        if delta is None:
-            return (feed_scroll, trades_scroll, memehound_scroll,
-                    wallets_scroll), False
-        return (feed_scroll, _scroll_offset(trades_scroll, delta),
-                memehound_scroll, wallets_scroll), True
-    if ui.page_key(page) != "flow":
-        return (feed_scroll, trades_scroll, memehound_scroll,
-                wallets_scroll), False
-
-    wheel = _mouse_wheel_event(key)
-    if wheel is not None:
-        delta, x, y = wheel
-        panel = _flow_panel_at_mouse(x, y, width, height)
-        if panel == "feed":
-            feed_scroll = _scroll_offset(feed_scroll, delta)
-        elif panel == "trades":
-            trades_scroll = _scroll_offset(trades_scroll, delta)
-        elif panel == "memehound":
-            memehound_scroll = _scroll_offset(memehound_scroll, delta)
-        elif panel == "wallets":
-            wallets_scroll = _scroll_offset(wallets_scroll, delta)
-        else:
-            return (feed_scroll, trades_scroll, memehound_scroll,
-                    wallets_scroll), False
-        return (feed_scroll, trades_scroll, memehound_scroll,
-                wallets_scroll), True
-
-    if key in ("\x1b[A", "\x1b[B"):
-        return (feed_scroll, trades_scroll, memehound_scroll,
-                wallets_scroll), False
+    pk = ui.page_key(page)
     delta = _top_scroll_delta_after_key(key)
-    if delta is None:
+    if delta is None or pk not in ("ledger", "growth", "wallets"):
         return (feed_scroll, trades_scroll, memehound_scroll,
                 wallets_scroll), False
-    return (_scroll_offset(feed_scroll, delta), trades_scroll,
-            memehound_scroll, wallets_scroll), True
+    if pk == "ledger":
+        trades_scroll = _scroll_offset(trades_scroll, delta)
+    elif pk == "growth":
+        feed_scroll = _scroll_offset(feed_scroll, delta)
+    else:                                   # wallets
+        wallets_scroll = _scroll_offset(wallets_scroll, delta)
+    return (feed_scroll, trades_scroll, memehound_scroll,
+            wallets_scroll), True
 
 
 def _top_scroll_delta_after_key(key: str) -> int | None:
-    """Scroll movement: the wheel, k/j, PgUp/PgDn — never an arrow.
-
-    ↑/↓ used to scroll here, and page 6 (trades) called this without the
-    arrow guard its neighbours had, so ↑ scrolled the column instead of
-    returning to page 1. Arrows are page addresses; every scroller in the
-    viewer moves on these keys instead."""
+    """List movement; arrows are reserved for global page navigation."""
     wheel = _mouse_wheel_delta(key)
-    if wheel == 1:
-        return 1
-    if wheel == -1:
+    if wheel == 1:                    # wheel up → toward the top
         return -1
+    if wheel == -1:                   # wheel down → further down
+        return 1
     if key in ("k", "K"):
-        return 1
-    if key in ("j", "J"):
         return -1
-    if key == "\x1b[5~":
-        return FEED_SCROLL_PAGE
-    if key == "\x1b[6~":
+    if key in ("j", "J"):
+        return 1
+    if key == "\x1b[5~":            # PgUp
         return -FEED_SCROLL_PAGE
+    if key == "\x1b[6~":            # PgDn
+        return FEED_SCROLL_PAGE
     return None
 
 
@@ -715,9 +673,52 @@ def _service_scroll_after_key(scroll: int, key: str, total: int,
     if delta is None:
         return scroll, False
     maximum = max(0, int(total) - max(1, int(visible)))
-    # Shared feed scrolling uses positive deltas for moving toward newer rows;
-    # this table is ordered top-to-bottom, so j/wheel-down advances the offset.
-    return max(0, min(maximum, int(scroll) - delta)), True
+    return max(0, min(maximum, int(scroll) + delta)), True
+
+
+def _book_control_action_at_x(x: int, width: int, kind: str,
+                              held: bool):
+    controls = ui.book_action_buttons(kind, held).plain
+    start = max(1, int(width or 0) - len(controls) + 1)
+    targets = {
+        "[BUY]": ("buy", None, ""),
+        "[25]": ("sell", 0.25, "25"),
+        "[50]": ("sell", 0.50, "50"),
+        "[100]": ("sell", 1.0, "100"),
+        "[ALL]": ("sell", 1.0, "ALL"),
+        "[RELEASE]": ("hold", None, ""),
+        "[HOLD]": ("hold", None, ""),
+    }
+    for label, action in targets.items():
+        offset = controls.find(label)
+        if offset >= 0 and start + offset <= x < start + offset + len(label):
+            return action
+    return None
+
+
+def _book_mouse_action_after_key(page: str | int | None, key: str,
+                                 width: int, height: int,
+                                 holding_count: int,
+                                 book_scroll: int = 0,
+                                 holding_kind: str = "position",
+                                 held: bool = False):
+    """Map page-3 clicks to its one mixed holding list and action row."""
+    if ui.page_key(page) != "book":
+        return None, False
+    click = _mouse_click_event(key)
+    if click is None:
+        return None, False
+    x, y = click
+    # The permanent command field is the last line; actions sit above it.
+    if y == int(height or 0) - 1:
+        action = _book_control_action_at_x(x, width, holding_kind, held)
+        return (action, True) if action is not None else (None, False)
+    # Header 1-3, summary 4, panel top/blank/header/rule 5-8; data starts 9.
+    row_index = int(book_scroll or 0) + y - 9
+    if (int(book_scroll or 0) <= row_index
+            < max(0, int(holding_count or 0))):
+        return ("select", row_index, ""), True
+    return None, False
 
 
 def _normalize_ui_command(command) -> dict | None:
@@ -757,7 +758,7 @@ def _normalize_ui_command(command) -> dict | None:
         fraction = float(command.get("fraction"))
     except (TypeError, ValueError):
         return None
-    if not mint or fraction <= 0 or fraction > 1:
+    if not mint or not math.isfinite(fraction) or not 0 < fraction <= 1:
         return None
     label = str(command.get("label") or f"{fraction * 100:.0f}")
     return {
@@ -870,17 +871,25 @@ def _parse_search_submit(text: str):
     return "card", words[0]
 
 
-def _match_held_position(query: str, positions):
-    """Resolve a sell/hold target against the open book ONLY.
+def _match_held_position(query: str, positions, bags=None):
+    """Resolve a sell target against positions and optional riding bags.
 
     Returns (mint, symbol, error). The exits work on coins we actually
     hold — a ticker that only lives on the radar or in the ledger is
     refused here, before anything reaches the daemon."""
     matches = [(m, s) for m, s in _search_matches(query, None, positions)
                if m in (positions or {})]
+    q = str(query or "").strip()
+    ql = q.lower()
+    for mint, bag in (bags or {}).items():
+        symbol = str((bag or {}).get("symbol") or mint[:6])
+        if (len(q) >= 25 and mint == q) or (len(q) < 25
+                                             and symbol.lower() == ql):
+            if all(existing != mint for existing, _ in matches):
+                matches.append((str(mint), symbol))
     if not matches:
-        return None, None, (f"not holding {query} — sell and hold work "
-                            f"on the open book")
+        return None, None, (f"not holding {query} — sell works on positions "
+                            f"and bags")
     if len(matches) > 1:
         return None, None, (" or ".join(
             f"{sym} {m[:4]}…{m[-4:]}" for m, sym in matches[:4])
@@ -891,21 +900,13 @@ def _match_held_position(query: str, positions):
 
 def _book_cursor_after_key(cursor: int, key: str, total: int,
                            page_step: int = 10):
-    """Book selection movement, shared by the positions book (page 2) and
-    the bags book (page 7): j/k, the wheel and PgUp/PgDn move the cursor
-    one row (or one step); None = not a selection key.
-
-    THE ARROWS ARE NOT HERE ANY MORE (owner ruling 2026-08-05). They used
-    to move this cursor, which is why ↑ could not return to page 1 from a
-    book — the book ate it before the page map ever saw it. ↑/↓/←/→ are
-    now page jumps on every page without exception, and row movement lives
-    on the keys that already did the same job beside them.
+    """Move the combined book selection without consuming navigation arrows.
 
     The cursor CLAMPS at both ends instead of wrapping, and the viewport
     follows it at render time (position_window keeps the selected row
     inside the window) — standard list-follow behavior."""
     deltas = {"k": -1, "K": -1, "j": 1, "J": 1,
-              "\x1b[5~": -page_step, "\x1b[6~": page_step}
+              "\x1b[5~": -page_step, "\x1b[6~": page_step}  # PgUp / PgDn
     wheel = _mouse_wheel_delta(key)
     if wheel is not None:
         delta = -wheel            # wheel up moves the selection up
@@ -1539,15 +1540,31 @@ def grade_line(meta: dict) -> str:
 
 class App:
     def __init__(self, cfg, live_flag: bool = False, extra_wallets=(),
-                 headless: bool = False, page: str = "trade"):
+                 headless: bool = False, page: str = "trade",
+                 persist: bool = True):
         self.cfg = cfg
         self.headless = headless
         self.page = page
+        # State-integrity failures can fire while Trader is being constructed.
+        # The feed must exist before any component receives self.log/self.alert.
+        self.loglines: deque[str] = deque(maxlen=30)
         self._tick_errs: dict[str, float] = {}   # exc type -> last logged ts
         S.BIRDEYE_KEY = getattr(cfg, "birdeye_key", "") or ""
         S.JUPITER_KEY = getattr(cfg, "jupiter_key", "") or ""
         S.JUPITER_KEY_2 = getattr(cfg, "jupiter_key_2", "") or ""
-        if S.JUPITER_KEY and S.JUPITER_KEY_2:
+        jcfg = getattr(cfg, "jupiter", object())
+        free_keys = list(getattr(jcfg, "free_keys", []) or [])[:3]
+        free_keys += [""] * (3 - len(free_keys))
+        developer_key = str(getattr(jcfg, "developer_key", "") or "")
+        S.configure_jupiter({
+            DEVELOPER: developer_key,
+            FREE_CANDIDATES: str(free_keys[0] or ""),
+            FREE_DUST_A: str(free_keys[1] or ""),
+            FREE_DUST_B: str(free_keys[2] or ""),
+        }, developer_rps=float(getattr(jcfg, "developer_rps", 9.0)),
+            free_rps=float(getattr(jcfg, "free_rps", 1.0)),
+            max_in_flight=int(getattr(jcfg, "max_in_flight", 16)))
+        if not developer_key and S.JUPITER_KEY and S.JUPITER_KEY_2:
             # two portal keys round-robin: raise the api.jup.ag pacer so the
             # pair carries ~1.8 rps total (0.9 per key, under 1 rps each)
             from .http import HOST_RPS
@@ -1605,10 +1622,12 @@ class App:
         self.scanner.enricher.clusters = self.clusters
         from .kolbook import KolBook
         self.kolbook = KolBook(self.audit.db_path, cfg.data_dir)
-        executor = LiveExecutor.create(cfg, self.rpc, live_flag, console.print)
+        executor = LiveExecutor.create(cfg, self.rpc, live_flag, self.log)
         self.trader = Trader(cfg, cfg.data_dir, executor,
                              self.resolve_token, self.alert,
-                             clusters=self.clusters, audit=self.audit)
+                             clusters=self.clusters, audit=self.audit,
+                             persist=persist)
+        self.trader.mint_info = self.rpc.mint_info
         from .moonerflag import MoonerFlag
         self.moonerflag = MoonerFlag(cfg, self.log, self.audit,
                                      shadow=self.trader.shadow)
@@ -1626,8 +1645,9 @@ class App:
             from .fees import PriorityFees
             self.trader.fees = PriorityFees(
                 self.rpc, ttl_s=float(getattr(fcfg, "cache_s", 30)))
-        self.loglines: deque[str] = deque(maxlen=30)
         self.launchlane = None          # set in watch() when the lane runs
+        self.price_candles = None       # daemon-only; viewers never write
+        self._price_observation_roles = {}  # mint -> role -> active call count
         # page-3 growth board: mint -> today's-move tracker, persisted so a
         # restart doesn't reset the board. {mint: {symbol, birth_mcap, birth_t,
         # peak_mcap, last_mcap, last_t, day_base_mcap, day_base_t, chg24,
@@ -1636,6 +1656,10 @@ class App:
         self._lane_reasons = _LaneReasonCache()
         self.ranked: list[Token] = []
         self.prices: dict[str, float] = {}
+        # Fresh Jupiter pool-liquidity metadata travels with the one-second
+        # position marks. It is evidence/telemetry only: exact route quotes,
+        # not a blanket liquidity floor, remain the trading authority.
+        self.jupiter_liquidity: dict[str, tuple[float, float]] = {}
         self.sol: float = 0.0
         self.position_cursor: int = 0
         self.position_scroll: int = 0
@@ -1646,6 +1670,16 @@ class App:
         self.pair_to_mint: dict[str, str] = {}
         self.poolq: asyncio.Queue = asyncio.Queue(maxsize=200)
         self._pool_last: dict[str, float] = {}
+        self._jupiter_quote_at: dict[str, float] = {}
+        self._jupiter_quote_attempt_at: dict[str, float] = {}
+        self._jupiter_quote_in_flight: set[str] = set()
+        self._jupiter_tick_in_flight: set[str] = set()
+        self._jupiter_dust_at: dict[str, float] = {}
+        self._jupiter_status_at = 0.0
+        self._jupiter_tasks: set[asyncio.Task] = set()
+        self._jupiter_hot_task: asyncio.Task | None = None
+        self._jupiter_hot_cursor = 0
+        self._jupiter_background_tasks: dict[str, asyncio.Task] = {}
         self._bag_subs: dict[str, str] = {}      # bag fast tier: pair -> mint
         self._bag_pair_try: dict[str, float] = {}   # mint -> last lookup ts
         self._alerted: set[str] = set()
@@ -1951,20 +1985,24 @@ class App:
         bags = getattr(self.trader, "micro_bags", None) or {}
         if not held and mint not in bags:
             return False
-        px = (await S.jup_prices([mint])).get(mint)
+        px = (await S.jup_prices(
+            [mint], lane=DEVELOPER,
+            priority="urgent_position")).get(mint)
         if not held:
+            sol_price = self.sol or await S.sol_price()
             if not px:
                 # the batch price API does not index most bag coins — but the
                 # pool just told us this one TRADED, so ask the router that
                 # does know (throttled per mint: quotes are per-mint where
                 # prices are batched)
                 px = await self.trader.bag_route_price(
-                    mint, await S.sol_price(),
+                    mint, sol_price,
                     float(getattr(self.cfg.exits, "bag_fast_route_min_s", 60)
                           or 0))
             if px:
                 self.prices[mint] = px
-            self.trader.bag_tick(mint, px or 0.0)
+            await self.trader.bag_tick(
+                mint, px or 0.0, sol_price)
             return bool(px)
         if not px:
             return False
@@ -2174,15 +2212,36 @@ class App:
             return ok
         if self.trader.executor is not None:
             return reply(False, "live mode — manual sell stays paper-only")
+        bags = getattr(self.trader, "micro_bags", {}) or {}
+        if mint and mint in bags:
+            bag = bags[mint]
+            sym = str(bag.get("symbol") or mint[:6])
+            sol_price = self.sol or await S.sol_price()
+            price = await self.trader.bag_route_price(
+                mint, sol_price, min_interval_s=0.0)
+            if not price:
+                return reply(False, f"no fresh sell route for bag {sym} — "
+                                    f"nothing sold")
+            ok = await self.trader.close_micro_bag_fraction(
+                mint, price, f"manual-bag-{label}", fraction,
+                sol_price=sol_price)
+            self._sync_pool_subs()
+            if ok:
+                return reply(True, f"sold {fraction:.0%} of bag {sym} @ "
+                                   f"{ui.fmt_price(price)}")
+            return reply(False, f"the book refused the bag sell on {sym} "
+                                f"(watch.log has the line)")
         if not mint or mint not in self.trader.positions:
-            return reply(False, "no open position — sell works on the "
-                                "open book")
+            return reply(False, "no open position or bag — sell works on "
+                                "the held book")
         pos = self.trader.positions[mint]
         sym = str(getattr(pos, "symbol", "") or mint[:6])
         price = self.prices.get(mint)
         if not price:
             try:
-                price = (await S.jup_prices([mint])).get(mint)
+                price = (await S.jup_prices(
+                    [mint], lane=DEVELOPER,
+                    priority="actual_trade")).get(mint)
             except Exception:
                 price = None
         sol_price = self.sol or await S.sol_price()
@@ -2671,28 +2730,10 @@ class App:
             open_need += [m for m in ghost.pending_mints()
                           if m not in prices
                           and m not in self.trader.positions]
-        shadow_due = [m for m in self._shadow_mints_due_for_price(prices, now)
-                      if m not in set(open_need)]
-        pcfg = getattr(self.cfg, "pricing", object())
-        try:
-            shadow_cap = max(0, int(getattr(
-                pcfg, "shadow_fill_mints_per_scan", 10)))
-        except (TypeError, ValueError):
-            shadow_cap = 10
-        shadow_take = shadow_due[:shadow_cap]
-        skipped = len(shadow_due) - len(shadow_take)
-        if skipped > 0:
-            self.audit.write(
-                "runtime", "price-fill",
-                decision="cap",
-                reason="shadow-backlog",
-                evidence={"open": len(open_need), "shadow_due": len(shadow_due),
-                          "requested": len(open_need) + len(shadow_take),
-                          "skipped": skipped,
-                          "shadow_allowance": shadow_cap,
-                          "shadow_requested": len(shadow_take)},
-            )
-        return open_need + shadow_take
+        # Shadow owns a single durable due-claim scheduler. Mixing its future
+        # checkpoints into the generic scan fill spent API calls early and let
+        # one provider batch mutate rows it never attempted.
+        return open_need
 
     async def on_event(self, ev):
         from .gmgn_vote_feed import CrossFeedVoteDedupe
@@ -2740,9 +2781,474 @@ class App:
                 observed_role=role)
         self._sync_pool_subs()
 
+    def _jupiter_dust_rows(self, now: float) -> list[dict]:
+        rows: list[dict] = []
+        for mint, bag in (getattr(self.trader, "micro_bags", {}) or {}).items():
+            px = float(self.prices.get(mint) or bag.get("last_px") or 0.0)
+            rows.append({
+                "mint": mint,
+                # micro_bags are counterfactual paper remainders. No field in
+                # this book is authoritative evidence of a wallet balance.
+                "kind": "paper",
+                "value_usd": px * float(bag.get("qty") or 0.0),
+                "activity_at": float(self._pool_last.get(mint) or 0.0),
+                "last_checked": float(self._jupiter_dust_at.get(mint) or 0.0),
+            })
+        ghost = getattr(self.trader, "ghost", None)
+        if ghost is not None:
+            for mint in ghost.pending_mints():
+                rows.append({"mint": mint, "kind": "ghost",
+                             "last_checked": self._jupiter_dust_at.get(mint, 0.0)})
+        # One mint can appear in multiple research books. Keep its strongest
+        # category and let prioritize_dust apply value/activity promotion.
+        by_mint: dict[str, dict] = {}
+        strength = {"paper": 3, "ghost": 4, "shadow": 5}
+        for row in rows:
+            old = by_mint.get(row["mint"])
+            if old is None or strength.get(row["kind"], 5) < strength.get(
+                    old["kind"], 5):
+                by_mint[row["mint"]] = row
+        return list(by_mint.values())
+
+    def _jupiter_position_order(self, now: float) -> tuple[list[str], set[str]]:
+        rows = []
+        risky = set()
+        for mint, pos in self.trader.positions.items():
+            price = float(self.prices.get(mint) or 0.0)
+            pnl = pos.pnl_pct(price) if price else 0.0
+            tok = self.scanner.tokens.get(mint)
+            entry_liq = float(getattr(pos, "entry_liq", 0.0) or 0.0)
+            live_liq = float(getattr(tok, "liquidity_usd", 0.0) or 0.0)
+            liq_change = ((live_liq / entry_liq - 1) * 100
+                          if entry_liq and live_liq else 0.0)
+            path = list(getattr(pos, "path", []) or [])
+            prior_price = float(path[-2][1]) if len(path) >= 2 else price
+            sharp_move = (abs(price / prior_price - 1) * 100
+                          if price and prior_price else 0.0)
+            trail_pct = float(self.cfg.exits.trail_pct)
+            near_trail = bool(pos.took_profit and pos.peak_price and price
+                              and price <= pos.peak_price
+                              * (1 - max(0.0, trail_pct - 5.0) / 100))
+            row = {
+                "mint": mint, "opened": pos.opened,
+                "last_quote": self._jupiter_quote_at.get(mint, 0.0),
+                "pool_activity_at": self._pool_last.get(mint, 0.0),
+                "pnl_pct": pnl,
+                "stop_pct": float(self.cfg.exits.stop_loss_pct),
+                "liquidity_change_pct": liq_change,
+                "urgent": bool(getattr(pos, "risk_flags", []))
+                          or sharp_move >= 10.0 or near_trail,
+            }
+            rows.append(row)
+            if prioritize_positions([row], now=now) and (
+                    0 < now - pos.opened <= 60
+                    or 0 <= now - row["pool_activity_at"] <= 10
+                    or pnl <= row["stop_pct"] + 5
+                    or abs(liq_change) >= 20 or row["urgent"]):
+                risky.add(mint)
+        return prioritize_positions(rows, now=now), risky
+
+    async def _refresh_shadow_batch(self, batch: list[str], lane: str) -> None:
+        shadow = self.trader.shadow
+        attempted = set(batch) & set(shadow.pending_mints())
+        self._push_price_observation_role(attempted, "shadow")
+        try:
+            prices = await S.jup_fresh_prices(batch, lane=lane)
+        finally:
+            self._pop_price_observation_role(attempted, "shadow")
+        changed = shadow.fill(
+            prices, attempted_mints=attempted, source=f"jupiter:{lane}",
+            observed_at=time.time())
+        if changed:
+            self.trader.save()
+
+    async def _refresh_shadow_claim(self, claim, lane: str) -> None:
+        """Resolve exactly one durable claim; no other shadow rows can move."""
+        batch = list(claim.mints)
+        self._push_price_observation_role(batch, "shadow")
+        try:
+            prices = await S.jup_fresh_prices(batch, lane=lane)
+        finally:
+            self._pop_price_observation_role(batch, "shadow")
+        self.trader.shadow.fill_claim(
+            claim.claim_id, prices, attempted_mints=set(batch),
+            source=f"jupiter:{lane}", observed_at=time.time())
+
+    async def _jupiter_priority_cycle(self) -> None:
+        """One 1-second full-book mark and work-conserving quote cycle."""
+        now = time.time()
+        mints = list(self.trader.positions)[:40]
+        # Price V3 accepts 50 ids. Including SOL in the same urgent request
+        # breaks the scanner cold-start cycle without spending another call.
+        marks = await S.jup_position_marks(mints + [S.SOL_MINT])
+        sol_mark = marks.get(S.SOL_MINT)
+        if sol_mark is not None and sol_mark.fresh:
+            self.sol = sol_mark.value
+        fresh = 0
+        stale_ages = []
+        tick_marks = []
+        for mint in mints:
+            mark = marks.get(mint)
+            if mark is None:
+                continue                         # unknown, never a false zero
+            if not mark.fresh:
+                stale_ages.append(mark.age_s(now))
+                continue                         # preserve self.prices as-is
+            fresh += 1
+            self.prices[mint] = mark.value
+            if mark.liquidity_usd is not None:
+                liquidity = getattr(self, "jupiter_liquidity", None)
+                if liquidity is None:
+                    liquidity = self.jupiter_liquidity = {}
+                liquidity[mint] = (mark.liquidity_usd, mark.observed_at)
+            tick_marks.append(
+                (mint, mark.value, self.scanner.tokens.get(mint), self.sol))
+
+        tasks = []
+        quote_calls = 0
+        order, risky = self._jupiter_position_order(now)
+        jcfg = self.cfg.jupiter
+        selection_rows = [
+            {"mint": mint, "risky": mint in risky,
+             "last_quote": self._jupiter_quote_attempt_at.get(mint, 0.0)}
+            for mint in order
+            if mint not in self._jupiter_quote_in_flight
+        ]
+        selected = select_position_quotes(
+            selection_rows, limit=max(0, int(jcfg.quotes_per_second)))
+        for mint in selected:
+            pos = self.trader.positions.get(mint)
+            if pos is None or pos.qty <= 0:
+                continue
+            raw = int(pos.qty * 10 ** pos.decimals)
+            if raw <= 0:
+                continue
+            priority = ("urgent_position" if mint in risky
+                        else "normal_position")
+            # Reserve the fairness turn before the detached request starts.
+            # Success freshness stays separate in _jupiter_quote_at.
+            self._jupiter_quote_attempt_at[mint] = time.time()
+            self._jupiter_quote_in_flight.add(mint)
+
+            async def quote_one(mint=mint, pos=pos, raw=raw,
+                                priority=priority):
+                try:
+                    quote = await S.jup_quote(
+                        mint, S.SOL_MINT, raw, self.cfg.copy.slippage_bps,
+                        priority=priority)
+                    observed_at = time.time()
+                    record_quote_observation(
+                        self._jupiter_quote_at, mint, quote, observed_at)
+                    self.trader.prime_route_quote(pos, raw, quote,
+                                                  self.sol, observed_at)
+                finally:
+                    self._jupiter_quote_in_flight.discard(mint)
+
+            quote_task = asyncio.create_task(quote_one())
+            quote_task.add_done_callback(
+                lambda _finished, mint=mint:
+                self._jupiter_quote_in_flight.discard(mint))
+            tasks.append(quote_task)
+            quote_calls += 1
+
+        # Exit ladders can wait on route checks or a real close. They must not
+        # stretch the full-book mark cadence, and the same mint must never run
+        # two ladders concurrently. Marks are already applied above; a skipped
+        # busy mint is evaluated from its latest mark on the next cycle.
+        tick_in_flight = getattr(self, "_jupiter_tick_in_flight", None)
+        if tick_in_flight is None:
+            tick_in_flight = self._jupiter_tick_in_flight = set()
+        for mint, price, tok, sol_price in tick_marks:
+            if mint in tick_in_flight:
+                continue
+            tick_in_flight.add(mint)
+
+            async def evaluate_mark(mint=mint, price=price, tok=tok,
+                                    sol_price=sol_price):
+                try:
+                    await self.trader.tick(
+                        mint, price, tok, sol_price,
+                        allow_route_fetch=False)
+                finally:
+                    self._jupiter_tick_in_flight.discard(mint)
+
+            tick_task = asyncio.create_task(evaluate_mark())
+            tick_task.add_done_callback(
+                lambda _finished, mint=mint:
+                self._jupiter_tick_in_flight.discard(mint))
+            tasks.append(tick_task)
+
+        hot = []
+        if S.jupiter_lane_configured(FREE_CANDIDATES):
+            candidates = [t.mint for t in self.ranked
+                          if t.mint not in self.trader.positions]
+            active_hot = getattr(self, "_jupiter_hot_task", None)
+            if candidates and (active_hot is None or active_hot.done()):
+                batch_size = max(
+                    1, min(50, int(jcfg.candidate_batch_size)))
+                cursor = int(getattr(self, "_jupiter_hot_cursor", 0))
+                cursor %= len(candidates)
+                rotated = candidates[cursor:] + candidates[:cursor]
+                hot = rotated[:batch_size]
+                self._jupiter_hot_cursor = (
+                    cursor + len(hot)) % len(candidates)
+                active_hot = asyncio.create_task(S.jup_fresh_prices(
+                    hot, lane=FREE_CANDIDATES))
+                self._jupiter_hot_task = active_hot
+                tasks.append(active_hot)
+
+        background_tasks = getattr(self, "_jupiter_background_tasks", None)
+        if background_tasks is None:
+            background_tasks = self._jupiter_background_tasks = {}
+
+        # One durable shadow claim globally, at most 50 distinct mints/minute.
+        # Reserve one idle background lane before generic dust so future marks
+        # never enter the 1-second scheduler and two organizations cannot claim
+        # the same checkpoint concurrently.
+        claim_due = getattr(self.trader.shadow, "claim_due", None)
+        if callable(claim_due):
+            for shadow_lane in (FREE_DUST_A, FREE_DUST_B, DEVELOPER):
+                active = background_tasks.get(shadow_lane)
+                if (S.jupiter_lane_configured(shadow_lane)
+                        and (active is None or active.done())):
+                    claim = claim_due(now=now, limit=50, lane=shadow_lane)
+                    if claim is not None:
+                        active = asyncio.create_task(
+                            self._refresh_shadow_claim(claim, shadow_lane))
+                        background_tasks[shadow_lane] = active
+                        tasks.append(active)
+                    break
+        expire = getattr(self.trader.shadow, "expire_unattempted", None)
+        if callable(expire):
+            expire(now=now)
+
+        dust_rows = self._jupiter_dust_rows(now)
+        dust = prioritize_dust(dust_rows, now=now)
+        batch_size = max(1, min(50, int(jcfg.dust_batch_size)))
+        take = dust[:2 * batch_size]
+        dust_submitted = 0
+        for lane, batch in ((FREE_DUST_A, take[:batch_size]),
+                            (FREE_DUST_B, take[batch_size:])):
+            active = background_tasks.get(lane)
+            if (batch and S.jupiter_lane_configured(lane)
+                    and (active is None or active.done())):
+                for mint in batch:
+                    self._jupiter_dust_at[mint] = now
+                active = asyncio.create_task(
+                    self._fetch_existing_ghost_prices(
+                        batch, fresh=True, lane=lane))
+                background_tasks[lane] = active
+                tasks.append(active)
+                dust_submitted += len(batch)
+        # Any Developer slots not needed by the open book remain available
+        # to useful background work. These calls enter at the lowest priority,
+        # so an actual trade submitted mid-cycle still takes the next slot.
+        developer_batches = developer_background_batches(
+            position_batch=bool(mints), quote_calls=quote_calls,
+            pending_quote_calls=len(self._jupiter_quote_in_flight),
+            mints=dust[len(take):])
+        active_developer = background_tasks.get(DEVELOPER)
+        if (developer_batches
+                and (active_developer is None or active_developer.done())):
+            async def run_developer_background(batches=developer_batches):
+                tasks = [
+                    self._fetch_existing_ghost_prices(
+                        batch, fresh=True, lane=DEVELOPER,
+                        priority="background")
+                    for batch in batches
+                ]
+                await asyncio.gather(*tasks)
+
+            active_developer = asyncio.create_task(run_developer_background())
+            background_tasks[DEVELOPER] = active_developer
+            tasks.append(active_developer)
+        for task in tasks:
+            self._track_jupiter_task(task)
+
+        if now - self._jupiter_status_at >= 60.0:
+            self._jupiter_status_at = now
+            age_now = time.time()
+            quote_ages = [max(0.0, age_now - self._jupiter_quote_at[mint])
+                          for mint in mints if mint in self._jupiter_quote_at]
+            attempt_ages = [max(
+                0.0, age_now - self._jupiter_quote_attempt_at[mint])
+                            for mint in mints
+                            if mint in self._jupiter_quote_attempt_at]
+            quote_target_s = max(0.1, float(getattr(
+                jcfg, "healthy_quote_target_s", 5.0)))
+            self.audit.write(
+                "runtime", "jupiter-priority", decision="observe",
+                reason="organization-cadence",
+                evidence={"organizations": S.jupiter_status(),
+                          "positions": len(mints), "fresh_marks": fresh,
+                          "unknown_marks": sum(
+                              1 for mint in mints if mint not in marks),
+                          "stale_marks": len(stale_ages),
+                          "max_price_age_s": max(stale_ages, default=0.0),
+                          "max_quote_age_s": max(quote_ages, default=0.0),
+                          "max_quote_attempt_age_s": max(
+                              attempt_ages, default=0.0),
+                          "unquoted_positions": len(mints) - len(quote_ages),
+                          "healthy_quote_target_s": quote_target_s,
+                          "positions_over_quote_target": (
+                              len(mints) - len(quote_ages)
+                              + sum(age > quote_target_s
+                                    for age in quote_ages)),
+                          "in_flight_quotes": len(
+                              self._jupiter_quote_in_flight),
+                          "dust_backlog": max(
+                              0, len(dust) - dust_submitted)})
+
+    def _record_price_observation(self, *, mint: str, price: float,
+                                  observed_at: float, instrument: str,
+                                  roles=(), context: str = "",
+                                  liquidity_usd=None,
+                                  amount_raw: int | None = None) -> None:
+        store = self.price_candles
+        if store is None:
+            return
+        active_roles = set(roles or ())
+        if mint in self.trader.positions:
+            active_roles.add("position")
+        if mint in (getattr(self.trader, "micro_bags", {}) or {}):
+            active_roles.add("bag")
+        if any(tok.mint == mint for tok in (self.ranked or ())):
+            active_roles.add("radar")
+        active_roles.update(
+            role for role, count in
+            self.__dict__.get("_price_observation_roles", {}).get(
+                mint, {}).items()
+            if count > 0)
+        if not active_roles:
+            return
+        try:
+            store.observe(
+                mint, price, observed_at, instrument=instrument,
+                roles=active_roles, context=context,
+                liquidity_usd=liquidity_usd, amount_raw=amount_raw)
+        except Exception as exc:
+            self._log_price_candle_failure("observation", exc)
+
+    def _record_radar_candles(self) -> None:
+        for tok in self.ranked or ():
+            observed_at = float(
+                getattr(tok, "_pair_market_seen_at", 0.0) or 0.0)
+            if observed_at <= 0 or not tok.price_usd:
+                continue
+            self._record_price_observation(
+                mint=tok.mint, price=tok.price_usd,
+                observed_at=observed_at, instrument="radar-market",
+                roles=("radar",),
+                context=",".join(sorted(tok.sources))[:128],
+                liquidity_usd=tok.liquidity_usd or None)
+
+    def _push_price_observation_role(self, mints, role: str) -> None:
+        by_mint = self.__dict__.setdefault("_price_observation_roles", {})
+        for mint in set(mints):
+            counts = by_mint.setdefault(mint, {})
+            counts[role] = counts.get(role, 0) + 1
+
+    def _pop_price_observation_role(self, mints, role: str) -> None:
+        by_mint = self.__dict__.setdefault("_price_observation_roles", {})
+        for mint in set(mints):
+            counts = by_mint.get(mint)
+            if not counts:
+                continue
+            remaining = counts.get(role, 0) - 1
+            if remaining > 0:
+                counts[role] = remaining
+            else:
+                counts.pop(role, None)
+            if not counts:
+                by_mint.pop(mint, None)
+
+    async def _fetch_existing_fill_prices(self, mints: list[str]) -> dict:
+        """Fetch the already-budgeted fill batch while labeling ghost rows."""
+        return await self._fetch_existing_ghost_prices(
+            mints, fresh=False, lane=FREE_CANDIDATES,
+            priority="candidate_enrichment")
+
+    async def _fetch_existing_ghost_prices(
+            self, mints: list[str], *, fresh: bool, lane: str,
+            priority: str = "background") -> dict:
+        """Label ghost observations around an existing Jupiter request."""
+        ghost = getattr(self.trader, "ghost", None)
+        try:
+            pending = set(ghost.pending_mints()) if ghost is not None else set()
+        except Exception:
+            pending = set()
+        ghost_mints = set(mints) & pending
+        self._push_price_observation_role(ghost_mints, "ghost")
+        try:
+            if fresh:
+                return await S.jup_fresh_prices(
+                    mints, lane=lane, priority=priority)
+            return await S.jup_prices(mints, lane=lane, priority=priority)
+        finally:
+            self._pop_price_observation_role(ghost_mints, "ghost")
+
+    def _log_price_candle_failure(self, operation: str,
+                                  exc: BaseException) -> None:
+        try:
+            self.log(f"price candles {operation} failed: {exc}")
+        except Exception:
+            pass
+
+    def _start_price_candles(self) -> None:
+        """Attach research storage without making daemon startup depend on it."""
+        try:
+            from .price_candles import PriceCandleStore
+            self.price_candles = PriceCandleStore(
+                self.cfg.data_dir, self.log, retention_days=90)
+        except Exception as exc:
+            self.price_candles = None
+            S.set_price_observer(None)
+            self.trader.price_observer = None
+            self._log_price_candle_failure("startup", exc)
+            return
+        S.set_price_observer(self._record_price_observation)
+        self.trader.price_observer = self._record_price_observation
+
+    def _flush_price_candles(self) -> None:
+        store = self.price_candles
+        if store is None:
+            return
+        try:
+            store.flush()
+            store.checkpoint()
+        except Exception as exc:
+            self._log_price_candle_failure("periodic flush", exc)
+
+    def _persist_shutdown_state(self) -> None:
+        """Research storage may fail; authoritative trader state still saves."""
+        try:
+            if self.price_candles is not None:
+                self.price_candles.close()
+        except Exception as exc:
+            self._log_price_candle_failure("shutdown", exc)
+        finally:
+            self.trader.save()
+        self.clusters.save(force=True)
+        self.audit.close()
+        self.log("state saved. bye.")
+
+    def _track_jupiter_task(self, task: asyncio.Task) -> None:
+        """Retain and reap detached scheduler submissions without warnings."""
+        self._jupiter_tasks.add(task)
+
+        def done(finished: asyncio.Task) -> None:
+            self._jupiter_tasks.discard(finished)
+            try:
+                finished.result()
+            except (asyncio.CancelledError, Exception):
+                pass
+
+        task.add_done_callback(done)
+
     async def scan_cycle(self):
         stage_t = self._scan_stage_start("scanner")
         self.ranked = await self.scanner.scan()
+        self._record_radar_candles()
         self._scan_stage_done("scanner", stage_t)
         stage_t = self._scan_stage_start("sol-price")
         solp = await S.sol_price()
@@ -2843,7 +3349,7 @@ class App:
                       and now - t.seen_at < 120)}
         need = self._price_fill_mints(prices, now)
         if need:
-            for m, p in (await S.jup_prices(need)).items():
+            for m, p in (await self._fetch_existing_fill_prices(need)).items():
                 known = self.scanner.tokens.get(m)
                 # a quote 99.9% below last-known on a FRESHLY-SEEN token with
                 # live liquidity is index lag / pool migration, not a fill
@@ -2909,6 +3415,14 @@ class App:
         )
 
     async def watch(self, minutes: float | None = None):
+        if self.trader.executor is not None:
+            report = await self.trader.executor.verify_integrity(self.trader)
+            if not report.ok:
+                reason = report.reason
+                self.log(f"⛔ live startup blocked: {reason}")
+                raise RuntimeError(f"live state integrity blocked: {reason}")
+            self.log("⚠ LIVE TRADING ARMED only after wallet, book, ledger and "
+                     "journal integrity verification")
         stop = asyncio.Event()
         # graceful SIGTERM (./stop.sh, systemd): flush state instead of dying
         try:
@@ -3130,6 +3644,29 @@ class App:
                         self._tick_errs[key] = time.time()
                         self.log(f"⚠ tick_loop {key}: {exc} "
                                  f"(exits ride the 45s sweep)")
+
+        async def jupiter_priority_loop():
+            """Fresh full-book marks plus prioritized amount quotes."""
+            if not S.jupiter_lane_configured(DEVELOPER):
+                return
+            interval = max(0.2, float(
+                self.cfg.jupiter.position_price_interval_s))
+            while not stop.is_set():
+                started = time.monotonic()
+                try:
+                    await self._jupiter_priority_cycle()
+                except Exception as exc:
+                    key = "jupiter-" + type(exc).__name__
+                    last = self._tick_errs.get(key, 0.0)
+                    if time.time() - last > 3600:
+                        self._tick_errs[key] = time.time()
+                        self.log(f"⚠ jupiter priority loop {type(exc).__name__}: "
+                                 f"{exc}")
+                wait = max(0.0, interval - (time.monotonic() - started))
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=wait)
+                except asyncio.TimeoutError:
+                    pass
 
         async def ui_command_loop():
             self._prime_ui_command_offset()
@@ -3693,7 +4230,11 @@ class App:
                  asyncio.create_task(bench_loop()),
                  asyncio.create_task(miner_drip_loop()),
                  asyncio.create_task(tick_loop()),
+                 asyncio.create_task(jupiter_priority_loop()),
                  asyncio.create_task(ui_command_loop())]
+        if self.trader.executor is not None:
+            tasks.append(asyncio.create_task(live_recovery_loop(
+                self.trader.executor, self.trader, stop, self.log)))
         # position warden (warden.enabled + alchemy.warden_url): re-verifies
         # authorities/t22/top10 on HELD coins — entry safety is a snapshot.
         # The "has positions" gate lives inside its loop (budget guard), so
@@ -3736,6 +4277,19 @@ class App:
             tasks.append(asyncio.create_task(launchlane.run(stop)))
             tasks.append(asyncio.create_task(programfeed.run(stop)))
             tasks.append(asyncio.create_task(self.tapefeed.run(stop)))
+        self._start_price_candles()
+
+        async def candle_loop():
+            while not stop.is_set():
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=15.0)
+                    return
+                except asyncio.TimeoutError:
+                    pass
+                self._flush_price_candles()
+
+        if self.price_candles is not None:
+            tasks.append(asyncio.create_task(candle_loop()))
         deadline = time.time() + minutes * 60 if minutes else None
         try:
             if self.headless:
@@ -3756,9 +4310,6 @@ class App:
                         key = keys.read_key()
                         while key:
                             if _is_arrow(key):
-                                # same rule as the viewer: an arrow is page
-                                # navigation and reaches the page map
-                                # before any page-specific handler
                                 self.page, _q = _top_page_after_key(
                                     self.page, key)
                                 sell_pending = False
@@ -3799,15 +4350,8 @@ class App:
                                     elif kind == "select":
                                         self.select_position_index(value)
                                         self.clamp_position_scroll(max_pos_rows)
-                            elif (ui.page_key(self.page) == "trade"
-                                  and key in ("j", "J")):
-                                self.move_position_cursor(1)
-                                self.clamp_position_scroll(max_pos_rows)
-                            elif (ui.page_key(self.page) == "trade"
-                                  and key in ("k", "K")):
-                                self.move_position_cursor(-1)
-                                self.clamp_position_scroll(max_pos_rows)
                             else:
+                                # Non-arrow page keys: s/d/e and 1-5.
                                 old_page = self.page
                                 self.page, quit_viewer = _top_page_after_key(
                                     self.page, key)
@@ -3825,11 +4369,15 @@ class App:
             stop.set()
             for t in tasks:
                 t.cancel()
+            for t in self._jupiter_tasks:
+                t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            self.trader.save()
-            self.clusters.save(force=True)
-            self.audit.close()
-            self.log("state saved. bye.")
+            if self._jupiter_tasks:
+                await asyncio.gather(*self._jupiter_tasks,
+                                     return_exceptions=True)
+            S.set_price_observer(None)
+            self.trader.price_observer = None
+            self._persist_shutdown_state()
 
 
 # ------------------------------------------------------------------ commands
@@ -3877,7 +4425,7 @@ class _PassiveTraderCache:
         stamp = self._current_stamp()
         if self._trader is None or stamp != self._stamp:
             from .trader import Trader
-            self._trader = Trader(self.cfg, self.data_dir)
+            self._trader = Trader(self.cfg, self.data_dir, persist=False)
             self._stamp = stamp
         return self._trader
 
@@ -3957,17 +4505,9 @@ async def cmd_top(app: App):
     service_scroll = 0
     position_cursor = 0
     position_scroll = 0
-    # page-2 book selection: its own cursor + scroll (the page-1 pair
-    # above orders by pnl %, the book orders by open dollars — sharing a
-    # cursor across two orderings would select different coins per page).
-    # The viewport FOLLOWS the cursor: book_state_for() below keeps the
-    # selected row inside the rendered window.
+    # Page-3 selection spans positions and bags in one shared viewport.
     book_cursor = 0
     book_scroll = 0
-    # page-7 bags book: its own cursor + scroll for the same reason — the
-    # tails are ranked by value at mark, an ordering no other page shares.
-    bag_cursor = 0
-    bag_scroll = 0
     # page-2 coin search: the viewer stays passive — lookups and money
     # orders go out on ui_commands.jsonl, the daemon answers on
     # ui_replies.jsonl and this state renders whatever came back
@@ -4067,7 +4607,9 @@ async def cmd_top(app: App):
             # the exits resolve against the open book only, then ride the
             # same ui_commands channel the page-1 keys always used
             query = payload["query"] if kind == "sell" else payload
-            mint, sym, err = _match_held_position(query, t.positions)
+            mint, sym, err = _match_held_position(
+                query, t.positions,
+                t.micro_bags if kind == "sell" else None)
             if err:
                 search["status"] = err
                 return
@@ -4156,14 +4698,10 @@ async def cmd_top(app: App):
         return mints[position_cursor]
 
     def book_mints(t) -> list[str]:
-        return [pos.mint for pos in ui.ordered_positions_by_open_pnl(
-            t.positions, prices)]
+        return [ui._row_mint(row) for row in ui.book_holding_rows(t, prices)]
 
     def book_state_for(t) -> str | None:
-        """Selected mint on the page-2 book, with the viewport following
-        the cursor (list-follow: the window only shifts when the cursor
-        walks past an edge). Shares positions_book_max_rows with build()
-        so the keyboard's window never drifts from the rendered one."""
+        """Selected mint in the one positions-plus-bags viewport."""
         nonlocal book_cursor, book_scroll
         mints = book_mints(t)
         if not mints:
@@ -4171,9 +4709,11 @@ async def cmd_top(app: App):
             book_scroll = 0
             return None
         book_cursor = max(0, min(book_cursor, len(mints) - 1))
-        max_rows = ui.positions_book_max_rows(
-            console.height,
-            search_line=bool(search.get("active") or search.get("status")),
+        n_positions = len(getattr(t, "positions", {}) or {})
+        n_bags = len(ui.micro_bag_rows(t, prices))
+        max_rows = ui.book_holdings_max_rows(
+            console.height, has_positions=bool(n_positions),
+            has_bags=bool(n_bags), search_line=True,
             card=bool(search.get("card")),
             card_status=bool(search.get("card") and search.get("status")))
         book_scroll = max(0, min(book_scroll,
@@ -4183,28 +4723,6 @@ async def cmd_top(app: App):
         elif book_cursor >= book_scroll + max_rows:
             book_scroll = book_cursor - max_rows + 1
         return mints[book_cursor]
-
-    def bag_mints(t) -> list[str]:
-        return [r["mint"] for r in ui.micro_bag_rows(t, prices)]
-
-    def bag_state_for(t) -> str | None:
-        """Selected mint on the page-7 bags book — the same list-follow
-        rule as the positions book, sharing bags_book_max_rows with
-        build() so the keyboard and the render agree on the window."""
-        nonlocal bag_cursor, bag_scroll
-        mints = bag_mints(t)
-        if not mints:
-            bag_cursor = 0
-            bag_scroll = 0
-            return None
-        bag_cursor = max(0, min(bag_cursor, len(mints) - 1))
-        max_rows = ui.bags_book_max_rows(console.height)
-        bag_scroll = max(0, min(bag_scroll, max(0, len(mints) - max_rows)))
-        if bag_cursor < bag_scroll:
-            bag_scroll = bag_cursor
-        elif bag_cursor >= bag_scroll + max_rows:
-            bag_scroll = bag_cursor - max_rows + 1
-        return mints[bag_cursor]
 
     # ledger closes only change when the ledger file does — cache the parsed
     # rows on its (mtime_ns, size) instead of re-reading ~1 MB every tick
@@ -4252,10 +4770,9 @@ async def cmd_top(app: App):
                                health=health, service_scroll=service_scroll)
         t = trader_cache.get()                 # reparsed only when files change
         selected_mint = selected_mint_for(t)
-        on_book = ui.page_key(app.page) == "positions"
+        # The book page owns one cursor across positions and bags.
+        on_book = ui.page_key(app.page) == "book"
         book_mint = book_state_for(t) if on_book else None
-        bag_mint = (bag_state_for(t)
-                    if ui.page_key(app.page) == "bags" else None)
         ranked, meta = load_radar(os.path.join(data, RADAR_FILE))
         try:
             tail_n = _top_tail_line_count(app.page, feed_scroll,
@@ -4306,8 +4823,6 @@ async def cmd_top(app: App):
             search=search,
             book_selected_mint=book_mint,
             book_scroll=book_scroll,
-            bag_selected_mint=bag_mint,
-            bag_scroll=bag_scroll,
             health=health,
         )
 
@@ -4331,22 +4846,19 @@ async def cmd_top(app: App):
                     key = keys.read_key()
                     while key:
                         if _is_arrow(key):
-                            # THE ARROWS GO FIRST, ALWAYS. Nothing on any
-                            # page gets to look at them: not the books,
-                            # not the `/` command line, not page 6's
-                            # scroll. ←/→ step one page, ↑/↓ jump — and
-                            # they answer the same in every state.
+                            # Navigation wins over every page-local state,
+                            # including an active book command line.
+                            old_page = app.page
                             app.page, _q = _top_page_after_key(app.page, key)
-                            feed_scroll = trades_scroll = 0
-                            memehound_scroll = wallets_scroll = 0
-                            search.update(active=False, text="", status="",
-                                          card=None, pending="")
+                            if app.page != old_page:
+                                feed_scroll = trades_scroll = 0
+                                memehound_scroll = wallets_scroll = 0
+                                search.update(active=False, text="", status="",
+                                              card=None, pending="")
                             key = keys.read_key()
                             continue
-                        on_positions = ui.page_key(app.page) == "positions"
-                        if on_positions and search["active"]:
-                            # the search line owns the keyboard while it
-                            # is open — letters must type, not navigate
+                        pk = ui.page_key(app.page)
+                        if pk == "book" and search.get("active"):
                             if key == "\x1b":
                                 search.update(active=False, text="")
                             elif key in ("\r", "\n"):
@@ -4358,143 +4870,154 @@ async def cmd_top(app: App):
                                     search["text"] += key
                             key = keys.read_key()
                             continue
-                        if on_positions and key == "/":
-                            search.update(active=True, status="")
+                        if pk == "book" and key == "/":
+                            search.update(active=True, text="", status="")
                             key = keys.read_key()
                             continue
-                        if (on_positions and key == "\x1b"
-                                and (search["card"] or search["status"])):
-                            search.update(card=None, status="",
-                                          pending="", text="")
+                        if (pk == "book" and key == "\x1b"
+                                and (search.get("card")
+                                     or search.get("status"))):
+                            search.update(card=None, status="", pending="",
+                                          text="")
                             key = keys.read_key()
                             continue
-                        if on_positions and key in ("\r", "\n"):
-                            # enter on the selected row pre-fills the sell
-                            # in the command line — selection and command
-                            # bar working together; enter again sends it
+                        if pk == "book" and key in ("\r", "\n"):
+                            # Enter opens a sell command for whichever holding
+                            # the shared positions-plus-bags cursor selected.
                             t_book = trader_cache.get()
                             mint = book_state_for(t_book)
-                            if mint is not None:
-                                pos = t_book.positions.get(mint)
-                                sym = str(getattr(pos, "symbol", "")
-                                          or mint[:6])
+                            pos = t_book.positions.get(mint) if mint else None
+                            bag = ((getattr(t_book, "micro_bags", {}) or {})
+                                   .get(mint)) if mint else None
+                            if pos is not None or bag is not None:
+                                sym = (str(getattr(pos, "symbol", "")
+                                           or mint[:6]) if pos is not None
+                                       else str(bag.get("symbol")
+                                                or mint[:6]))
                                 search.update(active=True,
-                                              text=f"sell {sym} ",
-                                              status="")
-                            key = keys.read_key()
-                            continue
-                        if on_positions:
-                            # j/k, the wheel and PgUp/PgDn move the book
-                            # selection; the viewport follows the cursor at
-                            # render. All four ARROWS change pages now, on
-                            # this page like every other (2026-08-05).
-                            nxt = _book_cursor_after_key(
-                                book_cursor, key,
-                                len(trader_cache.get().positions))
-                            if nxt is not None:
-                                book_cursor = nxt
+                                              text=f"sell {sym} ", status="")
                                 key = keys.read_key()
                                 continue
-                        if ui.page_key(app.page) == "bags":
-                            # the tails book moves on the same keys as the
-                            # positions book — two books, one set of reflexes
-                            nxt = _book_cursor_after_key(
-                                bag_cursor, key,
-                                len(getattr(trader_cache.get(),
-                                            "micro_bags", None) or {}))
-                            if nxt is not None:
-                                bag_cursor = nxt
-                                key = keys.read_key()
-                                continue
+                        # 2) reload (global, any page)
                         if key in ("r", "R"):
-                            # was "jump to diag + force refresh" — that
-                            # lives on d/4 pressed while already on diag
                             raise _ReloadRequested("reload key pressed")
-                        elif ui.page_key(app.page) == "trade" and key in ("j", "J"):
-                            mints = [pos.mint for pos in ui.ordered_positions_by_pnl(
-                                trader_cache.get().positions, prices)]
-                            if mints:
-                                position_cursor = (position_cursor + 1) % len(mints)
-                                selected_mint_for(trader_cache.get())
-                        elif ui.page_key(app.page) == "trade" and key in ("k", "K"):
-                            mints = [pos.mint for pos in ui.ordered_positions_by_pnl(
-                                trader_cache.get().positions, prices)]
-                            if mints:
-                                position_cursor = (position_cursor - 1) % len(mints)
-                                selected_mint_for(trader_cache.get())
-                        elif ui.page_key(app.page) == "trade" and key in ("h", "H"):
-                            mint = selected_mint_for(trader_cache.get())
-                            if mint and daemon_alive():
-                                append_ui_command(data, {"kind": "hold",
-                                                         "mint": mint})
-                        else:
-                            top_trader = trader_cache.get()
-                            action, mouse_handled = _trade_mouse_action_after_key(
-                                app.page, key, console.width, console.height,
-                                len(top_trader.positions),
-                                position_scroll=position_scroll,
-                                panel_width=console.width
-                                - ui.trade_lanes_width(console.width),
-                                health_rows=1)
+                        # 3) mouse clicks (radar row select / buttons)
+                        top_trader = trader_cache.get()
+                        if pk == "book":
+                            book_rows_now = ui.book_holding_rows(
+                                top_trader, prices)
+                            selected_now = (book_rows_now[max(
+                                0, min(book_cursor, len(book_rows_now) - 1))]
+                                if book_rows_now else {})
+                            action, mouse_handled = (
+                                _book_mouse_action_after_key(
+                                    app.page, key, console.width,
+                                    console.height, len(book_rows_now),
+                                    book_scroll=book_scroll,
+                                    holding_kind=str(
+                                        selected_now.get("kind")
+                                        or "position"),
+                                    held=bool(selected_now.get("held"))))
                             if mouse_handled:
                                 if action and action[0] == "select":
-                                    position_cursor = int(action[1])
-                                    selected_mint_for(top_trader)
+                                    book_cursor = int(action[1])
+                                    book_state_for(top_trader)
                                 else:
                                     command = _ui_command_for_trade_action(
-                                        action, selected_mint_for(top_trader))
+                                        action, book_state_for(top_trader))
                                     if command and daemon_alive():
                                         append_ui_command(data, command)
                                 key = keys.read_key()
                                 continue
-                            if pk == "pulse":
-                                from .pulse import service_viewport_rows
-                                health = health_monitor.get()
-                                service_scroll, handled = _service_scroll_after_key(
-                                    service_scroll, key, len(health.rows),
-                                    service_viewport_rows(console.height))
-                                if handled:
-                                    key = keys.read_key()
-                                    continue
+                        action, mouse_handled = _trade_mouse_action_after_key(
+                            app.page, key, console.width, console.height,
+                            len(top_trader.positions),
+                            position_scroll=position_scroll,
+                            panel_width=console.width
+                            - ui.trade_lanes_width(console.width),
+                            health_rows=1)
+                        if mouse_handled:
+                            if action and action[0] == "select":
+                                position_cursor = int(action[1])
+                                selected_mint_for(top_trader)
+                            else:
+                                command = _ui_command_for_trade_action(
+                                    action, selected_mint_for(top_trader))
+                                if command and daemon_alive():
+                                    append_ui_command(data, command)
+                            key = keys.read_key()
+                            continue
+                        # 4) j/k, PgUp/PgDn, wheel = list movement
+                        if pk == "book":
+                            nxt = _book_cursor_after_key(
+                                book_cursor, key,
+                                len(ui.book_holding_rows(top_trader, prices)))
+                            if nxt is not None:
+                                book_cursor = nxt
+                                key = keys.read_key()
+                                continue
+                        elif pk == "trade":
                             wheel = _mouse_wheel_delta(key)
-                            if (ui.page_key(app.page) == "trade"
-                                    and wheel is not None):
+                            d = (1 if key in ("j", "J")
+                                 else -1 if key in ("k", "K")
+                                 else -wheel if wheel is not None else None)
+                            if d is not None:
                                 mints = [pos.mint for pos in
                                          ui.ordered_positions_by_pnl(
                                              top_trader.positions, prices)]
                                 if mints:
                                     position_cursor = (
-                                        position_cursor - wheel) % len(mints)
+                                        position_cursor + d) % len(mints)
                                     selected_mint_for(top_trader)
                                 key = keys.read_key()
                                 continue
+                        elif pk == "pulse":
+                            from .pulse import service_viewport_rows
+                            health = health_monitor.get()
+                            service_scroll, handled = _service_scroll_after_key(
+                                service_scroll, key, len(health.rows),
+                                service_viewport_rows(console.height))
+                            if handled:
+                                key = keys.read_key()
+                                continue
+                        else:
                             scrolls, handled = _top_flow_scrolls_after_key(
                                 app.page, (feed_scroll, trades_scroll,
                                            memehound_scroll, wallets_scroll),
                                 key, console.width, console.height)
                             (feed_scroll, trades_scroll, memehound_scroll,
                              wallets_scroll) = scrolls
-                            if not handled:
-                                old_page = app.page
-                                app.page, quit_viewer = _top_page_after_key(
-                                    app.page, key)
-                                if app.page != old_page:
-                                    feed_scroll = 0
-                                    trades_scroll = 0
-                                    memehound_scroll = 0
-                                    wallets_scroll = 0
-                                    service_scroll = 0
-                                    search.update(active=False, text="",
-                                                  status="", card=None,
-                                                  pending="")
-                                elif (ui.page_key(app.page) == "diag"
-                                        and key in ("4", "d", "D")):
-                                    # d/4 on the diag page itself: force a
-                                    # probe refresh (was the r key's job)
-                                    diag_force = True
-                                if quit_viewer:
-                                    running = False
-                                    break
+                            if handled:
+                                key = keys.read_key()
+                                continue
+                        # 5) hold action on the radar
+                        if pk == "trade" and key in ("h", "H"):
+                            mint = selected_mint_for(trader_cache.get())
+                            if mint and daemon_alive():
+                                append_ui_command(data, {"kind": "hold",
+                                                         "mint": mint})
+                            key = keys.read_key()
+                            continue
+                        # 6) non-arrow navigation: s/d/e, 1-5, q
+                        old_page = app.page
+                        app.page, quit_viewer = _top_page_after_key(
+                            app.page, key)
+                        if app.page != old_page:
+                            feed_scroll = 0
+                            trades_scroll = 0
+                            memehound_scroll = 0
+                            wallets_scroll = 0
+                            service_scroll = 0
+                            search.update(active=False, text="",
+                                          status="", card=None, pending="")
+                        elif pk == "diag" and key == "4":
+                            # 4 pressed while already on health: force a probe
+                            # refresh (the old d/D binding is gone — d is
+                            # growth now)
+                            diag_force = True
+                        if quit_viewer:
+                            running = False
+                            break
                         key = keys.read_key()
                     if not running:
                         break
@@ -5131,14 +5654,33 @@ def build_parser() -> argparse.ArgumentParser:
                    help="log lines instead of the dashboard")
     p.add_argument("--page", default="trade",
                    choices=("1", "2", "3", "4", "5", "6", "7", "8",
-                            "trade", "intel", "intelligence", "signals",
-                            "gmgn", "ops", "positions", "pos", "open",
-                            "flow", "feed", "wallets", "overview", "diag",
-                            "diagnostics", "doctor", "health", "pulse",
-                            "ledger", "trades", "book", "bags", "bag",
-                            "tails", "remainders"),
-                   help="dashboard page: 1/trade, 2/positions, 3/ops, "
-                        "4/diag, 5/pulse, 6/trades, 7/bags, 8/flow")
+                            "trade", "radar", "t",
+                            "ledger", "trades", "history",
+                            "book", "positions", "pos", "open", "p",
+                            "bags", "bag", "tails", "remainders",
+                            "diag", "diagnostics", "doctor", "health",
+                            "pulse", "brain", "mission", "services",
+                            "growth", "board", "launches", "pipeline",
+                            "intel", "intelligence", "signals", "gmgn", "ops",
+                            "wallets", "wallet", "walletintel",
+                            "flow", "feed", "overview"),
+                   help="dashboard page: 1/radar, 2/history, 3/book "
+                        "(positions+bags+command field), 4/health, "
+                        "5/services, d=growth board, e=wallet intel "
+                        "(legacy positions/ops/bags/trades/flow aliases "
+                        "still resolve)")
+    p = sub.add_parser(
+        "live-state-init",
+        help="initialize an empty wallet/book integrity baseline (does not arm)")
+    p.add_argument("--wallet", required=True,
+                   help="public address whose empty token inventory is bound")
+    p.add_argument("--yes", action="store_true",
+                   help="confirm deliberate live-state initialization")
+    p = sub.add_parser(
+        "state-acknowledge",
+        help="acknowledge quarantined corrupt paper state and start empty")
+    p.add_argument("--yes", action="store_true",
+                   help="confirm deliberate corrupt-state acknowledgement")
     sub.add_parser("report", help="PnL + shadow-ledger signal quality")
     sub.add_parser("brief", help="write data/briefs/<date>.md morning brief")
     p = sub.add_parser("hold", help="toggle operator-HOLD on an open position"
@@ -5167,14 +5709,21 @@ def build_parser() -> argparse.ArgumentParser:
                                    "(read-only, Ctrl-C to detach)")
     p.add_argument("--page", default="trade",
                    choices=("1", "2", "3", "4", "5", "6", "7", "8",
-                            "trade", "intel", "intelligence", "signals",
-                            "gmgn", "ops", "positions", "pos", "open",
-                            "flow", "feed", "wallets", "overview", "diag",
-                            "diagnostics", "doctor", "health", "pulse",
-                            "ledger", "trades", "book", "bags", "bag",
-                            "tails", "remainders"),
-                   help="dashboard page: 1/trade, 2/positions, 3/ops, "
-                        "4/diag, 5/pulse, 6/trades, 7/bags, 8/flow")
+                            "trade", "radar", "t",
+                            "ledger", "trades", "history",
+                            "book", "positions", "pos", "open", "p",
+                            "bags", "bag", "tails", "remainders",
+                            "diag", "diagnostics", "doctor", "health",
+                            "pulse", "brain", "mission", "services",
+                            "growth", "board", "launches", "pipeline",
+                            "intel", "intelligence", "signals", "gmgn", "ops",
+                            "wallets", "wallet", "walletintel",
+                            "flow", "feed", "overview"),
+                   help="dashboard page: 1/radar, 2/history, 3/book "
+                        "(positions+bags+command field), 4/health, "
+                        "5/services, d=growth board, e=wallet intel "
+                        "(legacy positions/ops/bags/trades/flow aliases "
+                        "still resolve)")
     _add_wallet_control_parser(sub)
     return ap
 
@@ -5230,6 +5779,32 @@ def cmd_pulse(config_path: str, once: bool = False):
         pass
 
 
+async def cmd_live_state_init(cfg, wallet: str, *, acknowledge: bool,
+                              rpc: Rpc | None = None):
+    """Initialize live integrity without constructing the trading engine."""
+    if rpc is None:
+        alch = getattr(cfg, "alchemy", None)
+        rpc = Rpc(
+            cfg.rpc_url, fallback_url=(cfg.rpc_url_2 or None),
+            day_call_budget=getattr(cfg, "rpc_day_call_budget", 0),
+            persist_path=os.path.join(cfg.data_dir, "rpc-calls-today.json"),
+            extra_fallbacks=[getattr(alch, "failover_url", ""),
+                             getattr(alch, "failover_url_2", "")]
+            if alch else None)
+    return await initialize_live_state(
+        cfg, rpc, wallet, acknowledge=acknowledge)
+
+
+def _close_app_stores(app) -> None:
+    """Close durable stores even when the shadow checkpoint reports failure."""
+    try:
+        shadow = getattr(getattr(app, "trader", None), "shadow", None)
+        if shadow is not None:
+            shadow.close()
+    finally:
+        app.audit.close()
+
+
 def main(argv=None):
     ap = build_parser()
     args = ap.parse_args(argv)
@@ -5258,14 +5833,32 @@ def main(argv=None):
         raise SystemExit(1 if msg.startswith("invalid") else 0)
 
     cfg = config.load(args.config)
+    lock_fd = None
+    if args.cmd in {"watch", "live-state-init", "state-acknowledge"}:
+        # The lock precedes App/Trader construction and every maintenance
+        # state read. A refused second process therefore cannot quarantine,
+        # initialize, recover, or rewrite a single trading-state byte.
+        lock_fd = acquire_watch_lock(cfg.data_dir)
 
     async def run():
-        app = App(cfg,
-                  live_flag=getattr(args, "live", False),
-                  extra_wallets=getattr(args, "track", []),
-                  headless=getattr(args, "headless", False),
-                  page=getattr(args, "page", "trade"))
+        app = None
         try:
+            if args.cmd == "live-state-init":
+                report = await cmd_live_state_init(
+                    cfg, args.wallet, acknowledge=bool(args.yes))
+                console.print(report.reason)
+                return 0 if report.ok else 1
+            if args.cmd == "state-acknowledge":
+                report = acknowledge_corrupt_state(
+                    cfg, acknowledge=bool(args.yes))
+                console.print(report.reason)
+                return 0 if report.ok else 1
+            app = App(cfg,
+                      live_flag=getattr(args, "live", False),
+                      extra_wallets=getattr(args, "track", []),
+                      headless=getattr(args, "headless", False),
+                      page=getattr(args, "page", "trade"),
+                      persist=(args.cmd == "watch"))
             if args.cmd == "scan":
                 await cmd_scan(app)
             elif args.cmd == "check":
@@ -5278,8 +5871,6 @@ def main(argv=None):
                 await cmd_grade(app, args.file,
                                 via=getattr(args, "via", "import"))
             elif args.cmd == "watch":
-                # fd intentionally held (never closed) for process lifetime
-                acquire_watch_lock(app.cfg.data_dir)
                 await app.watch(args.minutes)
             elif args.cmd == "report":
                 await cmd_report(app)
@@ -5296,8 +5887,15 @@ def main(argv=None):
             elif args.cmd == "top":
                 await cmd_top(app)
         finally:
-            app.audit.close()
+            if app is not None:
+                _close_app_stores(app)
             set_default_bus(None)
             await HTTP.close()
 
-    asyncio.run(run())
+    try:
+        status = asyncio.run(run())
+    finally:
+        if lock_fd is not None:
+            os.close(lock_fd)
+    if args.cmd in {"live-state-init", "state-acknowledge"}:
+        raise SystemExit(status)

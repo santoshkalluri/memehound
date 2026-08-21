@@ -93,8 +93,8 @@ def test_terminal_mark_allows_unknown_but_not_pending():
 
 def test_price_v3_absence_finishes_unknown_not_dead(tmp_path):
     sh = Shadow(str(tmp_path / "shadow-scored.jsonl"))
-    sh.mark("fresh-green", tok("MISSED"))
-    sh.marks[0]["t0"] = time.time() - 5 * 3600
+    sh.mark("fresh-green", tok("MISSED"),
+            observed_at=time.time() - 5 * 3600)
     sh.fill({"OTHER": 1.0}, attempted_mints={"MISSED"},
             source="jupiter-price-v3", observed_at=time.time())
     row = sh.marks[0]
@@ -104,9 +104,9 @@ def test_price_v3_absence_finishes_unknown_not_dead(tmp_path):
 
 def test_verified_router_no_route_is_a_real_zero(tmp_path):
     sh = Shadow(str(tmp_path / "shadow-scored.jsonl"))
-    sh.mark("fresh-green", tok("DEAD"))
     observed_at = time.time()
-    sh.marks[0]["t0"] = observed_at - 4 * 3600
+    sh.mark("fresh-green", tok("DEAD"),
+            observed_at=observed_at - 4 * 3600)
     sh.fill({}, attempted_mints={"DEAD"}, dead_mints={"DEAD"},
             source="jupiter-route", observed_at=observed_at)
     row = read(tmp_path / "shadow-scored.jsonl")[0]
@@ -116,9 +116,9 @@ def test_verified_router_no_route_is_a_real_zero(tmp_path):
 
 def test_invalid_fill_dead_source_rejects_before_mutating_mark(tmp_path):
     sh = Shadow(str(tmp_path / "shadow-scored.jsonl"))
-    sh.mark("fresh-green", tok("DEAD"))
     observed_at = time.time()
-    sh.marks[0]["t0"] = observed_at - 4 * 3600
+    sh.mark("fresh-green", tok("DEAD"),
+            observed_at=observed_at - 4 * 3600)
     with pytest.raises(ValueError):
         sh.fill({}, dead_mints={"DEAD"}, source="not-a-route-verdict",
                 observed_at=observed_at)
@@ -128,9 +128,9 @@ def test_invalid_fill_dead_source_rejects_before_mutating_mark(tmp_path):
 
 def test_unattempted_provider_outage_stays_pending(tmp_path):
     sh = Shadow(str(tmp_path / "shadow-scored.jsonl"))
-    sh.mark("fresh-green", tok("OUTAGE"))
     observed_at = time.time()
-    sh.marks[0]["t0"] = observed_at - 15 * 60
+    sh.mark("fresh-green", tok("OUTAGE"),
+            observed_at=observed_at - 15 * 60)
     changed = sh.fill({}, attempted_mints=set(),
                       source="jupiter-price-v3", observed_at=observed_at)
     assert changed == 0
@@ -139,8 +139,8 @@ def test_unattempted_provider_outage_stays_pending(tmp_path):
 
 def test_attempted_malformed_price_becomes_unknown_without_crashing(tmp_path):
     sh = Shadow(str(tmp_path / "shadow-scored.jsonl"))
-    sh.mark("fresh-green", tok("BAD"))
-    sh.marks[0]["t0"] = time.time() - 5 * 3600
+    sh.mark("fresh-green", tok("BAD"),
+            observed_at=time.time() - 5 * 3600)
     changed = sh.fill({"BAD": float("nan")}, attempted_mints={"BAD"},
                       source="jupiter-price-v3", observed_at=time.time())
     assert changed == 3
@@ -149,9 +149,9 @@ def test_attempted_malformed_price_becomes_unknown_without_crashing(tmp_path):
 
 def test_late_current_price_cannot_backdate_old_checkpoints(tmp_path):
     sh = Shadow(str(tmp_path / "shadow-scored.jsonl"))
-    sh.mark("fresh-green", tok("LATE"))
     observed_at = time.time()
-    sh.marks[0]["t0"] = observed_at - 4 * 3600
+    sh.mark("fresh-green", tok("LATE"),
+            observed_at=observed_at - 4 * 3600)
     sh.fill({"LATE": 5.0}, attempted_mints={"LATE"},
             source="jupiter-price-v3", observed_at=observed_at)
     row = sh.marks[0]

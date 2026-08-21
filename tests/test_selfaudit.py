@@ -10,6 +10,7 @@ asserts the alarm fires with the number attached, then re-runs the same check
 on a clean fixture and asserts silence. A checker that cannot be made to
 alarm is not a checker.
 """
+import asyncio
 import json
 import os
 import sqlite3
@@ -18,6 +19,7 @@ import time
 import pytest
 
 from memehound import selfaudit
+from memehound.models import USDC_MINT
 
 
 # --------------------------------------------------------------------------
@@ -254,10 +256,12 @@ def test_mark_truth_alarms_on_the_afao_shape(tmp_path):
 def test_mark_truth_alarms_when_the_router_will_not_sell_at_any_size(tmp_path):
     _data, state = book_fixture(tmp_path, bag_mark=0.08)
     chk = selfaudit.check_mark_truth(
-        state, quotes={"POSMINT": 0.002}, liquidity={"POSMINT": 50000.0},
-        now=NOW, routed={"BAGMINT": None})
+        state, quotes={"BAGMINT": 0.08, "POSMINT": 0.002},
+        liquidity={"POSMINT": 50000.0},
+        now=NOW, routed={"BAGMINT": None},
+        route_control={"needed": True, "healthy": True})
     assert chk.alarm
-    assert any("will not sell it at any size" in e for e in chk.evidence)
+    assert any("exact full-size route" in e for e in chk.evidence)
     assert chk.detail["ghost_routable_usd"] == 0.0
 
 
@@ -332,8 +336,512 @@ def test_a_suspect_mark_left_unprobed_is_reported_not_passed(tmp_path):
         state, quotes={"POSMINT": 0.002}, liquidity={"POSMINT": 50000.0},
         now=NOW, routed={})
     assert not chk.alarm
-    assert chk.detail["unverified"] == 1
-    assert "not verified" in chk.result
+    assert chk.detail["unverified"] == 2
+    assert "UNKNOWN executable value" in chk.result
+
+
+def test_fetch_independent_quotes_every_meaningful_holding_at_exact_size(
+        monkeypatch):
+    """Price V3 agreement must not exempt a holding from executable pricing.
+
+    Raw token amounts are derived from each holding's actual quantity and
+    decimals.  No fractional probe may be extrapolated to the whole stack.
+    """
+    from memehound import sources as S
+
+    holdings = [
+        {"mint": "POS", "symbol": "P", "kind": "position", "qty": 1.25,
+         "decimals": 9, "mark": 4.0, "value_usd": 5.0},
+        {"mint": "BAG", "symbol": "B", "kind": "bag", "qty": 12.34,
+         "decimals": 2, "mark": 2.0, "value_usd": 24.68},
+        {"mint": "ZERO", "symbol": "Z", "kind": "bag", "qty": 12.0,
+         "decimals": 0, "mark": 1.0, "value_usd": 12.0},
+    ]
+    calls = []
+
+    async def fresh_prices(mints, *, lane):
+        assert lane
+        if mints == [S.SOL_MINT]:
+            return {S.SOL_MINT: 100.0}
+        return {"POS": 4.0, "BAG": 2.0, "ZERO": 1.0}
+
+    async def cached_prices(_mints):
+        raise AssertionError("the nightly auditor must not use cache-served marks")
+
+    async def pairs(_mints):
+        return {"POS": {"liquidity_usd": 1_000_000.0},
+                "BAG": {"liquidity_usd": 1_000_000.0},
+                "ZERO": {"liquidity_usd": 1_000_000.0}}
+
+    async def quote(in_mint, out_mint, amount_raw, **kwargs):
+        calls.append((in_mint, out_mint, amount_raw))
+        kwargs["outcome"]["kind"] = "ok"
+        return {"inAmount": str(amount_raw),
+                "outAmount": ("100000000" if in_mint == S.SOL_MINT
+                              else str(amount_raw))}
+
+    async def forbidden_swap(*_args, **_kwargs):
+        raise AssertionError("the read-only auditor must never request a swap")
+
+    monkeypatch.setattr(S, "jup_fresh_prices", fresh_prices)
+    monkeypatch.setattr(S, "jup_prices", cached_prices)
+    monkeypatch.setattr(S, "dex_token_pairs", pairs)
+    monkeypatch.setattr(S, "jup_quote", quote)
+    monkeypatch.setattr(S, "jup_swap", forbidden_swap)
+    monkeypatch.setattr(selfaudit, "PROBE_PACE_S", 0.0)
+
+    outside = asyncio.run(selfaudit.fetch_independent(holdings))
+
+    assert calls == [
+        ("POS", S.SOL_MINT, 1_250_000_000),
+        ("BAG", S.SOL_MINT, 1234),
+        ("ZERO", S.SOL_MINT, 12),
+        (S.SOL_MINT, USDC_MINT, 1_000_000_000),
+    ]
+    assert set(outside["routed"]) == {
+        "position:POS", "bag:BAG", "bag:ZERO"}
+    assert outside["routed"]["bag:ZERO"]["decimals"] == 0
+    assert all(row["outcome"] == "ok" for row in outside["routed"].values())
+    assert outside["route_control"]["needed"] is True
+
+
+def test_fetch_independent_uses_numeric_sol_usdc_control_for_conversion(
+        monkeypatch):
+    from memehound import sources as S
+
+    holding = {"mint": "POS", "symbol": "P", "kind": "position",
+               "qty": 1.0, "decimals": 6, "mark": 10.0,
+               "value_usd": 10.0}
+
+    async def prices(mints, *, lane):
+        assert lane
+        return ({S.SOL_MINT: 10.0} if mints == [S.SOL_MINT]
+                else {"POS": 10.0})
+
+    async def pairs(_mints):
+        return {}
+
+    async def quote(in_mint, _out_mint, amount_raw, **kwargs):
+        kwargs["outcome"]["kind"] = "ok"
+        if in_mint == S.SOL_MINT:
+            return {"inAmount": str(10 ** 9), "outAmount": "100000000"}
+        assert amount_raw == 1_000_000
+        return {"inAmount": str(amount_raw), "outAmount": str(10 ** 9)}
+
+    monkeypatch.setattr(S, "jup_fresh_prices", prices)
+    monkeypatch.setattr(S, "dex_token_pairs", pairs)
+    monkeypatch.setattr(S, "jup_quote", quote)
+    monkeypatch.setattr(selfaudit, "PROBE_PACE_S", 0.0)
+    monkeypatch.setattr(selfaudit, "CONTROL_BACKOFF_S", 0.0)
+
+    outside = asyncio.run(selfaudit.fetch_independent([holding]))
+
+    assert outside["sol_price"] == pytest.approx(100.0)
+    assert outside["route_control"]["usd_per_sol"] == pytest.approx(100.0)
+    assert outside["routed"]["position:POS"]["executable_value_usd"] \
+        == pytest.approx(100.0)
+
+
+def test_route_outcomes_separate_confirmed_no_route_from_outage(monkeypatch):
+    from memehound import sources as S
+
+    holdings = [
+        {"mint": "DEAD", "symbol": "D", "kind": "position", "qty": 2.0,
+         "decimals": 6, "mark": 10.0, "value_usd": 20.0},
+        {"mint": "OUTAGE", "symbol": "O", "kind": "bag", "qty": 3.0,
+         "decimals": 6, "mark": 10.0, "value_usd": 30.0},
+    ]
+
+    async def prices(mints, *, lane):
+        if mints == [S.SOL_MINT]:
+            return {S.SOL_MINT: 100.0}
+        return {h["mint"]: h["mark"] for h in holdings}
+
+    async def pairs(_mints):
+        return {}
+
+    async def quote(in_mint, _out_mint, _amount_raw, **kwargs):
+        if in_mint == "DEAD":
+            kwargs["outcome"].update(kind="no_route", status=400,
+                                     error_code="NO_ROUTES_FOUND")
+            return None
+        if in_mint == "OUTAGE":
+            kwargs["outcome"].update(kind="server_error", status=503)
+            return None
+        kwargs["outcome"].update(kind="ok", status=200)
+        return {"inAmount": str(10 ** 9),
+                "outAmount": "1000000"}  # healthy SOL -> USDC control
+
+    monkeypatch.setattr(S, "jup_fresh_prices", prices)
+    monkeypatch.setattr(S, "dex_token_pairs", pairs)
+    monkeypatch.setattr(S, "jup_quote", quote)
+    monkeypatch.setattr(selfaudit, "PROBE_PACE_S", 0.0)
+    monkeypatch.setattr(selfaudit, "CONTROL_BACKOFF_S", 0.0)
+
+    outside = asyncio.run(selfaudit.fetch_independent(holdings))
+
+    assert outside["routed"]["position:DEAD"]["outcome"] == "no_route"
+    assert outside["routed"]["position:DEAD"]["executable_value_usd"] == 0.0
+    assert outside["routed"]["bag:OUTAGE"]["outcome"] == "unknown"
+    assert outside["routed"]["bag:OUTAGE"]["provider_outcome"] == "server_error"
+    assert outside["routed"]["bag:OUTAGE"]["executable_value_usd"] is None
+    assert outside["route_control"]["healthy"] is True
+
+
+def test_unhealthy_control_downgrades_no_route_to_unknown(monkeypatch):
+    from memehound import sources as S
+
+    holding = {"mint": "MAYBE", "symbol": "M", "kind": "position",
+               "qty": 2.0, "decimals": 6, "mark": 10.0,
+               "value_usd": 20.0}
+
+    async def prices(mints, *, lane):
+        return ({S.SOL_MINT: 100.0} if mints == [S.SOL_MINT]
+                else {"MAYBE": 10.0})
+
+    async def quote(in_mint, _out_mint, _amount_raw, **kwargs):
+        if in_mint == "MAYBE":
+            kwargs["outcome"].update(kind="no_route", status=400,
+                                     error_code="TOKEN_NOT_TRADABLE")
+        else:
+            kwargs["outcome"].update(kind="rate_limited", status=429)
+        return None
+
+    async def pairs(_mints):
+        return {}
+
+    monkeypatch.setattr(S, "jup_fresh_prices", prices)
+    monkeypatch.setattr(S, "dex_token_pairs", pairs)
+    monkeypatch.setattr(S, "jup_quote", quote)
+    monkeypatch.setattr(selfaudit, "PROBE_PACE_S", 0.0)
+    monkeypatch.setattr(selfaudit, "CONTROL_BACKOFF_S", 0.0)
+
+    outside = asyncio.run(selfaudit.fetch_independent([holding]))
+
+    row = outside["routed"]["position:MAYBE"]
+    assert row["outcome"] == "unknown"
+    assert row["provider_outcome"] == "no_route"
+    assert row["executable_value_usd"] is None
+    assert outside["route_control"]["healthy"] is False
+
+
+def test_failed_price_fetches_do_not_get_fake_observation_timestamps(monkeypatch):
+    from memehound import sources as S
+    holding = {"holding_id": "position:X", "mint": "X", "symbol": "X",
+               "kind": "position", "qty": 1.0, "decimals": 6,
+               "mark": 1.0, "value_usd": 1.0}
+
+    async def no_prices(_mints, *, lane):
+        return {}
+
+    async def pairs(_mints):
+        return {}
+
+    async def no_quote(_mint, _out, _raw, **kwargs):
+        kwargs["outcome"]["kind"] = "server_error"
+        return None
+
+    monkeypatch.setattr(S, "jup_fresh_prices", no_prices)
+    monkeypatch.setattr(S, "dex_token_pairs", pairs)
+    monkeypatch.setattr(S, "jup_quote", no_quote)
+
+    outside = asyncio.run(selfaudit.fetch_independent([holding]))
+
+    assert outside["quote_observed_at"] is None
+    assert outside["sol_price"] is None
+    assert outside["sol_price_at"] is None
+
+
+def test_mark_truth_persists_full_route_coverage_and_values(tmp_path):
+    _data, state = book_fixture(tmp_path, bag_mark=0.01, bag_qty=2000.0)
+    state["micro_bags"]["DUST"] = {
+        "mint": "DUST", "symbol": "D", "qty": 10.0, "decimals": 6,
+        "last_px": 0.01, "last_px_t": NOW - 60.0, "entry_price": 0.01,
+    }
+    routed = {
+        "POSMINT": {
+            "outcome": "ok", "provider_outcome": "ok",
+            "qty": 1000.0, "decimals": 6, "amount_raw": 1_000_000_000,
+            "quoted_at": NOW - 2.0, "executable_sol": 0.005,
+            "executable_value_usd": 0.5,
+        },
+        "BAGMINT": {
+            "outcome": "ok", "provider_outcome": "ok",
+            "qty": 2000.0, "decimals": 6, "amount_raw": 2_000_000_000,
+            "quoted_at": NOW - 1.0, "executable_sol": 0.1,
+            "executable_value_usd": 10.0,
+        },
+    }
+    chk = selfaudit.check_mark_truth(
+        state, quotes={"POSMINT": 0.002, "BAGMINT": 0.01}, liquidity={},
+        now=NOW, routed=routed, quote_observed_at=NOW - 3.0,
+        sol_price=100.0, sol_price_at=NOW - 4.0,
+        route_control={"needed": True, "healthy": True,
+                       "checked_at": NOW - 1.0})
+
+    assert chk.detail["route_coverage"] == {
+        "eligible": 2, "attempted": 2, "decided": 2, "unknown": 0,
+        "missing": 0, "not_attempted": 0,
+    }
+    assert chk.detail["dust_excluded"]["holdings"] == 1
+    by_mint = {row["mint"]: row for row in chk.detail["holdings_detail"]}
+    assert by_mint["BAGMINT"]["displayed_value_usd"] == pytest.approx(20.0)
+    assert by_mint["BAGMINT"]["executable_value_usd"] == pytest.approx(10.0)
+    assert by_mint["BAGMINT"]["retention_pct"] == pytest.approx(50.0)
+    assert by_mint["BAGMINT"]["quote_age_s"] == pytest.approx(1.0)
+    assert by_mint["BAGMINT"]["amount_raw"] == 2_000_000_000
+    assert by_mint["BAGMINT"]["outcome"] == "ok"
+    assert chk.detail["display_price_observed_at"] == pytest.approx(NOW - 3.0)
+    assert chk.detail["sol_price_usd"] == pytest.approx(100.0)
+    text = selfaudit.render_markdown({
+        "date": "2026-08-10", "summary": "OK", "checks": [chk.to_dict()]})
+    assert "Executable route coverage" in text
+    assert "BAGMINT" in text and "50.00%" in text and "2,000,000,000" in text
+    assert "Price V3 observed" in text and "3.00s old" in text
+    assert "SOL/USD $100" in text and "route control healthy" in text
+
+
+def test_malformed_bag_timestamp_does_not_drop_the_holding_from_coverage():
+    state = {"positions": {}, "micro_bags": {
+        "BAG": {"symbol": "B", "qty": 100.0, "decimals": 6,
+                "last_px": 1.0, "last_px_t": "corrupt",
+                "entry_price": 0.5}}}
+
+    holdings = selfaudit.marked_holdings(state, NOW, selfaudit.BAG_MIN_VALUE_USD)
+
+    assert len(holdings) == 1
+    assert holdings[0]["mint"] == "BAG"
+    assert holdings[0]["value_usd"] == pytest.approx(100.0)
+    assert holdings[0]["age_s"] is None
+
+
+def test_fresh_price_promotes_a_stored_dust_bag_into_route_coverage():
+    holdings = [{"holding_id": "bag:RICH", "mint": "RICH", "symbol": "R",
+                 "kind": "bag", "qty": 10.0, "decimals": 6,
+                 "mark": 0.05, "value_usd": 0.5}]
+
+    selected = selfaudit.meaningful_holdings(holdings, {"RICH": 5.0})
+
+    assert [h["mint"] for h in selected] == ["RICH"]
+
+
+def test_duplicate_mint_position_and_bag_keep_separate_exact_route_sizes(
+        monkeypatch):
+    from memehound import sources as S
+
+    holdings = [
+        {"holding_id": "position:SAME", "mint": "SAME", "symbol": "P",
+         "kind": "position", "qty": 1.0, "decimals": 6,
+         "mark": 1.0, "value_usd": 1.0},
+        {"holding_id": "bag:SAME", "mint": "SAME", "symbol": "B",
+         "kind": "bag", "qty": 100.0, "decimals": 6,
+         "mark": 1.0, "value_usd": 100.0},
+    ]
+    calls = []
+
+    async def prices(_mints, *, lane):
+        return {"SAME": 1.0, S.SOL_MINT: 100.0}
+
+    async def quote(in_mint, _out, raw, **kwargs):
+        calls.append(raw)
+        kwargs["outcome"]["kind"] = "ok"
+        return {"inAmount": str(raw),
+                "outAmount": ("100000000" if in_mint == S.SOL_MINT
+                              else str(raw))}
+
+    async def pairs(_mints):
+        return {}
+
+    monkeypatch.setattr(S, "jup_fresh_prices", prices)
+    monkeypatch.setattr(S, "jup_quote", quote)
+    monkeypatch.setattr(S, "dex_token_pairs", pairs)
+    monkeypatch.setattr(selfaudit, "PROBE_PACE_S", 0.0)
+
+    outside = asyncio.run(selfaudit.fetch_independent(holdings))
+
+    assert calls == [1_000_000, 100_000_000, 1_000_000_000]
+    assert outside["routed"]["position:SAME"]["amount_raw"] == 1_000_000
+    assert outside["routed"]["bag:SAME"]["amount_raw"] == 100_000_000
+
+
+def test_legacy_none_route_is_unknown_without_explicit_healthy_control(tmp_path):
+    _data, state = book_fixture(tmp_path, bag_mark=0.08)
+    chk = selfaudit.check_mark_truth(
+        state, quotes={"BAGMINT": 0.08, "POSMINT": 0.002}, liquidity={},
+        now=NOW, routed={"BAGMINT": None}, jupiter_up=True,
+        route_control={"needed": True, "healthy": False})
+
+    row = {r["mint"]: r for r in chk.detail["holdings_detail"]}["BAGMINT"]
+    assert row["outcome"] == "unknown"
+    assert row["executable_value_usd"] is None
+
+
+def test_invalid_amount_is_unknown_and_not_counted_as_a_route_attempt(monkeypatch):
+    from memehound import sources as S
+    calls = []
+
+    async def quote(*args, **kwargs):
+        calls.append((args, kwargs))
+
+    monkeypatch.setattr(S, "jup_quote", quote)
+    observation = asyncio.run(
+        selfaudit.route_observation("BAD", 1.0, -1, 100.0))
+    state = {"positions": {
+        "BAD": {"symbol": "B", "qty": 1.0, "decimals": -1,
+                "usd_in": 1.0, "path": [[NOW, 1.0]]}}, "micro_bags": {}}
+    chk = selfaudit.check_mark_truth(
+        state, quotes={"BAD": 1.0}, liquidity={}, now=NOW,
+        routed={"position:BAD": observation})
+
+    assert calls == []
+    assert chk.detail["route_coverage"]["attempted"] == 0
+    assert chk.detail["route_coverage"]["not_attempted"] == 1
+    assert chk.detail["route_coverage"]["unknown"] == 1
+
+
+@pytest.mark.parametrize("value", [
+    True, False, 6.9, -0.1, float("nan"), float("inf"), float("-inf"),
+    -1, 19,
+])
+def test_token_decimals_rejects_non_integral_non_finite_and_out_of_range(value):
+    assert selfaudit._token_decimals(value) == -1
+
+
+@pytest.mark.parametrize("value, expected", [
+    (0, 0), (18, 18), (6.0, 6), ("9", 9),
+])
+def test_token_decimals_accepts_integral_values_in_spl_range(value, expected):
+    assert selfaudit._token_decimals(value) == expected
+
+
+def test_raw_token_amount_rejects_fractional_and_ambiguous_legacy_units():
+    u64_max = 2**64 - 1
+
+    assert selfaudit._raw_token_amount("1.0000009", 6) == 0
+    assert selfaudit._raw_token_amount("1.000001", 6) == 1_000_001
+    assert selfaudit._raw_token_amount(str(u64_max), 0) == 0
+    assert selfaudit._raw_token_amount(str(u64_max + 1), 0) == 0
+
+
+def test_route_observation_sends_largest_unique_float_but_rejects_ambiguous_u64(
+        monkeypatch):
+    from memehound import sources as S
+    calls = []
+    unique_max = 2**53 - 1
+    u64_max = 2**64 - 1
+
+    async def quote(_mint, _out, raw, **kwargs):
+        calls.append(raw)
+        kwargs["outcome"]["kind"] = "ok"
+        return {"inAmount": str(raw), "outAmount": "1000000000"}
+
+    monkeypatch.setattr(S, "jup_quote", quote)
+    at_limit = asyncio.run(selfaudit.route_observation(
+        "LIMIT", str(unique_max), 0, 100.0))
+    ambiguous = asyncio.run(
+        selfaudit.route_observation("AMBIG", str(u64_max), 0, 100.0))
+    overflow = asyncio.run(
+        selfaudit.route_observation("OVER", str(u64_max + 1), 0, 100.0))
+
+    assert calls == [unique_max]
+    assert at_limit["amount_raw"] == unique_max
+    assert at_limit["attempted"] is True
+    assert at_limit["outcome"] == "ok"
+    assert ambiguous["attempted"] is False
+    assert ambiguous["provider_outcome"] == "invalid_amount"
+    assert overflow["amount_raw"] == 0
+    assert overflow["attempted"] is False
+    assert overflow["provider_outcome"] == "invalid_amount"
+    assert overflow["outcome"] == "unknown"
+
+
+def test_route_observation_rejects_quote_for_a_different_input_amount(
+        monkeypatch):
+    from memehound import sources as S
+
+    async def quote(_mint, _out, _raw, **kwargs):
+        kwargs["outcome"]["kind"] = "ok"
+        return {"inAmount": "1", "outAmount": "1000000000"}
+
+    monkeypatch.setattr(S, "jup_quote", quote)
+    observed = asyncio.run(
+        selfaudit.route_observation("WRONG", 1.0, 6, 100.0))
+
+    assert observed["outcome"] == "unknown"
+    assert observed["provider_outcome"] == "bad_payload"
+    assert observed["executable_value_usd"] is None
+
+
+def test_jupiter_control_rejects_bool_as_raw_output(monkeypatch):
+    from memehound import sources as S
+
+    async def quote(*_args, **_kwargs):
+        return {"inAmount": "1000000000", "outAmount": True}
+
+    monkeypatch.setattr(S, "jup_quote", quote)
+    monkeypatch.setattr(selfaudit, "CONTROL_RETRIES", 1)
+    control = asyncio.run(selfaudit.jupiter_control_price(pace=0.0))
+
+    assert control["healthy"] is False
+    assert control["usd_per_sol"] is None
+
+
+def test_missing_decimals_are_resolved_from_mint_account_before_quote(
+        monkeypatch):
+    from memehound import sources as S
+    holding = {"holding_id": "bag:NINE", "mint": "NINE", "symbol": "N",
+               "kind": "bag", "qty": 2.0, "decimals": -1,
+               "decimals_source": "unknown", "mark": 1.0,
+               "value_usd": 2.0}
+    raw_calls = []
+
+    class FakeRpc:
+        async def batch_call(self, method, params, chunk_size=20):
+            assert method == "getAccountInfo"
+            assert params[0][0] == "NINE"
+            return [{"value": {"owner": "Tokenkeg", "data": {"parsed": {
+                "info": {"decimals": 9, "mintAuthority": None,
+                         "freezeAuthority": None, "supply": "1000000000"}
+            }}}}]
+
+    async def prices(mints, *, lane):
+        return ({S.SOL_MINT: 100.0} if mints == [S.SOL_MINT]
+                else {"NINE": 1.0})
+
+    async def pairs(_mints):
+        return {}
+
+    async def quote(in_mint, _out, raw, **kwargs):
+        raw_calls.append(raw)
+        kwargs["outcome"]["kind"] = "ok"
+        return {"inAmount": str(raw),
+                "outAmount": ("100000000" if in_mint == S.SOL_MINT
+                              else "1000000")}
+
+    monkeypatch.setattr(S, "jup_fresh_prices", prices)
+    monkeypatch.setattr(S, "dex_token_pairs", pairs)
+    monkeypatch.setattr(S, "jup_quote", quote)
+
+    outside = asyncio.run(
+        selfaudit.fetch_independent([holding], rpc=FakeRpc()))
+
+    assert raw_calls == [2_000_000_000, 1_000_000_000]
+    row = outside["routed"]["bag:NINE"]
+    assert row["decimals"] == 9
+    assert row["decimals_source"] == "rpc-mint-account"
+    state = {"positions": {}, "micro_bags": {
+        "NINE": {"symbol": "N", "qty": 2.0, "last_px": 1.0,
+                 "last_px_t": NOW, "entry_price": 1.0}}}
+    chk = selfaudit.check_mark_truth(
+        state, quotes={"NINE": 1.0}, liquidity={}, now=NOW,
+        routed=outside["routed"], quote_observed_at=NOW,
+        sol_price=100.0, sol_price_at=NOW)
+    reported = chk.detail["holdings_detail"][0]
+    assert reported["decimals"] == 9
+    assert reported["decimals_source"] == "rpc-mint-account"
+    rendered = selfaudit.render_markdown({
+        "date": "2026-08-10", "summary": "OK", "checks": [chk.to_dict()]})
+    assert "9d [rpc-mint-account]" in rendered
 
 
 def test_mark_truth_will_not_pass_without_quotes(tmp_path):
@@ -704,6 +1212,78 @@ def test_run_audit_on_a_clean_book_reports_ok(tmp_path):
     assert report["summary"].startswith("OK")
     # checks that could not run must be named, never silently counted as pass
     assert "entry_price_truth" in report["not_run"]
+
+
+def test_run_audit_uses_the_same_state_snapshot_that_was_route_quoted(tmp_path):
+    """A long quote pass must not reload a changed book and mismatch sizes."""
+    data, disk_state = book_fixture(tmp_path)
+    snapshot = json.loads(json.dumps(disk_state))
+    snapshot["micro_bags"] = {}
+    routed = {
+        "POSMINT": {"outcome": "ok", "provider_outcome": "ok",
+                    "qty": 1000.0, "decimals": 6,
+                    "amount_raw": 1_000_000_000,
+                    "quoted_at": NOW, "executable_sol": 0.02,
+                    "executable_value_usd": 2.0},
+    }
+
+    report = selfaudit.run_audit(
+        data, now=NOW, state_snapshot=snapshot,
+        quotes={"POSMINT": 0.002}, liquidity={}, routed=routed,
+        quote_observed_at=NOW, sol_price=100.0, sol_price_at=NOW)
+    mark = next(c for c in report["checks"] if c["name"] == "mark_truth")
+
+    assert mark["detail"]["route_coverage"]["eligible"] == 1
+    assert mark["detail"]["route_coverage"]["missing"] == 0
+
+
+def test_self_audit_uses_the_configured_jupiter_organization(monkeypatch):
+    """The standalone nightly must not silently fall back to the keyless host."""
+    from memehound import sources as S
+    from memehound.jupiter_priority import (
+        DEVELOPER, FREE_CANDIDATES, FREE_DUST_A, FREE_DUST_B)
+
+    class Obj:
+        pass
+
+    cfg = Obj()
+    cfg.jupiter_key = "legacy-a"
+    cfg.jupiter_key_2 = "legacy-b"
+    cfg.jupiter = Obj()
+    cfg.jupiter.developer_key = "developer"
+    cfg.jupiter.free_keys = ["candidate", "dust-a", "dust-b"]
+    cfg.jupiter.developer_rps = 8.0
+    cfg.jupiter.free_rps = 0.8
+    cfg.jupiter.max_in_flight = 12
+    captured = {}
+
+    def configure(keys, **kwargs):
+        captured.update(keys=keys, kwargs=kwargs)
+
+    monkeypatch.setattr(S, "configure_jupiter", configure)
+    selfaudit.configure_jupiter_for_audit(cfg)
+
+    assert captured["keys"] == {
+        DEVELOPER: "developer", FREE_CANDIDATES: "candidate",
+        FREE_DUST_A: "dust-a", FREE_DUST_B: "dust-b",
+    }
+    assert captured["kwargs"] == {
+        "developer_rps": 8.0, "free_rps": 0.8, "max_in_flight": 12,
+    }
+    assert S.JUPITER_KEY == "legacy-a" and S.JUPITER_KEY_2 == "legacy-b"
+
+
+def test_main_applies_jupiter_setup_before_a_no_fetch_run(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(selfaudit, "configure_jupiter_for_audit", seen.append)
+
+    rc = selfaudit.main([
+        "--data", str(tmp_path), "--config", str(tmp_path / "missing.yaml"),
+        "--no-fetch",
+    ])
+
+    assert rc == 0
+    assert len(seen) == 1 and seen[0] is not None
 
 
 def test_summary_line_names_the_number_and_its_sample():

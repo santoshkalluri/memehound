@@ -15,18 +15,74 @@ def _service_health_snapshot(*rows):
     return HealthSnapshot(checked_at=100.0, rows=tuple(
         ServiceRow(name=name, expected="enabled", actual="active/running",
                    severity=severity, restarts=0, last_output_at=99.0,
-                   reason=reason) for name, severity, reason in rows))
+                   reason=reason)
+        for name, severity, reason in rows
+    ))
+
+
+class _HealthBannerTrader:
+    positions = {}
+    micro_bags = {}
+    closed = []
+    equity = []
+    conv_scores = {}
+
+    class shadow:
+        marks = []
+
+        @staticmethod
+        def recent_hit_rate():
+            return (0.5, 10)
+
+    @staticmethod
+    def pnl_summary(_prices):
+        return {
+            "realized_usd": 0.0,
+            "unrealized_usd": 0.0,
+            "day_realized_usd": 0.0,
+            "open": 0,
+            "closed": 0,
+            "shadow": {},
+        }
+
+
+def _render_service_health_page(page, health):
+    console = Console(record=True, width=160, height=36)
+    layout = ui.build(
+        console, mode=None, daemon=True, ws_live=None, pushes=0,
+        sol=80.0, scan_n=1, scan_s=12.0, scan_age=2.0, tokens=[],
+        trader=_HealthBannerTrader(), prices={}, feed=[], n_wallets=0,
+        breaker="", attach_mode=True, roster={}, page=page,
+        search={"active": False, "text": "", "status": "", "card": None,
+                "pending": ""}, health=health)
+    console.print(layout)
+    return layout, console.export_text()
+
+
+def test_service_health_failure_banner_is_same_on_pages_one_through_four():
+    health = _service_health_snapshot(
+        ("gmgn-wallet.service", "fail", "last row 91s old"))
+
+    for page in (1, 2, 3, 4):
+        layout, rendered = _render_service_health_page(page, health)
+        assert "SYSTEM FAIL: gmgn-wallet.service: last row 91s old" in rendered
+        assert layout["health"].size == 1
 
 
 def test_service_health_banner_is_compact_bounded_and_warning_aware():
-    healthy = _service_health_snapshot(("memehound.service", "ok", "running"))
+    healthy = _service_health_snapshot(
+        ("memehound.service", "ok", "running"))
     warning = _service_health_snapshot(
         ("optional.service", "warn", "active but disabled"))
     failing = _service_health_snapshot(
-        ("one.service", "fail", "one"), ("two.service", "fail", "two"),
-        ("three.service", "fail", "three"), ("four.service", "fail", "four"))
+        ("one.service", "fail", "one"),
+        ("two.service", "fail", "two"),
+        ("three.service", "fail", "three"),
+        ("four.service", "fail", "four"))
+
     assert ui.service_health_banner(healthy).plain == "SYSTEM OK"
     assert ui.service_health_banner(warning).plain.startswith("SYSTEM WARN")
+    assert warning.ok
     failed = ui.service_health_banner(failing).plain
     assert failed.startswith("SYSTEM FAIL")
     assert "one.service: one" in failed and "two.service: two" in failed
@@ -36,24 +92,62 @@ def test_service_health_banner_is_compact_bounded_and_warning_aware():
 def test_service_health_banner_stays_one_line_and_preserves_failure_count():
     health = _service_health_snapshot(
         ("gmgn-wallet.service", "fail", "oldest coverage 999s old"),
-        ("memehound-gmgn-wallet-bridge.service", "fail", "cursor behind"),
-        ("memehound.service", "fail", "radar stale"),
-        ("memehound-walletminer.service", "fail", "job stale"))
+        ("memehound-gmgn-wallet-bridge.service", "fail",
+         "cursor 800 rows behind"),
+        ("memehound.service", "fail", "radar heartbeat stale"),
+        ("memehound-walletminer.service", "fail", "job heartbeat stale"))
+
     for width in (60, 80, 120):
         console = Console(record=True, width=width, height=3)
         console.print(ui.service_health_banner(health, width=width))
         lines = console.export_text().rstrip("\n").splitlines()
-        assert len(lines) == 1 and lines[0].startswith("SYSTEM FAIL")
-        assert "more" in lines[0] and len(lines[0]) <= width
+        assert len(lines) == 1
+        assert lines[0].startswith("SYSTEM FAIL")
+        assert "more" in lines[0]
+        assert len(lines[0]) <= width
 
 
-def test_services_scroll_accepts_list_keys_and_clamps_to_last_window():
-    from memehound.app import _service_scroll_after_key
-    assert _service_scroll_after_key(0, "j", 41, 4) == (1, True)
-    assert _service_scroll_after_key(0, "k", 41, 4) == (0, True)
-    assert _service_scroll_after_key(0, "\x1b[6~", 41, 4) == (10, True)
-    assert _service_scroll_after_key(37, "\x1b[6~", 41, 4) == (37, True)
-    assert _service_scroll_after_key(1, "\x1b[<64;20;10M", 41, 4) == (0, True)
+def test_health_banner_mouse_coordinates_match_trade_controls_and_first_row():
+    from memehound.app import _trade_mouse_action_after_key
+
+    trader = _HealthBannerTrader()
+    trader.positions = {
+        "M0": Position(mint="M0", symbol="TOK0", entry_price=1.0,
+                       qty=10.0, sol_in=0.1, usd_in=10.0, opened=0.0,
+                       reason="copy:leader")
+    }
+    trader.conv_scores = {"M0": 80}
+    health = _service_health_snapshot(
+        ("gmgn-wallet.service", "fail", "last row 91s old"))
+
+    for width in (100, 160):
+        console = Console(record=True, width=width, height=25)
+        console.print(ui.build(
+            console, mode=None, daemon=True, ws_live=None, pushes=0,
+            sol=1, scan_n=1, scan_s=1.0, scan_age=1.0, tokens=[],
+            trader=trader, prices={"M0": 1.1}, feed=[], n_wallets=0,
+            breaker="", attach_mode=True, page="trade", health=health))
+        lines = console.export_text().splitlines()
+        expected = {
+            "[BUY]": ("buy", None, ""),
+            "[25]": ("sell", 0.25, "25"),
+            "[50]": ("sell", 0.5, "50"),
+            "[100]": ("sell", 1.0, "100"),
+            "[ALL]": ("sell", 1.0, "ALL"),
+        }
+        for label, action in expected.items():
+            y, x = next((row, line.index(label) + 1)
+                        for row, line in enumerate(lines, 1)
+                        if label in line)
+            assert _trade_mouse_action_after_key(
+                "trade", f"\x1b[<0;{x};{y}M", width, 25, 1,
+                health_rows=1) == (action, True)
+        y, x = next((row, line.index(">TOK0") + 2)
+                    for row, line in enumerate(lines, 1)
+                    if ">TOK0" in line)
+        assert _trade_mouse_action_after_key(
+            "trade", f"\x1b[<0;{x};{y}M", width, 25, 1,
+            health_rows=1) == (("select", 0, ""), True)
 
 
 def test_money_strip_plain_words_and_sign_styling():
@@ -175,175 +269,190 @@ def test_meter_bands():
     assert ui.meter(0).plain.startswith("▱▱▱▱▱")
 
 
-ALL_PAGES = ("trade", "positions", "intel", "diag", "pulse", "ledger",
-             "bags", "flow")
+ALL_PAGES = ("trade", "ledger", "book", "diag", "pulse")
+# the two letter-only pages (owner ruling 2026-08-09): no number, no arrow
+LETTER_PAGES = ("growth", "wallets")
+UP, DOWN, RIGHT, LEFT = "\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D"
 
 
 def test_top_keyboard_page_actions():
-    """The eight-page map (owner ruling 2026-08-05): positions 3->2, ops
-    2->3, bags NEW on 7, flow 7->8. Letters follow their page."""
+    """The key map (owner ruling 2026-08-09, revised): numbers 1-5 jump to
+    the numbered pages from anywhere; `s` is Home; `d` opens growth; `e`
+    opens wallets. Every arrow is navigation; row movement uses j/k.
+    Other letters/tab do nothing."""
     from memehound.app import _top_page_after_key
 
+    # numbers 1-5 address every numbered page from anywhere
     assert _top_page_after_key("trade", "1") == ("trade", False)
-    assert _top_page_after_key("trade", "2") == ("positions", False)
-    assert _top_page_after_key("trade", "3") == ("intel", False)
+    assert _top_page_after_key("trade", "2") == ("ledger", False)
+    assert _top_page_after_key("trade", "3") == ("book", False)
     assert _top_page_after_key("trade", "4") == ("diag", False)
     assert _top_page_after_key("trade", "5") == ("pulse", False)
-    assert _top_page_after_key("trade", "6") == ("ledger", False)
-    assert _top_page_after_key("trade", "7") == ("bags", False)
-    assert _top_page_after_key("trade", "8") == ("flow", False)
-    # letters ride along with their page
-    assert _top_page_after_key("trade", "p") == ("positions", False)
-    assert _top_page_after_key("trade", "i") == ("intel", False)
-    assert _top_page_after_key("trade", "d") == ("diag", False)
-    assert _top_page_after_key("trade", "g") == ("bags", False)
-    assert _top_page_after_key("trade", "f") == ("flow", False)
-    assert _top_page_after_key("intel", "s") == ("ledger", False)
-    assert _top_page_after_key("intel", "1") == ("trade", False)
-    # tab is unchanged by the move: still trade <-> ops, now 1 <-> 3
-    assert _top_page_after_key("trade", "\t") == ("intel", False)
-    assert _top_page_after_key("intel", "\t") == ("trade", False)
-    assert _top_page_after_key("trade", "x") == ("trade", False)
-    assert _top_page_after_key("intel", "q") == ("intel", True)
-
-
-# The whole arrow map, as the owner ruled it on 2026-08-05 (final): four
-# FIXED DESTINATIONS, the same answer from every one of the eight pages.
-# Every arrow test in this file reads this one dict, so the map cannot be
-# right in one test and stale in the next.
-ARROW_DESTINATIONS = {
-    "\x1b[D": "positions",   # left  → the open positions book (page 2)
-    "\x1b[C": "bags",        # right → the bags (page 7)
-    "\x1b[A": "trade",       # up    → home (page 1)
-    "\x1b[B": "positions",   # down  → kept on the open book, same as left
-}
-
-
-def test_every_arrow_is_one_fixed_destination_from_every_page():
-    """Owner ruling 2026-08-05 (FINAL, replacing the prev/next walk that
-    shipped in 13b7741 and was rejected on use): ← is always the open
-    positions page, → is always the bags page, ↑ is always page 1, and ↓
-    keeps pointing at the open positions page. Where you stood before the
-    keypress must make NO difference — that is the whole ruling."""
-    from memehound.app import _top_page_after_key
-
+    assert _top_page_after_key("growth", "1") == ("trade", False)
+    # s = Home, d = growth, e = wallets, from every page
+    for page in ALL_PAGES + LETTER_PAGES:
+        assert _top_page_after_key(page, "s") == ("trade", False), page
+        assert _top_page_after_key(page, "d") == ("growth", False), page
+        assert _top_page_after_key(page, "e") == ("wallets", False), page
+        assert _top_page_after_key(page, "S") == ("trade", False), page
+    # Page 1 fans to the four numbered spokes.
+    assert _top_page_after_key("trade", UP) == ("diag", False)
+    assert _top_page_after_key("trade", DOWN) == ("pulse", False)
+    # the removed letters (p/i/g/f/t) and tab do nothing
     for page in ALL_PAGES:
-        for key, dest in ARROW_DESTINATIONS.items():
-            assert _top_page_after_key(page, key) == (dest, False), (page, key)
+        for letter in ("p", "i", "g", "f", "t", "x", "\t"):
+            assert _top_page_after_key(page, letter) == (page, False), \
+                (page, letter)
+    # retired page numbers 6/7/8 are inert
+    for n in ("6", "7", "8"):
+        assert _top_page_after_key("trade", n) == ("trade", False)
+    # q still quits, from any page, without moving
+    assert _top_page_after_key("book", "q") == ("book", True)
+    assert _top_page_after_key("trade", "Q") == ("trade", True)
 
 
-def test_left_twice_stays_and_left_then_right_is_positions_then_bags():
-    """The owner's own sequence, spelled out: ← twice is still positions
-    (a walking ← would have moved on), ← then → is positions then bags,
-    and ↑ lands home from wherever the pair left you. A prev/next walk
-    cannot pass this, which is the point of pinning it as a sequence."""
+def test_page_one_arrows_open_the_four_numbered_spokes_and_letters_stay_put():
+    """Owner correction 2026-08-10: page 1 is the four-arrow hub."""
+    from memehound.app import _top_page_after_key
+
+    assert _top_page_after_key("trade", LEFT) == ("ledger", False)
+    assert _top_page_after_key("trade", RIGHT) == ("book", False)
+    assert _top_page_after_key("trade", UP) == ("diag", False)
+    assert _top_page_after_key("trade", DOWN) == ("pulse", False)
+
+    # Reverse arrows return from each numbered spoke to page 1.
+    assert _top_page_after_key("ledger", RIGHT) == ("trade", False)
+    assert _top_page_after_key("book", LEFT) == ("trade", False)
+    assert _top_page_after_key("diag", DOWN) == ("trade", False)
+    assert _top_page_after_key("pulse", UP) == ("trade", False)
+
+    # These are separate, letter-only pages. The repair must not remove or
+    # rename either binding.
+    for page in ALL_PAGES + LETTER_PAGES:
+        assert _top_page_after_key(page, "d") == ("growth", False)
+        assert _top_page_after_key(page, "e") == ("wallets", False)
+
+
+def test_horizontal_arrows_move_pages_and_are_reversible():
+    """Horizontal page-1 spokes and their reverse arrows."""
+    from memehound.app import _top_page_after_key
+
+    assert _top_page_after_key("trade", LEFT) == ("ledger", False)
+    assert _top_page_after_key("ledger", RIGHT) == ("trade", False)
+    assert _top_page_after_key("trade", RIGHT) == ("book", False)
+    assert _top_page_after_key("book", LEFT) == ("trade", False)
+    # Non-reverse arrows do not throw a spoke sideways.
+    assert _top_page_after_key("book", RIGHT) == ("book", False)
+    assert _top_page_after_key("ledger", LEFT) == ("ledger", False)
+    # Letter-page behavior is intentionally unchanged.
+    for page in LETTER_PAGES:
+        assert _top_page_after_key(page, LEFT) == ("ledger", False)
+        assert _top_page_after_key(page, RIGHT) == ("book", False)
+
+
+def test_numbers_reach_every_numbered_page_from_every_page():
+    """1-5 jump anywhere, from anywhere — including from the letter pages."""
     from memehound import ui
     from memehound.app import _top_page_after_key
 
-    left, right, up = "\x1b[D", "\x1b[C", "\x1b[A"
-    page, seen = "trade", []
-    for key in (left, left, right, left, right, right, up):
-        page, _quit = _top_page_after_key(page, key)
-        seen.append(ui.page_number(page))
-    assert seen == [2, 2, 7, 2, 7, 7, 1]
-    # and the same sequence from every other starting page ends the same
-    for start in ALL_PAGES:
-        page = start
-        for key in (left, right, left):
-            page, _quit = _top_page_after_key(page, key)
-        assert ui.page_number(page) == 2, start
+    numbers = {"1": "trade", "2": "ledger", "3": "book",
+               "4": "diag", "5": "pulse"}
+    for start in ALL_PAGES + LETTER_PAGES:
+        for key, dest in numbers.items():
+            page, _quit = _top_page_after_key(start, key)
+            assert page == dest, (start, key)
+            assert ui.page_number(page) == int(key)
 
 
-def test_the_legend_names_the_page_each_arrow_actually_goes_to():
-    """The words on screen and the map in the code are pinned to each
-    other. A legend that says one page while the key opens another is the
-    failure this whole arrow thread has been about, so the test derives
-    the expected words from the map rather than repeating them."""
+def test_the_legend_names_the_keys_each_page_answers_to():
+    """The words on screen and the map in the code are pinned together: the
+    radar names ↑↓/←/→/s/d/e, and each page's hint carries s/d/e + 1-5."""
     from memehound import ui
-    from memehound.app import _top_page_after_key
 
-    for key, dest in ARROW_DESTINATIONS.items():
-        assert _top_page_after_key("diag", key) == (dest, False)
-    # ← and ↓ share page 2, so the legend prints them together; → names
-    # the bags page; ↑ names page 1 by NUMBER, since "trade" is page 1
-    assert ui.PAGE_TITLES["positions"] in ui.NAV_HINT
-    assert ui.PAGE_TITLES["bags"] in ui.NAV_HINT
-    assert f"page {ui.page_number('trade')}" in ui.NAV_HINT
-    assert "1-8 pages" in ui.NAV_HINT
-    for arrow in ("←", "→", "↑", "↓"):
+    assert ui.PAGE_TITLES["ledger"] in ui.NAV_HINT      # history
+    assert ui.PAGE_TITLES["book"] in ui.NAV_HINT        # book
+    assert "growth" in ui.NAV_HINT and "wallets" in ui.NAV_HINT
+    assert "s home" in ui.NAV_HINT
+    assert "1-5 pages" in ui.NAV_HINT
+    for arrow in ("↑", "↓", "←", "→"):
         assert arrow in ui.NAV_HINT, arrow
-    # the short form the page-2 bar prints is the same map, fewer cells
-    assert "← positions" in ui.NAV_HINT_SHORT
-    assert "→ bags" in ui.NAV_HINT_SHORT
-    # the rejected walk's words are nowhere
-    for word in ("prev", "next"):
-        assert word not in ui.NAV_HINT and word not in ui.NAV_HINT_SHORT
+    assert ui.nav_hint("trade") == ui.NAV_HINT
+    # every page's hint teaches Home and the two letter pages
+    for page in ALL_PAGES + LETTER_PAGES:
+        hint = ui.nav_hint(page)
+        assert "s home" in hint and "d growth" in hint and "e wallets" in hint
+    # history names → home, book names ← home
+    assert "→ radar" in ui.nav_hint("ledger")
+    assert "← radar" in ui.nav_hint("book")
 
 
-def test_books_no_longer_swallow_the_arrow_keys():
-    """Row movement lives on j/k, PgUp/PgDn and the wheel so the arrows can
-    reach the page map from inside both books."""
-    from memehound.app import _book_cursor_after_key
+def test_jk_move_lists_and_arrows_only_navigate():
+    from memehound.app import (_book_cursor_after_key,
+                               _top_page_after_key,
+                               _top_scroll_delta_after_key)
 
-    for arrow in ("\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D"):
-        assert _book_cursor_after_key(5, arrow, 40) is None
+    # the page map owns Up/Down: page 1 opens health/services and reverse
+    # arrows return home.
+    assert _top_page_after_key("trade", UP) == ("diag", False)
+    assert _top_page_after_key("trade", DOWN) == ("pulse", False)
+    assert _top_page_after_key("diag", DOWN) == ("trade", False)
+    assert _top_page_after_key("pulse", UP) == ("trade", False)
+    # the book cursor moves on j/k (and PgUp/PgDn), not arrows
+    assert _book_cursor_after_key(5, UP, 40) is None
+    assert _book_cursor_after_key(5, DOWN, 40) is None
     assert _book_cursor_after_key(5, "j", 40) == 6
     assert _book_cursor_after_key(5, "k", 40) == 4
-    assert _book_cursor_after_key(5, "\x1b[6~", 40) == 15
-    assert _book_cursor_after_key(5, "\x1b[5~", 40) == 0
+    assert _book_cursor_after_key(5, "\x1b[6~", 40) == 15   # PgDn
+    assert _book_cursor_after_key(0, "\x1b[5~", 40) == 0    # PgUp clamps
+    # ← / → are page nav too
+    assert _book_cursor_after_key(5, LEFT, 40) is None
+    assert _book_cursor_after_key(5, RIGHT, 40) is None
+    assert _top_scroll_delta_after_key(UP) is None
+    assert _top_scroll_delta_after_key(DOWN) is None
+    assert _top_scroll_delta_after_key("j") == 1
+    assert _top_scroll_delta_after_key("k") == -1
 
 
-def test_no_handler_anywhere_claims_an_arrow_key():
-    """Sweep every keyboard handler on every page: an arrow must fall
-    through all of them unhandled so the page map is the only thing that
-    ever sees it.
-
-    The gap this pins was real and pty-proven: page 6 (trades) routed
-    ↑/↓ into _top_scroll_delta_after_key without the arrow guard its
-    neighbours had, so ↑ scrolled the LOSSES column instead of returning
-    to page 1."""
-    from memehound.app import (ARROW_KEYS, _book_cursor_after_key,
-                               _top_feed_scroll_after_key,
+def test_all_arrows_reach_only_the_page_map():
+    from memehound.app import (_book_cursor_after_key,
                                _top_flow_scrolls_after_key,
                                _top_scroll_delta_after_key,
                                _watch_trade_action_after_key)
 
-    for arrow in ARROW_KEYS:
+    for arrow in (UP, DOWN, LEFT, RIGHT):
         assert _top_scroll_delta_after_key(arrow) is None, arrow
         assert _book_cursor_after_key(5, arrow, 40) is None, arrow
-        for page in ALL_PAGES:
-            assert _top_feed_scroll_after_key(page, 4, arrow) == (4, False)
+        for page in ALL_PAGES + LETTER_PAGES:
             assert _top_flow_scrolls_after_key(
                 page, (1, 2, 3, 4), arrow, 208, 52) == ((1, 2, 3, 4), False)
             _a, _p, handled = _watch_trade_action_after_key(
                 page, False, arrow)
             assert handled is False, (page, arrow)
-    # the keys that DO scroll are untouched
-    assert _top_scroll_delta_after_key("k") == 1
-    assert _top_scroll_delta_after_key("j") == -1
+    assert _top_scroll_delta_after_key("k") == -1
+    assert _top_scroll_delta_after_key("j") == 1
+    assert _book_cursor_after_key(5, "k", 40) == 4
     assert _top_flow_scrolls_after_key(
-        "ledger", (0, 0, 0, 0), "k", 208, 52)[1] is True
+        "ledger", (0, 0, 0, 0), "j", 208, 52)[1] is True
+    assert _top_flow_scrolls_after_key(
+        "growth", (0, 0, 0, 0), "j", 208, 52)[1] is True
+    assert _top_flow_scrolls_after_key(
+        "wallets", (0, 0, 0, 0), "j", 208, 52)[1] is True
 
 
-def test_both_key_loops_dispatch_arrows_before_anything_else():
-    """Ordering, not just arithmetic. The page map can be perfect and the
-    arrows still broken if a page-specific handler runs first — which is
-    exactly what the `/` command line did on page 2: it owned the keyboard
-    while open, dropped every non-printable key, and ←/→/↑ did nothing at
-    all until Esc. Every drain loop must hand an arrow straight to the
-    page map."""
+def test_both_key_loops_route_navigation_through_the_page_map():
+    """Both drain loops must dispatch arrows before page-local handlers."""
     import inspect
-    import re
 
     from memehound import app
 
-    src = inspect.getsource(app).splitlines()
-    loops = [i for i, line in enumerate(src) if line.strip() == "while key:"]
+    src = inspect.getsource(app)
+    loops = [i for i, line in enumerate(src.splitlines())
+             if line.strip() == "while key:"]
     assert len(loops) == 2, f"expected the watch + viewer loops, got {loops}"
+    assert src.count("_top_page_after_key(") >= 3   # both loops + the def
+    lines = src.splitlines()
     for i in loops:
-        guard = src[i + 1].strip()
-        assert re.fullmatch(r"if _is_arrow\(key\):", guard), \
-            f"line {i + 2} must guard arrows first, found {guard!r}"
+        assert lines[i + 1].strip() == "if _is_arrow(key):"
 
 
 def test_escape_sequences_are_never_delivered_in_pieces():
@@ -397,12 +506,13 @@ def test_escape_sequences_are_never_delivered_in_pieces():
 
 
 def test_the_destinations_are_the_same_in_every_state_the_viewer_can_be_in():
-    """Arrow determinism, pinned against the four states that have each
-    broken the arrows at least once: bytes arriving split, a book cursor
-    active, the `/` search line open, and a real Esc just before.
+    """Arrow determinism, pinned against the states that have each broken
+    the arrows at least once: bytes arriving split, a book cursor active,
+    the `/` search line open, and a real Esc just before.
 
-    In all of them the SAME sequence must land on the same pages, because
-    the guard hands arrows to the page map before any state is consulted.
+    Starting from the SAME page, the same key sequence lands on the same
+    pages in all of them, because arrows reach the page map before any state
+    is consulted.
     """
     import os
     import time
@@ -419,10 +529,11 @@ def test_the_destinations_are_the_same_in_every_state_the_viewer_can_be_in():
             seen.append(ui.page_number(page))
         return seen
 
-    right, left, up = "\x1b[C", "\x1b[D", "\x1b[A"
-    # the owner's sequence: ←, →, ← again, ↑
-    sequence = [left, right, left, up]
-    expected = [2, 7, 2, 1]
+    right, left, up, down = "\x1b[C", "\x1b[D", "\x1b[A", "\x1b[B"
+    # From page 1: Left opens history, its reverse returns; Up opens health,
+    # its reverse returns.
+    sequence = [left, right, up, down]
+    expected = [2, 1, 4, 1]
 
     # 1. the plain trip, from page 1
     assert trip(sequence) == expected
@@ -462,19 +573,47 @@ def test_the_destinations_are_the_same_in_every_state_the_viewer_can_be_in():
         os.close(r)
         os.close(w)
 
-    # 3. a book cursor is active: the arrow never reaches the cursor, and
-    #    a fixed destination does not care where the cursor sits — starting
-    #    from the far end of the row gives the identical page numbers
+    # 3. a book cursor is active: arrows never reach the cursor.
     for arrow in sequence:
         assert _book_cursor_after_key(7, arrow, 40) is None, arrow
-    assert trip(sequence, start="bags") == expected
-    assert trip(sequence, start="flow") == expected
+    assert trip(sequence) == expected
 
-    # 5. the `/` search line is open: its branch drops every key that is
-    #    not printable, so an arrow that ever reached it would vanish.
-    #    That is why the guard runs first — pinned here as the reason.
+    # 5. arrows are multi-byte escape sequences, never printable — so the
+    #    book command field never mistakes one for a character to type.
     for arrow in sequence:
         assert len(arrow) > 1 and not arrow.isprintable(), arrow
+
+
+def test_book_command_line_requires_explicit_activation_in_viewer_source():
+    import inspect
+    from memehound import app
+
+    src = inspect.getsource(app)
+    assert 'pk == "book" and key == "/"' in src
+    assert 'pk == "book" and search.get("active")' in src
+    assert "_book_field_after_key" not in src
+
+
+def test_vertical_arrows_are_global_page_navigation_again():
+    """Regression: page-local lists must never consume Up/Down.
+
+    Page 1 opens health/services; the reverse arrow returns. Book/list
+    movement stays on j/k, PgUp/PgDn and the wheel.
+    """
+    from memehound.app import (_book_cursor_after_key,
+                               _top_page_after_key,
+                               _top_scroll_delta_after_key)
+
+    assert _top_page_after_key("trade", UP) == ("diag", False)
+    assert _top_page_after_key("trade", DOWN) == ("pulse", False)
+    assert _top_page_after_key("diag", DOWN) == ("trade", False)
+    assert _top_page_after_key("pulse", UP) == ("trade", False)
+    assert _book_cursor_after_key(5, UP, 40) is None
+    assert _book_cursor_after_key(5, DOWN, 40) is None
+    assert _top_scroll_delta_after_key(UP) is None
+    assert _top_scroll_delta_after_key(DOWN) is None
+    assert _book_cursor_after_key(5, "j", 40) == 6
+    assert _book_cursor_after_key(5, "k", 40) == 4
 
 
 def test_watch_trade_action_keys_parse_buy_and_fractional_sells():
@@ -625,37 +764,40 @@ def test_top_dashboard_refreshes_at_ten_fps():
     assert TOP_REFRESH_PER_SECOND == 10
 
 
-def test_top_intel_reads_deeper_log_tail_for_sparse_memehound_events():
+def test_no_page_deepens_the_log_tail_after_flow_retired():
+    """The deep-tail scrollable tape lived on the old flow page, which left
+    the terminal in the 2026-08-08 merge (it lives in the browser now). No
+    terminal page reads more than the base tail any more."""
     from memehound.app import _top_tail_line_count
 
-    assert _top_tail_line_count("trade", 0, 0) == 40
-    assert _top_tail_line_count("intel", 0, 0) == 40
-    assert _top_tail_line_count("flow", 0, 0) >= 5000
-    assert _top_tail_line_count("flow", 10, 20) > _top_tail_line_count(
-        "flow", 0, 0)
+    for page in ALL_PAGES:
+        assert _top_tail_line_count(page, 0, 0) == 40, page
+        assert _top_tail_line_count(page, 10, 20) == 40, page
 
 
-def test_top_feed_scroll_keys_leave_arrow_navigation_to_page_router():
+def test_the_tape_scroll_helper_never_scrolls_now_and_leaves_arrows_alone():
+    """With the flow page gone, _top_feed_scroll_after_key scrolls nothing
+    on any page — and it never touches an arrow, so the page map is the
+    only thing that ever sees one."""
     from memehound.app import _top_feed_scroll_after_key
 
-    assert _top_feed_scroll_after_key("intel", 2, "\x1b[5~") == (2, False)
-    assert _top_feed_scroll_after_key("intel", 12, "\x1b[6~") == (12, False)
-    assert _top_feed_scroll_after_key("flow", 0, "\x1b[A") == (0, False)
-    assert _top_feed_scroll_after_key("flow", 2, "\x1b[5~") == (12, True)
-    assert _top_feed_scroll_after_key("flow", 12, "\x1b[6~") == (2, True)
-    assert _top_feed_scroll_after_key("trade", 0, "\x1b[A") == (0, False)
+    for page in ALL_PAGES:
+        assert _top_feed_scroll_after_key(page, 2, "\x1b[5~") == (2, False)
+        assert _top_feed_scroll_after_key(page, 12, "\x1b[6~") == (12, False)
+        for arrow in ("\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D"):
+            assert _top_feed_scroll_after_key(page, 0, arrow) == (0, False)
 
 
-def test_top_feed_scroll_accepts_mouse_wheel_on_scrollable_tape_pages():
+def test_mouse_wheel_delta_still_parses_even_though_no_tape_scrolls():
     from memehound.app import _mouse_wheel_delta, _top_feed_scroll_after_key
 
     assert _mouse_wheel_delta("\x1b[<64;20;10M") == 1
     assert _mouse_wheel_delta("\x1b[<65;20;10M") == -1
     assert _mouse_wheel_delta("\x1b[<0;20;10M") is None
-    assert _top_feed_scroll_after_key("intel", 0, "\x1b[<64;20;10M") == (0, False)
-    assert _top_feed_scroll_after_key("flow", 0, "\x1b[<64;20;10M") == (1, True)
-    assert _top_feed_scroll_after_key("flow", 4, "\x1b[<65;20;10M") == (3, True)
-    assert _top_feed_scroll_after_key("trade", 0, "\x1b[<64;20;10M") == (0, False)
+    # no terminal page rides the feed-scroll helper any more
+    for page in ALL_PAGES:
+        assert _top_feed_scroll_after_key(
+            page, 0, "\x1b[<64;20;10M") == (0, False)
 
 
 def test_trade_mouse_clicks_select_position_and_buttons():
@@ -820,6 +962,62 @@ def test_top_trade_button_commands_target_selected_mint():
         ("select", 0, ""), selected_mint="M1") is None
 
 
+def test_book_action_bar_clicks_target_the_selected_holding():
+    from memehound.app import _book_mouse_action_after_key
+
+    trader = _book_trader(n_positions=2, n_bags=2)
+    expected = {
+        "[BUY]": ("buy", None, ""),
+        "[25]": ("sell", 0.25, "25"),
+        "[50]": ("sell", 0.5, "50"),
+        "[100]": ("sell", 1.0, "100"),
+        "[ALL]": ("sell", 1.0, "ALL"),
+        "[HOLD]": ("hold", None, ""),
+    }
+    for width in (100, 170, 196):
+        out = _render_book(trader, width=width, height=40)
+        lines = out.splitlines()
+        for label, action in expected.items():
+            y, x = next((row, line.index(label) + 1)
+                        for row, line in enumerate(lines, 1) if label in line)
+            key = f"\x1b[<0;{x};{y}M"
+            assert _book_mouse_action_after_key(
+                "book", key, width, 40, 4, 0,
+                holding_kind="position", held=False) == (action, True)
+
+
+def test_book_bag_selection_keeps_sell_buttons_and_disables_hold():
+    trader = _book_trader(n_positions=1, n_bags=1)
+    mint = next(iter(trader.micro_bags))
+    out = _render_book(trader, width=170, height=34,
+                       book_selected_mint=mint)
+
+    assert "selected TAIL0 · bag" in out
+    for control in ("[BUY]", "[25]", "[50]", "[100]", "[ALL]"):
+        assert control in out
+    assert "[n/a for bag]" in out and "[HOLD]" not in out
+
+
+def test_book_row_click_selects_from_the_shared_profit_order():
+    from memehound.app import _book_mouse_action_after_key
+
+    trader = _book_trader(n_positions=2, n_bags=2)
+    prices = {m: p.entry_price * 1.5 for m, p in trader.positions.items()}
+    prices.update({m: b["last_px"] for m, b in trader.micro_bags.items()})
+    rows = ui.book_holding_rows(trader, prices)
+    out = _render_book(trader, width=196, height=40)
+    lines = out.splitlines()
+    symbol = rows[1]["symbol"]
+    y, x = next((row, line.index(symbol) + 1)
+                for row, line in enumerate(lines, 1)
+                if symbol in line and rows[1]["kind"] in line)
+    key = f"\x1b[<0;{x};{y}M"
+    assert _book_mouse_action_after_key(
+        "book", key, 196, 40, len(rows), 0,
+        holding_kind=rows[0]["kind"], held=False) == (
+            ("select", 1, ""), True)
+
+
 def test_ui_command_file_reads_only_new_valid_commands(tmp_path):
     import os
     from memehound.app import (UI_COMMANDS_FILE, _read_ui_commands_since,
@@ -845,34 +1043,51 @@ def test_ui_command_file_reads_only_new_valid_commands(tmp_path):
     assert commands[0]["label"] == "50"
 
 
-def test_flow_mouse_wheel_scrolls_each_long_panel_independently():
+def test_scroll_pages_ride_jk_each_on_its_own_offset():
+    """j/k (and PgUp/PgDn, the wheel) scroll the list on the three scrolling
+    pages, each on its own offset: history shares one offset for its two
+    columns (index 1), growth rides feed_scroll (index 0), wallets rides
+    wallets_scroll (index 3). Every other page ignores the helper."""
     from memehound.app import _top_flow_scrolls_after_key
 
-    scrolls = (0, 0, 0, 0)
+    z = (0, 0, 0, 0)
+    # j scrolls down (offset +1) on each scrolling page's own slot
     assert _top_flow_scrolls_after_key(
-        "intel", scrolls, "\x1b[<64;20;8M", 120, 40) == (scrolls, False)
+        "ledger", z, "j", 120, 40) == ((0, 1, 0, 0), True)
     assert _top_flow_scrolls_after_key(
-        "flow", scrolls, "\x1b[<64;20;8M", 120, 40) == ((1, 0, 0, 0), True)
+        "growth", z, "j", 120, 40) == ((1, 0, 0, 0), True)
     assert _top_flow_scrolls_after_key(
-        "flow", scrolls, "\x1b[<64;95;8M", 120, 40) == ((0, 1, 0, 0), True)
-    assert _top_flow_scrolls_after_key(
-        "flow", scrolls, "\x1b[<64;20;30M", 120, 40) == ((0, 0, 1, 0), True)
-    assert _top_flow_scrolls_after_key(
-        "flow", scrolls, "\x1b[<64;95;30M", 120, 40) == ((0, 0, 0, 1), True)
-    assert _top_flow_scrolls_after_key(
-        "flow", (2, 3, 4, 5), "\x1b[<65;95;30M", 120, 40) == (
-            (2, 3, 4, 4), True)
+        "wallets", z, "j", 120, 40) == ((0, 0, 0, 1), True)
+    # PgDn jumps a page; k at the top clamps at 0 but is still handled
+    assert _top_flow_scrolls_after_key("ledger", z, "\x1b[6~", 120, 40)[1]
+    assert _top_flow_scrolls_after_key("ledger", z, "k", 120, 40) == (z, True)
+    # the book, radar, health and services pages do not ride this helper
+    for page in ("book", "trade", "diag", "pulse"):
+        assert _top_flow_scrolls_after_key(page, z, "j", 120, 40) == (z, False)
 
 
-def test_top_intel_keyboard_arrows_do_not_steal_page_navigation():
+def test_services_scroll_accepts_list_keys_and_clamps_to_last_window():
+    from memehound.app import _service_scroll_after_key
+
+    assert _service_scroll_after_key(0, "j", 41, 4) == (1, True)
+    assert _service_scroll_after_key(0, "k", 41, 4) == (0, True)
+    assert _service_scroll_after_key(0, "\x1b[6~", 41, 4) == (10, True)
+    assert _service_scroll_after_key(36, "j", 41, 4) == (37, True)
+    assert _service_scroll_after_key(37, "\x1b[6~", 41, 4) == (37, True)
+    assert _service_scroll_after_key(
+        1, "\x1b[<64;20;10M", 41, 4) == (0, True)
+    assert _service_scroll_after_key(0, "x", 41, 4) == (0, False)
+
+
+def test_horizontal_arrows_never_scroll_a_list():
+    """←/→ are page navigation — the scroll helper must never claim them,
+    on any page, so they always reach the page map."""
     from memehound.app import _top_flow_scrolls_after_key
 
-    assert _top_flow_scrolls_after_key(
-        "intel", (0, 1, 2, 3), "\x1b[A", 120, 40) == ((0, 1, 2, 3), False)
-    assert _top_flow_scrolls_after_key(
-        "intel", (1, 2, 3, 4), "\x1b[B", 120, 40) == ((1, 2, 3, 4), False)
-    assert _top_flow_scrolls_after_key(
-        "flow", (1, 2, 3, 4), "\x1b[A", 120, 40) == ((1, 2, 3, 4), False)
+    for page in ALL_PAGES + LETTER_PAGES:
+        for arrow in (LEFT, RIGHT):
+            assert _top_flow_scrolls_after_key(
+                page, (0, 1, 2, 3), arrow, 120, 40) == ((0, 1, 2, 3), False)
 
 
 def test_mouse_reporting_helper_writes_terminal_modes():
@@ -916,25 +1131,53 @@ def test_top_keyboard_mouse_reporting_uses_original_stdout(monkeypatch):
     assert "\x1b[?1006l" not in redirected.getvalue()
 
 
-def test_diag_page_key_and_label():
-    assert ui.page_key("2") == "positions"
-    assert ui.page_key("positions") == "positions"
-    assert ui.page_key("p") == "positions"
-    assert ui.page_label("positions") == "page 2/8 positions"
-    assert ui.page_key("8") == "flow"
-    assert ui.page_key("flow") == "flow"
-    assert ui.page_key("feed") == "flow"
-    assert ui.page_key("f") == "flow"
-    assert ui.page_label("flow") == "page 8/8 flow"
-    assert ui.page_key("7") == "bags"
-    assert ui.page_key("bags") == "bags"
-    assert ui.page_key("tails") == "bags"
-    assert ui.page_key("g") == "bags"
-    assert ui.page_label("bags") == "page 7/8 bags"
+def test_page_keys_and_labels_for_the_five_pages():
+    """The five numbered pages, the two letter pages, and legacy aliases
+    (owner ruling 2026-08-09). positions/bags fold into the book; ops/intel
+    become the letter-only growth page; flow becomes the letter-only wallets
+    page; trades → history."""
+    # 1 radar (s = Home also resolves here)
+    assert ui.page_key("1") == "trade"
+    assert ui.page_key("radar") == "trade"
+    assert ui.page_key("t") == "trade"
+    assert ui.page_key("s") == "trade"
+    assert ui.page_label("trade") == "page 1/5 radar"
+    # 2 history (the closed-trade ledger)
+    assert ui.page_key("2") == "ledger"
+    assert ui.page_key("ledger") == "ledger"
+    assert ui.page_key("trades") == "ledger"
+    assert ui.page_key("history") == "ledger"
+    assert ui.page_label("2") == "page 2/5 history"
+    # 3 book — positions + bags + the command field, one page
+    assert ui.page_key("3") == "book"
+    assert ui.page_key("book") == "book"
+    for alias in ("positions", "pos", "open", "p",
+                  "bags", "bag", "tails", "remainders", "7"):
+        assert ui.page_key(alias) == "book", alias
+    assert ui.page_label("book") == "page 3/5 book"
+    # 4 health (diagnostics)
     assert ui.page_key("4") == "diag"
     assert ui.page_key("diag") == "diag"
-    assert ui.page_key("diagnostics") == "diag"
-    assert ui.page_label("diag") == "page 4/8 diag"
+    assert ui.page_key("health") == "diag"
+    assert ui.page_label("diag") == "page 4/5 health"
+    # 5 services (pulse)
+    assert ui.page_key("5") == "pulse"
+    assert ui.page_key("pulse") == "pulse"
+    assert ui.page_key("services") == "pulse"
+    assert ui.page_label("pulse") == "page 5/5 services"
+    # letter-only: d = growth (the old ops/intel board), e = wallet intel
+    assert ui.page_key("d") == "growth"
+    assert ui.page_label("growth") == "growth · d"
+    for alias in ("growth", "board", "launches", "pipeline",
+                  "intel", "ops", "gmgn", "signals"):
+        assert ui.page_key(alias) == "growth", alias
+    assert ui.page_key("e") == "wallets"
+    assert ui.page_label("wallets") == "wallets · e"
+    for alias in ("wallets", "wallet", "flow", "feed", "overview", "8"):
+        assert ui.page_key(alias) == "wallets", alias
+    # a letter page has no number
+    assert ui.page_number("growth") == 0
+    assert ui.page_number("wallets") == 0
 
 
 def test_gmgn_cell_summarizes_relevant_signals():
@@ -1175,56 +1418,6 @@ def test_memehound_tape_backfills_blank_pnl_from_close_ledger():
     assert "$+4.73" in out
 
 
-def test_flow_page_memehound_tape_uses_ledger_pnl_backfill():
-    class Shadow:
-        marks = []
-
-        def recent_hit_rate(self):
-            return (0.5, 10)
-
-    class Trader:
-        positions = {}
-        closed = []
-        equity = []
-        conv_scores = {}
-        shadow = Shadow()
-
-        def pnl_summary(self, _prices):
-            return {
-                "realized_usd": 0.0,
-                "unrealized_usd": 0.0,
-                "day_realized_usd": 0.0,
-                "overall_spent_sol": 0.0,
-                "open": 0,
-                "closed": 0,
-                "shadow": {},
-            }
-
-    feed = [
-        "16:51:00 🟥 PAPER SELL SENDIT 50% @ $0.00005548 (+107%, take-profit-half) pnl ",
-    ]
-    ledger_closes = [{
-        "kind": "close",
-        "symbol": "SENDIT",
-        "fraction": 0.5,
-        "price": 5.5479204796113494e-05,
-        "pnl_usd": 4.73,
-        "reason": "take-profit-half",
-    }]
-    console = Console(record=True, width=180, height=36)
-
-    console.print(ui.build(
-        console, mode=None, daemon=True, ws_live=None, pushes=0,
-        sol=80.0, scan_n=1, scan_s=12.0, scan_age=2.0, tokens=[],
-        trader=Trader(), prices={}, feed=feed, n_wallets=0, breaker="",
-        attach_mode=True, roster={}, page="flow", ledger_closes=ledger_closes))
-    out = console.export_text()
-
-    assert "SENDIT" in out
-    assert "+107%" in out
-    assert "$+4.73" in out
-
-
 def test_feed_panel_scroll_offset_shows_older_rows():
     lines = [f"00:00:0{i} 🟩 PAPER BUY DOG{i} 0.1 SOL" for i in range(6)]
 
@@ -1322,54 +1515,106 @@ def test_intel_table_keeps_compact_values_readable_at_dashboard_width():
     assert "rug61" in out
 
 
-def test_ops_page_replaces_intel_table_at_wide_width():
-    class Shadow:
-        def recent_hit_rate(self):
-            return (0.33, 12)
+def _book_trader(n_positions=3, n_bags=3):
+    """A trader with open positions AND kept bags, for the merged book
+    page (2026-08-08). The book renders positions on top, bags beneath."""
+    import time as _t
+    from memehound.models import Position
 
-    class Trader:
-        positions = {}
-        closed = []
-        equity = []
+    class _Shadow:
+        def recent_hit_rate(self):
+            return None
+
+    class _Exits:
+        micro_bag_trail_pct = 40
+
+    class _Cfg:
+        exits = _Exits()
+
+    class _Trader:
         conv_scores = {}
-        shadow = Shadow()
+        closed = []
+        shadow = _Shadow()
+        cfg = _Cfg()
+
+        def __init__(self):
+            self.positions = {}
+            for i in range(n_positions):
+                m = f"Pos{i:02d}" + "x" * 30
+                self.positions[m] = Position(
+                    mint=m, symbol=f"OPEN{i}", entry_price=0.001 * (i + 1),
+                    qty=500_000.0 * (i + 1), sol_in=0.5,
+                    usd_in=0.001 * (i + 1) * 500_000.0 * (i + 1),
+                    opened=_t.time() - 600, reason="copy:7cVyEd")
+            self.micro_bags = {}
+            for i in range(n_bags):
+                m = f"Bag{i:02d}" + "y" * 30
+                self.micro_bags[m] = {
+                    "mint": m, "symbol": f"TAIL{i}", "qty": 1000.0,
+                    "keep_px": 0.001 * (i + 1), "peak": 0.004 * (i + 1),
+                    "last_px": 0.003 * (i + 1), "entry_price": 0.001 * (i + 1),
+                    "last_px_t": _t.time() - 300, "t": _t.time() - 3600 * (i + 1),
+                    "from": "leader-exit", "kind": "micro"}
 
         def pnl_summary(self, _prices):
-            return {
-                "realized_usd": 0.0,
-                "unrealized_usd": 0.0,
-                "day_realized_usd": 0.0,
-                "overall_spent_sol": 0.0,
-                "open": 0,
-                "closed": 0,
-                "shadow": {},
-            }
+            return {"realized_usd": 0.0, "unrealized_usd": 0.0,
+                    "open_banked_usd": 0.0, "open_total_usd": 0.0,
+                    "total_pnl_usd": 0.0, "day_realized_usd": 0.0,
+                    "open": len(self.positions), "closed": 0, "shadow": {}}
 
-    tok = Token(mint="V", symbol="AEONN", score=95.0,
-                market_cap_usd=92_700, fdv=92_700,
-                chg_m5=15.0, chg_m30=80.0, chg_h1=78.0,
-                gmgn_smart_buyers=3, gmgn_smart_buy_usd=230,
-                gmgn_kol_buyers=1, gmgn_kol_buy_usd=1200,
-                gmgn_smart_degen_count=12, gmgn_renowned_count=2,
-                gmgn_holder_count=521, gmgn_signal_types={7, 11},
-                gmgn_visiting_count=103,
-                sources={"gmgn-hot", "gmgn-kol", "gmgn-signal",
-                         "gmgn-smartmoney"})
+    return _Trader()
 
-    console = Console(record=True, width=196, height=40)
+
+def _render_book(trader, width=196, height=40, page="3", **kw):
+    prices = {m: p.entry_price * 1.5 for m, p in trader.positions.items()}
+    prices.update({m: b["last_px"] for m, b in trader.micro_bags.items()})
+    console = Console(record=True, width=width, height=height)
     console.print(ui.build(
         console, mode=None, daemon=True, ws_live=None, pushes=0,
-        sol=80.0, scan_n=1, scan_s=7.0, scan_age=35.0, tokens=[tok],
-        trader=Trader(), prices={}, feed=[], n_wallets=0, breaker="",
-        attach_mode=True, roster={}, page="3"))
-    out = console.export_text()
-    # page 2 is now the ops view (positions + launches + happenings), not the
-    # old intelligence table which merely duplicated page 1's radar signals.
-    assert "page 3/8 ops" in out
-    assert "GROWTH BOARD" in out
+        sol=80.0, scan_n=1, scan_s=7.0, scan_age=35.0, tokens=[],
+        trader=trader, prices=prices, feed=[], n_wallets=0, breaker="",
+        attach_mode=True, roster={}, page=page,
+        search={"active": False, "text": "", "status": "", "card": None,
+                "pending": ""}, **kw))
+    return console.export_text()
+
+
+def test_book_page_merges_positions_and_bags():
+    """The book (page 3) is the merge of the old positions/ops/bags pages
+    (2026-08-08): the open POSITIONS table on top, the read-only BAGS
+    section beneath it in one shared frame — one page, one place
+    the owner works. The old standalone ops/growth-board and flow panels
+    are gone from the terminal."""
+    out = _render_book(_book_trader(n_positions=3, n_bags=3))
+
+    assert "page 3/5 book" in out
+    assert "profit$ high to low" in out
+    assert "OPEN0" in out and "OPEN2" in out
+    assert "TAIL0" in out and "TAIL2" in out
+    assert "position" in out and "bag" in out
+    assert "type coin, mint, buy, sell or hold" in out
+    assert sum(line.startswith("╭─") for line in out.splitlines()) == 1
+    # removed pages leave no trace on the book
+    assert "GROWTH BOARD" not in out
+    assert "SMART WALLETS" not in out
     assert "TRADE LEDGER" not in out
-    assert "HAPPENINGS" not in out
-    assert "INTELLIGENCE" not in out
+
+
+def test_book_page_with_no_bags_shows_only_the_open_book():
+    """When nothing is riding, the bags section costs the open book nothing
+    — no BAGS panel at all, the positions table keeps the whole page."""
+    out = _render_book(_book_trader(n_positions=3, n_bags=0))
+
+    assert "page 3/5 book" in out
+    assert "position" in out and "OPEN1" in out
+    assert "0 bags" in out and "TAIL" not in out
+
+
+def test_book_bags_share_the_viewport_instead_of_a_top_n_cap():
+    trader = _book_trader(n_positions=2, n_bags=10)
+    out = _render_book(trader, height=44)
+    assert "10 bags" in out and "TAIL0" in out and "TAIL9" in out
+    assert "showing top" not in out
 
 
 def test_mcap_column_does_not_fallback_to_fdv():
@@ -1405,7 +1650,7 @@ def test_note_price_sample_updates_30m_from_runtime_history():
     assert tok.chg_m30 == 40.0
 
 
-def test_build_renders_trade_and_intel_pages():
+def test_build_renders_radar_book_and_health_pages():
     from memehound.diagnostics import DiagnosticRow, DiagnosticSnapshot
 
     class Shadow:
@@ -1416,6 +1661,7 @@ def test_build_renders_trade_and_intel_pages():
 
     class Trader:
         positions = {}
+        micro_bags = {}
         closed = []
         equity = []
         conv_scores = {}
@@ -1444,13 +1690,15 @@ def test_build_renders_trade_and_intel_pages():
         attach_mode=True, roster={}, page="trade"))
     trade = trade_console.export_text()
 
-    intel_console = Console(record=True, width=160, height=36)
-    intel_console.print(ui.build(
-        intel_console, mode=None, daemon=True, ws_live=None, pushes=0,
+    book_console = Console(record=True, width=160, height=36)
+    book_console.print(ui.build(
+        book_console, mode=None, daemon=True, ws_live=None, pushes=0,
         sol=80.0, scan_n=1, scan_s=12.0, scan_age=2.0, tokens=[tok],
         trader=Trader(), prices={}, feed=[], n_wallets=0, breaker="",
-        attach_mode=True, roster={}, page="3"))
-    intel = intel_console.export_text()
+        attach_mode=True, roster={}, page="3",
+        search={"active": False, "text": "", "status": "", "card": None,
+                "pending": ""}))
+    book = book_console.export_text()
 
     diag_console = Console(record=True, width=160, height=36)
     diag_console.print(ui.build(
@@ -1464,24 +1712,19 @@ def test_build_renders_trade_and_intel_pages():
         )))
     diag = diag_console.export_text()
 
-    assert "page 1/8 trade" in trade
+    assert "page 1/5 radar" in trade
     assert "made today -$3.25" in trade      # MONEY strip, the one day number
     assert "day pnl" not in trade            # was the same variable twice
     assert "total pnl $-65.00" in trade
     assert "unrl pnl" not in trade           # strip up/down is the open move
-    assert "open net $-15.00" not in trade
     assert "invested" not in trade           # turnover read as money lost
-    assert "overall $-65.00" not in trade
-    assert "where we are" not in trade
-    assert "signals:" not in trade
     assert "5m" in trade and "30m" in trade and "1h" in trade
-    assert "gmgn flow" not in trade
-    assert "page 3/8 ops" in intel
-    assert "GROWTH BOARD" in intel
-    assert "TRADE LEDGER" not in intel
-    assert "HAPPENINGS" not in intel
-    assert "SMART WALLETS" not in intel
-    assert "page 4/8 diag" in diag
+    # page 3 is the merged book (positions + bags), not the old ops board
+    assert "page 3/5 book" in book
+    assert "BOOK" in book
+    assert "GROWTH BOARD" not in book
+    assert "SMART WALLETS" not in book
+    assert "page 4/5 health" in diag
     assert "DIAGNOSTICS" in diag
     assert "main rpc" in diag
 
@@ -1497,6 +1740,7 @@ def test_diag_page_replaces_positions_with_api_diagnostic_sections():
 
     class Trader:
         positions = {}
+        micro_bags = {}
         closed = []
         equity = []
         conv_scores = {}
@@ -1532,7 +1776,7 @@ def test_diag_page_replaces_positions_with_api_diagnostic_sections():
         diagnostics=diagnostics))
     out = console.export_text()
 
-    assert "page 4/8 diag" in out
+    assert "page 4/5 health" in out
     assert "API" in out
     assert "main rpc" in out
     assert "jupiter sol" in out
@@ -1542,283 +1786,6 @@ def test_diag_page_replaces_positions_with_api_diagnostic_sections():
     assert "POSITIONS" not in out
     assert "FEED" not in out
     assert "no open positions" not in out
-
-
-def test_flow_page_trade_panel_shows_trade_events_only():
-    class Shadow:
-        marks = []
-
-        def recent_hit_rate(self):
-            return (0.5, 10)
-
-    class Trader:
-        positions = {}
-        closed = []
-        equity = []
-        conv_scores = {}
-        shadow = Shadow()
-
-        def pnl_summary(self, _prices):
-            return {
-                "realized_usd": 0.0,
-                "unrealized_usd": 0.0,
-                "day_realized_usd": 0.0,
-                "overall_spent_sol": 0.0,
-                "open": 0,
-                "closed": 0,
-                "shadow": {},
-            }
-
-    feed = [
-        "00:01:00 📡 scan #1: 10 on radar",
-        "00:01:01 🚀 launch: DOG… dev buy 1.00 SOL",
-        "00:01:02 👁 WALLET… BUY DOG 1.00 SOL",
-        "00:01:03 🟩 PAPER BUY DOG 0.100 SOL",
-        "00:01:04 🟥 PAPER SELL DOG 100% @ $0.1",
-        "00:01:05 💀 veto DOG…: dev sold",
-    ]
-    console = Console(record=True, width=160, height=36)
-
-    console.print(ui.build(
-        console, mode=None, daemon=True, ws_live=None, pushes=0,
-        sol=80.0, scan_n=1, scan_s=12.0, scan_age=2.0, tokens=[],
-        trader=Trader(), prices={}, feed=feed, n_wallets=0, breaker="",
-        attach_mode=True, roster={}, page="flow"))
-    out = console.export_text()
-    top_row = out[:out.find("MEMEHOUND")]
-    feed_text = "\n".join(
-        line.split("││", 1)[1]
-        for line in top_row.splitlines()
-        if "││" in line
-    )
-
-    assert "TRADES" in top_row
-    assert "PAPER BUY DOG" in feed_text
-    assert "PAPER SELL DOG" in feed_text
-    assert "WALLET… BUY DOG" in feed_text
-    assert "scan #1" not in feed_text
-    assert "launch: DOG" not in feed_text
-    assert "veto DOG" not in feed_text
-
-
-def test_ops_page_shows_happenings_not_flow_panels():
-    class Shadow:
-        marks = []
-
-        def recent_hit_rate(self):
-            return (0.5, 10)
-
-    class Trader:
-        positions = {}
-        closed = []
-        equity = []
-        conv_scores = {}
-        shadow = Shadow()
-
-        def pnl_summary(self, _prices):
-            return {
-                "realized_usd": 0.0,
-                "unrealized_usd": 0.0,
-                "day_realized_usd": 0.0,
-                "overall_spent_sol": 0.0,
-                "open": 0,
-                "closed": 0,
-                "shadow": {},
-            }
-
-    feed = [
-        "00:01:00 📡 scan #1: 10 on radar",
-        "00:01:01 👁 WALLET… BUY DOG 1.00 SOL",
-        "00:01:02 🟩 PAPER BUY DOG 0.100 SOL",
-        "00:01:03 🟥 PAPER SELL DOG 100% @ $0.1",
-        "00:01:04 👁 WALLET… SELL DOG 1.00 SOL",
-    ]
-    roster = {
-        "BhZ8abcdefghijklmnopLqUk": {
-            "label": "scout:B 75% wr, +0.9 SOL, 12 trades",
-            "strikes": 0,
-        },
-        "6rgFxxxxxxxxxxxxxxxxk5RS": {
-            "label": "scout:A 60% wr, +8.9 SOL, 5 trades",
-            "strikes": 1,
-        },
-    }
-    console = Console(record=True, width=180, height=36)
-
-    console.print(ui.build(
-        console, mode=None, daemon=True, ws_live=None, pushes=0,
-        sol=80.0, scan_n=1, scan_s=12.0, scan_age=2.0, tokens=[],
-        trader=Trader(), prices={}, feed=feed, n_wallets=0, breaker="",
-        attach_mode=True, roster=roster, page="3"))
-    out = console.export_text()
-
-    # page 2 is the GROWTH BOARD alone now
-    assert "GROWTH BOARD" in out
-    assert "HAPPENINGS" not in out
-    assert "TRADE LEDGER" not in out
-    assert "INTELLIGENCE" not in out
-    assert "MEMEHOUND" not in out
-    assert "SMART WALLETS" not in out
-
-
-def test_flow_page_shows_independent_scroll_offsets():
-    class Shadow:
-        marks = []
-
-        def recent_hit_rate(self):
-            return (0.5, 10)
-
-    class Trader:
-        positions = {}
-        closed = []
-        equity = []
-        shadow = Shadow()
-
-        def pnl_summary(self, _prices):
-            return {
-                "realized_usd": 0.0,
-                "unrealized_usd": 0.0,
-                "day_realized_usd": 0.0,
-                "overall_spent_sol": 0.0,
-                "open": 0,
-                "closed": 0,
-                "shadow": {},
-            }
-
-    feed = [
-        "00:01:00 👁 WALLET… BUY DOG 1.00 SOL",
-        "00:01:01 🟩 PAPER BUY DOG 0.100 SOL",
-        "00:01:02 👁 WALLET… SELL DOG 1.00 SOL",
-        "00:01:03 🟥 PAPER SELL DOG 100% @ $0.1",
-    ]
-    console = Console(record=True, width=180, height=36)
-
-    console.print(ui.build(
-        console, mode=None, daemon=True, ws_live=None, pushes=0,
-        sol=80.0, scan_n=1, scan_s=12.0, scan_age=2.0, tokens=[],
-        trader=Trader(), prices={}, feed=feed, n_wallets=0, breaker="",
-        attach_mode=True, roster={}, page="flow", feed_scroll=1,
-        trades_scroll=2, memehound_scroll=3, wallets_scroll=4))
-    out = console.export_text()
-
-    assert "FEED radar/event stream · ↑1" in out
-    assert "TRADES external buy/sell only · ↑2" in out
-    assert "MEMEHOUND bot tape: buy/sell% move reason · ↑3" in out
-    assert "SMART WALLETS ranked 0 · ↓4" in out
-
-
-def test_flow_page_shows_feed_and_smart_wallets_with_room():
-    class Shadow:
-        marks = []
-
-        def recent_hit_rate(self):
-            return (0.5, 10)
-
-    class Trader:
-        positions = {}
-        closed = []
-        equity = []
-        shadow = Shadow()
-
-        def pnl_summary(self, _prices):
-            return {
-                "realized_usd": 0.0,
-                "unrealized_usd": 0.0,
-                "day_realized_usd": 0.0,
-                "overall_spent_sol": 0.0,
-                "open": 0,
-                "closed": 0,
-                "shadow": {},
-            }
-
-    wallet = "walletA111111111111111111111111111111"
-    nick = ui.wallet_nickname(wallet)
-    roster = {
-        wallet: {
-            "label": "scout:B💰 14% wr, +12.3 SOL, 7 trades",
-            "win_rate": 0.14,
-            "net_sol": 12.3,
-            "closed_trades": 7,
-            "strikes": 1,
-        },
-        "walletB222222222222222222222222222222": {
-            "label": "scout:A🧠 60% wr, +8.0 SOL, 5 trades",
-            "win_rate": 0.60,
-            "net_sol": 8.0,
-            "closed_trades": 5,
-        },
-    }
-    console = Console(record=True, width=150, height=28)
-
-    console.print(ui.build(
-        console, mode=None, daemon=True, ws_live=None, pushes=0,
-        sol=80.0, scan_n=1, scan_s=12.0, scan_age=2.0, tokens=[],
-        trader=Trader(), prices={},
-        feed=["00:01:00 📡 scan #1", "00:01:01 🚀 launch: DOG"],
-        n_wallets=0, breaker="", attach_mode=True, roster=roster,
-        page="flow"))
-    out = console.export_text()
-
-    assert "page 8/8 flow" in out
-    assert "FEED" in out
-    assert "scan #1" in out
-    assert "TRADES" in out
-    assert "MEMEHOUND" in out
-    assert any("FEED" in line and "TRADES" in line
-               for line in out.splitlines())
-    assert any("MEMEHOUND" in line and "SMART WALLETS" in line
-               for line in out.splitlines())
-    assert nick in out
-    assert "+12.3" in out
-    assert "wallet" in out and "tier" in out and "SOL" in out
-    assert "tx" in out and "!" in out
-
-
-def test_ops_page_renders_at_live_terminal_width():
-    class Shadow:
-        marks = []
-
-        def recent_hit_rate(self):
-            return (0.5, 10)
-
-    class Trader:
-        positions = {}
-        closed = []
-        equity = []
-        conv_scores = {}
-        shadow = Shadow()
-
-        def pnl_summary(self, _prices):
-            return {
-                "realized_usd": -50.0,
-                "unrealized_usd": 2.0,
-                "day_realized_usd": 1.0,
-                "overall_spent_sol": 1.0,
-                "open": 0,
-                "closed": 0,
-                "shadow": {},
-            }
-
-    tok = Token(mint="M", symbol="FLOW", score=82, chg_m5=5.0,
-                chg_m30=18.0, chg_h1=44.0,
-                gmgn_smart_buyers=2, gmgn_smart_buy_usd=3500,
-                gmgn_holder_count=1300, gmgn_hot_level=3,
-                gmgn_signal_types={6, 11},
-                sources={"gmgn-smartmoney", "gmgn-hot"})
-    console = Console(record=True, width=145, height=33)
-
-    console.print(ui.build(
-        console, mode=None, daemon=True, ws_live=None, pushes=0,
-        sol=80.0, scan_n=1, scan_s=12.0, scan_age=2.0, tokens=[tok],
-        trader=Trader(), prices={}, feed=[], n_wallets=0, breaker="",
-        attach_mode=True, roster={}, page="3"))
-    out = console.export_text()
-
-    assert "page 3/8 ops" in out
-    assert "GROWTH BOARD" in out
-    assert "TRADE LEDGER" not in out
-    assert "HAPPENINGS" not in out
-    assert "INTELLIGENCE" not in out
 
 
 def test_trade_page_does_not_render_unrequested_chart_row():
@@ -2302,7 +2269,7 @@ def test_report_prints_open_net_unrealized_banked_and_mint(monkeypatch):
     import asyncio
     from memehound import app as app_mod
 
-    async def jup_prices(_mints):
+    async def jup_prices(_mints, **_kwargs):
         return {"OPENMINT": 1.1}
 
     class Shadow:
@@ -2722,7 +2689,7 @@ def test_sol_price_failure_uses_retry_backoff(monkeypatch):
     S._sol_price_retry_at = 0.0
     calls = []
 
-    async def jup_prices(mints):
+    async def jup_prices(mints, **_kwargs):
         calls.append(list(mints))
         return {}
 
@@ -2747,7 +2714,7 @@ def test_scan_cycle_reuses_scan_sol_price(cfg, monkeypatch):
         calls += 1
         return 100.0
 
-    async def jup_prices(_mints):
+    async def jup_prices(_mints, **_kwargs):
         return {}
 
     monkeypatch.setattr("memehound.sources.sol_price", sol_price)
@@ -2815,8 +2782,8 @@ def test_price_fill_prioritizes_positions_and_caps_due_shadow(cfg, monkeypatch):
     async def sol_price():
         return 100.0
 
-    async def jup_prices(mints):
-        seen.append(list(mints))
+    async def jup_prices(mints, **kwargs):
+        seen.append((list(mints), kwargs))
         return {m: 0.01 for m in mints}
 
     monkeypatch.setattr("memehound.sources.sol_price", sol_price)
@@ -2875,9 +2842,13 @@ def test_price_fill_prioritizes_positions_and_caps_due_shadow(cfg, monkeypatch):
 
     asyncio.run(app.scan_cycle())
 
-    assert seen == [["P1", "S1"]]
+    from memehound.jupiter_priority import FREE_CANDIDATES
+    assert seen == [(["P1"], {
+        "lane": FREE_CANDIDATES,
+        "priority": "candidate_enrichment",
+    })]
     assert "P1" in app.trader.prices
-    assert "S1" in app.trader.prices
+    assert "S1" not in app.trader.prices
     assert "S2" not in app.trader.prices
     assert "FRESH" not in app.trader.prices
 
@@ -2907,11 +2878,8 @@ def test_legacy_scan_reserves_shadow_allowance_when_open_book_exceeds_limit(cfg)
     got = app._price_fill_mints({}, now=10_000.0)
 
     assert len([mint for mint in got if mint.startswith("P")]) == 100
-    assert len([mint for mint in got if mint.startswith("S")]) == 10
-    assert audit_rows == [{
-        "open": 100, "shadow_due": 25, "requested": 110, "skipped": 15,
-        "shadow_allowance": 10, "shadow_requested": 10,
-    }]
+    assert len([mint for mint in got if mint.startswith("S")]) == 0
+    assert audit_rows == []
 
 
 def test_shadow_due_excludes_terminal_unknown_but_includes_pending():
@@ -2964,7 +2932,7 @@ def test_price_fill_revalidates_ranked_open_position(cfg, monkeypatch):
     async def sol_price():
         return 100.0
 
-    async def jup_prices(mints):
+    async def jup_prices(mints, **_kwargs):
         seen.append(list(mints))
         return {m: 0.01 for m in mints}
 
@@ -3288,6 +3256,17 @@ def test_make_passive_disables_all_paper_lanes_and_ghost(cfg):
     assert app.trader.ghost.enabled is False   # no ghost writes either
 
 
+def test_app_can_be_read_only_before_trader_load(cfg):
+    """Setting passive after App() is too late: _load may already reconcile."""
+    from memehound.app import App
+
+    app = App(cfg, persist=False)
+    try:
+        assert app.trader.persist is False
+    finally:
+        app.audit.close()
+
+
 def test_position_via_shows_leader_tier_and_hands():
     # a diamond S-tier leader named in the via renders "copy:XXXX S💎"
     from memehound.models import leader_badge
@@ -3341,7 +3320,7 @@ def test_green_alert_survives_unknown_age(cfg, monkeypatch):
     async def sol_price():
         return 100.0
 
-    async def jup_prices(_mints):
+    async def jup_prices(_mints, **_kwargs):
         return {}
 
     monkeypatch.setattr("memehound.sources.sol_price", sol_price)

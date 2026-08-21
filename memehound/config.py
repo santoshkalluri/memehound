@@ -182,10 +182,6 @@ DEFAULTS = {
         "min_closed_trades": 4,
         "min_win_rate": 0.55,
         "min_net_sol": 0.5,
-        "max_open_positions": 6,          # LIVE cap (real capital discipline)
-        "paper_max_open_positions": 40,   # PAPER cap: the point of paper is to
-        #   MEASURE every runner, and per-position API cost is already bounded
-        #   by the streaming governors — so don't drop runners on a full lot.
         "max_wallets": 40,
         "max_sensors": 20,        # watch-only near-misses; no copy entries
         "slow_min_hold_min": 180,   # slow candidate: median closed hold >= 3h…
@@ -358,6 +354,9 @@ DEFAULTS = {
         "max_sol_per_trade": 0.25,
         "manual_buy_sol": 0.1,      # default stake for the page-3
                                     # `buy <mint>` command (paper)
+        "max_open_positions": 40,   # concurrent ceiling; capital and feed
+                                     # health still govern admission
+        "paper_max_open_positions": 40,
         # VIP slots (2026-07-15): the golden signal (convergence) must never
         # wait behind stale drifting positions. A roster leader bought
         # SOLdiers 15min after birth; all 8 seats were squatted (3 by ONE
@@ -852,6 +851,17 @@ DEFAULTS = {
                                     # (recommended) on each paper fill —
                                     # 1 credit/call, 30s cache
         "cache_s": 30,
+        "paper_network_fees": False,
+        "paper_fee_payer": "",     # public key only; never signs or sends
+        "paper_fee_simulate": False,  # OFF: the unsigned-build probe cannot
+                                    # succeed (the payer funds neither side)
+                                    # and failed 30/30 live. See fees.py.
+        "paper_base_fee_lamports": 5_000,
+        # Measured 2026-08-11 (see memehound/fees.py for the derivation):
+        # p95 of 5,943 Jito landed-tip snapshots = 10,556 lamports; median
+        # 3,546. Was 100,000 — ~28x the median, traceable to an uncited
+        # 0.0005 SOL figure that appears nowhere in data/.
+        "paper_priority_fee_fallback_lamports": 10_000,
     },
     "jupiter_key": "",              # free portal key (https://portal.jup.ag):
                                     # 1 rps vs keyless 0.5 — jup_* calls send
@@ -859,6 +869,20 @@ DEFAULTS = {
     "jupiter_key_2": "",            # second portal key: calls shard round-
                                     # robin across both (~2 rps effective,
                                     # each key under its own 1 rps ceiling)
+    "jupiter": {
+        # Four separate organizations. Secrets belong only in gitignored
+        # config.yaml or env; status/log output emits role names, never keys.
+        "developer_key": "",
+        "free_keys": ["", "", ""],
+        "developer_rps": 9.0,       # sustained target below the 10 RPS cap
+        "free_rps": 1.0,
+        "max_in_flight": 16,          # reserves one trade + one mark slot
+        "position_price_interval_s": 1.0,
+        "healthy_quote_target_s": 5.0,  # telemetry SLO; rate is below
+        "quotes_per_second": 8,
+        "candidate_batch_size": 50,
+        "dust_batch_size": 50,
+    },
     "ghost": {                      # paper-on-paper A/B sidecar (ghost.py)
         "enabled": False,
         "stage_ladder": False,      # 2026-07-24 hybrid A/B: micro entries
@@ -971,6 +995,27 @@ def load(path: str = "config.yaml") -> Section:
         cfg["jupiter_key"] = os.environ["MEMEHOUND_JUPITER_KEY"]
     if os.environ.get("MEMEHOUND_JUPITER_KEY_2"):
         cfg["jupiter_key_2"] = os.environ["MEMEHOUND_JUPITER_KEY_2"]
+    if os.environ.get("MEMEHOUND_JUPITER_DEVELOPER_KEY"):
+        cfg["jupiter"]["developer_key"] = os.environ[
+            "MEMEHOUND_JUPITER_DEVELOPER_KEY"]
+    free_keys = list(cfg["jupiter"].get("free_keys") or [])[:3]
+    free_keys += [""] * (3 - len(free_keys))
+    for i in range(1, 4):
+        value = os.environ.get(f"MEMEHOUND_JUPITER_FREE_KEY_{i}")
+        if value:
+            free_keys[i - 1] = value
+    cfg["jupiter"]["free_keys"] = free_keys
+    role_keys = [str(cfg["jupiter"].get("developer_key") or ""),
+                 *(str(value or "") for value in free_keys)]
+    if any(role_keys) and not all(role_keys):
+        raise ValueError(
+            "Jupiter role mode requires all four organization credentials")
+    if len([key for key in role_keys if key]) != len(
+            {key for key in role_keys if key}):
+        raise ValueError("Jupiter role credentials must be unique")
+    if any(role_keys) and int(cfg["jupiter"].get("max_in_flight", 16)) < 3:
+        raise ValueError(
+            "Jupiter role mode requires max_in_flight of at least 3")
     if os.environ.get("MEMEHOUND_DUNE_KEY"):
         cfg["dune"]["api_key"] = os.environ["MEMEHOUND_DUNE_KEY"]
     return Section(cfg)

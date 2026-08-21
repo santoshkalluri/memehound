@@ -42,8 +42,10 @@ def test_header_counts_wear_words_not_letters():
         assert len(out.rstrip("\n").split("\n")) == 3, width
         if width >= 120:
             assert "radar 43" in out, width
-    # 100 cols: the radar count is the sacrifice, never the money
-    assert "radar" not in _header_text(100)
+    # 100 cols: the radar count is the sacrifice, never the money. (The
+    # word "radar" still appears as page 1's NAME — `page 1/5 radar` — so
+    # this checks the COUNT `radar 43` is gone, not the page title.)
+    assert "radar 43" not in _header_text(100)
     # compact bar keeps the radar count, worded
     out = _header_text(120, compact=True)
     assert "radar 43" in out and "r43" not in out

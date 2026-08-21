@@ -205,6 +205,54 @@ def test_collector_is_green_when_quiet_wallets_were_successfully_covered(tmp_pat
     assert result.last_output_at == NOW - 5
 
 
+def test_collector_ignores_retired_adaptive_split_parent(tmp_path):
+    db = _make_wallet_db(tmp_path, row_count=0, wallets=3,
+                         coverage_at_ms=(NOW - 5) * 1000)
+    con = sqlite3.connect(db)
+    con.execute(
+        "insert into collector_groups values (?, NULL, ?)",
+        ("retired-parent", "split:http_status:504"),
+    )
+    con.commit()
+    con.close()
+
+    result = probe_gmgn_collector(db, now=NOW)
+
+    assert result.severity == "ok"
+    assert "3 wallets/1 groups covered" in result.reason
+
+
+def test_collector_probe_uses_exact_export_not_removed_history(tmp_path):
+    db = _make_wallet_db(tmp_path, row_count=0, wallets=2,
+                         coverage_at_ms=(NOW - 5) * 1000)
+    con = sqlite3.connect(db)
+    con.execute(
+        "insert into wallet_coverage values (?, ?, ?)",
+        ("removed", "group-1", (NOW - 3600) * 1000),
+    )
+    con.commit()
+    con.close()
+    export = tmp_path / "watch.txt"
+    export.write_text("covered-0\ncovered-1\n")
+
+    result = probe_gmgn_collector(db, now=NOW, watch_path=export)
+
+    assert result.severity == "ok"
+    assert "2 wallets/1 groups covered" in result.reason
+
+
+def test_collector_probe_fails_when_export_wallet_is_not_covered(tmp_path):
+    db = _make_wallet_db(tmp_path, row_count=0, wallets=1,
+                         coverage_at_ms=(NOW - 5) * 1000)
+    export = tmp_path / "watch.txt"
+    export.write_text("covered-0\nmissing\n")
+
+    result = probe_gmgn_collector(db, now=NOW, watch_path=export)
+
+    assert result.severity == "fail"
+    assert "missing 1 export wallets" in result.reason
+
+
 def test_collector_fails_when_one_wallet_coverage_is_stale(tmp_path):
     db = _make_wallet_db(tmp_path, row_count=0, wallets=3,
                          coverage_at_ms=(NOW - 5) * 1000)

@@ -66,8 +66,10 @@ class Audit:
 
 class Shadow:
     def __init__(self): self.marks = []
-    def mark(self, kind, tok):
-        self.marks.append({"mint": tok.mint, "kind": kind, "f": {}})
+    def mark(self, kind, tok, extra=None):
+        self.marks.append({"mint": tok.mint, "kind": kind,
+                           "f": dict(extra or {})})
+        return self.marks[-1]
 
 
 def make_miner(budget=8):

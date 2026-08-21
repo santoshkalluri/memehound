@@ -25,6 +25,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 
 from memehound.scout import hands_for  # noqa: E402
+from memehound.shadow_store import unique_export_row  # noqa: E402
 
 JOIN_BEFORE_S = 600          # mark may anchor this long before the sell
 JOIN_AFTER_S = 3600          # ...or this long after it
@@ -55,12 +56,15 @@ def full_exits(db_path: str):
 
 def load_marks(path: str):
     by_mint = defaultdict(list)
+    seen_ids = set()
     try:
         with open(path, encoding="utf-8") as fh:
             for ln in fh:
                 try:
                     r = json.loads(ln)
                 except ValueError:
+                    continue
+                if not unique_export_row(r, seen_ids):
                     continue
                 if r.get("p0"):
                     by_mint[r["mint"]].append(r)

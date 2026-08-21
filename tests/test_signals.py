@@ -48,9 +48,12 @@ def test_fresh_green_skips_the_falling_knife(cfg):
     t = Trader(cfg, cfg.data_dir)
     now = time.time()
     for i in range(cfg.copy.min_regime_samples):
-        t.shadow.marks.append({"mint": f"regime{i}", "symbol": "s",
-                               "kind": "fresh-green", "t0": now - i, "p0": 1.0,
-                               "p15": 1.0, "p60": 2.0, "p240": 2.0})
+        mark = t.shadow.mark_price(
+            "fresh-green", f"regime{i}", "s", 1.0)
+        t.shadow.force_outcome(mark, "p60", price=2.0,
+                               observed_at=now + 3600)
+        t.shadow.force_outcome(mark, "p240", price=2.0,
+                               observed_at=now + 14400)
     run = asyncio.get_event_loop_policy().new_event_loop().run_until_complete
     run(t.maybe_fresh_green(tok, 80.0))
     assert not t.positions                    # dipping = no entry

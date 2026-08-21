@@ -36,6 +36,8 @@ import time
 # keep the runtime scorer importable when run as a script from the repo root
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from memehound.shadow_store import unique_export_row  # noqa: E402
+
 FEATURES = ["score", "safety", "mom", "liq", "vol5", "age", "br", "trip",
             "tape", "rug", "src", "whale_net", "large_buyers", "meta", "trend"]
 ENTRY_KINDS = {"green", "fresh-green", "copy-taken", "convergence"}
@@ -63,11 +65,14 @@ def _num(v):
 def load_rows(path):
     """(raw feature dicts, labels, mints) from the shadow evidence file."""
     feats, labels, mints = [], [], []
+    seen_ids = set()
     with open(path, encoding="utf-8") as fh:
         for line in fh:
             try:
                 r = json.loads(line)
             except ValueError:
+                continue
+            if not unique_export_row(r, seen_ids):
                 continue
             if r.get("kind") not in ENTRY_KINDS:
                 continue
