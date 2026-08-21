@@ -32,6 +32,7 @@
     {"name": "memehound-second-chance.timer", "source": "systemd/memehound-second-chance.timer", "expected_state": "enabled"},
     {"name": "memehound-self-audit.service", "source": "systemd/memehound-self-audit.service", "expected_state": "static"},
     {"name": "memehound-self-audit.timer", "source": "systemd/memehound-self-audit.timer", "expected_state": "enabled"},
+    {"name": "memehound-tape.service", "source": "systemd/memehound-tape.service", "expected_state": "enabled"},
     {"name": "memehound-trade-watchdog.service", "source": "systemd/memehound-trade-watchdog.service", "expected_state": "enabled"},
     {"name": "memehound-train-scorer.service", "source": "systemd/memehound-train-scorer.service", "expected_state": "static"},
     {"name": "memehound-train-scorer.timer", "source": "systemd/memehound-train-scorer.timer", "expected_state": "enabled"},

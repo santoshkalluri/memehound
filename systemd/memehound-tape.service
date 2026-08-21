@@ -1,0 +1,18 @@
+[Unit]
+Description=memehound market-cap tape sidecar (the tape, discovery phase 1)
+After=default.target memehound-gmgn-wallet-bridge.service
+Wants=memehound-gmgn-wallet-bridge.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/user/f2/memehound
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/user/f2/memehound/.venv/bin/python -m memehound.mcaptape --loop
+Restart=always
+RestartSec=15
+Nice=5
+StandardOutput=append:/home/user/f2/memehound/data/mcaptape.log
+StandardError=append:/home/user/f2/memehound/data/mcaptape.log
+
+[Install]
+WantedBy=default.target
