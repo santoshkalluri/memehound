@@ -10,11 +10,14 @@ per mint per hour, and never crashes on corrupt state. The EYE fixture
 test is the receipt that the wallet-print tape would have reconstructed
 the launch minute from our own tracked wallets' real recorded trades.
 """
+import asyncio
 import json
+import time
 from pathlib import Path
 
 from memehound.mcaptape import (
-    Births, CallGovernor, TapeStore, WalletTape, trade_to_point)
+    SOL_MINT, Births, CallGovernor, JupPoller, TapeStore, WalletTape,
+    trade_to_point)
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -170,6 +173,74 @@ def test_governor_spent_survives_restart(tmp_path):
     assert g2.spent_today(NOW + 86400) == 0
     p.write_text("{corrupt")                        # bad disk reads as zero
     assert CallGovernor(p, 100).spent_today(NOW) == 0
+
+
+# --------------------------------------------------------------------------
+# jup poller
+# --------------------------------------------------------------------------
+
+def _births(rows=None) -> Births:
+    b = Births.__new__(Births)
+    b.rows = dict(rows or {})
+    b.window_s = 6 * 3600
+    return b
+
+
+def _poller(store, gov, births, calls, prices=1.0, grad_path=None):
+    async def fetch(mints):
+        calls.append(list(mints))
+        return {m: prices for m in mints}
+    return JupPoller(store, gov, births, fetch, grad_path=grad_path)
+
+
+def test_jup_poller_chunks_of_50(tmp_path):
+    s = _store(tmp_path)
+    s.add([(f"M{i:03d}", NOW - 60, 1.0, "wallet") for i in range(120)])
+    gov = CallGovernor(tmp_path / "g.json", 60_000)
+    calls = []
+    res = asyncio.run(_poller(s, gov, _births(), calls).poll(NOW))
+    assert [len(c) for c in calls] == [50, 50, 21]  # 120 hot + SOL
+    assert res["calls"] == 3 and res["shed"] == 0
+    assert gov.spent_today(NOW) == 3
+    assert res["stored"] == 120                     # SOL itself not taped
+    assert s.points("M000")[-1][1:] == (1.0, "jup")
+
+
+def test_jup_poller_sheds_over_cap_never_blocks(tmp_path):
+    s = _store(tmp_path)
+    s.add([(f"M{i:03d}", NOW - 60, 1.0, "wallet") for i in range(120)])
+    # at 15:00 UTC a budget of 2 has accrued 1.33 calls: one chunk fits
+    gov = CallGovernor(tmp_path / "g.json", 2)
+    calls = []
+    t0 = time.monotonic()
+    res = asyncio.run(_poller(s, gov, _births(), calls).poll(NOW))
+    assert time.monotonic() - t0 < 2.0              # shed, not queued
+    assert res["calls"] == 1 and res["shed"] == 71  # 121 targets - 50
+    assert gov.spent_today(NOW) == 1
+
+
+def test_jup_targets_composition(tmp_path):
+    """SOL first; hot tape mints; curve completions; fresh graduations;
+    graduated/near-bond births — dead pre-pool fades stay out (Jupiter
+    cannot price a curve; the heartbeat owns that phase)."""
+    s = _store(tmp_path)
+    s.add([("HOT", NOW - 60, 1.0, "wallet"),
+           ("CRV", NOW - 60, 1.0, "curve")])       # curve pts don't drag jup
+    grad = tmp_path / "graduations.json"
+    grad.write_text(json.dumps({"GRAD": NOW - 120, "GOLD": NOW - 3 * 3600}))
+    births = _births({
+        "BG": {"t0": NOW - 600, "outcome": "graduated", "raised": 85.0},
+        "BN": {"t0": NOW - 600, "outcome": "faded", "raised": 45.0},
+        "BF": {"t0": NOW - 600, "outcome": "faded", "raised": 5.0},
+        "BO": {"t0": NOW - 3 * 3600, "outcome": "graduated", "raised": 85.0},
+    })
+    p = _poller(s, CallGovernor(tmp_path / "g.json", 100), births, [],
+                grad_path=grad)
+    t = p.targets(NOW, extra_hot=["DONE"])
+    assert t[0] == SOL_MINT
+    assert set(t) == {SOL_MINT, "HOT", "DONE", "GRAD", "BG", "BN"}
+    grad.write_text("{corrupt")                     # bad file, not a crash
+    assert "GRAD" not in p.targets(NOW)
 
 
 # --------------------------------------------------------------------------

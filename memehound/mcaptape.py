@@ -348,8 +348,93 @@ class Births:
 
 
 # --------------------------------------------------------------------------
+# component 2 — Jupiter batch poller
+# --------------------------------------------------------------------------
+
+class JupPoller:
+    """Price V3 batches through the injected `fetch` (the runner wires the
+    house sources.jup_prices — keys, pacer, cache). Chunks of 50, one
+    governor call charged per chunk BEFORE it launches; over-cap chunks
+    are shed, never queued."""
+
+    def __init__(self, store: TapeStore, governor: CallGovernor,
+                 births: Births, fetch, grad_path: Path | str | None = None,
+                 batch: int = JUP_BATCH):
+        self.store = store
+        self.gov = governor
+        self.births = births
+        self.fetch = fetch
+        self.grad_path = grad_path
+        self.batch = int(batch)
+
+    def _graduations(self, now: float) -> list[str]:
+        if not self.grad_path:
+            return []
+        try:
+            with open(self.grad_path, encoding="utf-8") as fh:
+                raw = json.load(fh)
+            return [m for m, t in raw.items()
+                    if t and 0 <= now - float(t) <= JUP_BIRTH_WINDOW_S]
+        except (OSError, ValueError, TypeError, AttributeError):
+            return []
+
+    def targets(self, now: float, extra_hot=()) -> list[str]:
+        """SOL first (free house SOL/USD refresh), then hot tape mints,
+        curve completions, fresh graduations, near-bond births. Pre-pool
+        coins are the heartbeat's job — Jupiter cannot price a curve."""
+        births = [
+            m for m, r in self.births.rows.items()
+            if now - r["t0"] <= JUP_BIRTH_WINDOW_S
+            and (r.get("outcome") == "graduated"
+                 or r.get("raised", 0.0) >= NEAR_BOND_SOL)]
+        ordered = ([SOL_MINT]
+                   + sorted(self.store.hot_mints(now - HOT_WINDOW_S))
+                   + list(extra_hot) + self._graduations(now) + births)
+        return list(dict.fromkeys(m for m in ordered if m))
+
+    async def poll(self, now: float | None = None, extra_hot=()) -> dict:
+        now = time.time() if now is None else now
+        mints = self.targets(now, extra_hot)
+        calls = stored = shed = 0
+        for i in range(0, len(mints), self.batch):
+            chunk = mints[i:i + self.batch]
+            if not self.gov.allow(1, now):
+                shed = len(mints) - i
+                break
+            self.gov.spend(1, now)
+            calls += 1
+            res = await self.fetch(chunk) or {}
+            pts = [(m, now, float(px), "jup") for m, px in res.items()
+                   if m in chunk and m != SOL_MINT and px and px > 0]
+            stored += self.store.add(pts)
+        return {"targets": len(mints), "calls": calls,
+                "stored": stored, "shed": shed}
+
+
+# --------------------------------------------------------------------------
 # the runner
 # --------------------------------------------------------------------------
+
+def _wire_jupiter(cfg) -> None:
+    """The house Jupiter lanes, exactly as the standalone nightly wires
+    them (selfaudit.configure_jupiter_for_audit) — keys from config only."""
+    from . import sources as S
+    from .jupiter_priority import (
+        DEVELOPER, FREE_CANDIDATES, FREE_DUST_A, FREE_DUST_B)
+    S.JUPITER_KEY = str(getattr(cfg, "jupiter_key", "") or "")
+    S.JUPITER_KEY_2 = str(getattr(cfg, "jupiter_key_2", "") or "")
+    jcfg = getattr(cfg, "jupiter", object())
+    free_keys = list(getattr(jcfg, "free_keys", []) or [])[:3]
+    free_keys += [""] * (3 - len(free_keys))
+    S.configure_jupiter({
+        DEVELOPER: str(getattr(jcfg, "developer_key", "") or ""),
+        FREE_CANDIDATES: str(free_keys[0] or ""),
+        FREE_DUST_A: str(free_keys[1] or ""),
+        FREE_DUST_B: str(free_keys[2] or ""),
+    }, developer_rps=float(getattr(jcfg, "developer_rps", 9.0)),
+        free_rps=float(getattr(jcfg, "free_rps", 1.0)),
+        max_in_flight=int(getattr(jcfg, "max_in_flight", 16)))
+
 
 def _load_state(path: Path) -> dict:
     try:
@@ -380,8 +465,20 @@ class Runner:
         self.wallet = WalletTape(self.store, data / ADAPTER_FILE,
                                  state.get("adapter"))
         self.births = Births(data / LAUNCHES_FILE)   # always re-seeded
-        self.jup = None          # component 2 (jup_polls) — next commit
-        self.curve = None        # component 3 (curve_heartbeat) — next commit
+        self.jup = None
+        self.curve = None
+        if bool(getattr(tcfg, "jup_polls", False)):
+            _wire_jupiter(cfg)
+            from . import sources as S
+            gov = CallGovernor(data / JUP_SPENT_FILE,
+                               getattr(tcfg, "jup_day_call_budget", 60_000))
+
+            async def fetch(mints):
+                return await S.jup_prices(mints, priority="background")
+
+            self.jup = JupPoller(self.store, gov, self.births, fetch,
+                                 grad_path=data / GRADUATIONS_FILE)
+        # component 3 (curve_heartbeat) — next commit
         self._next_jup = 0.0
         self._next_curve = 0.0
         self._next_prune = float(state.get("next_prune") or 0.0)
