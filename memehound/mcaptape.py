@@ -1,0 +1,480 @@
+"""The tape — a market-cap/price tape for EVERY coin. Discovery phase 1.
+
+2026-08-17: EYE (RmtM…NDYk) resolved "faded" off launch watch at 0.99 SOL
+raised, climbed its bonding curve UNWATCHED for 84 minutes, graduated at
+15:52:18 UTC and ran to a $1.2M market cap inside its first pool minute.
+The bot had no price coverage outside its trending-feed slices and open
+positions, so the launch minute happened to nobody. This sidecar RECORDS
+price, everywhere, cheaply — nothing reads it yet (door-state wiring is a
+later phase), exactly like agbook: a standalone loop over data/, zero app
+touches.
+
+Three sources, one store (data/tape/tape.sqlite, WAL, THIS process the
+only writer; points deduped so rotation replays are harmless):
+
+- wallet prints (src='wallet', rides the master flag — free data): tail
+  data/gmgn_telegram_adapter.jsonl `wallet_trade` rows. Chosen over the
+  alternatives after measuring: gmgn_wallet_bridge appends them ~5s after
+  trade time with sol_amount + token_amount (decisions.jsonl only covers
+  coins the bot acted on; wallet-events.db is the grader's chain-history
+  cache, exact but backfilled on walk cadence, not live). price_usd =
+  sol_amount * SOL/USD / token_amount, SOL/USD the house way
+  (sources.sol_price → Price V3); rows without a SOL leg fall back to the
+  collector's own usd_value print.
+
+- jup polls (src='jup', flag tape.jup_polls): Price V3 batches of 50
+  about every 60s through the HOUSE client (sources.jup_prices — the
+  configured keys, pacer and cache; never a second unthrottled client)
+  over: mints graduated in the last 2h (graduations.json + launches.jsonl
+  births that resolved graduated/near-bond), any mint with a wallet/jup
+  tape point in the last 30 min, and curves the heartbeat saw complete.
+  Pre-pool coins are NOT polled — Jupiter cannot price a curve; the
+  heartbeat owns that phase. Own governor data/tape-jup-spent.json.
+
+- curve heartbeat (src='curve', flag tape.curve_heartbeat): about every
+  5 min, getMultipleAccounts (chunks of 100, rpc.get_accounts_b64) over
+  the bonding curves of pre-pool coins born in the last 6h (launches.jsonl
+  `t0`; curve PDA derived from the mint — launch.curve_address). Reads
+  ride the Alchemy batch key ONLY (config alchemy.batch_url, the
+  regrade-backlog doctrine: refuse to ride the paid primary; the RPC
+  ladder falls to the public node). launch.parse_curve decodes
+  price/raised; an undecodable account degrades to its lamports balance
+  as a raised-SOL proxy (tracked, never priced). Governor
+  data/tape-curve-spent.json.
+
+RE-IGNITION (record-only): a curve flat for >=20 min that then grows
+>=2 SOL within 15 min appends one row to data/tape-reignite.jsonl
+(fsynced, at most 1/mint/hour) — the recorder for the future door-state
+phase. NOTHING consumes it yet.
+
+Budgets are governors, not meters (2026-07-07 doctrine): counters persist
+in their spent files, a restart never refunds the day, and the allowance
+accrues hourly pro-rata with a one-hour headstart (the
+gradegovernor/tape-feed ration shape). Over-cap work is SHED, never
+queued.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import math
+import os
+import sqlite3
+import time
+from datetime import datetime
+from pathlib import Path
+
+from .agbook import Tail
+
+ROOT = Path(__file__).resolve().parents[1]
+DATA = ROOT / "data"
+
+STATE_FILE = "tape-state.json"
+JUP_SPENT_FILE = "tape-jup-spent.json"
+CURVE_SPENT_FILE = "tape-curve-spent.json"
+REIGNITE_FILE = "tape-reignite.jsonl"
+ADAPTER_FILE = "gmgn_telegram_adapter.jsonl"
+LAUNCHES_FILE = "launches.jsonl"
+GRADUATIONS_FILE = "graduations.json"
+
+SOL_MINT = "So11111111111111111111111111111111111111112"
+
+TICK_S = 5.0                    # wallet tail + housekeeping cadence
+JUP_PASS_S = 60.0
+CURVE_PASS_S = 300.0
+PRUNE_EVERY_S = 86_400.0
+STATE_SAVE_S = 30.0
+
+HOT_WINDOW_S = 30 * 60          # tape point this recent keeps a mint polled
+JUP_BIRTH_WINDOW_S = 2 * 3600
+CURVE_BIRTH_WINDOW_S = 6 * 3600
+JUP_BATCH = 50                  # Price V3 protocol batch limit
+CURVE_BATCH = 100               # getMultipleAccounts protocol limit
+NEAR_BOND_SOL = 40.0            # a fade this deep may still graduate soon
+CURVE_COMPLETE_SOL = 60.0       # near-bond curve: give jup a head start
+LAUNCH_SEED_BYTES = 8 * 1024 * 1024   # ~6h of launches.jsonl on first boot
+
+# re-ignition detector (EYE's shape: 78 min dead at 0.99 SOL, then climb)
+FLAT_S = 20 * 60
+FLAT_EPS_SOL = 0.25             # raised range within the flat window
+JUMP_S = 15 * 60
+JUMP_SOL = 2.0
+REIGNITE_COOLDOWN_S = 3600.0
+CURVE_HIST_KEEP = 16            # samples ≈ 80 min at 5-min cadence
+
+
+def _epoch(v, now: float | None = None) -> float:
+    """Adapter rows carry ISO-8601 stamps; fixtures may carry epochs."""
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return float(v)
+    try:
+        return datetime.fromisoformat(str(v)).timestamp()
+    except (TypeError, ValueError):
+        return time.time() if now is None else float(now)
+
+
+# --------------------------------------------------------------------------
+# the store
+# --------------------------------------------------------------------------
+
+class TapeStore:
+    """data/tape/tape.sqlite — points(mint, t, price, src), WAL, ONE writer
+    (this sidecar). The unique index doubles as the (mint, t) lookup index
+    and as the dedupe that makes tail replays after rotation harmless."""
+
+    def __init__(self, path: Path | str):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(str(self.path), timeout=10.0)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=NORMAL")
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS points ("
+            " mint TEXT NOT NULL, t REAL NOT NULL,"
+            " price REAL NOT NULL, src TEXT NOT NULL)")
+        self.db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_points_mint_t"
+            " ON points(mint, t, src, price)")
+        self.db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_points_t ON points(t)")
+        self.db.commit()
+
+    def add(self, points: list[tuple]) -> int:
+        """Insert (mint, t, price, src) rows; exact replays are ignored."""
+        if not points:
+            return 0
+        before = self.db.total_changes
+        self.db.executemany(
+            "INSERT OR IGNORE INTO points (mint, t, price, src)"
+            " VALUES (?, ?, ?, ?)", points)
+        self.db.commit()
+        return self.db.total_changes - before
+
+    def points(self, mint: str, since: float = 0.0) -> list[tuple]:
+        return self.db.execute(
+            "SELECT t, price, src FROM points WHERE mint = ? AND t >= ?"
+            " ORDER BY t", (mint, since)).fetchall()
+
+    def hot_mints(self, since: float,
+                  srcs: tuple = ("wallet", "jup")) -> list[str]:
+        marks = ",".join("?" * len(srcs))
+        return [r[0] for r in self.db.execute(
+            f"SELECT DISTINCT mint FROM points WHERE t >= ?"
+            f" AND src IN ({marks})", (since, *srcs))]
+
+    def prune(self, older_than_t: float) -> int:
+        before = self.db.total_changes
+        self.db.execute("DELETE FROM points WHERE t < ?", (older_than_t,))
+        self.db.commit()
+        return self.db.total_changes - before
+
+    def close(self):
+        try:
+            self.db.close()
+        except Exception:
+            pass
+
+
+# --------------------------------------------------------------------------
+# the governor (house pattern: gradegovernor / feeds ration shape)
+# --------------------------------------------------------------------------
+
+class CallGovernor:
+    """Daily call budget with the house ration: persisted spent file (a
+    restart never refunds the day — 2026-07-07 doctrine), hourly pro-rata
+    accrual through the UTC day with a one-hour headstart. Every read
+    comes straight from disk, so N restarts see one shared day."""
+
+    def __init__(self, path: Path | str, day_budget: int):
+        self.path = str(path)
+        self.day_budget = max(0, int(day_budget or 0))
+
+    @staticmethod
+    def _day_key(now: float) -> str:
+        return time.strftime("%Y-%m-%d", time.gmtime(now))
+
+    def _read(self, now: float) -> dict:
+        try:
+            with open(self.path, encoding="utf-8") as fh:
+                d = json.load(fh)
+            if isinstance(d, dict) and d.get("day") == self._day_key(now):
+                return {"day": d["day"],
+                        "calls": max(0, int(d.get("calls") or 0))}
+        except (OSError, ValueError, TypeError):
+            pass
+        return {"day": self._day_key(now), "calls": 0}
+
+    def _write(self, book: dict) -> None:
+        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(book, fh)
+        os.replace(tmp, self.path)
+
+    def allowed(self, now: float | None = None) -> float:
+        now = time.time() if now is None else now
+        g = time.gmtime(now)
+        utc_s = g.tm_hour * 3600 + g.tm_min * 60 + g.tm_sec
+        return self.day_budget * min(1.0, (utc_s + 3600) / 86400.0)
+
+    def spent_today(self, now: float | None = None) -> int:
+        now = time.time() if now is None else now
+        return self._read(now)["calls"]
+
+    def allow(self, n: int = 1, now: float | None = None) -> bool:
+        now = time.time() if now is None else now
+        return self._read(now)["calls"] + max(0, int(n)) <= self.allowed(now)
+
+    def spend(self, n: int = 1, now: float | None = None) -> None:
+        """Persisted immediately, BEFORE the call lands (bench doctrine)."""
+        now = time.time() if now is None else now
+        book = self._read(now)
+        book["calls"] += max(0, int(n))
+        self._write(book)
+
+
+# --------------------------------------------------------------------------
+# component 1 — wallet-print tape
+# --------------------------------------------------------------------------
+
+def trade_to_point(row: dict, sol_usd: float,
+                   now: float | None = None) -> tuple | None:
+    """One adapter wallet_trade row -> one (mint, t, price, src) point.
+
+    price_usd = sol_amount * SOL/USD / token_amount. A row without a SOL
+    leg (or when SOL/USD is unknown) falls back to the collector's own
+    usd_value print. Unusable rows are None, never a guess."""
+    if not isinstance(row, dict) or row.get("kind") != "wallet_trade":
+        return None
+    mint = row.get("mint") or ""
+    try:
+        tok = float(row.get("token_amount") or 0.0)
+        sol = float(row.get("sol_amount") or 0.0)
+        usd = float(row.get("usd_value") or 0.0)
+    except (TypeError, ValueError):
+        return None
+    if not mint or tok <= 0:
+        return None
+    t = _epoch(row.get("message_at") or row.get("observed_at"), now)
+    if sol > 0 and sol_usd and sol_usd > 0:
+        price = sol * float(sol_usd) / tok
+    elif usd > 0:
+        price = usd / tok
+    else:
+        return None
+    if not math.isfinite(price) or price <= 0:
+        return None
+    return (mint, t, price, "wallet")
+
+
+class WalletTape:
+    """Tails the adapter jsonl with the house Tail (agbook's: byte offset +
+    inode + fingerprint, truncation-aware, replay-over-loss) and turns every
+    wallet_trade row into a tape point. The cursor is persisted by the
+    runner so restarts resume mid-file; replays dedupe in the store."""
+
+    def __init__(self, store: TapeStore, path: Path | str,
+                 cursor: dict | None = None):
+        self.store = store
+        self.tail = Tail(Path(path))
+        if cursor is None:
+            # first boot ever: the 2.7 GB of history is history
+            self.tail.arm_to_eof()
+        else:
+            self.tail.offset = int(cursor.get("offset") or 0)
+            self.tail.inode = cursor.get("inode")
+
+    def drain(self, sol_usd: float, now: float | None = None) -> int:
+        pts = []
+        for row in self.tail.read():
+            p = trade_to_point(row, sol_usd, now)
+            if p is not None:
+                pts.append(p)
+        return self.store.add(pts)
+
+    def cursor(self) -> dict:
+        return {"offset": self.tail.offset, "inode": self.tail.inode}
+
+
+# --------------------------------------------------------------------------
+# births — the shared launches.jsonl tail
+# --------------------------------------------------------------------------
+
+class Births:
+    """Recent births from launches.jsonl. Rows land at OUTCOME time (~15
+    min after t0, feedhealth doctrine) with the real birth in `t0` — so
+    this is the index of coins whose watch RESOLVED, i.e. exactly the
+    coins nobody is watching any more.
+
+    The cursor is NOT persisted on purpose: the window lives in RAM, so a
+    restart must re-read the recent tail (bounded at LAUNCH_SEED_BYTES) to
+    rebuild it — a saved EOF cursor would boot with an empty index and
+    silently skip every birth of the last hours."""
+
+    def __init__(self, path: Path | str, cursor: dict | None = None,
+                 window_s: float = CURVE_BIRTH_WINDOW_S):
+        self.tail = Tail(Path(path))
+        self.window_s = float(window_s)
+        self.rows: dict[str, dict] = {}
+        if cursor is None:
+            try:
+                size = os.stat(path).st_size
+            except OSError:
+                size = 0
+            self.tail.offset = max(0, size - LAUNCH_SEED_BYTES)
+        else:                       # tests: explicit start offset
+            self.tail.offset = int(cursor.get("offset") or 0)
+            self.tail.inode = cursor.get("inode")
+
+    def drain(self, now: float) -> None:
+        for row in self.tail.read():
+            mint = row.get("mint") if isinstance(row, dict) else None
+            t0 = row.get("t0") if isinstance(row, dict) else None
+            if not mint or not t0:
+                continue
+            try:
+                t0 = float(t0)
+            except (TypeError, ValueError):
+                continue
+            if now - t0 > self.window_s:
+                continue
+            self.rows[mint] = {
+                "t0": t0, "outcome": row.get("outcome"),
+                "raised": float(row.get("raised") or 0.0)}
+        if self.rows:
+            self.rows = {m: r for m, r in self.rows.items()
+                         if now - r["t0"] <= self.window_s}
+
+
+# --------------------------------------------------------------------------
+# the runner
+# --------------------------------------------------------------------------
+
+def _load_state(path: Path) -> dict:
+    try:
+        d = json.loads(path.read_text())
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_state(path: Path, state: dict) -> None:
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(state))
+    tmp.replace(path)
+
+
+class Runner:
+    def __init__(self, cfg, data_dir: Path | None = None):
+        tcfg = getattr(cfg, "tape", object())
+        data = data_dir or Path(str(getattr(cfg, "data_dir", "data")))
+        if not data.is_absolute():
+            data = ROOT / data
+        self.data = data
+        self.state_path = data / STATE_FILE
+        state = _load_state(self.state_path)
+        self.store = TapeStore(data / "tape" / "tape.sqlite")
+        self.retention_s = 86_400.0 * float(
+            getattr(tcfg, "retention_days", 14) or 14)
+        self.wallet = WalletTape(self.store, data / ADAPTER_FILE,
+                                 state.get("adapter"))
+        self.births = Births(data / LAUNCHES_FILE)   # always re-seeded
+        self.jup = None          # component 2 (jup_polls) — next commit
+        self.curve = None        # component 3 (curve_heartbeat) — next commit
+        self._next_jup = 0.0
+        self._next_curve = 0.0
+        self._next_prune = float(state.get("next_prune") or 0.0)
+        self._last_save = 0.0
+
+    @staticmethod
+    def _say(msg: str) -> None:
+        print(f"tape: {msg}", flush=True)
+
+    async def _sol_usd(self) -> float:
+        try:
+            from . import sources as S
+            return float(await S.sol_price() or 0.0)
+        except Exception:
+            return 0.0
+
+    def save(self, now: float) -> None:
+        state = {"adapter": self.wallet.cursor(),
+                 "next_prune": self._next_prune, "saved_at": now}
+        if self.curve is not None:
+            state["curve"] = self.curve.state
+        _save_state(self.state_path, state)
+        self._last_save = now
+
+    async def pass_once(self, now: float | None = None) -> None:
+        now = time.time() if now is None else now
+        sol = await self._sol_usd()
+        n = self.wallet.drain(sol, now)
+        if n:
+            self._say(f"{n} wallet prints")
+        if self.jup is not None and now >= self._next_jup:
+            self._next_jup = now + JUP_PASS_S
+            self.births.drain(now)
+            extra = self.curve.completed(now) if self.curve else ()
+            res = await self.jup.poll(now, extra_hot=extra)
+            self._say(f"jup {res['stored']} pts / {res['targets']} targets"
+                      f" ({res['calls']} calls, shed {res['shed']})")
+        if self.curve is not None and now >= self._next_curve:
+            self._next_curve = now + CURVE_PASS_S
+            self.births.drain(now)
+            res = await self.curve.beat(now, sol)
+            self._say(f"curve {res['stored']} pts / {res['targets']} curves"
+                      f" ({res['calls']} calls, shed {res['shed']},"
+                      f" reignites {res['reignites']})")
+        if now >= self._next_prune:
+            self._next_prune = now + PRUNE_EVERY_S
+            gone = self.store.prune(now - self.retention_s)
+            self._say(f"pruned {gone} points past retention")
+        if now - self._last_save >= STATE_SAVE_S:
+            self.save(now)
+
+
+async def _run(args) -> int:
+    from . import config as mh_config
+    cfg = mh_config.load(args.config)
+    while not bool(getattr(getattr(cfg, "tape", object()),
+                           "enabled", False)):
+        print("tape: disabled (config tape.enabled) — idle", flush=True)
+        if not args.loop:
+            return 0
+        await asyncio.sleep(60.0)
+        cfg = mh_config.load(args.config)
+    runner = Runner(cfg)
+    print("tape: recording (jup="
+          f"{'on' if runner.jup else 'off'}, curve="
+          f"{'on' if runner.curve else 'off'})", flush=True)
+    try:
+        while True:
+            await runner.pass_once()
+            if not args.loop:
+                break
+            await asyncio.sleep(args.interval)
+    finally:
+        runner.save(time.time())
+        runner.store.close()
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="python -m memehound.mcaptape",
+        description="The tape — market-cap/price recorder sidecar."
+                    " Reads data/ feeds, writes data/tape/tape.sqlite;"
+                    " trades nothing, decides nothing.")
+    ap.add_argument("--loop", action="store_true", help="run forever (service)")
+    ap.add_argument("--interval", type=float, default=TICK_S)
+    ap.add_argument("--config", default=str(ROOT / "config.yaml"))
+    args = ap.parse_args(argv)
+    try:
+        return asyncio.run(_run(args))
+    except KeyboardInterrupt:
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

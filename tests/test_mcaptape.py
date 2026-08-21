@@ -1,0 +1,224 @@
+"""The tape (mcaptape) — market-cap/price recorder sidecar, phase 1.
+
+The 2026-08-17 incident: EYE faded off launch watch at 0.99 SOL, climbed
+its curve unwatched for 84 minutes, graduated and ran to $1.2M inside a
+minute the bot never saw. These tests pin the recorder's contract: the
+store dedupes replays and prunes on retention; tail cursors survive
+restarts and rotation; the governors are restart-proof and shed instead
+of blocking; the re-ignition detector fires on flat-then-jump only, once
+per mint per hour, and never crashes on corrupt state. The EYE fixture
+test is the receipt that the wallet-print tape would have reconstructed
+the launch minute from our own tracked wallets' real recorded trades.
+"""
+import json
+from pathlib import Path
+
+from memehound.mcaptape import (
+    Births, CallGovernor, TapeStore, WalletTape, trade_to_point)
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+# 2026-08-17 00:00:00 UTC — a known UTC midnight for governor math
+MIDNIGHT = 1_786_924_800.0
+NOW = MIDNIGHT + 15 * 3600
+
+
+def _store(tmp_path) -> TapeStore:
+    return TapeStore(tmp_path / "tape" / "tape.sqlite")
+
+
+def _trade_line(mint, sol, tok, t) -> str:
+    return json.dumps({"kind": "wallet_trade", "mint": mint,
+                       "sol_amount": sol, "token_amount": tok,
+                       "message_at": t}) + "\n"
+
+
+# --------------------------------------------------------------------------
+# store
+# --------------------------------------------------------------------------
+
+def test_store_write_read_prune(tmp_path):
+    s = _store(tmp_path)
+    s.add([("M1", NOW - 20 * 86400, 1.0, "wallet"),
+           ("M1", NOW - 10, 2.0, "jup"),
+           ("M2", NOW - 5, 3.0, "curve")])
+    assert [p[1] for p in s.points("M1")] == [1.0, 2.0]
+    assert s.prune(NOW - 14 * 86400) == 1          # only the 20-day point
+    assert [p[1] for p in s.points("M1")] == [2.0]
+    assert s.points("M2") == [(NOW - 5, 3.0, "curve")]
+
+
+def test_store_dedupes_exact_replays(tmp_path):
+    """Rotation/truncation replays re-insert the same points — the unique
+    index absorbs them so replay-over-loss tailing stays free."""
+    s = _store(tmp_path)
+    pts = [("M1", NOW, 1.5, "wallet"), ("M1", NOW, 1.6, "wallet")]
+    assert s.add(pts) == 2                          # same second, distinct
+    assert s.add(pts) == 0                          # exact replay ignored
+    assert len(s.points("M1")) == 2
+
+
+def test_store_hot_mints_filters_window_and_src(tmp_path):
+    s = _store(tmp_path)
+    s.add([("HOT", NOW - 60, 1.0, "wallet"),
+           ("OLD", NOW - 7200, 1.0, "wallet"),
+           ("CRV", NOW - 60, 1.0, "curve")])
+    assert s.hot_mints(NOW - 1800) == ["HOT"]
+
+
+# --------------------------------------------------------------------------
+# wallet-print tape
+# --------------------------------------------------------------------------
+
+def test_trade_to_point_price_math():
+    row = {"kind": "wallet_trade", "mint": "M", "sol_amount": 2.0,
+           "token_amount": 100_000.0, "usd_value": 152.0,
+           "message_at": "2026-08-17T15:52:24+00:00"}
+    mint, t, price, src = trade_to_point(row, 76.0)
+    assert (mint, src) == ("M", "wallet")
+    assert abs(t - 1786981944.0) < 1e-6            # ISO stamp parsed
+    assert abs(price - 2.0 * 76.0 / 100_000.0) < 1e-12
+    # no SOL/USD -> the collector's own usd print
+    _, _, p2, _ = trade_to_point(row, 0.0)
+    assert abs(p2 - 152.0 / 100_000.0) < 1e-12
+    # unusable rows are None, never a guess
+    assert trade_to_point({"kind": "nope"}, 76.0) is None
+    assert trade_to_point(dict(row, token_amount=0), 76.0) is None
+    assert trade_to_point(dict(row, mint=""), 76.0) is None
+    assert trade_to_point(
+        dict(row, sol_amount=0, usd_value=0), 76.0) is None
+
+
+def test_wallet_cursor_survives_restart(tmp_path):
+    f = tmp_path / "adapter.jsonl"
+    f.write_text(_trade_line("M1", 1.0, 1000.0, NOW)
+                 + _trade_line("M2", 1.0, 1000.0, NOW))
+    s = _store(tmp_path)
+    wt = WalletTape(s, f, cursor={})
+    assert wt.drain(76.0, NOW) == 2
+    cur = wt.cursor()
+    f.open("a").write(_trade_line("M3", 1.0, 1000.0, NOW + 1))
+    wt2 = WalletTape(s, f, cursor=cur)              # "restart"
+    assert wt2.drain(76.0, NOW) == 1                # only the new row
+    wt3 = WalletTape(s, f, cursor=wt2.cursor())     # restart, nothing new
+    assert wt3.drain(76.0, NOW) == 0
+
+
+def test_wallet_first_boot_arms_to_eof(tmp_path):
+    """cursor=None is the first boot ever: the backlog is history, not
+    prints — only rows appended AFTER the arm are taped."""
+    f = tmp_path / "adapter.jsonl"
+    f.write_text(_trade_line("OLD", 1.0, 1000.0, NOW - 3600))
+    s = _store(tmp_path)
+    wt = WalletTape(s, f, cursor=None)
+    assert wt.drain(76.0, NOW) == 0
+    f.open("a").write(_trade_line("NEW", 1.0, 1000.0, NOW))
+    assert wt.drain(76.0, NOW) == 1
+
+
+def test_wallet_tail_tolerates_rotation_and_rewrite(tmp_path):
+    f = tmp_path / "adapter.jsonl"
+    a = _trade_line("M1", 1.0, 1000.0, NOW)
+    b = _trade_line("M2", 1.0, 1000.0, NOW)
+    f.write_text(a + b)
+    s = _store(tmp_path)
+    wt = WalletTape(s, f, cursor={})
+    assert wt.drain(76.0, NOW) == 2
+    # rotation: file renamed away, a NEW file appears -> read it from 0
+    f.rename(tmp_path / "adapter.jsonl.old")
+    f.write_text(_trade_line("M3", 1.0, 1000.0, NOW + 1))
+    assert wt.drain(76.0, NOW) == 1
+    # in-place rewrite past the offset: replay from 0, store dedupes
+    f.write_text(_trade_line("M4", 1.0, 1000.0, NOW + 2)
+                 + _trade_line("M3", 1.0, 1000.0, NOW + 1))
+    assert wt.drain(76.0, NOW) == 1                 # only M4 is new
+    assert all(s.points(m) for m in ("M1", "M2", "M3", "M4"))
+
+
+# --------------------------------------------------------------------------
+# governor
+# --------------------------------------------------------------------------
+
+def test_governor_cap_enforced(tmp_path):
+    g = CallGovernor(tmp_path / "spent.json", 3)
+    late = MIDNIGHT + 23 * 3600                     # ration fully accrued
+    assert g.allow(3, late)
+    g.spend(3, late)
+    assert not g.allow(1, late)
+
+
+def test_governor_hourly_ration(tmp_path):
+    """The allowance accrues pro-rata through the UTC day with a one-hour
+    headstart — bursts shed instead of the tail hours going dark."""
+    g = CallGovernor(tmp_path / "spent.json", 2400)
+    at_0030 = MIDNIGHT + 1800
+    assert g.allowed(at_0030) == 2400 * (1800 + 3600) / 86400   # 150
+    assert g.allow(150, at_0030)
+    assert not g.allow(151, at_0030)
+    g.spend(150, at_0030)
+    assert not g.allow(1, at_0030)
+    assert g.allow(90, MIDNIGHT + 2 * 3600)         # the day re-accrues
+
+
+def test_governor_spent_survives_restart(tmp_path):
+    """Governor doctrine since the 2026-07-07 burn: a restart never
+    refunds the day; a new UTC day starts a fresh book."""
+    p = tmp_path / "spent.json"
+    CallGovernor(p, 100).spend(60, NOW)
+    g2 = CallGovernor(p, 100)                       # "restart"
+    assert g2.spent_today(NOW) == 60
+    assert g2.spent_today(NOW + 86400) == 0
+    p.write_text("{corrupt")                        # bad disk reads as zero
+    assert CallGovernor(p, 100).spent_today(NOW) == 0
+
+
+# --------------------------------------------------------------------------
+# births tail
+# --------------------------------------------------------------------------
+
+def test_births_window_and_restart_reseed(tmp_path):
+    f = tmp_path / "launches.jsonl"
+    f.write_text(
+        json.dumps({"t": NOW - 7 * 3600, "t0": NOW - 8 * 3600,
+                    "mint": "OLD", "outcome": "faded", "raised": 1.0}) + "\n"
+        + json.dumps({"t": NOW - 600, "t0": NOW - 1500, "mint": "YNG",
+                      "outcome": "faded", "raised": 0.9}) + "\n")
+    b = Births(f, cursor={})
+    b.drain(NOW)
+    assert set(b.rows) == {"YNG"}                   # 8h-old birth is out
+    with f.open("a") as fh:
+        fh.write(json.dumps({"t": NOW, "t0": NOW - 900, "mint": "NEW",
+                             "outcome": "rugged", "raised": 2.0}) + "\n")
+    b2 = Births(f)                                  # restart: re-seeds the
+    b2.drain(NOW)                                   # window, never boots
+    assert set(b2.rows) == {"YNG", "NEW"}           # with an empty index
+
+
+# --------------------------------------------------------------------------
+# THE EYE FIXTURE — the receipt
+# --------------------------------------------------------------------------
+
+def test_eye_launch_minute_reconstructed_from_wallet_prints(tmp_path):
+    """Feed EYE's real recorded tracked-wallet trades (wallet-events.db,
+    reshaped to the live adapter contract) through the wallet-print
+    component: the tape's first point lands within seconds of the pool
+    open (1786981945) at the real recorded open print ~$0.00085/token
+    (~$850k mcap — the pool opened gapped above the $0.00018 graduation
+    price), and a later point inside the window is >=5x the first. The
+    bot's first live sight of EYE was the $1.2M peak; the tape would have
+    had the whole climb."""
+    fx = json.loads((FIXTURES / "eye_wallet_trades.json").read_text())
+    f = tmp_path / "adapter.jsonl"
+    f.write_text("".join(json.dumps(r) + "\n" for r in fx["rows"]))
+    s = _store(tmp_path)
+    wt = WalletTape(s, f, cursor={})
+    assert wt.drain(fx["sol_usd"]) == len(fx["rows"]) == 12
+    pts = s.points(fx["mint"])
+    first_t, first_price, src = pts[0]
+    assert src == "wallet"
+    assert abs(first_t - fx["pool_open_t"]) <= 5    # seconds off pool open
+    assert 0.00085 * 0.7 <= first_price <= 0.00085 * 1.3
+    late = [p for p in pts if p[0] <= 1786982400]
+    assert max(p[1] for p in late) >= 5.0 * first_price
+    # and the climb is inside ONE minute-scale window, not a later era
+    assert late[-1][0] - first_t <= 455

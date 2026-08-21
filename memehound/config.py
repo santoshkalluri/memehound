@@ -899,6 +899,25 @@ DEFAULTS = {
         "soft_alert_cap_h": 6,      # quiet-ledger alert at most once per 6h
         "service": "memehound.service",
     },
+    "tape": {                   # the market-cap/price tape sidecar
+                                # (mcaptape.py, memehound-tape.service).
+                                # 2026-08-17: EYE faded off launch watch at
+                                # 0.99 SOL, climbed its curve UNWATCHED for
+                                # 84 min, graduated and ran $180k->$1.2M in
+                                # its first pool minute — zero price
+                                # coverage outside trending slices + open
+                                # positions. Discovery phase 1: RECORD
+                                # ONLY; nothing reads the tape yet.
+        "enabled": False,           # master: the sidecar idles when off
+        "jup_polls": False,         # Price V3 batches (50/call, ~60s) over
+                                    # fresh graduations + hot tape mints
+        "curve_heartbeat": False,   # bonding-curve reads (100/call, ~5 min)
+                                    # over pre-pool births; alchemy.batch_url
+                                    # only — empty key = heartbeat idle
+        "jup_day_call_budget": 60_000,    # data/tape-jup-spent.json
+        "curve_day_call_budget": 8_000,   # data/tape-curve-spent.json
+        "retention_days": 14,       # tape.sqlite prune horizon
+    },
     "live_trading": False,
     "tracked_wallets": [],
 }
