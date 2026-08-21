@@ -25,11 +25,14 @@ only writer; points deduped so rotation replays are harmless):
 - jup polls (src='jup', flag tape.jup_polls): Price V3 batches of 50
   about every 60s through the HOUSE client (sources.jup_prices — the
   configured keys, pacer and cache; never a second unthrottled client)
-  over: mints graduated in the last 2h (graduations.json + launches.jsonl
-  births that resolved graduated/near-bond), any mint with a wallet/jup
-  tape point in the last 30 min, and curves the heartbeat saw complete.
-  Pre-pool coins are NOT polled — Jupiter cannot price a curve; the
-  heartbeat owns that phase. Own governor data/tape-jup-spent.json.
+  over, in shed order LAST to FIRST: mints with a WALLET print in the
+  last 30 min (jup points never extend hotness — one poll must not make
+  the next), then births that resolved graduated/near-bond, fresh
+  graduations.json stamps, curves the heartbeat saw complete, SOL. The
+  launch minute is polled before the hot backlog, so the ration sheds
+  stale mints first. Pre-pool coins are NOT polled — Jupiter cannot
+  price a curve; the heartbeat owns that phase. Own governor
+  data/tape-jup-spent.json (SOL/USD refreshes are charged there too).
 
 - curve heartbeat (src='curve', flag tape.curve_heartbeat): about every
   5 min, getMultipleAccounts (chunks of 100, rpc.get_accounts_b64) over
@@ -157,7 +160,11 @@ class TapeStore:
             " ORDER BY t", (mint, since)).fetchall()
 
     def hot_mints(self, since: float,
-                  srcs: tuple = ("wallet", "jup")) -> list[str]:
+                  srcs: tuple = ("wallet",)) -> list[str]:
+        """Mints with a recent point from `srcs`. Default is WALLET ONLY:
+        a jup point must never extend hotness, or one poll makes the next
+        poll — the set only grows and the governor saturates on stale
+        coins (validator finding 2026-08-21)."""
         marks = ",".join("?" * len(srcs))
         return [r[0] for r in self.db.execute(
             f"SELECT DISTINCT mint FROM points WHERE t >= ?"
@@ -379,17 +386,22 @@ class JupPoller:
             return []
 
     def targets(self, now: float, extra_hot=()) -> list[str]:
-        """SOL first (free house SOL/USD refresh), then hot tape mints,
-        curve completions, fresh graduations, near-bond births. Pre-pool
-        coins are the heartbeat's job — Jupiter cannot price a curve."""
+        """Launch-minute coverage FIRST, hot backlog LAST: SOL (free house
+        SOL/USD refresh), curve completions, fresh graduations, near-bond
+        births — then mints with a wallet print in the last 30 min. When
+        the ration bites, the shed falls on stale hot mints, never on the
+        EYE-class first pool minute (validator finding 2026-08-21).
+        Hotness is wallet-print-only with the 30-min max age — a jup point
+        never extends it. Pre-pool coins are the heartbeat's job."""
         births = [
             m for m, r in self.births.rows.items()
             if now - r["t0"] <= JUP_BIRTH_WINDOW_S
             and (r.get("outcome") == "graduated"
                  or r.get("raised", 0.0) >= NEAR_BOND_SOL)]
-        ordered = ([SOL_MINT]
-                   + sorted(self.store.hot_mints(now - HOT_WINDOW_S))
-                   + list(extra_hot) + self._graduations(now) + births)
+        ordered = ([SOL_MINT] + list(extra_hot) + self._graduations(now)
+                   + births
+                   + sorted(self.store.hot_mints(now - HOT_WINDOW_S,
+                                                 ("wallet",))))
         return list(dict.fromkeys(m for m in ordered if m))
 
     async def poll(self, now: float | None = None, extra_hot=()) -> dict:
@@ -610,8 +622,8 @@ def _curve_reader(cfg, say):
     url = str(getattr(getattr(cfg, "alchemy", None), "batch_url", "") or "")
     if not url:
         return None
-    from .rpc import RPC
-    return RPC(url, say=say).get_accounts_b64
+    from .rpc import Rpc
+    return Rpc(url, say=say).get_accounts_b64
 
 
 def _load_state(path: Path) -> dict:

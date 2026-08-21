@@ -15,11 +15,12 @@ import base64
 import json
 import struct
 import time
+import types
 from pathlib import Path
 
 from memehound.mcaptape import (
-    SOL_MINT, Births, CallGovernor, CurveHeartbeat, JupPoller, TapeStore,
-    WalletTape, trade_to_point)
+    SOL_MINT, Births, CallGovernor, CurveHeartbeat, JupPoller, Runner,
+    TapeStore, WalletTape, trade_to_point)
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -402,6 +403,115 @@ def test_births_window_and_restart_reseed(tmp_path):
     b2 = Births(f)                                  # restart: re-seeds the
     b2.drain(NOW)                                   # window, never boots
     assert set(b2.rows) == {"YNG", "NEW"}           # with an empty index
+
+
+# --------------------------------------------------------------------------
+# hot-set discipline (adversarial validation 2026-08-21)
+# --------------------------------------------------------------------------
+
+def test_hot_mint_ages_out_without_wallet_prints(tmp_path):
+    """One wallet print keeps a mint polled for 30 minutes and NOT ONE
+    pass more: jup's own points never extend hotness (the immortal-hot-set
+    feedback loop the validator found — one poll must not make the next)."""
+    s = _store(tmp_path)
+    s.add([("MINT_X", NOW - 60, 1.0, "wallet")])
+    gov = CallGovernor(tmp_path / "g.json", 1_000_000)
+    calls = []
+    p = _poller(s, gov, _births(), calls, prices=0.002)
+    for k in range(40):                              # 40 min of 60s passes
+        asyncio.run(p.poll(NOW + k * 60))
+    polled = sum("MINT_X" in c for c in calls)
+    assert 0 < polled <= 30                          # hot ~29 min, then cold
+    assert "MINT_X" not in p.targets(NOW + 40 * 60)
+    # the jup points it earned while hot are stored — and did not re-heat
+    assert any(src == "jup" for _, _, src in s.points("MINT_X"))
+
+
+def test_fresh_graduation_polls_before_stale_hot_backlog(tmp_path):
+    """Launch-minute coverage is chunk ONE; when the ration bites, the
+    shed falls on the stale hot backlog — a fresh graduation is never the
+    thing the governor starves (the EYE class is the tape's purpose)."""
+    s = _store(tmp_path)
+    s.add([(f"AAA{i:04d}", NOW - 60, 1.0, "wallet") for i in range(150)])
+    grad = tmp_path / "graduations.json"
+    grad.write_text(json.dumps({"ZZZ_FRESH_GRAD": NOW - 120}))
+    gov = CallGovernor(tmp_path / "g.json", 3)       # 15:00 UTC: 2 accrued
+    calls = []
+    p = _poller(s, gov, _births(), calls, grad_path=grad)
+    res = asyncio.run(p.poll(NOW))
+    assert res["shed"] > 0
+    assert "ZZZ_FRESH_GRAD" in calls[0]              # polled first, ahead of
+    assert calls[0][0] == SOL_MINT                   # ...all 150 hot mints
+    flat = {m for c in calls for m in c}
+    unpolled = set(p.targets(NOW)) - flat
+    assert unpolled and all(m.startswith("AAA") for m in unpolled)
+
+
+# --------------------------------------------------------------------------
+# the runner, flags on (adversarial validation 2026-08-21: the Rpc import
+# bug crash-looped curve init — dead-code-at-init can never ship again)
+# --------------------------------------------------------------------------
+
+EYE_MINT = "RmtMAYVTTFv2iK9muMrXEoAnSSsZPPgRPbqZCKwNDYk"
+
+
+def _runner_cfg(tmp_path, **tape_kw):
+    tape = dict(enabled=True, jup_polls=False, curve_heartbeat=False,
+                jup_day_call_budget=60_000, curve_day_call_budget=8_000,
+                retention_days=14)
+    tape.update(tape_kw)
+    return types.SimpleNamespace(
+        tape=types.SimpleNamespace(**tape),
+        data_dir=str(tmp_path),
+        alchemy=types.SimpleNamespace(batch_url="https://alchemy.invalid/k"),
+        jupiter_key="", jupiter_key_2="",
+        jupiter=types.SimpleNamespace(free_keys=[], developer_key="",
+                                      developer_rps=9.0, free_rps=1.0,
+                                      max_in_flight=16))
+
+
+def test_runner_all_flags_on_boots_and_records(tmp_path, monkeypatch,
+                                               capsys):
+    """Runner with EVERY flag on constructs and one pass records from all
+    three sources (network mocked). This is the regression fence for the
+    2026-08-21 blocker: `from .rpc import RPC` (the class is Rpc) made the
+    curve heartbeat crash-loop the moment its flag went on — init paths
+    must be executed, not just imported."""
+    import memehound.rpc as R
+    import memehound.sources as S
+
+    async def fake_sol():
+        return 76.16
+
+    async def fake_prices(mints, **kw):
+        return {m: 0.002 for m in mints}
+
+    async def fake_accounts(self, pubkeys):
+        return [_curve_account(5 * 10 ** 9) for _ in pubkeys]
+
+    monkeypatch.setattr(S, "sol_price", fake_sol)
+    monkeypatch.setattr(S, "jup_prices", fake_prices)
+    monkeypatch.setattr(R.Rpc, "get_accounts_b64", fake_accounts)
+    (tmp_path / "gmgn_telegram_adapter.jsonl").write_text("")
+    (tmp_path / "launches.jsonl").write_text(json.dumps(
+        {"mint": EYE_MINT, "t0": NOW - 1800, "t": NOW - 900,
+         "outcome": "faded", "raised": 1.0}) + "\n")
+    (tmp_path / "graduations.json").write_text(
+        json.dumps({EYE_MINT: NOW - 120}))
+    r = Runner(_runner_cfg(tmp_path, jup_polls=True, curve_heartbeat=True),
+               data_dir=tmp_path)
+    assert r.jup is not None and r.curve is not None
+    with (tmp_path / "gmgn_telegram_adapter.jsonl").open("a") as fh:
+        fh.write(_trade_line(EYE_MINT, 1.0, 500_000.0, NOW))
+    asyncio.run(r.pass_once(NOW))
+    srcs = {src for _, _, src in r.store.points(EYE_MINT)}
+    assert srcs == {"wallet", "jup", "curve"}
+    assert "PASS DEGRADED" not in capsys.readouterr().out
+    assert json.loads(
+        (tmp_path / "tape-jup-spent.json").read_text())["calls"] >= 1
+    assert json.loads(
+        (tmp_path / "tape-curve-spent.json").read_text())["calls"] >= 1
+    r.store.close()
 
 
 # --------------------------------------------------------------------------
