@@ -884,6 +884,21 @@ DEFAULTS = {
         "floor_hours": 48,          # floor_hours books dead at market.
                                     # Placeholders — pending mcap study tunes.
     },
+    "pulsecheck": {             # external job-liveness watchdog
+                                # (pulsecheck.py, memehound-pulse.timer).
+                                # 2026-08-17: disk-full killed scan_loop and
+                                # the process stayed "active" for 3 days
+                                # while every job artifact froze. Thresholds
+                                # sized against the writers' cadence:
+        "radar_stale_min": 10,      # scanner rewrites radar.json every ~45s
+        "state_stale_min": 15,      # trader_state.json saves continuously
+        "ledger_quiet_h": 12,       # SOFT warn only: newest close row age
+                                    # (a bear market may honestly not trade)
+        "restart_cap_min": 60,      # at most one auto-restart per hour;
+                                    # capped runs alarm but do not restart
+        "soft_alert_cap_h": 6,      # quiet-ledger alert at most once per 6h
+        "service": "memehound.service",
+    },
     "live_trading": False,
     "tracked_wallets": [],
 }

@@ -1,0 +1,7 @@
+[Unit]
+Description=memehound pulse: job-liveness check (artifact freshness, not process liveness)
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/user/f2/memehound
+ExecStart=/home/user/f2/memehound/.venv/bin/python -m memehound.pulsecheck

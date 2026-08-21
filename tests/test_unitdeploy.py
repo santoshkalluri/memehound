@@ -82,11 +82,13 @@ def test_live_manifest_has_one_canonical_source_for_intended_units():
     specs = load_manifest(REPO / "systemd/units-manifest.json", REPO)
     names = {spec.name for spec in specs}
     states = {spec.name: spec.expected_state for spec in specs}
-    assert len(specs) == 41
+    assert len(specs) == 43
     assert "memehound.service" in names
     assert states["memehound-dune-pull.service"] == "disabled"
     assert "gmgn-wallet.service" in names
     assert "memehound-unit-drift.timer" in names
+    assert "memehound-pulse.timer" in names
+    assert states["memehound-pulse.service"] == "static"
     assert "memehound-v2-warden.service" not in names
     assert "gmgn-x-cdp.service" not in names
     assert all((REPO / spec.source).is_file() for spec in specs)

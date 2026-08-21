@@ -1,0 +1,10 @@
+[Unit]
+Description=Check memehound job liveness every five minutes (the 2026-08-17 zombie ran 3 days unseen)
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -205,6 +205,27 @@ COLOR_ALERT = 0xE67E22          # orange: insider-flow warning on a held coin
 def embed_alert(row: dict) -> dict | None:
     """An alert-tail row (data/discord-alerts.jsonl): insider-flow warning
     or a mooner flag."""
+    if row.get("kind") == "pulse":
+        detail = row.get("detail") or {}
+        lines = [f"`{name}`: {detail.get(name) or 'failed'}"
+                 for name in (row.get("failures") or [])]
+        action = str(row.get("action") or "")
+        lines.append("**" + {
+            "restart": "daemon restarted automatically",
+            "restart-failed": "automatic restart FAILED — operator needed",
+            "restart-capped": "restart cap hit (1/hour) — NOT restarted; "
+                              "operator needed",
+            "alert-only": "warn-only check; no restart",
+        }.get(action, action or "no action") + "**")
+        if row.get("status") == "soft":
+            return {"title": "PULSE — QUIET LEDGER",
+                    "color": COLOR_ALERT,
+                    "description": _clip("\n".join(lines), EMBED_DESC),
+                    "fields": []}
+        return {"title": "PULSE — DAEMON JOB DEAD",
+                "color": COLOR_LOSS,
+                "description": _clip("\n".join(lines), EMBED_DESC),
+                "fields": []}
     if row.get("kind") == "mooner-flag":
         sym = row.get("symbol") or (row.get("mint") or "?")[:8]
         mint = row.get("mint") or ""
