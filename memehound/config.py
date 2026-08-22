@@ -938,6 +938,11 @@ DEFAULTS = {
         "curve_heartbeat": False,   # bonding-curve reads (100/call, ~5 min)
                                     # over pre-pool births; alchemy.batch_url
                                     # only — empty key = heartbeat idle
+        "ear_mentions": False,      # jup-poll the coins the ears NAME
+                                    # (adapter mentions + ag-alerts):
+                                    # <60min = every pass, <24h = every
+                                    # 10th, capped 2,000, mention-time
+                                    # only; rides the same jup budget
         "jup_day_call_budget": 60_000,    # data/tape-jup-spent.json
         "curve_day_call_budget": 8_000,   # data/tape-curve-spent.json
         "retention_days": 14,       # tape.sqlite prune horizon

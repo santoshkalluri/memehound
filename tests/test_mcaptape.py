@@ -19,8 +19,8 @@ import types
 from pathlib import Path
 
 from memehound.mcaptape import (
-    SOL_MINT, Births, CallGovernor, CurveHeartbeat, JupPoller, Runner,
-    TapeStore, WalletTape, trade_to_point)
+    SOL_MINT, Births, CallGovernor, CurveHeartbeat, EarBook, EarFeed,
+    JupPoller, Runner, TapeStore, WalletTape, ear_mention, trade_to_point)
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -189,11 +189,13 @@ def _births(rows=None) -> Births:
     return b
 
 
-def _poller(store, gov, births, calls, prices=1.0, grad_path=None):
+def _poller(store, gov, births, calls, prices=1.0, grad_path=None,
+            ears=None):
     async def fetch(mints):
         calls.append(list(mints))
         return {m: prices for m in mints}
-    return JupPoller(store, gov, births, fetch, grad_path=grad_path)
+    return JupPoller(store, gov, births, fetch, grad_path=grad_path,
+                     ears=ears)
 
 
 def test_jup_poller_chunks_of_50(tmp_path):
@@ -512,6 +514,151 @@ def test_runner_all_flags_on_boots_and_records(tmp_path, monkeypatch,
     assert json.loads(
         (tmp_path / "tape-curve-spent.json").read_text())["calls"] >= 1
     r.store.close()
+
+
+# --------------------------------------------------------------------------
+# ear mentions (2026-08-22: a KOL-called coin ran $119k->$376k in 11 min
+# with ZERO tape points — the coins our ears name join the poll set)
+# --------------------------------------------------------------------------
+
+M_A, M_B, M_C = "A" * 40, "B" * 40, "C" * 40
+
+
+def test_ear_membership_from_both_feeds(tmp_path):
+    """Adapter mention rows (kind null, telegram feed_kinds) and ag-alerts
+    rows both note mentions; wallet_trade rows and garbage mints never
+    do — trades are prints, not mentions."""
+    s = _store(tmp_path)
+    ears = EarBook()
+    f = tmp_path / "adapter.jsonl"
+    f.write_text(
+        json.dumps({"kind": None, "mint": M_A, "symbol": "Teddy",
+                    "feed_kind": "telegram_forum_topic",
+                    "message_at": NOW - 100}) + "\n"
+        + _trade_line(M_B, 1.0, 1000.0, NOW - 50)     # a PRINT, not an ear
+        + json.dumps({"kind": None, "mint": "not-a-mint",
+                      "message_at": NOW - 10}) + "\n")
+    wt = WalletTape(s, f, cursor={})
+    assert wt.drain(76.0, NOW, ears=ears) == 1        # the trade still tapes
+    assert set(ears.mentions) == {M_A}
+    ag = tmp_path / "ag.jsonl"
+    ag.write_text(json.dumps({"alert_type": "new_mints", "mint": M_C,
+                              "t": NOW - 200}) + "\n")
+    ef = EarFeed(ag, ears, cursor={})
+    assert ef.drain(NOW) == 1
+    assert set(ears.mentions) == {M_A, M_C}
+    # future stamps clamp to now — a clock-skewed mention can't pin itself
+    assert ear_mention({"kind": None, "mint": M_B,
+                        "message_at": NOW + 9999}, NOW) == (M_B, NOW)
+
+
+def test_ear_cadence_tiers(tmp_path):
+    """Named within the hour: every pass. Within the day: every 10th pass
+    only, at the very end of the target order."""
+    s = _store(tmp_path)
+    ears = EarBook()
+    ears.note(M_A, NOW - 600)                         # hot
+    ears.note(M_B, NOW - 7200)                        # warm
+    calls = []
+    p = _poller(s, CallGovernor(tmp_path / "g.json", 1_000_000),
+                _births(), calls, ears=ears)
+    for k in range(10):
+        asyncio.run(p.poll(NOW + k))
+    assert sum(M_A in c for c in calls) == 10         # hot rides every pass
+    assert sum(M_B in c for c in calls) == 1          # warm: pass 10 only
+    assert calls[-1][-1] == M_B                       # ...and dead last
+
+
+def test_ear_eviction_at_cap():
+    """The book is capped; the OLDEST mention is evicted first — the ear
+    set can never become another immortal-set failure."""
+    ears = EarBook(cap=5)
+    mints = [chr(65 + i) * 40 for i in range(7)]      # A..G
+    for i, m in enumerate(mints):
+        ears.note(m, NOW + i)
+    assert len(ears.mentions) == 5
+    assert set(ears.mentions) == set(mints[2:])       # A, B (oldest) gone
+    ears.note(mints[0], NOW + 99)                     # re-mention re-admits
+    assert mints[0] in ears.mentions and mints[2] not in ears.mentions
+
+
+def test_fresh_graduation_still_ahead_of_ear_coins(tmp_path):
+    """Ear coins ride BEHIND completions/graduations/births: with 150
+    ear-hot mints and a 2-call ration the fresh graduation still rides
+    chunk one and every shed mint is an ear coin."""
+    s = _store(tmp_path)
+    ears = EarBook()
+    for i in range(150):
+        ears.note(f"E{i:04d}" + "x" * 33, NOW - 60)
+    grad = tmp_path / "graduations.json"
+    grad.write_text(json.dumps({"ZZZ_FRESH_GRAD": NOW - 120}))
+    calls = []
+    p = _poller(s, CallGovernor(tmp_path / "g.json", 3), _births(), calls,
+                grad_path=grad, ears=ears)
+    res = asyncio.run(p.poll(NOW))
+    assert res["shed"] > 0
+    assert "ZZZ_FRESH_GRAD" in calls[0]
+    unpolled = set(p.targets(NOW)) - {m for c in calls for m in c}
+    assert unpolled and all(m.startswith("E") for m in unpolled)
+    # full order: ear-hot after births/grads, before wallet-hot; warm last
+    s.add([(M_C, NOW - 60, 1.0, "wallet")])
+    ears.note(M_B, NOW - 7200)
+    t = p.targets(NOW, warm=True)
+    assert t.index("ZZZ_FRESH_GRAD") < t.index("E0000" + "x" * 33) \
+        < t.index(M_C) < t.index(M_B) == len(t) - 1
+
+
+def test_points_never_extend_ear_membership(tmp_path):
+    """Membership is mention-time-only: a mint polled every pass (fresh
+    jup points stored each time) still cools on its mention clock and
+    leaves the set at 24h — the FAIL-2 doctrine applied to ears."""
+    s = _store(tmp_path)
+    ears = EarBook()
+    ears.note(M_A, NOW - 3000)                        # hot for another 600s
+    calls = []
+    p = _poller(s, CallGovernor(tmp_path / "g.json", 1_000_000),
+                _births(), calls, prices=0.002, ears=ears)
+    asyncio.run(p.poll(NOW))                          # stores a jup point
+    assert any(src == "jup" for _, _, src in s.points(M_A))
+    assert M_A not in ears.hot(NOW + 700)             # jup point didn't heat
+    assert M_A in ears.warm(NOW + 700)                # mention clock only
+    ears.prune(NOW - 3000 + 24 * 3600 + 1)            # 24h after the mention
+    assert ears.mentions == {}
+    assert M_A not in p.targets(NOW - 3000 + 24 * 3600 + 1, warm=True)
+
+
+def test_runner_wires_ear_flag_and_persists_membership(tmp_path,
+                                                       monkeypatch):
+    """tape.ear_mentions off = no book at all; on = both feeds flow in at
+    tick cadence and membership survives a restart via tape-state.json."""
+    import memehound.sources as S
+
+    async def fake_sol():
+        return 76.0
+
+    monkeypatch.setattr(S, "sol_price", fake_sol)
+    off, on = tmp_path / "off", tmp_path / "on"
+    for d in (off, on):
+        d.mkdir()
+        (d / "gmgn_telegram_adapter.jsonl").write_text("")
+        (d / "ag-alerts.jsonl").write_text("")
+    r0 = Runner(_runner_cfg(off), data_dir=off)
+    assert r0.ears is None and r0.earfeed is None
+    r0.store.close()
+    r = Runner(_runner_cfg(on, ear_mentions=True), data_dir=on)
+    with (on / "gmgn_telegram_adapter.jsonl").open("a") as fh:
+        fh.write(json.dumps({"kind": None, "mint": M_A,
+                             "message_at": NOW - 30}) + "\n")
+    with (on / "ag-alerts.jsonl").open("a") as fh:
+        fh.write(json.dumps({"alert_type": "kol", "mint": M_B,
+                             "t": NOW - 40}) + "\n")
+    asyncio.run(r.pass_once(NOW))
+    assert set(r.ears.mentions) == {M_A, M_B}
+    r.save(NOW)
+    r.store.close()
+    r2 = Runner(_runner_cfg(on, ear_mentions=True), data_dir=on)
+    assert set(r2.ears.mentions) == {M_A, M_B}        # survived the restart
+    r2.store.close()
 
 
 # --------------------------------------------------------------------------

@@ -30,9 +30,16 @@ only writer; points deduped so rotation replays are harmless):
   the next), then births that resolved graduated/near-bond, fresh
   graduations.json stamps, curves the heartbeat saw complete, SOL. The
   launch minute is polled before the hot backlog, so the ration sheds
-  stale mints first. Pre-pool coins are NOT polled — Jupiter cannot
-  price a curve; the heartbeat owns that phase. Own governor
-  data/tape-jup-spent.json (SOL/USD refreshes are charged there too).
+  stale mints first. With tape.ear_mentions on, coins our EARS name
+  (adapter mention rows + ag-alerts.jsonl — the 76-97% $150k-$5M
+  blindness bands) join the set: named within the hour = every pass
+  (after births, before the wallet backlog), within the day = every
+  10th pass at the very END of the order — first to shed. Membership is
+  mention-time-only, capped at 2,000 (oldest evicted): a stored point
+  never extends it (the immortal-hot-set doctrine). Pre-pool coins are
+  NOT polled — Jupiter cannot price a curve; the heartbeat owns that
+  phase. Own governor data/tape-jup-spent.json, shared with the ear
+  polls and SOL/USD refreshes — no separate budget.
 
 - curve heartbeat (src='curve', flag tape.curve_heartbeat): about every
   5 min, getMultipleAccounts (chunks of 100, rpc.get_accounts_b64) over
@@ -68,7 +75,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from .agbook import Tail
+from .agbook import B58, Tail
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "data"
@@ -78,6 +85,7 @@ JUP_SPENT_FILE = "tape-jup-spent.json"
 CURVE_SPENT_FILE = "tape-curve-spent.json"
 REIGNITE_FILE = "tape-reignite.jsonl"
 ADAPTER_FILE = "gmgn_telegram_adapter.jsonl"
+AG_ALERTS_FILE = "ag-alerts.jsonl"
 LAUNCHES_FILE = "launches.jsonl"
 GRADUATIONS_FILE = "graduations.json"
 
@@ -99,6 +107,14 @@ CURVE_BATCH = 100               # getMultipleAccounts protocol limit
 NEAR_BOND_SOL = 40.0            # a fade this deep may still graduate soon
 CURVE_COMPLETE_SOL = 60.0       # near-bond curve: give jup a head start
 LAUNCH_SEED_BYTES = 8 * 1024 * 1024   # ~6h of launches.jsonl on first boot
+
+# ear mentions (flag tape.ear_mentions) — 2026-08-22: a KOL-called coin
+# printed $119k->$376k in 11 min with ZERO tape points; ear-named coins in
+# the $150k-$5M bands are the measured 76-97% blindness
+EAR_HOT_S = 3600                # mentioned this recently: every jup pass
+EAR_WARM_S = 24 * 3600          # this recently: every EAR_WARM_EVERY-th
+EAR_WARM_EVERY = 10             # ~10 min at the 60s jup cadence
+EAR_CAP = 2000                  # membership ceiling; oldest mention evicted
 
 # re-ignition detector (EYE's shape: 78 min dead at 0.99 SOL, then climb)
 FLAT_S = 20 * 60
@@ -342,44 +358,157 @@ def trade_to_point(row: dict, sol_usd: float,
     return (mint, t, price, "wallet")
 
 
+def _restore_cursor(tail: Tail, cursor: dict | None) -> None:
+    """None = first boot ever: arm at EOF, the backlog is history. Else
+    offset + inode + FINGERPRINT — the fp crosses restarts so an in-place
+    truncate-then-regrow that happened while down is detected, not
+    silently skipped (hardening 2026-08-21)."""
+    if cursor is None:
+        tail.arm_to_eof()
+        return
+    tail.offset = int(cursor.get("offset") or 0)
+    tail.inode = cursor.get("inode")
+    try:
+        fp = cursor.get("fp")
+        if fp:
+            tail._fp = bytes.fromhex(fp)
+    except (TypeError, ValueError):
+        pass
+
+
+def _cursor_of(tail: Tail) -> dict:
+    fp = tail._fp
+    return {"offset": tail.offset, "inode": tail.inode,
+            "fp": fp.hex() if isinstance(fp, bytes) else None}
+
+
 class WalletTape:
     """Tails the adapter jsonl with the house Tail (agbook's: byte offset +
     inode + fingerprint, truncation-aware, replay-over-loss) and turns every
     wallet_trade row into a tape point. The cursor is persisted by the
-    runner so restarts resume mid-file; replays dedupe in the store."""
+    runner so restarts resume mid-file; replays dedupe in the store. The
+    same pass feeds the ear book (when handed one): a non-trade row naming
+    a mint is a mention — one file read serves both."""
 
     def __init__(self, store: TapeStore, path: Path | str,
                  cursor: dict | None = None):
         self.store = store
         self.tail = Tail(Path(path))
-        if cursor is None:
-            # first boot ever: the 2.7 GB of history is history
-            self.tail.arm_to_eof()
-        else:
-            self.tail.offset = int(cursor.get("offset") or 0)
-            self.tail.inode = cursor.get("inode")
-            try:
-                fp = cursor.get("fp")
-                if fp:
-                    # the fingerprint crosses restarts too — without it a
-                    # truncate-then-regrow that happened while we were down
-                    # is invisible and rows are silently skipped
-                    self.tail._fp = bytes.fromhex(fp)
-            except (TypeError, ValueError):
-                pass
+        _restore_cursor(self.tail, cursor)
 
-    def drain(self, sol_usd: float, now: float | None = None) -> int:
+    def drain(self, sol_usd: float, now: float | None = None,
+              ears: "EarBook | None" = None) -> int:
         pts = []
         for row in self.tail.read():
             p = trade_to_point(row, sol_usd, now)
             if p is not None:
                 pts.append(p)
+            elif ears is not None:
+                m = ear_mention(row, now)
+                if m is not None:
+                    ears.note(*m)
         return self.store.add(pts)
 
     def cursor(self) -> dict:
-        fp = self.tail._fp
-        return {"offset": self.tail.offset, "inode": self.tail.inode,
-                "fp": fp.hex() if isinstance(fp, bytes) else None}
+        return _cursor_of(self.tail)
+
+
+# --------------------------------------------------------------------------
+# ear mentions — the coins our ears name (flag tape.ear_mentions)
+# --------------------------------------------------------------------------
+
+def ear_mention(row: dict, now: float | None = None) -> tuple | None:
+    """A non-trade row naming a valid mint = one ear mention (mint, t).
+
+    Covers both feeds as measured 2026-08-22: adapter mention rows carry
+    kind=null with feed_kind telegram_forum_topic/channel, ag-alerts rows
+    carry alert_type + mint + t. Mention time prefers message_at (the true
+    call time), clamped to now — a future stamp must not pin hotness."""
+    if not isinstance(row, dict) or row.get("kind") == "wallet_trade":
+        return None
+    mint = str(row.get("mint") or "")
+    if not B58.match(mint):
+        return None
+    now_f = time.time() if now is None else float(now)
+    t = _epoch(row.get("message_at") or row.get("observed_at")
+               or row.get("t"), now_f)
+    return (mint, min(t, now_f))
+
+
+class EarBook:
+    """Mention-time-only membership for the jup poll set.
+
+    2026-08-22: a KOL-called coin printed $119k->$376k in 11 min with
+    ZERO tape points — the poll set covered wallet-hot + graduations +
+    births + completions and nothing the ears named. Doctrine from the
+    immortal-hot-set fix: membership is extended by MENTIONS ONLY — a
+    stored jup/curve point never re-heats it — capped at `cap` (oldest
+    mention evicted first) and windowed at EAR_WARM_S."""
+
+    def __init__(self, cap: int = EAR_CAP, mentions: dict | None = None):
+        self.cap = max(1, int(cap))
+        self.mentions: dict[str, float] = {}
+        if isinstance(mentions, dict):
+            for m, t in mentions.items():
+                try:
+                    self.mentions[str(m)] = float(t)
+                except (TypeError, ValueError):
+                    continue
+            self._evict()
+
+    def note(self, mint: str, t: float) -> None:
+        try:
+            t = float(t)
+        except (TypeError, ValueError):
+            return
+        if t > self.mentions.get(mint, 0.0):
+            self.mentions[mint] = t
+            self._evict()
+
+    def _evict(self) -> None:
+        over = len(self.mentions) - self.cap
+        if over > 0:
+            for m in sorted(self.mentions, key=self.mentions.get)[:over]:
+                del self.mentions[m]
+
+    def prune(self, now: float) -> None:
+        self.mentions = {m: t for m, t in self.mentions.items()
+                         if now - t <= EAR_WARM_S}
+
+    def hot(self, now: float) -> list[str]:
+        """Mentioned within the hour: every-pass cadence."""
+        return sorted(m for m, t in self.mentions.items()
+                      if 0 <= now - t <= EAR_HOT_S)
+
+    def warm(self, now: float) -> list[str]:
+        """Mentioned within the day: every EAR_WARM_EVERY-th pass, LAST in
+        the target order — the first thing the ration sheds."""
+        return sorted(m for m, t in self.mentions.items()
+                      if EAR_HOT_S < now - t <= EAR_WARM_S)
+
+
+class EarFeed:
+    """Tails data/ag-alerts.jsonl (the AG collector's capture — rows carry
+    mint + message_at/t) into the ear book. Same Tail + persisted-cursor
+    doctrine as the wallet tape; first boot arms to EOF."""
+
+    def __init__(self, path: Path | str, ears: EarBook,
+                 cursor: dict | None = None):
+        self.ears = ears
+        self.tail = Tail(Path(path))
+        _restore_cursor(self.tail, cursor)
+
+    def drain(self, now: float | None = None) -> int:
+        n = 0
+        for row in self.tail.read():
+            m = ear_mention(row, now)
+            if m is not None:
+                self.ears.note(*m)
+                n += 1
+        return n
+
+    def cursor(self) -> dict:
+        return _cursor_of(self.tail)
 
 
 # --------------------------------------------------------------------------
@@ -444,13 +573,15 @@ class JupPoller:
 
     def __init__(self, store: TapeStore, governor: CallGovernor,
                  births: Births, fetch, grad_path: Path | str | None = None,
-                 batch: int = JUP_BATCH):
+                 batch: int = JUP_BATCH, ears: EarBook | None = None):
         self.store = store
         self.gov = governor
         self.births = births
         self.fetch = fetch
         self.grad_path = grad_path
         self.batch = int(batch)
+        self.ears = ears
+        self._passes = 0
 
     def _graduations(self, now: float) -> list[str]:
         if not self.grad_path:
@@ -463,28 +594,37 @@ class JupPoller:
         except (OSError, ValueError, TypeError, AttributeError):
             return []
 
-    def targets(self, now: float, extra_hot=()) -> list[str]:
-        """Launch-minute coverage FIRST, hot backlog LAST: SOL (free house
-        SOL/USD refresh), curve completions, fresh graduations, near-bond
-        births — then mints with a wallet print in the last 30 min. When
-        the ration bites, the shed falls on stale hot mints, never on the
-        EYE-class first pool minute (validator finding 2026-08-21).
-        Hotness is wallet-print-only with the 30-min max age — a jup point
-        never extends it. Pre-pool coins are the heartbeat's job."""
+    def targets(self, now: float, extra_hot=(), warm: bool = False) -> list[str]:
+        """Launch-minute coverage FIRST, the backlogs LAST: SOL (free
+        house SOL/USD refresh), curve completions, fresh graduations,
+        near-bond births, ear-hot mints (named within the hour), THEN the
+        wallet-hot backlog, and ear-warm (named within the day, every
+        EAR_WARM_EVERY-th pass) at the very end. When the ration bites,
+        the shed falls tail-first — ear-warm, then stale wallet mints —
+        never on the EYE-class first pool minute (validator finding
+        2026-08-21). Hotness is wallet-print-only with the 30-min max
+        age and ear membership is mention-time-only — a jup point never
+        extends either. Pre-pool coins are the heartbeat's job."""
         births = [
             m for m, r in self.births.rows.items()
             if now - r["t0"] <= JUP_BIRTH_WINDOW_S
             and (r.get("outcome") == "graduated"
                  or r.get("raised", 0.0) >= NEAR_BOND_SOL)]
+        ear_hot = self.ears.hot(now) if self.ears is not None else []
+        ear_warm = (self.ears.warm(now)
+                    if warm and self.ears is not None else [])
         ordered = ([SOL_MINT] + list(extra_hot) + self._graduations(now)
-                   + births
+                   + births + ear_hot
                    + sorted(self.store.hot_mints(now - HOT_WINDOW_S,
-                                                 ("wallet",))))
+                                                 ("wallet",)))
+                   + ear_warm)
         return list(dict.fromkeys(m for m in ordered if m))
 
     async def poll(self, now: float | None = None, extra_hot=()) -> dict:
         now = time.time() if now is None else now
-        mints = self.targets(now, extra_hot)
+        self._passes += 1
+        mints = self.targets(now, extra_hot,
+                             warm=self._passes % EAR_WARM_EVERY == 0)
         calls = stored = shed = 0
         for i in range(0, len(mints), self.batch):
             chunk = mints[i:i + self.batch]
@@ -744,6 +884,13 @@ class Runner:
         self.wallet = WalletTape(self.store, data / ADAPTER_FILE,
                                  state.get("adapter"))
         self.births = Births(data / LAUNCHES_FILE)   # always re-seeded
+        self.ears = None
+        self.earfeed = None
+        if bool(getattr(tcfg, "ear_mentions", False)):
+            # membership survives restarts (mention times, <= EAR_CAP)
+            self.ears = EarBook(mentions=state.get("ears"))
+            self.earfeed = EarFeed(data / AG_ALERTS_FILE, self.ears,
+                                   state.get("ag"))
         self.jup = None
         self.curve = None
         if bool(getattr(tcfg, "jup_polls", False)):
@@ -756,7 +903,8 @@ class Runner:
                 return await S.jup_prices(mints, priority="background")
 
             self.jup = JupPoller(self.store, gov, self.births, fetch,
-                                 grad_path=data / GRADUATIONS_FILE)
+                                 grad_path=data / GRADUATIONS_FILE,
+                                 ears=self.ears)
         if bool(getattr(tcfg, "curve_heartbeat", False)):
             reader = _curve_reader(cfg, self._say)
             if reader is None:
@@ -821,6 +969,9 @@ class Runner:
                  "next_prune": self._next_prune, "saved_at": now}
         if self.curve is not None:
             state["curve"] = self.curve.state
+        if self.ears is not None:
+            state["ears"] = self.ears.mentions
+            state["ag"] = self.earfeed.cursor()
         _save_state(self.state_path, state)
         self._last_save = now
 
@@ -831,11 +982,17 @@ class Runner:
         now = time.time() if now is None else now
         sol = await self._sol_usd(now)
         try:
-            n = self.wallet.drain(sol, now)
+            n = self.wallet.drain(sol, now, ears=self.ears)
             if n:
                 self._say(f"{n} wallet prints")
         except Exception as e:
             self._oops("wallet", e, now)
+        if self.earfeed is not None:
+            try:
+                self.earfeed.drain(now)
+                self.ears.prune(now)
+            except Exception as e:
+                self._oops("ears", e, now)
         if self.jup is not None and now >= self._next_jup:
             self._next_jup = now + JUP_PASS_S
             try:
