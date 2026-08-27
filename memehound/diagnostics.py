@@ -380,10 +380,15 @@ async def _probe_gmgn(cfg, timeout_s: float, now: float) -> DiagnosticRow:
         return DiagnosticRow("providers", "gmgn", "WARN",
                              f"backoff {backoff_until - now:.0f}s")
 
-    def done(ok, latency):
-        return DiagnosticRow("providers", "gmgn", "OK" if ok else "WARN",
-                             "config ok" if ok else "config check failed",
-                             latency)
-
-    return await _timed_row("providers", "gmgn", timeout_s,
-                            S._gmgn_config_ok(), done)
+    # An active probe runs in the operator's process and can see a different
+    # PATH from the daemon. The daemon's own last successful direct call is the
+    # authoritative liveness signal.
+    from .feedhealth import age_fmt, gmgn_direct_row
+    live = gmgn_direct_row(str(getattr(cfg, "data_dir", "data")),
+                           enabled=True, now=now)
+    age = age_fmt(live["age_s"])
+    if live["state"] == "ok":
+        return DiagnosticRow("providers", "gmgn", "OK",
+                             f"daemon success {age} ago")
+    return DiagnosticRow("providers", "gmgn", "WARN",
+                         f"daemon feed {live['state']}; last success {age} ago")

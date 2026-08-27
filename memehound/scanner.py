@@ -14,6 +14,12 @@ from .rpc import Rpc
 from .v2gate import HotFeed
 
 PRUNE_AFTER_S = 24 * 3600
+DISCOVERY_CLAIM_MAX = 5000
+DISCOVERY_CLAIMS_FILE = "discovery-claims.json"
+# Shared HTTP can spend three 12s attempts plus ~5.8s retry backoff/jitter.
+# Leave that contract intact while reserving most of the outer 120s scan budget
+# for enrichment, strategy, and exits.
+PAIR_RESOLUTION_TIMEOUT_S = 45.0
 FIRST_SEEN_FILE = "first_seen.json"
 GRAD_FILE = "graduations.json"
 GRAD_KEEP_S = 48 * 3600   # a 30-min fresh gate never needs week-old stamps
@@ -42,6 +48,23 @@ PAIR_SWITCH_MAX_CAP_RATIO = 20.0
 # the ratio veto only means something when the incumbent is a credible pool.
 # 50x keeps the fantasy-parasite veto intact (observed clone: 7.6x deeper).
 PAIR_DEEP_FLIP_LIQ_RATIO = 50.0
+
+
+def _has_pair_market_observation(fields: dict) -> bool:
+    """True only when a response carries a current market anchor.
+
+    Rank-only GMGN rows normalize missing changes and timestamps to zero.
+    Those zeros are metadata, not evidence that an old price is current.
+    """
+    if fields.get("pair_address") or fields.get("dex"):
+        return True
+    for key in ("price_usd", "liquidity_usd", "fdv", "market_cap_usd"):
+        try:
+            if float(fields.get(key)) > 0:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
 
 
 def shakeout_state(prices: list) -> str:
@@ -169,7 +192,7 @@ def note_price_sample(price_hist: dict[str, deque], tok: Token,
 
 def _mark_pair_market_fresh(tok: Token, fields: dict,
                             ts: float | None = None) -> None:
-    if any(k in fields for k in PAIR_MARKET_FIELDS):
+    if _has_pair_market_observation(fields):
         tok._pair_market_seen_at = ts if ts is not None else time.time()
 
 
@@ -257,6 +280,33 @@ class Scanner:
         self.x_first = None                # app wires KolBook.x_first_mints
         self.ag_nominate = None            # app wires AgNominator.mints
         self.foreign_births = None         # app wires feed.drain_foreign
+        # Destructive discovery callbacks hand ownership to the scanner. Keep
+        # the claim until Dex returns a market row; an empty/failed lookup is
+        # not an examination and must not consume a one-shot nomination.
+        self._discovery_claims: dict[str, dict] = {}
+        self._claims_path = os.path.join(
+            getattr(cfg, "data_dir", "data"), DISCOVERY_CLAIMS_FILE)
+        self._claims_dirty = False
+        try:
+            with open(self._claims_path, encoding="utf-8") as file:
+                raw_claims = json.load(file)
+            now = time.time()
+            for mint, row in raw_claims.items():
+                if not isinstance(row, dict):
+                    continue
+                try:
+                    claimed_at = float(row.get("claimed_at") or 0)
+                    sources = {
+                        str(source) for source in row.get("sources") or []
+                        if str(source)}
+                except (TypeError, ValueError):
+                    continue
+                if (isinstance(mint, str) and mint and sources
+                        and 0 <= now - claimed_at <= PRUNE_AFTER_S):
+                    self._discovery_claims[mint] = {
+                        "sources": sources, "claimed_at": claimed_at}
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
         self.enricher = safety.Enricher(rpc, cfg)
         self.tokens: dict[str, Token] = {}
         self.history: dict[str, deque] = {}     # mint -> recent scores
@@ -319,6 +369,23 @@ class Scanner:
         self.scans = 0
         self.last_scan_s = 0.0
 
+    def _save_discovery_claims(self) -> None:
+        if not self._claims_dirty:
+            return
+        try:
+            payload = {
+                mint: {"sources": sorted(row["sources"]),
+                       "claimed_at": row["claimed_at"]}
+                for mint, row in self._discovery_claims.items()
+            }
+            temporary = self._claims_path + ".tmp"
+            with open(temporary, "w", encoding="utf-8") as file:
+                json.dump(payload, file, separators=(",", ":"), sort_keys=True)
+            os.replace(temporary, self._claims_path)
+            self._claims_dirty = False
+        except OSError:
+            pass
+
     async def _discover(self) -> dict[str, set[str]]:
         """mint -> which feeds surfaced it (source overlap is itself a signal)."""
         # pump.fun's HTTP list is Cloudflare-dead (1,909 errors/day, 0 mints
@@ -332,6 +399,46 @@ class Scanner:
 
         def add(mint, src):
             found.setdefault(mint, set()).add(src)
+
+        now = time.time()
+        for mint, claim in list(self._discovery_claims.items()):
+            if now - claim["claimed_at"] <= PRUNE_AFTER_S:
+                continue
+            del self._discovery_claims[mint]
+            self._claims_dirty = True
+            self.audit.write(
+                "radar", "discovery-claim", mint=mint,
+                decision="expire", reason="nomination-aged-out",
+                evidence={"sources": sorted(claim["sources"]),
+                          "age_s": round(now - claim["claimed_at"], 1)},
+            )
+
+        for mint, claim in self._discovery_claims.items():
+            found.setdefault(mint, set()).update(claim["sources"])
+
+        def claim(mint, src):
+            # Provider callbacks are external-input boundaries. Empty/non-text
+            # mints are terminally invalid, not retryable Dex requests.
+            if not isinstance(mint, str) or not mint:
+                return
+            pending = self._discovery_claims.get(mint)
+            if pending is None:
+                if len(self._discovery_claims) >= DISCOVERY_CLAIM_MAX:
+                    self.audit.write(
+                        "radar", "discovery-claim", mint=mint,
+                        decision="drop", reason="claim-registry-full",
+                        evidence={"source": src,
+                                  "limit": DISCOVERY_CLAIM_MAX},
+                    )
+                    return
+                pending = {"sources": set(), "claimed_at": now}
+                self._discovery_claims[mint] = pending
+                self._claims_dirty = True
+            before = len(pending["sources"])
+            pending["sources"].add(src)
+            if len(pending["sources"]) != before:
+                self._claims_dirty = True
+            add(mint, src)
 
         for m in profiles:
             add(m, "profile")
@@ -356,7 +463,7 @@ class Scanner:
         if self.launch_recheck is not None:
             try:
                 for m in self.launch_recheck():
-                    add(m, "launch-recheck")
+                    claim(m, "launch-recheck")
             except Exception:
                 pass
         # X firehose: a coin named by 2+ distinct tracked handles inside 30
@@ -364,7 +471,7 @@ class Scanner:
         if self.x_wave is not None:
             try:
                 for m in self.x_wave():
-                    add(m, "x-wave")
+                    claim(m, "x-wave")
             except Exception:
                 pass
         # exp 5 x-first: a single fresh KOL call, zero tracked-wallet
@@ -373,7 +480,7 @@ class Scanner:
         if self.x_first is not None:
             try:
                 for m in self.x_first():
-                    add(m, "x-first")
+                    claim(m, "x-first")
             except Exception:
                 pass
         # AG curated alerts (Tier 1 "eyes"): the pick enters discovery and
@@ -381,7 +488,7 @@ class Scanner:
         if self.ag_nominate is not None:
             try:
                 for m in self.ag_nominate():
-                    add(m, "ag-alert")
+                    claim(m, "ag-alert")
             except Exception:
                 pass
         # foreign-launchpad births (bonk/moonshot/... ride PumpPortal's
@@ -390,9 +497,12 @@ class Scanner:
         if self.foreign_births is not None:
             try:
                 for m, venue in self.foreign_births():
-                    add(m, f"birth:{venue}")
+                    claim(m, f"birth:{venue}")
             except Exception:
                 pass
+        # Claims are durable before any later provider parsing or pair fetch
+        # can fail/cancel the scan.
+        self._save_discovery_claims()
         for m, fields in gmgn.items():
             srcs = set(fields.get("_sources") or {"gmgn"})
             for src in srcs:
@@ -402,11 +512,34 @@ class Scanner:
             sigs = fields.get("gmgn_signal_types") or set()
             if sigs:
                 tok.gmgn_signal_types |= set(sigs)
-            merge_pair_fields(
-                tok, {k: v for k, v in fields.items()
-                      if k not in ("_sources", "gmgn_signal_types")},
-                protect_downgrade=False,
-            )
+            all_fields = {
+                k: v for k, v in fields.items()
+                if k not in ("_sources", "gmgn_signal_types")
+            }
+            authoritative_fields = {
+                k: v for k, v in all_fields.items()
+                if k in PAIR_MARKET_FIELDS}
+            supporting_fields = {
+                k: v for k, v in all_fields.items()
+                if k not in PAIR_MARKET_FIELDS}
+            if supporting_fields:
+                merge_pair_fields(tok, supporting_fields,
+                                  protect_downgrade=False)
+            trusted_pair = bool(getattr(tok, "_pair_market_seen_at", 0.0)
+                                or 0.0)
+            incoming_pair = str(
+                authoritative_fields.get("pair_address") or "")
+            market_allowed = (not trusted_pair or (
+                incoming_pair and incoming_pair == tok.pair_address))
+            if (market_allowed and merge_pair_fields(
+                    tok, authoritative_fields,
+                    protect_downgrade=trusted_pair)):
+                # GMGN is a fresh market observation, but not canonical pair
+                # authority: the Dex batch below must still be able to replace
+                # its stale/wrong pool without downgrade protection.
+                if _has_pair_market_observation(authoritative_fields):
+                    tok.seen_at = time.time()
+                    note_price_sample(self.price_hist, tok, tok.seen_at)
             self.tokens[m] = tok
             self.audit.write(
                 "gmgn", "nomination",
@@ -541,21 +674,51 @@ class Scanner:
         found = await self._discover()
 
         # DexScreener pair data for everything discovered this round
-        fields_by_mint = await S.dex_token_pairs(list(found))
+        try:
+            fields_by_mint = await asyncio.wait_for(
+                S.dex_token_pairs(list(found)),
+                timeout=PAIR_RESOLUTION_TIMEOUT_S,
+            )
+        except asyncio.TimeoutError:
+            fields_by_mint = {}
+            self.audit.write(
+                "radar", "pair-resolution", decision="defer",
+                reason="timeout",
+                evidence={"timeout_s": PAIR_RESOLUTION_TIMEOUT_S,
+                          "mints": len(found),
+                          "pending_claims": len(self._discovery_claims)},
+            )
         now = time.time()
         for mint, srcs in found.items():
             tok = self.tokens.get(mint) or Token(mint=mint)
             tok.sources |= srcs
             fields = fields_by_mint.get(mint) or {}
+            market_row = _has_pair_market_observation(fields)
             trusted_pair = bool(getattr(tok, "_pair_market_seen_at", 0.0)
                                 or 0.0)
             if merge_pair_fields(tok, fields, trusted_pair):
                 _mark_pair_market_fresh(tok, fields, now)
-            tok.seen_at = now       # market fields are fresh as of this scan
-            note_price_sample(self.price_hist, tok, now)
+            market_seen_at = float(getattr(
+                tok, "_pair_market_seen_at", 0.0) or 0.0)
+            if market_seen_at > tok.seen_at:
+                tok.seen_at = market_seen_at
+                note_price_sample(self.price_hist, tok, market_seen_at)
+            if market_row:
+                claim = self._discovery_claims.pop(mint, None)
+                if claim is not None:
+                    self._claims_dirty = True
+                    self.audit.write(
+                        "radar", "discovery-claim", mint=mint,
+                        decision="ack", reason="market-row",
+                        evidence={"sources": sorted(claim["sources"]),
+                                  "age_s": round(
+                                      now - claim["claimed_at"], 1)},
+                    )
             self.note_first_seen(tok)
             self.note_graduation(tok)
             self.tokens[mint] = tok
+
+        self._save_discovery_claims()
 
         # rank on what we have, then deep-check the most interesting
         candidates = [t for t in self.tokens.values()

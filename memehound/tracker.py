@@ -21,6 +21,11 @@ from .rpc import Rpc, parse_swaps
 FEED_MAX = 200
 SEEN_MAX = 800
 WORKERS = 2
+POLL_SIGNATURE_PAGE = 25
+OVERFLOW_PER_WALLET_MAX = 25
+POLL_PRIORITY_BURST_MAX = 5
+POLL_BACKGROUND_PRIORITY_MIN = 50
+POLL_GAP_MAX = 5000
 HISTORY_MAX_AGE_S = 3 * 24 * 3600  # grading looks at recent form, not ancient glory
 
 
@@ -50,9 +55,27 @@ class Tracker:
         self.polls = 0
         self.ws = None                         # WsFeed, set by the app when enabled
         self.hold_check = lambda mint: False   # app wires: "do we hold this?"
-        self.seen: OrderedDict[str, None] = OrderedDict()
+        self.seen: OrderedDict[tuple[str, str], None] = OrderedDict()
+        self._fetch_retry: OrderedDict[tuple[str, str], None] = OrderedDict()
+        self._fetch_retry_overflow: dict[str, OrderedDict[str, None]] = {}
+        self._fetch_retry_gap: dict[str, str] = {}
         self.sigq: asyncio.Queue = asyncio.Queue(maxsize=500)
         self._burst: dict[str, deque] = {}     # wallet -> recent enqueue times
+        self._poll_pending: deque[str] = deque()
+        self._poll_cycle_members: set[str] = set()
+        self._poll_started_at = time.monotonic()
+        self._wallet_polled_at: dict[str, float] = {}
+        self._wallet_tracked_at: dict[str, float] = {}
+        self._wallet_generation: dict[str, int] = {}
+        self._generation_counter = 0
+        self._poll_gap_before: dict[str, str] = {}
+        self._poll_gap_latest: dict[str, str] = {}
+        self._poll_gap_rows: dict[str, OrderedDict[str, None]] = {}
+        self._poll_gap_ready: set[str] = set()
+        self._poll_duration_total = 0.0
+        self._poll_duration_count = 0
+        self._poll_priority_burst = 0
+        self._listener_tasks: dict[str, set[asyncio.Task]] = {}
         # sensor-tier getTransaction budget (tracker.sensor_tx_per_day):
         # watch-only wallets (priority >= 50: own-ws sensors + 500-strong
         # watch tier) drive ~7.5k audited tx fetches/day; copy tiers
@@ -81,37 +104,107 @@ class Tracker:
     # ------------------------------------------------------------ membership
 
     def track(self, addr: str, label: str = "manual", priority: int = 100):
+        if addr not in self.wallets:
+            self._generation_counter += 1
+            self._wallet_generation[addr] = self._generation_counter
         self.wallets[addr] = label
         self.priorities[addr] = priority
+        self._wallet_tracked_at.setdefault(addr, time.monotonic())
         if self.ws is not None:
-            self.ws.want(addr, priority=priority)
+            self.ws.want(
+                addr, priority=priority,
+                generation=self._wallet_generation.get(addr))
 
     def untrack(self, addr: str):
         self.wallets.pop(addr, None)
         self.priorities.pop(addr, None)
         self.cursor.pop(addr, None)
+        self._wallet_polled_at.pop(addr, None)
+        self._wallet_tracked_at.pop(addr, None)
+        self._wallet_generation.pop(addr, None)
+        self._fetch_retry_overflow.pop(addr, None)
+        self._fetch_retry_gap.pop(addr, None)
+        self._poll_gap_before.pop(addr, None)
+        self._poll_gap_latest.pop(addr, None)
+        self._poll_gap_rows.pop(addr, None)
+        self._poll_gap_ready.discard(addr)
+        for key in [key for key in self._fetch_retry if key[0] == addr]:
+            self._fetch_retry.pop(key, None)
+        try:
+            current = asyncio.current_task()
+        except RuntimeError:
+            current = None
+        for task in list(self._listener_tasks.pop(addr, set())):
+            if task is not current:
+                task.cancel()
         if self.ws is not None:
             self.ws.unwant(addr)      # topup loop unsubscribes on its next pass
 
     # ------------------------------------------------------------ pipeline
 
-    def _mark_seen(self, sig: str) -> bool:
+    def _mark_seen(self, wallet: str, sig: str) -> bool:
         """True if sig was already processed."""
-        if sig in self.seen:
+        key = (wallet, sig)
+        if key in self.seen:
             return True
-        self.seen[sig] = None
+        self.seen[key] = None
         while len(self.seen) > SEEN_MAX:
             self.seen.popitem(last=False)
         return False
 
-    def enqueue_sig(self, wallet: str, sig: str):
+    def _retry_fetch(self, wallet: str, sig: str) -> None:
+        key = (wallet, sig)
+        if key not in self._fetch_retry and len(self._fetch_retry) >= SEEN_MAX:
+            # Preserve older cursor obligations. The new miss remains unseen,
+            # so polling can retry it; overflow blocks cursor advancement until
+            # that wallet's visible window is completely recovered.
+            overflow = self._fetch_retry_overflow.setdefault(
+                wallet, OrderedDict())
+            overflow[sig] = None
+            overflow.move_to_end(sig)
+            while len(overflow) > OVERFLOW_PER_WALLET_MAX:
+                dropped, _ = overflow.popitem(last=False)
+                # One exact boundary is enough for the paged poller to recover
+                # every later dropped signature without keeping an unbounded
+                # outage queue in RAM. Keep the earliest boundary until the
+                # whole gap has been replayed.
+                self._fetch_retry_gap.setdefault(wallet, dropped)
+            self.audit.write(
+                "ingest", "miss", wallet=wallet,
+                decision="defer", reason="transaction-retry-queue-full",
+                evidence={"sig": sig, "limit": SEEN_MAX},
+            )
+            return
+        overflow = self._fetch_retry_overflow.get(wallet)
+        if overflow is not None:
+            overflow.pop(sig, None)
+            if not overflow:
+                self._fetch_retry_overflow.pop(wallet, None)
+        self._fetch_retry[key] = None
+        self._fetch_retry.move_to_end(key)
+
+    def _fetch_finished(self, wallet: str, sig: str) -> None:
+        self._fetch_retry.pop((wallet, sig), None)
+        overflow = self._fetch_retry_overflow.get(wallet)
+        if overflow is not None:
+            overflow.pop(sig, None)
+            if not overflow:
+                self._fetch_retry_overflow.pop(wallet, None)
+
+    def enqueue_sig(self, wallet: str, sig: str,
+                    generation: int | None = None):
         """Non-blocking intake for the WebSocket feed.
 
         Flood guard: a hyperactive wallet (MEV bot doing 4 tx/s) must not
         monopolize the rate-limited fetch workers — past 12 sigs/min it is
         demoted to polling pace and everyone else stays realtime.
         """
-        if sig in self.seen or wallet not in self.wallets:
+        current_generation = self._wallet_generation.get(wallet)
+        if generation is None:
+            generation = current_generation
+        if (generation != current_generation
+                or (wallet, sig) in self.seen
+                or wallet not in self.wallets):
             return
         now = time.monotonic()
         burst = self._burst.setdefault(wallet, deque(maxlen=12))
@@ -127,7 +220,8 @@ class Tracker:
             return
         burst.append(now)
         try:
-            self.sigq.put_nowait((wallet, sig))
+            self.sigq.put_nowait(
+                (wallet, sig, generation))
         except asyncio.QueueFull:
             self.audit.write(
                 "ingest", "drop",
@@ -224,17 +318,46 @@ class Tracker:
                 pass
         return True
 
-    async def _emit(self, ev: WalletEvent):
+    def _membership_current(self, wallet: str, generation: int | None) -> bool:
+        return (generation is not None
+                and self._wallet_generation.get(wallet) == generation)
+
+    async def _emit(self, ev: WalletEvent, generation: int):
+        if not self._membership_current(ev.wallet, generation):
+            return
+        ev._tracker_generation = generation
         self.feed.append(ev)
         del self.feed[:-FEED_MAX]
         for cb in self.listeners:
+            if not self._membership_current(ev.wallet, generation):
+                return
             res = cb(ev)
             if asyncio.iscoroutine(res):
-                await res
+                task = asyncio.create_task(res)
+                tasks = self._listener_tasks.setdefault(ev.wallet, set())
+                tasks.add(task)
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    if not self._membership_current(ev.wallet, generation):
+                        return
+                    raise
+                finally:
+                    tasks.discard(task)
+                    if not tasks:
+                        self._listener_tasks.pop(ev.wallet, None)
 
-    async def process_sig(self, wallet: str, sig: str) -> list[WalletEvent]:
+    async def process_sig(self, wallet: str, sig: str,
+                          generation: int | None = None
+                          ) -> list[WalletEvent]:
         """Fetch one tx, parse the wallet's swaps, emit events past the dust bar."""
-        if self._mark_seen(sig):
+        if generation is None:
+            generation = self._wallet_generation.get(wallet)
+        if not self._membership_current(wallet, generation):
+            self._fetch_finished(wallet, sig)
+            return []
+        if self._mark_seen(wallet, sig):
+            self._fetch_finished(wallet, sig)
             return []
         if not self._sensor_wallet_ok(wallet):
             # sensor-tier glutton over its personal ration: dropped before
@@ -247,6 +370,7 @@ class Tracker:
                 evidence={"sig": sig,
                           "count": self._wallet_counts.get(wallet, 0)},
             )
+            self._fetch_finished(wallet, sig)
             return []
         rpc, rung = self.rpc, None
         if not self._sensor_fetch_ok(wallet):
@@ -266,18 +390,24 @@ class Tracker:
                               "ladder": ("spent" if self.ladder.enabled
                                          else "off")},
                 )
+                self._fetch_finished(wallet, sig)
                 return []
             rpc = rung.rpc
         tx = await rpc.transaction(sig)
         if tx is None:                             # confirmed-commitment lag
             await asyncio.sleep(1.2)
             tx = await rpc.transaction(sig)
+        if not self._membership_current(wallet, generation):
+            self.seen.pop((wallet, sig), None)
+            self._fetch_finished(wallet, sig)
+            return []
         if rung is not None:
             rung.note_result(tx is not None)       # dead keys get benched
         if tx is None:
             # transient fetch failure: release the claim so polling retries,
             # otherwise the event is lost forever
-            self.seen.pop(sig, None)
+            self.seen.pop((wallet, sig), None)
+            self._retry_fetch(wallet, sig)
             self.audit.write(
                 "ingest", "miss",
                 wallet=wallet,
@@ -286,7 +416,11 @@ class Tracker:
                 evidence={"sig": sig},
             )
             return []
+        self._fetch_finished(wallet, sig)
         solp = await S.sol_price()
+        if not self._membership_current(wallet, generation):
+            self.seen.pop((wallet, sig), None)
+            return []
         min_sol = self.cfg.tracker.min_sol_amount
         events = []
         for e in parse_swaps(tx, wallet, solp):
@@ -308,41 +442,133 @@ class Tracker:
                               "min_sol": bar},
                 )
         for ev in events:
-            await self._emit(ev)
+            if not self._membership_current(wallet, generation):
+                self.seen.pop((wallet, sig), None)
+                return []
+            await self._emit(ev, generation)
+            if not self._membership_current(wallet, generation):
+                self.seen.pop((wallet, sig), None)
+                return []
         return events
 
     async def _worker(self, stop: asyncio.Event):
         while not stop.is_set():
             try:
-                wallet, sig = await asyncio.wait_for(self.sigq.get(), timeout=1.0)
+                wallet, sig, generation = await asyncio.wait_for(
+                    self.sigq.get(), timeout=1.0)
             except asyncio.TimeoutError:
                 continue
             try:
-                await self.process_sig(wallet, sig)
+                await self.process_sig(wallet, sig, generation)
             except Exception:
                 pass
 
     # ------------------------------------------------------------ polling
 
     async def poll_wallet(self, addr: str) -> list[WalletEvent]:
-        sigs = await self.rpc.signatures(addr, limit=25)
-        if not sigs:
+        generation = self._wallet_generation.get(addr)
+        if not self._membership_current(addr, generation):
             return []
         last = self.cursor.get(addr)
-        self.cursor[addr] = sigs[0]["signature"]
-        if last is None:
-            return []
-        fresh = []
-        for row in sigs:
-            if row["signature"] == last:
-                break
-            if row.get("err") is None and row["signature"] not in self.seen:
-                fresh.append(row["signature"])
+        recovery_anchor = self._fetch_retry_gap.get(addr) if last is None else None
+        if last is None and recovery_anchor is None:
+            sigs = await self.rpc.signatures(
+                addr, limit=POLL_SIGNATURE_PAGE)
+            if not self._membership_current(addr, generation) or not sigs:
+                return []
+            latest = sigs[0]["signature"]
+            retries = [sig for wallet, sig in self._fetch_retry
+                       if wallet == addr]
+            overflow = self._fetch_retry_overflow.get(addr)
+            if overflow:
+                retries = list(overflow) + [sig for sig in retries
+                                             if sig not in overflow]
+            if not retries:
+                self.cursor[addr] = latest
+                return []
+            events: list[WalletEvent] = []
+            for sig in retries[:self.cfg.tracker.max_tx_per_poll]:
+                events += await self.process_sig(addr, sig, generation)
+            if (not any(wallet == addr for wallet, _sig in self._fetch_retry)
+                    and addr not in self._fetch_retry_overflow
+                    and self._membership_current(addr, generation)):
+                self.cursor[addr] = latest
+            return events
+
+        boundary = recovery_anchor or last
+        backlog = self._poll_gap_rows.setdefault(addr, OrderedDict())
+        if addr not in self._poll_gap_ready:
+            before = self._poll_gap_before.get(addr)
+            try:
+                sigs = await self.rpc.signatures(
+                    addr, limit=POLL_SIGNATURE_PAGE, **(
+                        {"before": before} if before else {}))
+            except TypeError:
+                # A nonstandard provider without pagination cannot prove gap
+                # recovery. Keep the cursor frozen rather than skip history.
+                return []
+            if not self._membership_current(addr, generation) or not sigs:
+                return []
+            self._poll_gap_latest.setdefault(addr, sigs[0]["signature"])
+            cursor_found = False
+            for row in sigs:
+                signature = row["signature"]
+                if signature == boundary:
+                    cursor_found = True
+                    if recovery_anchor is not None and row.get("err") is None:
+                        backlog.setdefault(signature, None)
+                    break
+                if row.get("err") is None:
+                    backlog.setdefault(signature, None)
+                if len(backlog) > POLL_GAP_MAX:
+                    backlog.popitem(last=True)
+                    self.audit.write(
+                        "ingest", "miss", wallet=addr,
+                        decision="defer", reason="poll-gap-too-large",
+                        evidence={"limit": POLL_GAP_MAX,
+                                  "boundary": boundary},
+                    )
+                    return []
+            if cursor_found:
+                self._poll_gap_before.pop(addr, None)
+                self._poll_gap_ready.add(addr)
+            else:
+                self._poll_gap_before[addr] = sigs[-1]["signature"]
+                return []
+
         events: list[WalletEvent] = []
-        # keep the OLDEST of a burst: the leader's first entry is the copy
-        # signal that matters; the tail of the pump is noise
-        for sig in reversed(fresh[-self.cfg.tracker.max_tx_per_poll:]):
-            events += await self.process_sig(addr, sig)
+        limit = self.cfg.tracker.max_tx_per_poll
+        # Pages arrive newest-first, but copy semantics require the leader's
+        # earliest transaction first. Collect through the old cursor before
+        # fetching, then drain the durable per-wallet backlog oldest-first.
+        oldest_first = list(reversed(backlog))
+        if recovery_anchor is not None:
+            # There was no baseline when the bounded retry queue overflowed.
+            # The anchor gives us an exact history boundary, so replay this
+            # one recovery span strictly oldest-first before baselining.
+            selected = oldest_first[:limit]
+        else:
+            overflow = self._fetch_retry_overflow.get(addr) or {}
+            overflow_retry = [sig for sig in overflow if sig in backlog]
+            main_retry_set = {
+                sig for wallet, sig in self._fetch_retry if wallet == addr}
+            main_retry = [sig for sig in oldest_first
+                          if sig in main_retry_set and sig not in overflow]
+            retry_set = set(overflow_retry) | set(main_retry)
+            fresh = [sig for sig in oldest_first if sig not in retry_set]
+            retry_budget = max(0, limit - 1) if fresh else limit
+            selected = (overflow_retry + main_retry)[:retry_budget]
+            selected += fresh[:max(0, limit - len(selected))]
+        for sig in selected:
+            events += await self.process_sig(addr, sig, generation)
+            if (addr, sig) in self.seen:
+                backlog.pop(sig, None)
+        if (not backlog and self._membership_current(addr, generation)):
+            latest = self._poll_gap_latest.pop(addr)
+            self._poll_gap_rows.pop(addr, None)
+            self._poll_gap_ready.discard(addr)
+            self._fetch_retry_gap.pop(addr, None)
+            self.cursor[addr] = latest
         return events
 
     def poll_pace(self, n_wallets: int, ws_live: bool) -> float:
@@ -356,9 +582,97 @@ class Tracker:
         floor = float(getattr(self.cfg.tracker, "poll_floor_s", 1.2) or 1.2)
         return max(interval / max(n_wallets, 1), floor)
 
+    def next_poll_slice(self, wallets: list[str], ws_live: bool) -> list[str]:
+        """Return one interval-bounded part of a persistent fair rotation."""
+        wallets = list(dict.fromkeys(wallets))
+        active = set(wallets)
+        self._poll_pending = deque(
+            wallet for wallet in self._poll_pending if wallet in active)
+        self._poll_cycle_members.intersection_update(active)
+
+        additions = [wallet for wallet in wallets
+                     if wallet not in self._poll_cycle_members]
+        order = {wallet: index for index, wallet in enumerate(wallets)}
+        additions.sort(key=lambda wallet: (
+            self.priorities.get(wallet, 100), order[wallet]))
+        self._poll_pending.extend(additions)
+        self._poll_cycle_members.update(additions)
+        self._poll_pending = deque(sorted(
+            self._poll_pending,
+            key=lambda wallet: self.priorities.get(wallet, 100)))
+
+        if not self._poll_pending:
+            self._poll_cycle_members.clear()
+            additions = sorted(wallets, key=lambda wallet: (
+                self.priorities.get(wallet, 100), order[wallet]))
+            self._poll_pending.extend(additions)
+            self._poll_cycle_members.update(additions)
+
+        interval = float(self.cfg.tracker.fallback_poll_s if ws_live
+                         else self.cfg.tracker.poll_interval_s)
+        pace = self.poll_pace(len(wallets), ws_live)
+        observed_rpc = (self._poll_duration_total / self._poll_duration_count
+                        if self._poll_duration_count else 0.0)
+        budget = max(1, int(interval / (pace + observed_rpc)))
+        pending = list(self._poll_pending)
+        selected = []
+        for _ in range(min(budget, len(pending))):
+            index = 0
+            first_priority = self.priorities.get(pending[0], 100)
+            if (first_priority < POLL_BACKGROUND_PRIORITY_MIN
+                    and self._poll_priority_burst >= POLL_PRIORITY_BURST_MAX):
+                index = next((position for position, wallet in enumerate(pending)
+                              if self.priorities.get(wallet, 100)
+                              >= POLL_BACKGROUND_PRIORITY_MIN), 0)
+            wallet = pending.pop(index)
+            selected.append(wallet)
+            if (self.priorities.get(wallet, 100)
+                    < POLL_BACKGROUND_PRIORITY_MIN):
+                self._poll_priority_burst += 1
+            else:
+                self._poll_priority_burst = 0
+        self._poll_pending = deque(pending)
+        if not self._poll_pending:
+            self._poll_cycle_members.clear()
+        return selected
+
+    def poll_health(self, ws_live: bool, now: float | None = None) -> dict:
+        """Rate-bound full coverage and oldest per-wallet fallback age."""
+        now = time.monotonic() if now is None else now
+        wallets = list(self.wallets)
+        pace = self.poll_pace(len(wallets), ws_live)
+        ages = [max(0.0, now - self._wallet_polled_at.get(
+            wallet, self._wallet_tracked_at.get(
+                wallet, self._poll_started_at))) for wallet in wallets]
+        observed_rpc = (self._poll_duration_total / self._poll_duration_count
+                        if self._poll_duration_count else 0.0)
+        return {
+            "estimated_full_sweep_s": len(wallets) * (pace + observed_rpc),
+            "estimate_warmed": self._poll_duration_count > 0,
+            "pace_only_lower_bound_s": len(wallets) * pace,
+            "observed_rpc_avg_s": observed_rpc,
+            "oldest_wallet_poll_age_s": max(ages, default=0.0),
+            "wallets_never_polled": sum(
+                wallet not in self._wallet_polled_at for wallet in wallets),
+        }
+
+    def report_poll_health(self, ws_live: bool,
+                           now: float | None = None) -> dict:
+        health = self.poll_health(ws_live, now=now)
+        self.audit.write(
+            "ingest", "poll-health",
+            decision="observe",
+            reason="rate-bound-fallback",
+            evidence=health,
+        )
+        return health
+
     async def run(self, stop: asyncio.Event):
-        """Workers for the fast path + a round-robin polling sweep. The sweep
-        relaxes to fallback cadence while the WebSocket is healthy."""
+        """Fast-path workers plus globally paced fallback polling.
+
+        The configured interval bounds each membership snapshot, not full
+        roster recovery. `poll_health` exposes that longer rate-bound time.
+        """
         workers = [asyncio.create_task(self._worker(stop))
                    for _ in range(WORKERS)]
         try:
@@ -369,14 +683,24 @@ class Tracker:
                     continue
                 ws_live = self.ws is not None and self.ws.connected
                 per = self.poll_pace(len(wallets), ws_live)
-                for addr in wallets:
+                self.report_poll_health(ws_live)
+                for addr in self.next_poll_slice(wallets, ws_live):
                     if stop.is_set():
                         return
+                    poll_started = time.monotonic()
+                    poll_generation = self._wallet_generation.get(addr)
                     try:
                         await self.poll_wallet(addr)
                     except Exception:
                         pass                       # one bad wallet never kills the loop
-                    self.polls += 1
+                    else:
+                        if self._membership_current(addr, poll_generation):
+                            self._wallet_polled_at[addr] = time.monotonic()
+                    finally:
+                        self._poll_duration_total += max(
+                            0.0, time.monotonic() - poll_started)
+                        self._poll_duration_count += 1
+                        self.polls += 1
                     await asyncio.sleep(per)
         finally:
             for w in workers:

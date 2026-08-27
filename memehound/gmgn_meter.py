@@ -82,7 +82,8 @@ def command_key(args) -> str:
 def _blank(day: int) -> dict:
     return {"day": day, "calls": 0, "weight": 0,
             "outcomes": {k: 0 for k in OUTCOMES}, "cmds": {},
-            "skipped_backoff": 0, "skipped_budget": 0}
+            "skipped_backoff": 0, "skipped_budget": 0,
+            "last_attempt": 0.0, "last_ok": 0.0}
 
 
 def _load(day: int) -> dict:
@@ -99,6 +100,8 @@ def _load(day: int) -> dict:
         st["calls"] = max(0, int(prev.get("calls") or 0))
         st["weight"] = max(0, int(prev.get("weight") or 0))
         st["skipped_backoff"] = max(0, int(prev.get("skipped_backoff") or 0))
+        st["last_attempt"] = max(0.0, float(prev.get("last_attempt") or 0))
+        st["last_ok"] = max(0.0, float(prev.get("last_ok") or 0))
         for k, v in (prev.get("outcomes") or {}).items():
             if k in OUTCOMES:
                 st["outcomes"][k] = max(0, int(v or 0))
@@ -119,6 +122,8 @@ def _write(st: dict) -> None:
             "cmds": {k: dict(v) for k, v in st["cmds"].items()},
             "skipped_backoff": st["skipped_backoff"],
             "skipped_budget": st.get("skipped_budget", 0),
+            "last_attempt": st.get("last_attempt", 0.0),
+            "last_ok": st.get("last_ok", 0.0),
             "updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     tmp = STATE_PATH + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
@@ -149,8 +154,12 @@ def _record(args, outcome: str, weight, may_flush: bool) -> None:
     if outcome in ("skipped_backoff", "skipped_budget"):
         st[outcome] = st.get(outcome, 0) + 1
     else:
+        now = time.time()
+        st["last_attempt"] = now
         if outcome not in OUTCOMES:
             outcome = "failed"
+        if outcome == "ok":
+            st["last_ok"] = now
         w = max(0, int(weight or 0))
         st["outcomes"][outcome] += 1
         st["calls"] += 1
@@ -193,7 +202,9 @@ def snapshot() -> dict:
                 "outcomes": dict(st["outcomes"]),
                 "cmds": {k: dict(v) for k, v in st["cmds"].items()},
                 "skipped_backoff": st["skipped_backoff"],
-                "skipped_budget": st.get("skipped_budget", 0)}
+                "skipped_budget": st.get("skipped_budget", 0),
+                "last_attempt": st.get("last_attempt", 0.0),
+                "last_ok": st.get("last_ok", 0.0)}
     except Exception:
         return _blank(time.gmtime().tm_yday)
 

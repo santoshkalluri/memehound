@@ -442,7 +442,8 @@ class PumpPortalCreates:
     def __init__(self, on_event, say, url: str = PUMPPORTAL_URL,
                  api_key: str = "", migrations: bool = False,
                  account_trades: bool = False, roster=None,
-                 enqueue_sig=None, trade_events_per_day: int = 20000,
+                 roster_generation=None, enqueue_sig=None,
+                 trade_events_per_day: int = 20000,
                  spent_path: str | None = None, roster_sync_s: float = 60.0):
         self.on_event = on_event
         self.say = say
@@ -467,6 +468,7 @@ class PumpPortalCreates:
         if account_trades and not self.has_key:
             say("🛰 pumpportal account-trade mirror needs pumpportal_key — off")
         self._roster = roster or (lambda: set())
+        self._roster_generation = roster_generation
         self._enqueue_sig = enqueue_sig
         self.roster_sync_s = max(5.0, float(roster_sync_s))
         # ---- account-trade budget governor (events/day, carry file)
@@ -475,6 +477,8 @@ class PumpPortalCreates:
         self.trade_capped = False
         self.trade_refused_until = 0.0
         self._trade_subs: set[str] = set()   # wallets subscribed on THIS socket
+        self._trade_generations: dict[str, int | None] = {}
+        self._reconnect_requested = False
         self._day = None
         self.day_events = 0
         self.day_metered = 0       # PumpSwap-pool events: the 0.01 SOL/10k ones
@@ -552,15 +556,39 @@ class PumpPortalCreates:
         documented 200 subscribe msgs/s ceiling."""
         now = time.time() if now is None else now
         self._roll_day(now)
+        if self._reconnect_requested:
+            return []
         want = self._wanted_trade_subs(now)
         out: list[dict] = []
+        changed = set()
+        if self._roster_generation is not None:
+            changed = {
+                wallet for wallet in want & self._trade_subs
+                if self._trade_generations.get(wallet)
+                != self._roster_generation(wallet)}
+        if changed:
+            # PumpPortal notifications carry no subscription id or ack that
+            # could prove which roster generation owned an in-flight frame.
+            # Close this socket instead of relabeling old frames as the new
+            # generation; the fresh connection subscribes current ownership.
+            self._trade_subs.clear()
+            self._trade_generations.clear()
+            self._reconnect_requested = True
+            return []
         add = sorted(want - self._trade_subs)[: self.MAX_KEYS_PER_MSG]
         drop = sorted(self._trade_subs - want)[: self.MAX_KEYS_PER_MSG]
-        if add:
-            out.append({"method": "subscribeAccountTrade", "keys": add})
         if drop:
             out.append({"method": "unsubscribeAccountTrade", "keys": drop})
+        if add:
+            out.append({"method": "subscribeAccountTrade", "keys": add})
         self._trade_subs = (self._trade_subs | set(add)) - set(drop)
+        self._trade_subs.update(set(add) & set(drop))
+        for wallet in drop:
+            self._trade_generations.pop(wallet, None)
+        for wallet in add:
+            self._trade_generations[wallet] = (
+                self._roster_generation(wallet)
+                if self._roster_generation is not None else None)
         return out
 
     def _note_refusal(self, text: str) -> bool:
@@ -577,6 +605,7 @@ class PumpPortalCreates:
         first = time.time() >= self.trade_refused_until
         self.trade_refused_until = time.time() + self.REFUSAL_RETRY_S
         self._trade_subs.clear()          # server holds no subs for us now
+        self._trade_generations.clear()
         if first:
             self.say("🛰 pumpportal refused the account-trade sub "
                      f"({text[:120]}) — wallet likely under the 0.02 SOL "
@@ -637,8 +666,15 @@ class PumpPortalCreates:
         if self.trade_capped or self._enqueue_sig is None:
             return                      # counted (visible in stats), not fed
         if wallet in (self._roster() or ()):   # watch-only mirror: roster only
+            generation = self._trade_generations.get(wallet)
+            if (self._roster_generation is not None
+                    and wallet not in self._trade_generations):
+                return
             self.mirror_enqueued += 1
-            self._enqueue_sig(wallet, sig)
+            if self._roster_generation is None:
+                self._enqueue_sig(wallet, sig)
+            else:
+                self._enqueue_sig(wallet, sig, generation)
 
     def _normalize(self, msg: dict) -> dict | None:
         if msg.get("txType") != "create":
@@ -742,7 +778,10 @@ class PumpPortalCreates:
         socket lives (new/demoted wallets, budget cap, refusal backoff)."""
         import json
         while not stop.is_set():
-            for m in self._roster_msgs():
+            messages = self._roster_msgs()
+            if self._reconnect_requested:
+                return
+            for m in messages:
                 await ws.send(json.dumps(m))
             try:
                 await asyncio.wait_for(stop.wait(), timeout=self.roster_sync_s)
@@ -768,6 +807,8 @@ class PumpPortalCreates:
                             open_timeout=15) as ws:
                         self.connected = True
                         self._trade_subs.clear()   # fresh socket, no subs yet
+                        self._trade_generations.clear()
+                        self._reconnect_requested = False
                         await ws.send(json.dumps(
                             {"method": "subscribeNewToken"}))
                         if self.migrations:

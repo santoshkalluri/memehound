@@ -1,6 +1,7 @@
 """The ingest seam: transport payloads become normalized events, and the
 lane ends up in the same state whichever intake path delivered them."""
 import base64
+import asyncio
 import json
 import struct
 
@@ -87,6 +88,49 @@ def test_ws_feed_preempts_sensor_when_copy_wallet_arrives_at_cap():
     assert sent[1]["params"][0]["mentions"] == ["copy"]
     assert "sensor" not in ws.subscribed
     assert ws.req_wallet[2] == "copy"
+
+
+def test_ws_notification_keeps_subscription_generation_across_retrack(cfg):
+    from memehound.tracker import Tracker
+
+    class EmptyWs:
+        async def send(self, _message):
+            return None
+
+    class Messages:
+        def __init__(self, rows):
+            self._rows = iter(rows)
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            try:
+                return json.dumps(next(self._rows))
+            except StopIteration:
+                raise StopAsyncIteration
+
+    async def scenario():
+        tracker = Tracker(cfg, rpc=None)
+        feed = WsFeed("https://x", tracker.enqueue_sig, lambda *_: None)
+        tracker.ws = feed
+        tracker.track("W")
+        old_generation = tracker._wallet_generation["W"]
+        await feed._subscribe(EmptyWs(), "W")
+        await feed._recv(Messages([{"id": 1, "result": 9}]), asyncio.Event())
+        tracker.untrack("W")
+        tracker.track("W")
+        assert tracker._wallet_generation["W"] != old_generation
+        await feed._recv(Messages([{
+            "method": "logsNotification",
+            "params": {"subscription": 9, "result": {"value": {
+                "signature": "STALE", "err": None,
+            }}},
+        }]), asyncio.Event())
+        return tracker
+
+    tracker = asyncio.run(scenario())
+    assert tracker.sigq.empty()
 
 
 def test_create_logs_normalize_to_create_event():

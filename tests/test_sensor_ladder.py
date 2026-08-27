@@ -176,7 +176,7 @@ def test_ladder_exhausted_falls_back_to_legacy_drop(cfg, monkeypatch):
     assert rows and rows[-1]["evidence"]["ladder"] == "spent"
     assert t.rpc.calls == 0
     assert t.ladder.rungs[0].rpc.calls == 0
-    assert "SIG-B" in t.seen                      # poll sweep won't re-spend
+    assert ("WATCH", "SIG-B") in t.seen           # poll sweep won't re-spend
 
 
 def test_knob_off_is_legacy_drop(cfg, monkeypatch):

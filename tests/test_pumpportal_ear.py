@@ -60,6 +60,34 @@ def test_account_trade_mirrors_roster_wallet_to_enqueue_sig():
     assert feed.mirror_enqueued == 1
 
 
+def test_account_trade_notification_keeps_subscribed_roster_generation(cfg):
+    from memehound.tracker import Tracker
+
+    tracker = Tracker(cfg, rpc=None)
+    tracker.track(W1)
+    feed = PumpPortalCreates(
+        lambda _event: None, lambda _line: None, api_key="k",
+        account_trades=True, roster=lambda: set(tracker.wallets),
+        roster_generation=lambda wallet: tracker._wallet_generation.get(wallet),
+        enqueue_sig=tracker.enqueue_sig,
+    )
+    assert feed._roster_msgs()
+    old_generation = tracker._wallet_generation[W1]
+
+    tracker.untrack(W1)
+    tracker.track(W1)
+    assert tracker._wallet_generation[W1] != old_generation
+    feed._handle(trade(W1, "STALE"))
+    assert tracker.sigq.empty()
+
+    # Ownership changes force a socket boundary. An old frame that was
+    # already in flight cannot be relabeled with the new generation.
+    assert feed._roster_msgs() == []
+    assert feed._reconnect_requested
+    feed._handle(trade(W1, "OLD-IN-FLIGHT"))
+    assert tracker.sigq.empty()
+
+
 def test_account_trade_outside_roster_is_not_enqueued():
     feed, _, sigs, _ = make()
     feed._handle(trade("SOMEONE" + "x" * 36, "SIGY"))

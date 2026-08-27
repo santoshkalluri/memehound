@@ -1,5 +1,6 @@
 """Feed health: file heartbeats -> up/stale/down, and the pulse panel."""
 import os
+import json
 import time
 
 from memehound import feedhealth
@@ -34,7 +35,7 @@ def test_states_follow_each_sources_own_cadence(tmp_path, monkeypatch):
     assert by["launch"]["state"] == "down"      # no 🚀 lines at all
     assert worst_state(list(by.values())) == "down"
     snap = snapshot(d, now)
-    assert snap["worst"] == "down" and len(snap["sources"]) == 11
+    assert snap["worst"] == "down" and len(snap["sources"]) == 12
 
 
 def test_launch_tape_reads_rocket_lines(tmp_path):
@@ -62,6 +63,8 @@ def test_all_fresh_is_all_green(tmp_path, monkeypatch):
     stamp = time.strftime("%H:%M:%S", time.localtime(now - 5))
     with open(os.path.join(d, "watch.log"), "w") as fh:
         fh.write(f"{stamp} 🚀 launch: X dev buy 1.00 SOL (watching 1)\n")
+    with open(os.path.join(d, "gmgn-spent.json"), "w") as fh:
+        json.dump({"last_ok": now - 1}, fh)
     rows = source_rows(d, now)
     assert all(r["state"] == "ok" for r in rows)
     assert worst_state(rows) == "ok"

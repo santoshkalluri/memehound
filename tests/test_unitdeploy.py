@@ -82,7 +82,7 @@ def test_live_manifest_has_one_canonical_source_for_intended_units():
     specs = load_manifest(REPO / "systemd/units-manifest.json", REPO)
     names = {spec.name for spec in specs}
     states = {spec.name: spec.expected_state for spec in specs}
-    assert len(specs) == 44
+    assert len(specs) == 45
     assert "memehound.service" in names
     assert states["memehound-dune-pull.service"] == "disabled"
     assert "gmgn-wallet.service" in names
@@ -205,6 +205,17 @@ def test_legacy_installers_use_manifest_deployer_and_one_canonical_main_unit():
     assert "deploy --unit" in bridge_installer
     assert not (REPO / "memehound.service").exists()
     assert (REPO / "systemd/memehound.service").is_file()
+
+
+def test_fomo_discovery_sidecar_is_manifested_but_opt_in():
+    manifest = json.loads((REPO / "systemd/units-manifest.json").read_text())
+    rows = {row["name"]: row for row in manifest["units"]}
+    row = rows["memehound-fomo-discovery.service"]
+
+    assert row["expected_state"] == "disabled"
+    unit = (REPO / row["source"]).read_text()
+    assert "/home/user/private_feeds/scripts/fomo_discovery_collect.py" in unit
+    assert "--interval 300" in unit
 
 
 def test_alert_transition_emits_drift_once_then_one_recovery(tmp_path):

@@ -15,6 +15,7 @@
     {"name": "memehound-dune-pull.service", "source": "systemd/memehound-dune-pull.service", "expected_state": "disabled"},
     {"name": "memehound-dune-pull.timer", "source": "systemd/memehound-dune-pull.timer", "expected_state": "enabled"},
     {"name": "memehound-flowmap.service", "source": "systemd/memehound-flowmap.service", "expected_state": "enabled"},
+    {"name": "memehound-fomo-discovery.service", "source": "systemd/memehound-fomo-discovery.service", "expected_state": "disabled"},
     {"name": "memehound-gmgn-telegram.service", "source": "systemd/memehound-gmgn-telegram.service", "expected_state": "enabled"},
     {"name": "memehound-gmgn-wallet-bridge.service", "source": "systemd/memehound-gmgn-wallet-bridge.service", "expected_state": "enabled"},
     {"name": "memehound-gmgn-x-bridge.service", "source": "systemd/memehound-gmgn-x-bridge.service", "expected_state": "enabled"},

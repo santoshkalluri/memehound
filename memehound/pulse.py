@@ -491,7 +491,9 @@ def v2gate_line(data_dir: str, cfg) -> tuple[str, str]:
 
 def _sources(data_dir: str, cfg, max_rows: int = 12) -> Panel:
     from .feedhealth import age_fmt, source_rows, worst_state
-    rows = source_rows(data_dir)
+    gcfg = getattr(cfg, "gmgn", None)
+    rows = source_rows(data_dir, gmgn_enabled=bool(
+        getattr(gcfg, "enabled", False)))
     t = Table(box=None, expand=True, pad_edge=False, show_header=False,
               padding=(0, 1))
     t.add_column(width=2)
@@ -499,7 +501,8 @@ def _sources(data_dir: str, cfg, max_rows: int = 12) -> Panel:
     t.add_column(justify="right", width=5)
     dot = {"ok": Text("●", style="green"),
            "stale": Text("●", style="yellow"),
-           "down": Text("●", style="red")}
+           "down": Text("●", style="red"),
+           "off": Text("·", style="dim")}
     for r in rows[:max(3, max_rows)]:
         t.add_row(dot[r["state"]], Text(r["name"], style="bold"),
                   Text(age_fmt(r["age_s"]), style="dim"))

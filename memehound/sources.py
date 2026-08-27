@@ -108,14 +108,15 @@ async def _jup_get(path: str, *, lane: str = DEVELOPER,
                 f"Jupiter organization lane is not configured: {lane}")
         chosen = lane
 
-        async def operation():
-            return await HTTP.get_json(
-                JUP_KEYED + path, pace=False,
-                on_rate_limit=lambda: scheduler.note_rate_limits(chosen),
-                outcome=outcome, **scheduler.auth(chosen))
+        async def schedule_attempt(operation):
+            return await scheduler.request(
+                chosen, priority, operation, purpose=purpose)
 
-        return await scheduler.request(chosen, priority, operation,
-                                       purpose=purpose)
+        return await HTTP.get_json(
+            JUP_KEYED + path, pace=False,
+            schedule_attempt=schedule_attempt,
+            on_rate_limit=lambda: scheduler.note_rate_limits(chosen),
+            outcome=outcome, **scheduler.auth(chosen))
     return await HTTP.get_json(_jup(path), outcome=outcome, **_jup_kw())
 
 
@@ -123,15 +124,15 @@ async def jup_swap(payload: dict) -> dict | None:
     """Build a live swap on the authenticated Developer organization."""
     scheduler = _JUPITER_SCHEDULER
     if scheduler.configured():
-        async def operation():
-            return await HTTP.post_json(
-                JUP_KEYED + "/swap/v1/swap", payload,
-                pace=False,
-                on_rate_limit=lambda: scheduler.note_rate_limits(DEVELOPER),
-                **scheduler.auth(DEVELOPER))
+        async def schedule_attempt(operation):
+            return await scheduler.request(
+                DEVELOPER, "actual_trade", operation, purpose="swap")
 
-        res = await scheduler.request(DEVELOPER, "actual_trade", operation,
-                                      purpose="swap")
+        res = await HTTP.post_json(
+            JUP_KEYED + "/swap/v1/swap", payload,
+            pace=False, schedule_attempt=schedule_attempt,
+            on_rate_limit=lambda: scheduler.note_rate_limits(DEVELOPER),
+            **scheduler.auth(DEVELOPER))
     else:
         res = await HTTP.post_json(_jup("/swap/v1/swap"), payload,
                                    **_jup_kw())
@@ -621,8 +622,12 @@ async def _gmgn_json(args: list[str], timeout: float = 25.0):
             args, "rate_limited" if _gmgn_backoff_until > was else "failed",
             weight)
         return None
-    gmgn_meter.record(args, "ok", weight)
-    return _json_from_stdout(out.decode("utf-8", "replace"))
+    parsed = _json_from_stdout(out.decode("utf-8", "replace"))
+    # Exit zero proves only that the CLI process returned. Liveness requires a
+    # parseable provider response; otherwise garbage stdout paints the feed
+    # green while every caller receives None.
+    gmgn_meter.record(args, "ok" if parsed is not None else "failed", weight)
+    return parsed
 
 
 def _gmgn_on(gcfg) -> bool:

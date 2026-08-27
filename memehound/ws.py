@@ -23,23 +23,29 @@ class WsFeed:
         self.max_subs = max_subs
         self.wanted: set[str] = set()
         self.priority: dict[str, int] = {}
+        self.wanted_generation: dict[str, int | None] = {}
         self.subscribed: set[str] = set()
         self.sub_wallet: dict[int, str] = {}   # subscription id -> wallet
+        self.sub_generation: dict[int, int | None] = {}
         self.req_wallet: dict[int, str] = {}   # request id -> wallet
+        self.req_generation: dict[int, int | None] = {}
         self.connected = False
         self.notifications = 0
         self.bytes_in = 0            # streamed volume is metered (20 cr/MB)
         self._req_id = 0
 
-    def want(self, wallet: str, priority: int = 100):
+    def want(self, wallet: str, priority: int = 100,
+             generation: int | None = None):
         """Register an address; the top-up loop subscribes it when connected."""
         self.wanted.add(wallet)
         self.priority[wallet] = priority
+        self.wanted_generation[wallet] = generation
 
     def unwant(self, wallet: str):
         """Deregister; the top-up loop unsubscribes it on its next pass."""
         self.wanted.discard(wallet)
         self.priority.pop(wallet, None)
+        self.wanted_generation.pop(wallet, None)
 
     def _ordered(self, wallets) -> list[str]:
         return sorted(wallets, key=lambda w: (self.priority.get(w, 100), w))
@@ -47,6 +53,7 @@ class WsFeed:
     async def _subscribe(self, ws, wallet: str):
         self._req_id += 1
         self.req_wallet[self._req_id] = wallet
+        self.req_generation[self._req_id] = self.wanted_generation.get(wallet)
         await ws.send(json.dumps({
             "jsonrpc": "2.0", "id": self._req_id, "method": "logsSubscribe",
             "params": [{"mentions": [wallet]},
@@ -60,12 +67,15 @@ class WsFeed:
             # or no longer fit the priority window (copy wallets outrank
             # watch-only sensors when the feed is full)
             for sub_id, w in list(self.sub_wallet.items()):
-                if w not in self.wanted or w not in desired:
+                owner_changed = (self.sub_generation.get(sub_id)
+                                 != self.wanted_generation.get(w))
+                if w not in self.wanted or w not in desired or owner_changed:
                     self._req_id += 1
                     await ws.send(json.dumps({
                         "jsonrpc": "2.0", "id": self._req_id,
                         "method": "logsUnsubscribe", "params": [sub_id]}))
                     del self.sub_wallet[sub_id]
+                    self.sub_generation.pop(sub_id, None)
                     self.subscribed.discard(w)
             todo = (desired - self.subscribed
                     - set(self.req_wallet.values()))
@@ -85,8 +95,10 @@ class WsFeed:
                 continue
             if "id" in msg and ("result" in msg or "error" in msg):
                 w = self.req_wallet.pop(msg["id"], None)   # pop even on error:
+                generation = self.req_generation.pop(msg["id"], None)
                 if w is not None and isinstance(msg.get("result"), int):
                     self.sub_wallet[msg["result"]] = w
+                    self.sub_generation[msg["result"]] = generation
                     self.subscribed.add(w)
                     self._backoff = 1.0        # confirmed sub = healthy session
                 elif w is not None and "error" in msg:
@@ -106,7 +118,12 @@ class WsFeed:
                 if self.logs_cb is not None:
                     self.logs_cb(wallet, sig, val.get("logs") or [])
                 else:
-                    self.enqueue(wallet, sig)
+                    generation = self.sub_generation.get(
+                        p.get("subscription"))
+                    if generation is None:
+                        self.enqueue(wallet, sig)
+                    else:
+                        self.enqueue(wallet, sig, generation)
 
     async def run(self, stop: asyncio.Event):
         try:
@@ -125,7 +142,9 @@ class WsFeed:
                     self.connected = True
                     self.subscribed.clear()
                     self.sub_wallet.clear()
+                    self.sub_generation.clear()
                     self.req_wallet.clear()
+                    self.req_generation.clear()
                     # backoff resets on first CONFIRMED subscription, not on
                     # connect — accept-then-drop servers must not cause a storm
                     unit = "wallets" if "wallet" in self.name else "subscriptions"
@@ -179,9 +198,10 @@ class MirrorFeed:
         self._primary = primary
         self._mirror = mirror
 
-    def want(self, wallet: str, priority: int = 100):
-        self._primary.want(wallet, priority)
-        self._mirror.want(wallet, priority)
+    def want(self, wallet: str, priority: int = 100,
+             generation: int | None = None):
+        self._primary.want(wallet, priority, generation)
+        self._mirror.want(wallet, priority, generation)
 
     def unwant(self, wallet: str):
         self._primary.unwant(wallet)

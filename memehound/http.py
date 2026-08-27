@@ -92,7 +92,8 @@ class Http:
 
     async def _request(self, method: str, url: str, *, tries: int = 3,
                        pace: bool = True, on_rate_limit=None,
-                       outcome: dict | None = None, **kw):
+                       outcome: dict | None = None, schedule_attempt=None,
+                       **kw):
         """`outcome`, when supplied, is a side-channel the caller reads to learn
         WHY the request produced nothing — the information this layer otherwise
         destroys by collapsing every failure to `None`. It is NEVER the return
@@ -102,7 +103,11 @@ class Http:
         `outcome["kind"]` ∈ ok | no_route | server_error | rate_limited |
         not_found | client_error | bad_json | transport. Only `no_route`/`ok`
         mean "the server actually answered"; everything else means "we never
-        got a decision" and callers must defer, not book a result."""
+        got a decision" and callers must defer, not book a result.
+
+        `schedule_attempt`, when supplied, runs every physical HTTP attempt
+        through the caller's scheduler. Retries therefore re-enter its pacing
+        and priority queue instead of bursting inside one logical request."""
         if outcome is not None:
             # default until proven otherwise: a failure we could not classify
             outcome["kind"] = "transport"
@@ -111,10 +116,14 @@ class Http:
         client = await self.client()
         host = httpx.URL(url).host or "?"
         for attempt in range(tries):
-            if pace:
-                await self._pacer(url).wait()
             try:
-                r = await client.request(method, url, **kw)
+                async def send():
+                    if pace:
+                        await self._pacer(url).wait()
+                    return await client.request(method, url, **kw)
+
+                r = (await schedule_attempt(send)
+                     if schedule_attempt is not None else await send())
                 if r.status_code == 429:
                     self.rate_limits[host] = self.rate_limits.get(host, 0) + 1
                     if on_rate_limit is not None:

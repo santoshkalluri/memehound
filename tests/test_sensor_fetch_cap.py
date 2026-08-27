@@ -100,7 +100,7 @@ def test_capped_sig_dropped_with_audit_row_and_no_fetch(cfg):
     assert t.rpc.calls == fetches                # no getTransaction spent
     rows = [r for r in a.rows if r.get("reason") == "sensor-fetch-cap"]
     assert rows and rows[-1]["wallet"] == "WATCH"
-    assert "SIG-B" in t.seen                     # poll sweep won't re-spend it
+    assert ("WATCH", "SIG-B") in t.seen          # poll sweep won't re-spend it
 
 
 def test_day_spend_survives_restart(cfg, tmp_path):

@@ -3455,7 +3455,9 @@ class App:
                     name="pool feed (mirror)"))
             self.tracker.ws = self.ws
             for w in self.tracker.wallets:
-                self.ws.want(w, priority=self.tracker.priorities.get(w, 100))
+                self.ws.want(
+                    w, priority=self.tracker.priorities.get(w, 100),
+                    generation=self.tracker._wallet_generation.get(w))
             # pool-feed byte governor (tracker.pool_ws_mb_per_day, 0 = off):
             # the last unbudgeted WSS consumer — measured 2026-07-28 at
             # ~3,000 MB/day avg (125 MB/h over 93h, bursts to 839 MB/h)
@@ -3568,6 +3570,8 @@ class App:
                 migrations=bool(getattr(ppcfg, "migrations", False)),
                 account_trades=bool(getattr(ppcfg, "account_trades", False)),
                 roster=lambda: set(self.tracker.wallets),
+                roster_generation=lambda wallet: (
+                    self.tracker._wallet_generation.get(wallet)),
                 enqueue_sig=self.tracker.enqueue_sig,
                 trade_events_per_day=int(
                     getattr(ppcfg, "trade_events_per_day", 20000)),
@@ -4201,7 +4205,10 @@ class App:
                         shed = False
                         for w, pr in self.tracker.priorities.items():
                             if pr >= 50:
-                                self.ws.want(w, priority=pr)
+                                self.ws.want(
+                                    w, priority=pr,
+                                    generation=(
+                                        self.tracker._wallet_generation.get(w)))
                         self.log("☀ wallet feed budget reset — sensor tier "
                                  "resubscribed")
                 spent = carry + (self.ws.bytes_in - start) / 1e6
@@ -5361,8 +5368,16 @@ async def cmd_status(app: App) -> int:
     gmgn_rows = sum(1 for r in rows
                     if any(str(s).startswith("gmgn")
                            for s in (r.get("sources") or [])))
+    from .feedhealth import age_fmt, gmgn_direct_row
+    gmgn_health = gmgn_direct_row(
+        data, enabled=bool(getattr(gcfg, "enabled", False)))
+    gmgn_mark = {"ok": "✓", "stale": "!", "down": "✗", "off": "-"}[
+        gmgn_health["state"]]
+    if gmgn_health["state"] in {"stale", "down"}:
+        problems.append(f"direct gmgn {gmgn_health['state']}")
     gmgn_line = (
-        "gmgn       ✓ enabled · "
+        f"gmgn       {gmgn_mark} {gmgn_health['state']} "
+        f"({age_fmt(gmgn_health['age_s'])}) · "
         f"budget {float(getattr(gcfg, 'rate_per_s', 0)):.1f}/s "
         f"burst {int(getattr(gcfg, 'burst', 0))} · "
         f"deep {int(getattr(gcfg, 'deep_max_per_scan', 0))}/scan · "

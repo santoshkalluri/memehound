@@ -49,8 +49,9 @@ _FILE_SOURCES = (
     ("v2-brdg", os.path.join("v2", "tokenbook.jsonl"), 120, 600),
 )
 
-STATES = ("ok", "stale", "down")
+STATES = ("off", "ok", "stale", "down")
 LAUNCH_OK_S, LAUNCH_WARN_S = 120, 600
+GMGN_OK_S, GMGN_WARN_S = 180, 600
 
 
 def _launch_tape_age(data_dir: str, now: float) -> float | None:
@@ -91,7 +92,27 @@ def age_fmt(s: float | None) -> str:
     return f"{s / 3600:.1f}h"
 
 
-def source_rows(data_dir: str, now: float | None = None) -> list[dict]:
+def gmgn_direct_row(data_dir: str, *, enabled: bool,
+                    now: float | None = None) -> dict:
+    """Direct daemon GMGN health, based on its last successful provider call."""
+    if not enabled:
+        return {"name": "gmgn-dir", "age_s": None, "state": "off"}
+    now = now or time.time()
+    try:
+        with open(os.path.join(data_dir, "gmgn-spent.json"),
+                  encoding="utf-8") as fh:
+            payload = json.load(fh)
+        last_ok = float(payload.get("last_ok") or 0.0)
+        age = max(0.0, now - last_ok) if last_ok > 0 else None
+    except (OSError, TypeError, ValueError, json.JSONDecodeError):
+        age = None
+    state = ("down" if age is None or age > GMGN_WARN_S
+             else "stale" if age > GMGN_OK_S else "ok")
+    return {"name": "gmgn-dir", "age_s": age, "state": state}
+
+
+def source_rows(data_dir: str, now: float | None = None, *,
+                gmgn_enabled: bool = True) -> list[dict]:
     """One row per source: name, age_s (None = missing), state."""
     now = now or time.time()
     rows = []
@@ -103,6 +124,7 @@ def source_rows(data_dir: str, now: float | None = None) -> list[dict]:
     age = _launch_tape_age(data_dir, now)
     rows.append({"name": "launch", "age_s": age,
                  "state": state_of(age, LAUNCH_OK_S, LAUNCH_WARN_S)})
+    rows.append(gmgn_direct_row(data_dir, enabled=gmgn_enabled, now=now))
     for name, path, ok_s, warn_s in _FILE_SOURCES:
         full = path if os.path.isabs(path) else os.path.join(data_dir, path)
         try:
