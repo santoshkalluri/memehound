@@ -1,0 +1,130 @@
+"""Immutable maintenance handoff values and a coalescing worker."""
+from __future__ import annotations
+
+import asyncio
+import copy
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Awaitable, Callable, Mapping
+
+from .models import Token
+
+
+@dataclass(frozen=True, slots=True)
+class PriceObservation:
+    value: float
+    observed_at: float
+
+
+@dataclass(frozen=True, slots=True)
+class MaintenanceSnapshot:
+    epoch: int
+    created_at: float
+    sol_price: float
+    prices: Mapping[str, PriceObservation]
+    tokens: Mapping[str, Token]
+
+    @classmethod
+    def build(cls, *, epoch, created_at, sol_price, prices, tokens):
+        return cls(
+            epoch=int(epoch),
+            created_at=float(created_at),
+            sol_price=float(sol_price),
+            prices=MappingProxyType(dict(prices)),
+            tokens=MappingProxyType(copy.deepcopy(dict(tokens))),
+        )
+
+
+class LatestMaintenanceWorker:
+    """Run one snapshot at a time, retaining only the newest pending epoch."""
+
+    def __init__(
+        self,
+        run_one: Callable[[MaintenanceSnapshot], Awaitable[None]],
+        timeout_s: float,
+        on_event: Callable[[str, MaintenanceSnapshot], None] | None = None,
+    ):
+        self.run_one = run_one
+        self.timeout_s = float(timeout_s)
+        self.on_event = on_event
+        self._wake = asyncio.Event()
+        self._active: MaintenanceSnapshot | None = None
+        self._pending: MaintenanceSnapshot | None = None
+        self.offered = 0
+        self.rejected = 0
+        self.coalesced = 0
+        self.completed = 0
+        self.timeouts = 0
+        self.errors = 0
+        self.max_active = 0
+
+    @property
+    def active_epoch(self) -> int | None:
+        return self._active.epoch if self._active is not None else None
+
+    @property
+    def pending_epoch(self) -> int | None:
+        return self._pending.epoch if self._pending is not None else None
+
+    def offer(self, snapshot: MaintenanceSnapshot) -> bool:
+        """Offer a snapshot, rejecting stale work and replacing older pending work."""
+        active_epoch = self.active_epoch
+        pending_epoch = self.pending_epoch
+        if ((active_epoch is not None and snapshot.epoch <= active_epoch)
+                or (pending_epoch is not None and snapshot.epoch <= pending_epoch)):
+            self.rejected += 1
+            return False
+        if self._pending is not None:
+            self.coalesced += 1
+            self._emit("maintenance-coalesced", snapshot)
+        self._pending = snapshot
+        self.offered += 1
+        self._wake.set()
+        return True
+
+    async def run(self, stop: asyncio.Event) -> None:
+        while not stop.is_set():
+            snapshot = self._take_pending()
+            if snapshot is None:
+                await self._wait_for_work_or_stop(stop)
+                continue
+
+            self._active = snapshot
+            self.max_active = max(self.max_active, 1)
+            self._emit("maintenance-start", snapshot)
+            try:
+                await asyncio.wait_for(self.run_one(snapshot), timeout=self.timeout_s)
+            except asyncio.TimeoutError:
+                self.timeouts += 1
+                self._emit("maintenance-timeout", snapshot)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self.errors += 1
+                self._emit("maintenance-error", snapshot)
+            else:
+                self.completed += 1
+                self._emit("maintenance-done", snapshot)
+            finally:
+                self._active = None
+
+    def _take_pending(self) -> MaintenanceSnapshot | None:
+        snapshot = self._pending
+        self._pending = None
+        self._wake.clear()
+        return snapshot
+
+    async def _wait_for_work_or_stop(self, stop: asyncio.Event) -> None:
+        wake_wait = asyncio.create_task(self._wake.wait())
+        stop_wait = asyncio.create_task(stop.wait())
+        try:
+            await asyncio.wait((wake_wait, stop_wait),
+                               return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            wake_wait.cancel()
+            stop_wait.cancel()
+            await asyncio.gather(wake_wait, stop_wait, return_exceptions=True)
+
+    def _emit(self, kind: str, snapshot: MaintenanceSnapshot) -> None:
+        if self.on_event is not None:
+            self.on_event(kind, snapshot)
