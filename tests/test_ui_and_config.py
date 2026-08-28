@@ -2740,6 +2740,9 @@ def test_scan_cycle_reuses_scan_sol_price(cfg, monkeypatch):
         positions = {}
         shadow = Shadow()
 
+        async def run_second_look(self, _solp):
+            pass
+
         async def refresh(self, _prices, _tokens, solp):
             self.solp = solp
 
@@ -2818,6 +2821,9 @@ def test_price_fill_prioritizes_positions_and_caps_due_shadow(cfg, monkeypatch):
         persist = True
         positions = {"P1": object()}
         shadow = Shadow()
+
+        async def run_second_look(self, _solp):
+            pass
 
         async def refresh(self, prices, _tokens, _solp):
             self.prices = prices
@@ -2960,6 +2966,9 @@ def test_price_fill_revalidates_ranked_open_position(cfg, monkeypatch):
 
         shadow = Shadow()
 
+        async def run_second_look(self, _solp):
+            pass
+
         async def refresh(self, prices, _tokens, _solp):
             self.prices = prices
 
@@ -3087,6 +3096,9 @@ def test_scan_cycle_times_out_slow_strategy_and_publishes_radar(cfg, monkeypatch
 
         async def maybe_smart_inflow(self, *_):
             raise AssertionError("not expected")
+
+        async def run_second_look(self, _solp):
+            pass
 
         async def refresh(self, *_):
             self.refreshed = True
@@ -3363,6 +3375,9 @@ def test_green_alert_survives_unknown_age(cfg, monkeypatch):
 
         async def maybe_re_look(self, _tok, _solp):
             calls.append(("re-look", None))
+
+        async def run_second_look(self, _solp):
+            pass
 
         async def refresh(self, _prices, _tokens, _solp):
             pass

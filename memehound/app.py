@@ -35,6 +35,7 @@ from .live import LiveExecutor, live_recovery_loop
 from .live_integrity import (acknowledge_corrupt_state,
                              initialize_live_state)
 from .logdb import db_file_size
+from .maintenance import MaintenanceSnapshot, PriceObservation
 from .models import Token, WalletEvent
 from .shadow_outcomes import PENDING, outcome_status
 from .rpc import Rpc
@@ -3270,6 +3271,79 @@ class App:
 
         task.add_done_callback(done)
 
+    def _build_maintenance_snapshot(
+            self, sol_price: float) -> MaintenanceSnapshot:
+        now = time.time()
+        prices = {}
+        open_mints = set(getattr(
+            getattr(self, "trader", None), "positions", {}))
+        for tok in self.ranked:
+            observed_at = float(
+                getattr(tok, "_pair_market_seen_at", 0.0) or 0.0)
+            if (tok.price_usd and observed_at > 0
+                    and tok.mint not in open_mints
+                    and now - tok.seen_at < 120):
+                prices[tok.mint] = PriceObservation(
+                    float(tok.price_usd), observed_at)
+        self._discovery_epoch = (
+            self.__dict__.get("_discovery_epoch", 0) + 1)
+        return MaintenanceSnapshot.build(
+            epoch=self._discovery_epoch,
+            created_at=now,
+            sol_price=sol_price,
+            prices=prices,
+            tokens=self.scanner.tokens,
+        )
+
+    async def _maintenance_cycle(
+            self, snapshot: MaintenanceSnapshot) -> None:
+        stage_t = self._scan_stage_start("price-fill")
+        now = time.time()
+        prices = {
+            mint: observation.value
+            for mint, observation in snapshot.prices.items()
+        }
+        need = self._price_fill_mints(prices, now)
+        fetched_prices = {}
+        fill_completed_at = 0.0
+        if need:
+            fetched = await self._fetch_existing_fill_prices(need)
+            fill_completed_at = time.time()
+            for mint, price in fetched.items():
+                known = snapshot.tokens.get(mint)
+                # A quote 99.9% below last-known on a freshly seen liquid
+                # token is index lag or migration, not an exit price.
+                if (known and known.price_usd and known.liquidity_usd > 1000
+                        and now - known.seen_at < 120
+                        and price < known.price_usd * 0.001):
+                    continue
+                prices[mint] = price
+                fetched_prices[mint] = price
+        self._scan_stage_done("price-fill", stage_t)
+
+        stage_t = self._scan_stage_start("position-refresh")
+        for mint, observation in snapshot.prices.items():
+            self._merge_price(
+                mint, observation.value, observation.observed_at)
+        for mint, price in fetched_prices.items():
+            self._merge_price(mint, price, fill_completed_at)
+        await self.trader.refresh(
+            prices, snapshot.tokens, snapshot.sol_price)
+        self._scan_stage_done("position-refresh", stage_t)
+        self.trader.save()
+        self._publish_radar()
+        await self._resolve_bag_pairs()
+        self._sync_pool_subs()
+
+    async def _offer_maintenance(
+            self, snapshot: MaintenanceSnapshot) -> None:
+        worker = getattr(self, "_maintenance_worker", None)
+        enabled = bool(getattr(self.cfg, "async_maintenance_enabled", False))
+        if not enabled or worker is None:
+            await self._maintenance_cycle(snapshot)
+            return
+        worker.offer(snapshot)
+
     async def scan_cycle(self):
         stage_t = self._scan_stage_start("scanner")
         self.ranked = await self.scanner.scan()
@@ -3362,52 +3436,11 @@ class App:
                 await self._strategy_call(
                     "whale-fomo", tok,
                     self.trader.maybe_whale_fomo(tok, solp))
+        await self.trader.run_second_look(solp)
         self._scan_stage_done("strategy", stage_t)
-        # ranked tokens count as priced only if a feed refreshed them THIS
-        # scan — a token that left the feeds keeps a frozen price_usd, and
-        # exiting on frozen prices is how stops silently stop working
-        stage_t = self._scan_stage_start("price-fill")
-        now = time.time()
-        open_mints = set(self.trader.positions)
-        ranked_prices = {
-            t.mint: (t.price_usd, getattr(t, "_pair_market_seen_at", 0.0))
-            for t in self.ranked
-            if (t.price_usd and t.mint not in open_mints
-                and now - t.seen_at < 120)}
-        prices = {mint: value for mint, (value, _observed_at)
-                  in ranked_prices.items()}
-        need = self._price_fill_mints(prices, now)
-        fetched_prices = {}
-        fill_completed_at = 0.0
-        if need:
-            fetched = await self._fetch_existing_fill_prices(need)
-            fill_completed_at = time.time()
-            for m, p in fetched.items():
-                known = self.scanner.tokens.get(m)
-                # a quote 99.9% below last-known on a FRESHLY-SEEN token with
-                # live liquidity is index lag / pool migration, not a fill
-                # price — treat as missing; the reaper's grace period decides
-                if (known and known.price_usd and known.liquidity_usd > 1000
-                        and now - known.seen_at < 120
-                        and p < known.price_usd * 0.001):
-                    continue
-                prices[m] = p
-                fetched_prices[m] = p
-        self._scan_stage_done("price-fill", stage_t)
-        stage_t = self._scan_stage_start("position-refresh")
-        for mint, (value, observed_at) in ranked_prices.items():
-            self._merge_price(mint, value, observed_at)
-        for mint, value in fetched_prices.items():
-            self._merge_price(mint, value, fill_completed_at)
-        await self.trader.refresh(prices, self.scanner.tokens, solp)
-        self._scan_stage_done("position-refresh", stage_t)
-        self.trader.save()
+        snapshot = self._build_maintenance_snapshot(solp)
+        await self._offer_maintenance(snapshot)
         self._publish_radar()
-        # bag tiers are re-decided on every scan (promotion is the point):
-        # unknown pools for value-worthy bags are looked up first, then the
-        # subscription set is rebuilt off today's prices
-        await self._resolve_bag_pairs()
-        self._sync_pool_subs()
 
     # ---- dashboard
 

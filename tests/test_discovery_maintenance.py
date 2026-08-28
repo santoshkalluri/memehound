@@ -84,6 +84,9 @@ def test_scan_cycle_keeps_newer_jupiter_mark_over_stale_ranked_price(
             micro_bags = {}
             shadow = Shadow()
 
+            async def run_second_look(self, _solp):
+                pass
+
             async def refresh(self, prices, _tokens, _solp):
                 self.refreshed_prices = dict(prices)
 
@@ -128,6 +131,235 @@ def test_scan_cycle_keeps_newer_jupiter_mark_over_stale_ranked_price(
         assert app.prices["F"] == 3.0
         assert app._price_observed_at["F"] >= fill_completed_at
         assert app.trader.refreshed_prices == {"R": 1.0, "F": 3.0}
+
+    asyncio.run(scenario())
+
+
+def test_scan_cycle_hands_off_after_all_entry_work_without_awaiting_refresh(
+        cfg, monkeypatch):
+    async def scenario():
+        calls = []
+        refresh_entered = asyncio.Event()
+        release_refresh = asyncio.Event()
+        maintenance_tasks = []
+        refresh_tasks = []
+        scan_task = None
+        now = time.time()
+        ranked = Token(
+            mint="M", symbol="BOUNDARY", price_usd=1.0, seen_at=now,
+            liquidity_usd=20_000, vol_m5=5_000, score=80, verdict="🟢",
+            phase="quiet-accum", whale_net_sol=2.0, large_buyers=2,
+            inflow_proven={"W1": 1.0, "W2": 1.0},
+        )
+        ranked._pair_market_seen_at = now - 1.0
+
+        class Scanner:
+            scans = 1
+            last_scan_s = 0.1
+            tokens = {"M": ranked}
+            price_hist = {}
+            v2hot = SimpleNamespace(mints=lambda: set())
+
+            async def scan(self):
+                calls.append("scan")
+                return [ranked]
+
+        class Shadow:
+            marks = []
+
+            def mark(self, kind, _tok):
+                calls.append(f"mark:{kind}")
+
+            def pending_mints(self):
+                return set()
+
+        class Trader:
+            persist = False
+            positions = {}
+            micro_bags = {}
+            shadow = Shadow()
+
+            async def maybe_accum(self, *_):
+                calls.append("accum")
+
+            async def maybe_fresh_green(self, *_):
+                calls.append("fresh-green")
+
+            async def maybe_re_look(self, *_):
+                calls.append("re-look")
+
+            async def maybe_smart_inflow(self, *_):
+                calls.append("smart-inflow")
+
+            async def maybe_whale_fomo(self, *_):
+                calls.append("whale-fomo")
+
+            async def run_second_look(self, _solp):
+                calls.append("second-look")
+
+            async def refresh(self, *_):
+                calls.append("refresh")
+                refresh_tasks.append(asyncio.current_task())
+                refresh_entered.set()
+                await release_refresh.wait()
+
+            def save(self):
+                calls.append("save")
+
+        app = App.__new__(App)
+        app.cfg = cfg
+        app.cfg._d["async_maintenance_enabled"] = True
+        app.headless = False
+        app.loglines = deque(maxlen=30)
+        app.audit = NullAudit()
+        app.scanner = Scanner()
+        app.trader = Trader()
+        app.kolbook = SimpleNamespace(poll=lambda *_: None)
+        app.moonerflag = SimpleNamespace(
+            note_scan=lambda _tok: calls.append("mooner"))
+        app.ws = None
+        app.poolfeed = None
+        app._alerted = set()
+        app._inflow_alerted = set()
+        app.ranked = []
+        app.prices = {}
+        app._price_observed_at = {}
+        app.price_candles = None
+        app.sol = 0.0
+        app.alert = lambda *_: None
+        app._resolve_bag_pairs = lambda: _record_async(calls, "resolve-bags")
+        app._sync_pool_subs = lambda: calls.append("sync-pools")
+        app._publish_radar = lambda: calls.append("radar")
+
+        class Worker:
+            def offer(self, item):
+                calls.append("offer")
+                maintenance_tasks.append(
+                    asyncio.create_task(app._maintenance_cycle(item)))
+                return True
+
+        app._maintenance_worker = Worker()
+        monkeypatch.setattr(app_mod.confluence, "annotate", lambda *_: 0)
+
+        async def sol_price():
+            return 100.0
+
+        monkeypatch.setattr(app_mod.S, "sol_price", sol_price)
+
+        scan_task = asyncio.create_task(app.scan_cycle())
+        try:
+            await refresh_entered.wait()
+            await asyncio.sleep(0)
+            assert scan_task.done()
+            assert refresh_tasks == maintenance_tasks
+            assert calls.count("accum") == 1
+            assert calls.count("fresh-green") == 1
+            assert calls.count("re-look") == 1
+            assert calls.count("smart-inflow") == 1
+            assert calls.count("whale-fomo") == 1
+            assert calls.count("second-look") == 1
+            assert calls.index("second-look") < calls.index("offer")
+            offer_idx = calls.index("offer")
+            assert calls[offer_idx + 1] == "radar"
+            assert "save" not in calls
+            assert "resolve-bags" not in calls
+            assert "sync-pools" not in calls
+        finally:
+            release_refresh.set()
+            await asyncio.gather(scan_task, *maintenance_tasks)
+
+        assert calls[-4:] == ["save", "radar", "resolve-bags", "sync-pools"]
+
+    async def _record_async(calls, label):
+        calls.append(label)
+
+    asyncio.run(scenario())
+
+
+def test_build_maintenance_snapshot_copies_fresh_observations_after_entry_work(
+        monkeypatch):
+    now = 500.0
+    fresh = Token(mint="F", symbol="BEFORE", price_usd=1.5,
+                  seen_at=now - 10.0)
+    fresh._pair_market_seen_at = 490.0
+    stale = Token(mint="S", price_usd=2.0, seen_at=now - 121.0)
+    stale._pair_market_seen_at = 489.0
+    no_market_time = Token(mint="N", price_usd=3.0, seen_at=now - 1.0)
+
+    app = App.__new__(App)
+    app.ranked = [fresh, stale, no_market_time]
+    app.scanner = SimpleNamespace(tokens={"F": fresh, "S": stale})
+    monkeypatch.setattr(app_mod.time, "time", lambda: now)
+
+    first = app._build_maintenance_snapshot(100.0)
+    fresh.symbol = "AFTER"
+    app.scanner.tokens["NEW"] = Token(mint="NEW")
+    second = app._build_maintenance_snapshot(101.0)
+
+    assert first.epoch == 1
+    assert second.epoch == 2
+    assert first.prices == {"F": PriceObservation(1.5, 490.0)}
+    assert first.tokens["F"].symbol == "BEFORE"
+    assert "NEW" not in first.tokens
+    with pytest.raises(TypeError):
+        first.tokens["X"] = Token(mint="X")
+
+
+def test_maintenance_cycle_rebuilds_current_held_and_bag_demand(monkeypatch):
+    async def scenario():
+        calls = []
+        token = Token(mint="R", price_usd=5.0, seen_at=90.0)
+        token._pair_market_seen_at = 90.0
+        snapshot = MaintenanceSnapshot.build(
+            epoch=1, created_at=100.0, sol_price=100.0,
+            prices={"R": PriceObservation(5.0, 90.0)},
+            tokens={"R": token},
+        )
+
+        class Trader:
+            persist = False
+            positions = {"P": object()}
+            micro_bags = {"B": {}}
+            shadow = SimpleNamespace(marks=[])
+
+            async def refresh(self, prices, tokens, solp):
+                calls.append(("refresh", dict(prices), dict(tokens), solp))
+
+            def save(self):
+                calls.append(("save",))
+
+        app = App.__new__(App)
+        app.trader = Trader()
+        app.scanner = SimpleNamespace(tokens={}, scans=1)
+        app.audit = NullAudit()
+        app.prices = {"LOCAL": 7.0}
+        app._price_observed_at = {"LOCAL": 95.0}
+        app._resolve_bag_pairs = lambda: _record_async(calls, "resolve-bags")
+        app._sync_pool_subs = lambda: calls.append(("sync-pools",))
+        app._publish_radar = lambda: calls.append(("radar",))
+
+        async def fetch(mints):
+            calls.append(("fetch", list(mints)))
+            return {"P": 2.0, "B": 3.0}
+
+        monkeypatch.setattr(app, "_fetch_existing_fill_prices", fetch)
+        monkeypatch.setattr(app_mod.time, "time", lambda: 200.0)
+
+        await app._maintenance_cycle(snapshot)
+
+        assert calls[0] == ("fetch", ["P", "B"])
+        assert calls[1][0] == "refresh"
+        assert calls[1][1] == {"R": 5.0, "P": 2.0, "B": 3.0}
+        assert calls[1][2] == {"R": snapshot.tokens["R"]}
+        assert calls[1][3] == 100.0
+        assert app.prices == {"LOCAL": 7.0, "R": 5.0, "P": 2.0, "B": 3.0}
+        assert app._price_observed_at == {
+            "LOCAL": 95.0, "R": 90.0, "P": 200.0, "B": 200.0}
+        assert calls[2:] == [
+            ("save",), ("radar",), "resolve-bags", ("sync-pools",)]
+
+    async def _record_async(calls, label):
+        calls.append(label)
 
     asyncio.run(scenario())
 
