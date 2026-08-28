@@ -74,12 +74,13 @@ class LatestMaintenanceWorker:
                 or (pending_epoch is not None and snapshot.epoch <= pending_epoch)):
             self.rejected += 1
             return False
-        if self._pending is not None:
-            self.coalesced += 1
-            self._emit("maintenance-coalesced", snapshot)
+        coalesced = self._pending is not None
         self._pending = snapshot
         self.offered += 1
         self._wake.set()
+        if coalesced:
+            self.coalesced += 1
+            self._emit("maintenance-coalesced", snapshot)
         return True
 
     async def run(self, stop: asyncio.Event) -> None:
@@ -127,4 +128,7 @@ class LatestMaintenanceWorker:
 
     def _emit(self, kind: str, snapshot: MaintenanceSnapshot) -> None:
         if self.on_event is not None:
-            self.on_event(kind, snapshot)
+            try:
+                self.on_event(kind, snapshot)
+            except Exception:
+                pass
