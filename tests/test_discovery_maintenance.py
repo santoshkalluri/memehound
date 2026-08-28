@@ -13,8 +13,10 @@ from memehound.maintenance import (
     MaintenanceSnapshot,
     PriceObservation,
 )
-from memehound.models import Token
+from memehound.jupiter_priority import PriceMark
+from memehound.models import Position, Token
 from memehound.app import App
+from memehound.trader import Trader
 
 
 @pytest.fixture
@@ -1027,14 +1029,18 @@ def test_discovery_deadline_miss_reports_actual_overrun(cfg):
                       if stage == "runtime" and action == "discovery-epoch"]
         assert epoch_rows[0]["target_interval_s"] == 30.0
         assert epoch_rows[0]["duration_s"] == 35.0
-        assert epoch_rows[0]["deadline_miss_s"] == 5.0
+        assert epoch_rows[0]["deadline_miss_s"] == 0.0
+        assert epoch_rows[0]["processing_overrun_s"] == 5.0
+        assert epoch_rows[1]["start_gap_s"] == 40.0
+        assert epoch_rows[1]["deadline_miss_s"] == 10.0
+        assert epoch_rows[1]["processing_overrun_s"] == 0.0
         assert "cadence_hit" not in epoch_rows[0]
         misses = [fields["evidence"]
                   for stage, action, fields in app.audit.rows
                   if stage == "runtime"
                   and action == "discovery-deadline-miss"]
         assert len(misses) == 1
-        assert misses[0]["deadline_miss_s"] == 5.0
+        assert misses[0]["deadline_miss_s"] == 10.0
 
     asyncio.run(scenario())
 
@@ -1174,5 +1180,488 @@ def test_watch_shutdown_gathers_active_maintenance_before_persist(
         assert starts == [1]
         assert app._maintenance_worker.pending_epoch == 2
         assert order == ["maintenance-finished", "persist"]
+
+    asyncio.run(scenario())
+
+
+def test_340_due_bags_cannot_stretch_discovery_or_starve_position_quotes(
+        cfg, monkeypatch):
+    async def scenario():
+        clock = FakeDiscoveryClock()
+        stop = asyncio.Event()
+        first_bag_quote_entered = asyncio.Event()
+        next_bag_quote_entered = asyncio.Event()
+        position_quote_done = asyncio.Event()
+        release_first_bag_quote = asyncio.Event()
+        provider_attempts = []
+        starts = []
+        bag_quote_calls = 0
+        bag_quote_mints = []
+
+        async def provider_get_json(url, *, schedule_attempt=None,
+                                    outcome=None, **_kwargs):
+            async def attempt():
+                nonlocal bag_quote_calls
+                if "/price/v3" in url:
+                    provider_attempts.append("position-mark")
+                    return {}
+                in_mint = url.split("inputMint=", 1)[1].split("&", 1)[0]
+                if in_mint == position_mint:
+                    provider_attempts.append("position-quote")
+                    position_quote_done.set()
+                    return {"outAmount": "1000000"}
+                if in_mint == app_mod.S.SOL_MINT:
+                    provider_attempts.append("control")
+                    return {"outAmount": "1"}
+                bag_quote_calls += 1
+                bag_quote_mints.append(in_mint)
+                provider_attempts.append(f"bag-quote-{bag_quote_calls}")
+                if bag_quote_calls == 1:
+                    first_bag_quote_entered.set()
+                    await release_first_bag_quote.wait()
+                    if outcome is not None:
+                        outcome["kind"] = "ok"
+                    return {"outAmount": "1000000"}
+                else:
+                    next_bag_quote_entered.set()
+                    await asyncio.Event().wait()
+
+            return (await schedule_attempt(attempt)
+                    if schedule_attempt is not None else await attempt())
+
+        trader = Trader(cfg, cfg.data_dir)
+        position_mint = "POSITION11111111111111111111111111111111111"
+        position = Position(
+            mint=position_mint, symbol="POS", entry_price=1.0, qty=10.0,
+            sol_in=0.1, usd_in=8.0, opened=time.time(), reason="copy:W",
+            peak_price=1.0, took_profit=False, decimals=6,
+            pair_address="", entry_liq=10_000.0,
+        )
+        trader.positions = {position_mint: position}
+        trader.micro_bags = {
+            f"B{i:03d}": {
+                "mint": f"B{i:03d}", "symbol": f"B{i:03d}",
+                "qty": 1.0, "qty_raw": 1_000_000, "decimals": 6,
+                "entry_price": 1.0, "keep_px": 1.0, "peak": 1.0,
+                "last_px": 1.0, "last_px_t": 1.0, "probe_t": 0.0,
+                "route": "alive", "t": 1.0, "kind": "micro",
+            }
+            for i in range(340)
+        }
+        cfg._d["scan_interval_s"] = 30
+        cfg._d["scan_timeout_s"] = 120
+        cfg._d["async_maintenance_enabled"] = True
+        cfg._d["exits"]["bag_probe_interval_min"] = 0
+        cfg._d["exits"]["bag_probe_max_per_scan"] = 340
+        cfg._d["jupiter"]["quotes_per_second"] = 1
+
+        class Scanner:
+            scans = 0
+            last_scan_s = 0.0
+            tokens = {}
+            price_hist = {}
+            v2hot = SimpleNamespace(mints=lambda: set())
+
+            async def scan(self):
+                self.scans += 1
+                starts.append(clock.time())
+                clock.advance(2.0)
+                await asyncio.sleep(0)
+                return []
+
+        app = App.__new__(App)
+        app.cfg = cfg
+        app.audit = RecordingAudit()
+        app.headless = False
+        app.scanner = Scanner()
+        app.trader = trader
+        app.kolbook = SimpleNamespace(poll=lambda *_: None)
+        app.ranked = []
+        app.prices = {position_mint: 1.0}
+        app._price_observed_at = {position_mint: time.time()}
+        app.sol = 80.0
+        app.price_candles = None
+        app._alerted = set()
+        app._inflow_alerted = set()
+        app._jupiter_quote_at = {}
+        app._jupiter_quote_attempt_at = {}
+        app._jupiter_quote_in_flight = set()
+        app._jupiter_tick_in_flight = set()
+        app._jupiter_dust_at = {}
+        app._jupiter_status_at = 0.0
+        app._jupiter_tasks = set()
+        app._jupiter_background_tasks = {}
+        app._jupiter_hot_task = None
+        app._pool_last = {}
+        app.jupiter_liquidity = {}
+        app._discovery_now = clock.time
+        app._publish_radar = lambda: None
+
+        async def _noop_async():
+            pass
+
+        async def _empty_async():
+            return {}
+
+        app._resolve_bag_pairs = _noop_async
+        app._sync_pool_subs = lambda: None
+        app._fetch_existing_fill_prices = lambda _mints: _empty_async()
+
+        async def wait_for_next(_stop, delay):
+            if not _stop.is_set():
+                if app.scanner.scans == 1:
+                    await asyncio.wait_for(
+                        first_bag_quote_entered.wait(), timeout=2)
+                clock.advance(delay)
+                await asyncio.sleep(0)
+
+        async def sol_price():
+            return 80.0
+
+        app._wait_for_next_discovery = wait_for_next
+        real_scan_cycle = app.scan_cycle
+
+        async def three_scan_cycle():
+            await real_scan_cycle()
+            if app.scanner.scans == 3:
+                stop.set()
+
+        app.scan_cycle = three_scan_cycle
+        app_mod.S.configure_jupiter(
+            {app_mod.DEVELOPER: "test-developer"},
+            developer_rps=1000, max_in_flight=4)
+        monkeypatch.setattr(app_mod.S, "sol_price", sol_price)
+        monkeypatch.setattr(
+            app_mod.S.HTTP, "get_json", provider_get_json)
+        monkeypatch.setattr(
+            app_mod.S, "jupiter_lane_configured", lambda _lane: False)
+
+        worker = LatestMaintenanceWorker(
+            app._maintenance_cycle, timeout_s=120)
+        app._maintenance_worker = worker
+        worker_task = asyncio.create_task(worker.run(stop))
+        discovery_task = asyncio.create_task(app._discovery_loop(stop))
+        try:
+            await asyncio.wait_for(
+                first_bag_quote_entered.wait(), timeout=2)
+            await discovery_task
+            await app._jupiter_priority_cycle()
+            await asyncio.wait_for(position_quote_done.wait(), timeout=2)
+            release_first_bag_quote.set()
+            await asyncio.wait_for(next_bag_quote_entered.wait(), timeout=2)
+
+            assert starts == [0.0, 30.0, 60.0]
+            assert worker.active_epoch == 1
+            assert worker.pending_epoch == 3
+            assert worker.max_active == 1
+            assert worker.coalesced == 1
+            assert worker.errors == 0
+            assert worker.timeouts == 0
+            assert len(trader.micro_bags) == 340
+            assert provider_attempts[:4] == [
+                "bag-quote-1", "position-mark", "position-quote",
+                "bag-quote-2"]
+            assert bag_quote_calls == 2
+            assert bag_quote_mints[0] != bag_quote_mints[1]
+            status = app_mod.S.jupiter_status()[app_mod.DEVELOPER]
+            assert status["priorities"]["position_mark"] == 1
+            assert status["priorities"]["urgent_position"] == 1
+        finally:
+            release_first_bag_quote.set()
+            stop.set()
+            await asyncio.gather(discovery_task, return_exceptions=True)
+            worker_task.cancel()
+            await asyncio.gather(worker_task, return_exceptions=True)
+            if app._jupiter_tasks:
+                await asyncio.gather(*app._jupiter_tasks,
+                                     return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_removed_bag_is_not_resurrected_by_suspended_pair_lookup(
+        cfg, monkeypatch):
+    async def scenario():
+        mint = "REMOVED111111111111111111111111111111111111"
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        app = App.__new__(App)
+        app.cfg = cfg
+        app.cfg._d["exits"]["bag_fast_feed_min_usd"] = 1.0
+        app.trader = SimpleNamespace(
+            positions={}, executor=None,
+            micro_bags={mint: {
+                "mint": mint, "qty": 10.0, "last_px": 2.0,
+                "route": "alive", "pair_address": "",
+            }})
+        app.scanner = SimpleNamespace(tokens={})
+        app.prices = {mint: 2.0}
+        app._bag_pair_try = {}
+        app._bag_subs = {"OLDPAIR": mint}
+        app._pool_last = {}
+        app.pair_to_mint = {"OLDPAIR": mint}
+        app.poolgov = None
+        app.log = lambda *_: None
+
+        class PoolFeed:
+            max_subs = 0
+
+            def __init__(self):
+                self.wanted = {"OLDPAIR"}
+
+            def want(self, pair, priority=0):
+                self.wanted.add(pair)
+
+            def unwant(self, pair):
+                self.wanted.discard(pair)
+
+        app.poolfeed = PoolFeed()
+
+        async def lookup(mints):
+            assert mints == [mint]
+            entered.set()
+            await release.wait()
+            return {mint: {"pair_address": "NEWPAIR"}}
+
+        monkeypatch.setattr(app_mod.S, "dex_token_pairs", lookup)
+        task = asyncio.create_task(app._resolve_bag_pairs())
+        await entered.wait()
+        app.trader.micro_bags.pop(mint)
+        release.set()
+
+        assert await task == 0
+        app._sync_pool_subs()
+        assert app.trader.micro_bags == {}
+        assert "NEWPAIR" not in app.pair_to_mint
+        assert app.poolfeed.wanted == set()
+
+    asyncio.run(scenario())
+
+
+def test_pool_tick_and_maintenance_exit_book_one_close(cfg, monkeypatch):
+    async def scenario():
+        mint = "RACEPOS11111111111111111111111111111111111"
+        trader = Trader(cfg, cfg.data_dir)
+        token = Token(
+            mint=mint, symbol="RACE", price_usd=1.0,
+            liquidity_usd=20_000, decimals=6, verdict="🟢")
+        assert await trader.open(token, 0.1, "copy:LEAD", "LEAD", 80.0)
+        trader.cfg._d["exits"]["route_stop"] = False
+        trader.cfg._d["exits"]["conviction"] = False
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        calls = 0
+
+        original_quote = trader._paper_exit_quote
+
+        async def blocked_quote(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            entered.set()
+            await release.wait()
+            return await original_quote(*args, **kwargs)
+
+        monkeypatch.setattr(trader, "_paper_exit_quote", blocked_quote)
+        refresh = asyncio.create_task(
+            trader.refresh({mint: 0.5}, {mint: token}, 80.0))
+        await entered.wait()
+        tick = asyncio.create_task(trader.tick(mint, 0.5, token, 80.0))
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.gather(refresh, tick)
+
+        rows = [row for row in trader.recent_close_rows()
+                if row.get("mint") == mint]
+        assert mint not in trader.positions
+        assert calls == 1
+        assert len(rows) == 1
+        assert rows[0]["reason"] == "stop-loss"
+
+    asyncio.run(scenario())
+
+
+def test_jupiter_mark_arriving_during_maintenance_fill_keeps_newest_price(
+        cfg, monkeypatch):
+    async def scenario():
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        mint = "PRICE1111111111111111111111111111111111111"
+        held = "HELD11111111111111111111111111111111111111"
+        snapshot = MaintenanceSnapshot.build(
+            epoch=1, created_at=100.0, sol_price=80.0,
+            prices={mint: PriceObservation(1.0, 90.0)},
+            tokens={mint: Token(mint=mint, price_usd=1.0, seen_at=90.0)},
+        )
+
+        held_position = Position(
+            mint=held, symbol="HELD", entry_price=1.0, qty=1.0,
+            sol_in=0.1, usd_in=8.0, opened=1.0, reason="copy:W")
+        marked_position = Position(
+            mint=mint, symbol="PRICE", entry_price=1.0, qty=1.0,
+            sol_in=0.1, usd_in=8.0, opened=1.0, reason="copy:W")
+
+        class TraderStub:
+            persist = False
+            positions = {held: held_position}
+            micro_bags = {}
+            shadow = SimpleNamespace(marks=[])
+
+            async def refresh(self, *_args):
+                pass
+
+            def save(self):
+                pass
+
+            def prime_route_quote(self, *_args):
+                pass
+
+            async def tick(self, *_args, **_kwargs):
+                pass
+
+        app = App.__new__(App)
+        app.cfg = cfg
+        app.cfg._d["jupiter"]["quotes_per_second"] = 0
+        app.trader = TraderStub()
+        app.scanner = SimpleNamespace(tokens={}, scans=1)
+        app.audit = NullAudit()
+        app.prices = {}
+        app._price_observed_at = {}
+        app._publish_radar = lambda: None
+        app._resolve_bag_pairs = lambda: _noop_async()
+        app._sync_pool_subs = lambda: None
+        app.ranked = []
+        app.sol = 80.0
+        app._jupiter_quote_at = {}
+        app._jupiter_quote_attempt_at = {}
+        app._jupiter_quote_in_flight = set()
+        app._jupiter_tick_in_flight = set()
+        app._jupiter_dust_at = {}
+        app._jupiter_status_at = time.time()
+        app._jupiter_tasks = set()
+        app._jupiter_background_tasks = {}
+        app._jupiter_hot_task = None
+        app._pool_last = {}
+
+        async def _noop_async():
+            pass
+
+        async def held_fill(_mints):
+            entered.set()
+            await release.wait()
+            return {}
+
+        async def position_marks(mints):
+            assert mint in mints
+            return {mint: PriceMark(
+                2.0, "jupiter-price-v3", 110.0, True)}
+
+        monkeypatch.setattr(app, "_fetch_existing_fill_prices", held_fill)
+        monkeypatch.setattr(app_mod.S, "jup_position_marks", position_marks)
+        monkeypatch.setattr(
+            app_mod.S, "jupiter_lane_configured", lambda _lane: False)
+        task = asyncio.create_task(app._maintenance_cycle(snapshot))
+        await entered.wait()
+        app.trader.positions[mint] = marked_position
+        await app._jupiter_priority_cycle()
+        if app._jupiter_tasks:
+            await asyncio.gather(*app._jupiter_tasks)
+        release.set()
+        await task
+
+        assert app.prices[mint] == 2.0
+        assert app._price_observed_at[mint] == 110.0
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("boundary", ["held-price-fetch", "bag-pair-lookup"])
+def test_worker_timeout_at_app_maintenance_boundaries_runs_newest_epoch(
+        cfg, monkeypatch, boundary):
+    async def scenario():
+        entered = asyncio.Event()
+        latest_finished = asyncio.Event()
+        fetch_calls = 0
+        pair_calls = 0
+
+        class TraderStub:
+            persist = False
+            positions = ({"HELD": object()}
+                         if boundary == "held-price-fetch" else {})
+            micro_bags = ({"BAG": {
+                "mint": "BAG", "route": "alive", "last_px": 2.0,
+                "qty": 10.0, "pair_address": ""}}
+                if boundary == "bag-pair-lookup" else {})
+            shadow = SimpleNamespace(marks=[])
+
+            async def refresh(self, prices, *_args):
+                assert all(value > 0 for value in prices.values())
+
+            def save(self):
+                pass
+
+        app = App.__new__(App)
+        app.cfg = cfg
+        app.cfg._d["exits"]["bag_fast_feed_min_usd"] = 1.0
+        app.trader = TraderStub()
+        app.scanner = SimpleNamespace(tokens={}, scans=1)
+        app.audit = NullAudit()
+        app.prices = ({"BAG": 2.0}
+                      if boundary == "bag-pair-lookup" else {})
+        app._price_observed_at = ({"BAG": 10.0}
+                                  if boundary == "bag-pair-lookup" else {})
+        app._publish_radar = lambda: None
+        app._sync_pool_subs = lambda: None
+        app._bag_pair_try = {}
+        app.log = lambda *_: None
+
+        async def fetch(_mints):
+            nonlocal fetch_calls
+            fetch_calls += 1
+            if boundary == "held-price-fetch" and fetch_calls == 1:
+                entered.set()
+                await asyncio.Event().wait()
+            return {}
+
+        async def dex_pairs(mints):
+            nonlocal pair_calls
+            pair_calls += 1
+            assert mints == ["BAG"]
+            if boundary == "bag-pair-lookup" and pair_calls == 1:
+                entered.set()
+                await asyncio.Event().wait()
+            return {}
+
+        app._fetch_existing_fill_prices = fetch
+        monkeypatch.setattr(app_mod.S, "dex_token_pairs", dex_pairs)
+
+        async def run_one(item):
+            await app._maintenance_cycle(item)
+            if item.epoch == 2:
+                latest_finished.set()
+
+        worker = LatestMaintenanceWorker(run_one, timeout_s=0.03)
+        stop = asyncio.Event()
+        worker_task = asyncio.create_task(worker.run(stop))
+        worker.offer(snapshot(1))
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        worker.offer(snapshot(2))
+        await asyncio.wait_for(latest_finished.wait(), timeout=1)
+        await wait_until(lambda: worker.active_epoch is None)
+
+        assert worker.timeouts == 1
+        assert worker.active_epoch is None
+        assert worker.pending_epoch is None
+        assert worker.max_active == 1
+        assert all(value > 0 for value in app.prices.values())
+        if boundary == "bag-pair-lookup":
+            assert app.trader.micro_bags["BAG"] == {
+                "mint": "BAG", "route": "alive", "last_px": 2.0,
+                "qty": 10.0, "pair_address": ""}
+            assert pair_calls == 2
+            assert app._bag_pair_try["BAG"] > 0
+
+        stop.set()
+        await worker_task
 
     asyncio.run(scenario())

@@ -2076,12 +2076,13 @@ class App:
             return 0
         due.sort(reverse=True)
         mints = [m for _, m in due[:limit]]
-        for mint in mints:
-            self._bag_pair_try[mint] = now
         try:
             found = await S.dex_token_pairs(mints)
         except Exception:
             return 0                  # a lookup must never break the scan
+        completed_at = time.time()
+        for mint in mints:
+            self._bag_pair_try[mint] = completed_at
         stamped = 0
         for mint in mints:
             pair = str((found.get(mint) or {}).get("pair_address") or "")

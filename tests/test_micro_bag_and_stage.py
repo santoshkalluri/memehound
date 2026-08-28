@@ -8,7 +8,8 @@ import time
 import pytest
 
 from memehound.models import Token
-from memehound.trader import Trader
+from memehound.maintenance import LatestMaintenanceWorker, MaintenanceSnapshot
+from memehound.trader import BAG_PROBE_FRACS, Trader
 
 MINT = "BAGMINT1111111111111111111111111111111111111"
 
@@ -259,6 +260,13 @@ def _bagged(cfg):
     return t
 
 
+async def _bagged_async(cfg):
+    t = Trader(arm(cfg), cfg.data_dir)
+    await t.open(micro_tok(), 0.1, "copy:LEAD", "LEAD", 80.0)
+    await t.close(MINT, 2.0, "trailing-stop", 80.0)
+    return t
+
+
 def test_every_bag_the_feeds_missed_gets_a_price_attempt(cfg, monkeypatch):
     """The whole bug in one line: the batch price API skipped these mints,
     so nobody ever asked whether the coin was alive."""
@@ -429,12 +437,12 @@ def test_bag_probe_checkpoints_each_complete_verdict_before_next_probe(
     def record_verdict(bag, _verdict, _price):
         events.append(("verdict", bag["mint"]))
 
-    def save():
+    def save_state():
         events.append(("save", None))
 
     monkeypatch.setattr(t, "_bag_route_price", route_price)
     monkeypatch.setattr(t, "_record_route_verdict", record_verdict)
-    monkeypatch.setattr(t, "save", save)
+    monkeypatch.setattr(t, "_save_state", save_state)
 
     run(t._fill_bag_prices({}, SOL))
 
@@ -506,6 +514,229 @@ def test_bag_probe_cancellation_preserves_prior_verdict_state(cfg, monkeypatch):
     assert bag["probe_t"] == 1.0
     assert bag["route"] == "dead"
     assert bag["no_route_since"] == 2.0
+
+
+@pytest.mark.parametrize("cancelled_rung", range(len(BAG_PROBE_FRACS)))
+def test_worker_timeout_at_each_bag_ladder_await_preserves_verdict_and_runs_latest(
+        cfg, monkeypatch, cancelled_rung):
+    async def scenario():
+        t = await _bagged_async(cfg)
+        bag = t.micro_bags[MINT]
+        bag.update(probe_t=1.0, route="dead", no_route_since=2.0)
+        before = dict(bag)
+        entered = asyncio.Event()
+        latest_started = asyncio.Event()
+        quote_calls = 0
+
+        async def quote(in_mint, _out_mint, _raw, _slippage_bps=250,
+                        *, outcome=None, **_kwargs):
+            nonlocal quote_calls
+            if in_mint.startswith("So1111"):
+                return {"outAmount": "1"}
+            rung = quote_calls
+            quote_calls += 1
+            if rung == cancelled_rung:
+                entered.set()
+                await asyncio.Event().wait()
+            if outcome is not None:
+                outcome["kind"] = "no_route"
+            return None
+
+        monkeypatch.setattr("memehound.trader.S.jup_quote", quote)
+
+        async def run_one(item):
+            if item.epoch == 1:
+                await t._fill_bag_prices({}, SOL)
+            else:
+                latest_started.set()
+
+        worker = LatestMaintenanceWorker(run_one, timeout_s=0.03)
+        stop = asyncio.Event()
+        worker_task = asyncio.create_task(worker.run(stop))
+        worker.offer(_maintenance_epoch(1))
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        worker.offer(_maintenance_epoch(2))
+        await asyncio.wait_for(latest_started.wait(), timeout=1)
+        await asyncio.sleep(0)
+
+        assert bag == before
+        assert worker.timeouts == 1
+        assert worker.active_epoch is None
+        assert worker.pending_epoch is None
+        assert worker.max_active == 1
+
+        stop.set()
+        await worker_task
+
+    asyncio.run(scenario())
+
+
+def test_worker_timeout_during_position_exit_quote_keeps_position_and_runs_latest(
+        cfg, monkeypatch):
+    async def scenario():
+        t = Trader(cfg, cfg.data_dir)
+        tok = micro_tok(liq=80_000)
+        assert await t.open(tok, 0.1, "copy:LEAD", "LEAD", SOL)
+        t.cfg._d["exits"]["route_stop"] = False
+        t.cfg._d["exits"]["conviction"] = False
+        position_before = t.positions[MINT]
+        close_rows_before = len(t.recent_close_rows())
+        entered = asyncio.Event()
+        latest_started = asyncio.Event()
+
+        async def blocked_exit(*_args, **_kwargs):
+            entered.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(t, "_paper_exit_quote", blocked_exit)
+
+        async def run_one(item):
+            if item.epoch == 1:
+                await t.refresh({MINT: 0.5}, {MINT: tok}, SOL)
+            else:
+                latest_started.set()
+
+        worker = LatestMaintenanceWorker(run_one, timeout_s=0.03)
+        stop = asyncio.Event()
+        worker_task = asyncio.create_task(worker.run(stop))
+        worker.offer(_maintenance_epoch(1))
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        worker.offer(_maintenance_epoch(2))
+        await asyncio.wait_for(latest_started.wait(), timeout=1)
+        await asyncio.sleep(0)
+
+        assert t.positions[MINT] is position_before
+        assert len(t.recent_close_rows()) == close_rows_before
+        assert worker.timeouts == 1
+        assert worker.active_epoch is None
+        assert worker.pending_epoch is None
+
+        stop.set()
+        await worker_task
+
+    asyncio.run(scenario())
+
+
+def test_worker_save_error_rolls_back_bag_checkpoint_and_runs_latest(
+        cfg, monkeypatch):
+    async def scenario():
+        t = await _bagged_async(cfg)
+        bag = t.micro_bags[MINT]
+        bag.update(probe_t=1.0, route="dead", no_route_since=2.0)
+        before = dict(bag)
+        route_entered = asyncio.Event()
+        release_route = asyncio.Event()
+        latest_started = asyncio.Event()
+        fail_save = True
+
+        async def route_price(_bag, _sol_price):
+            route_entered.set()
+            await release_route.wait()
+            return "alive", 3.0
+
+        real_save_state = t._save_state
+
+        def save_state():
+            nonlocal fail_save
+            if fail_save:
+                fail_save = False
+                raise OSError("injected save boundary")
+            real_save_state()
+
+        monkeypatch.setattr(t, "_bag_route_price", route_price)
+        monkeypatch.setattr(t, "_save_state", save_state)
+
+        async def run_one(item):
+            if item.epoch == 1:
+                await t._fill_bag_prices({}, SOL)
+            else:
+                assert bag == before
+                latest_started.set()
+
+        worker = LatestMaintenanceWorker(run_one, timeout_s=1)
+        stop = asyncio.Event()
+        worker_task = asyncio.create_task(worker.run(stop))
+        worker.offer(_maintenance_epoch(1))
+        await route_entered.wait()
+        worker.offer(_maintenance_epoch(2))
+        release_route.set()
+        await asyncio.wait_for(latest_started.wait(), timeout=1)
+        await asyncio.sleep(0)
+
+        assert bag == before
+        assert worker.errors == 1
+        assert worker.active_epoch is None
+        assert worker.pending_epoch is None
+
+        stop.set()
+        await worker_task
+
+    asyncio.run(scenario())
+
+
+def test_bag_checkpoint_does_not_call_unrelated_sidecar_save(
+        cfg, monkeypatch):
+    async def scenario():
+        t = await _bagged_async(cfg)
+        bag = t.micro_bags[MINT]
+        bag.update(probe_t=1.0, route="dead", no_route_since=2.0)
+        before = dict(bag)
+        t.save()
+        route_entered = asyncio.Event()
+        release_route = asyncio.Event()
+        latest_started = asyncio.Event()
+        sidecar_calls = 0
+
+        async def route_price(_bag, _sol_price):
+            route_entered.set()
+            await release_route.wait()
+            return "alive", 3.0
+
+        def sidecar_save():
+            nonlocal sidecar_calls
+            sidecar_calls += 1
+            raise OSError("unrelated sidecar unavailable")
+
+        monkeypatch.setattr(t, "_bag_route_price", route_price)
+        monkeypatch.setattr(t.insiderflow, "save", sidecar_save)
+
+        async def run_one(item):
+            if item.epoch == 1:
+                await t._fill_bag_prices({}, SOL)
+            else:
+                latest_started.set()
+
+        worker = LatestMaintenanceWorker(run_one, timeout_s=1)
+        stop = asyncio.Event()
+        worker_task = asyncio.create_task(worker.run(stop))
+        worker.offer(_maintenance_epoch(1))
+        await route_entered.wait()
+        worker.offer(_maintenance_epoch(2))
+        release_route.set()
+        await asyncio.wait_for(latest_started.wait(), timeout=1)
+        await asyncio.sleep(0)
+
+        with open(os.path.join(cfg.data_dir, "trader_state.json"),
+                  encoding="utf-8") as state_file:
+            disk_bag = json.load(state_file)["micro_bags"][MINT]
+        assert bag["route"] == "alive"
+        assert "no_route_since" not in bag
+        assert disk_bag == bag
+        restarted = Trader(cfg, cfg.data_dir)
+        assert restarted.micro_bags[MINT] == bag
+        assert sidecar_calls == 0
+        assert worker.errors == 0
+
+        stop.set()
+        await worker_task
+
+    asyncio.run(scenario())
+
+
+def _maintenance_epoch(epoch):
+    return MaintenanceSnapshot.build(
+        epoch=epoch, created_at=float(epoch), sol_price=SOL,
+        prices={}, tokens={})
 
 
 def test_the_probe_skips_bags_the_feeds_already_priced(cfg, monkeypatch):

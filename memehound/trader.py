@@ -1410,6 +1410,12 @@ class Trader:
         return load
 
     def save(self):
+        if not self.persist:
+            return
+        self._save_state()
+        self.insiderflow.save()         # holder-flow state, own file
+
+    def _save_state(self):
         """Atomic: write tmp + rename, so a crash mid-write can never leave a
         half-JSON book behind."""
         if not self.persist:
@@ -1466,7 +1472,6 @@ class Trader:
                 os.close(dfd)
         except OSError:
             pass
-        self.insiderflow.save()         # holder-flow state, own file
 
 
     def _retained_spent_totals(self) -> tuple[float, float]:
@@ -6262,7 +6267,7 @@ class Trader:
             prior_bag = dict(b)
             self._record_route_verdict(b, verdict, px)
             try:
-                self.save()
+                self._save_state()
             except Exception:
                 b.clear()
                 b.update(prior_bag)
