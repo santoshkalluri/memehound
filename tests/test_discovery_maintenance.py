@@ -8,6 +8,28 @@ from memehound.maintenance import (
     PriceObservation,
 )
 from memehound.models import Token
+from memehound.app import App
+
+
+@pytest.fixture
+def app():
+    instance = App.__new__(App)
+    instance.prices = {}
+    instance._price_observed_at = {}
+    return instance
+
+
+def test_older_price_cannot_replace_newer_price(app):
+    assert app._merge_price("M", 2.0, 20.0)
+    assert not app._merge_price("M", 1.0, 10.0)
+    assert app.prices["M"] == 2.0
+    assert app._price_observed_at["M"] == 20.0
+
+
+def test_stale_maintenance_price_loses_to_newer_jupiter_mark(app):
+    assert app._merge_price("M", 2.0, 20.0)
+    assert not app._merge_price("M", 1.0, 10.0)
+    assert app.prices["M"] == 2.0
 
 
 def test_snapshot_copies_tokens_and_freezes_mappings():

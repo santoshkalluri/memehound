@@ -1656,6 +1656,7 @@ class App:
         self._lane_reasons = _LaneReasonCache()
         self.ranked: list[Token] = []
         self.prices: dict[str, float] = {}
+        self._price_observed_at: dict[str, float] = {}
         # Fresh Jupiter pool-liquidity metadata travels with the one-second
         # position marks. It is evidence/telemetry only: exact route quotes,
         # not a blanket liquidity floor, remain the trading authority.
@@ -1745,6 +1746,13 @@ class App:
             self.trader.cohort_lookup = (
                 lambda w: cohort.cohort_for(cfg, w, self.store))
         self.tracker.listeners.append(self.on_event)
+
+    def _merge_price(self, mint: str, value: float, observed_at: float) -> bool:
+        if not value or observed_at <= self._price_observed_at.get(mint, 0.0):
+            return False
+        self.prices[mint] = float(value)
+        self._price_observed_at[mint] = float(observed_at)
+        return True
 
     def refresh_watch_tier(self) -> dict[str, set[str]]:
         """Recompute watch seats and atomically publish collector membership."""
@@ -1981,6 +1989,7 @@ class App:
         40%-off-peak trail watch an hour-old print.
 
         Returns True if a fresh price was found and applied."""
+        receipt_at = time.time()
         held = mint in self.trader.positions
         bags = getattr(self.trader, "micro_bags", None) or {}
         if not held and mint not in bags:
@@ -2000,13 +2009,13 @@ class App:
                     float(getattr(self.cfg.exits, "bag_fast_route_min_s", 60)
                           or 0))
             if px:
-                self.prices[mint] = px
+                self._merge_price(mint, px, receipt_at)
             await self.trader.bag_tick(
                 mint, px or 0.0, sol_price)
             return bool(px)
         if not px:
             return False
-        self.prices[mint] = px
+        self._merge_price(mint, px, receipt_at)
         await self.trader.tick(mint, px, self.scanner.tokens.get(mint),
                                await S.sol_price())
         return True
@@ -2895,7 +2904,7 @@ class App:
                 stale_ages.append(mark.age_s(now))
                 continue                         # preserve self.prices as-is
             fresh += 1
-            self.prices[mint] = mark.value
+            self._merge_price(mint, mark.value, mark.observed_at)
             if mark.liquidity_usd is not None:
                 liquidity = getattr(self, "jupiter_liquidity", None)
                 if liquidity is None:
@@ -3360,8 +3369,10 @@ class App:
                     continue
                 prices[m] = p
         self._scan_stage_done("price-fill", stage_t)
+        fill_completed_at = time.time()
         stage_t = self._scan_stage_start("position-refresh")
-        self.prices = prices
+        for mint, value in prices.items():
+            self._merge_price(mint, value, fill_completed_at)
         await self.trader.refresh(prices, self.scanner.tokens, solp)
         self._scan_stage_done("position-refresh", stage_t)
         self.trader.save()
