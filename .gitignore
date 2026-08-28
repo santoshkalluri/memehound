@@ -13,6 +13,7 @@ memehound.egg-info/
 graphify-out/
 .engram/
 .frostrail-*/
+.worktrees/
 projectmap/model.json
 projectmap/memehound-map.html
 
