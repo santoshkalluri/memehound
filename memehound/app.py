@@ -1748,10 +1748,25 @@ class App:
         self.tracker.listeners.append(self.on_event)
 
     def _merge_price(self, mint: str, value: float, observed_at: float) -> bool:
-        if not value or observed_at <= self._price_observed_at.get(mint, 0.0):
+        try:
+            value = float(value)
+            observed_at = float(observed_at)
+        except (TypeError, ValueError):
             return False
-        self.prices[mint] = float(value)
-        self._price_observed_at[mint] = float(observed_at)
+        if (not math.isfinite(value) or value <= 0
+                or not math.isfinite(observed_at) or observed_at <= 0):
+            return False
+        observed = self.__dict__.setdefault("_price_observed_at", {})
+        try:
+            previous = float(observed.get(mint, 0.0))
+        except (TypeError, ValueError):
+            previous = 0.0
+        if not math.isfinite(previous) or previous < 0:
+            previous = 0.0
+        if observed_at <= previous:
+            return False
+        self.prices[mint] = value
+        observed[mint] = observed_at
         return True
 
     def refresh_watch_tier(self) -> dict[str, set[str]]:
@@ -1989,14 +2004,14 @@ class App:
         40%-off-peak trail watch an hour-old print.
 
         Returns True if a fresh price was found and applied."""
-        receipt_at = time.time()
         held = mint in self.trader.positions
         bags = getattr(self.trader, "micro_bags", None) or {}
         if not held and mint not in bags:
             return False
-        px = (await S.jup_prices(
-            [mint], lane=DEVELOPER,
-            priority="urgent_position")).get(mint)
+        price_rows = await S.jup_prices(
+            [mint], lane=DEVELOPER, priority="urgent_position")
+        receipt_at = time.time()
+        px = price_rows.get(mint)
         if not held:
             sol_price = self.sol or await S.sol_price()
             if not px:
@@ -2008,6 +2023,7 @@ class App:
                     mint, sol_price,
                     float(getattr(self.cfg.exits, "bag_fast_route_min_s", 60)
                           or 0))
+                receipt_at = time.time()
             if px:
                 self._merge_price(mint, px, receipt_at)
             await self.trader.bag_tick(
@@ -3353,12 +3369,20 @@ class App:
         stage_t = self._scan_stage_start("price-fill")
         now = time.time()
         open_mints = set(self.trader.positions)
-        prices = {t.mint: t.price_usd for t in self.ranked
-                  if (t.price_usd and t.mint not in open_mints
-                      and now - t.seen_at < 120)}
+        ranked_prices = {
+            t.mint: (t.price_usd, getattr(t, "_pair_market_seen_at", 0.0))
+            for t in self.ranked
+            if (t.price_usd and t.mint not in open_mints
+                and now - t.seen_at < 120)}
+        prices = {mint: value for mint, (value, _observed_at)
+                  in ranked_prices.items()}
         need = self._price_fill_mints(prices, now)
+        fetched_prices = {}
+        fill_completed_at = 0.0
         if need:
-            for m, p in (await self._fetch_existing_fill_prices(need)).items():
+            fetched = await self._fetch_existing_fill_prices(need)
+            fill_completed_at = time.time()
+            for m, p in fetched.items():
                 known = self.scanner.tokens.get(m)
                 # a quote 99.9% below last-known on a FRESHLY-SEEN token with
                 # live liquidity is index lag / pool migration, not a fill
@@ -3368,10 +3392,12 @@ class App:
                         and p < known.price_usd * 0.001):
                     continue
                 prices[m] = p
+                fetched_prices[m] = p
         self._scan_stage_done("price-fill", stage_t)
-        fill_completed_at = time.time()
         stage_t = self._scan_stage_start("position-refresh")
-        for mint, value in prices.items():
+        for mint, (value, observed_at) in ranked_prices.items():
+            self._merge_price(mint, value, observed_at)
+        for mint, value in fetched_prices.items():
             self._merge_price(mint, value, fill_completed_at)
         await self.trader.refresh(prices, self.scanner.tokens, solp)
         self._scan_stage_done("position-refresh", stage_t)
