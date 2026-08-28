@@ -2583,6 +2583,8 @@ def test_config_defaults_and_env(tmp_path, monkeypatch):
     monkeypatch.delenv("MEMEHOUND_GMGN_KEY", raising=False)
     monkeypatch.delenv("GMGN_API_KEY", raising=False)
     c = config.load(str(tmp_path / "none.yaml"))
+    assert c.async_maintenance_enabled is False
+    assert c.maintenance_timeout_s == 120
     assert c.scan_timeout_s == 120
     assert c.copy.max_sol_per_trade == 0.25
     assert c.copy.daily_sol_budget == 1.5
@@ -2629,6 +2631,15 @@ def test_config_defaults_and_env(tmp_path, monkeypatch):
     assert "k123" in c2.rpc_url
     assert c2.grade.rpc_url.endswith("/a123")
     assert c2.gmgn_key == "gmgn123"
+
+
+def test_deployed_discovery_maintenance_config():
+    c = config.load("config.yaml")
+
+    assert c.scan_interval_s == 30
+    assert c.scan_timeout_s == 120
+    assert c.async_maintenance_enabled is True
+    assert c.maintenance_timeout_s == 120
 
 
 def test_jupiter_prices_reuse_recent_cache(monkeypatch):

@@ -12,6 +12,8 @@ DEFAULTS = {
                        # public node, and carries the tape websocket
     "scan_interval_s": 45,
     "scan_timeout_s": 120,
+    "async_maintenance_enabled": False,
+    "maintenance_timeout_s": 120,
     "enrich_top_n": 10,
     "data_dir": "data",
     "audit": {

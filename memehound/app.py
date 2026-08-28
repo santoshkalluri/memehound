@@ -36,7 +36,11 @@ from .live import LiveExecutor, live_recovery_loop
 from .live_integrity import (acknowledge_corrupt_state,
                              initialize_live_state)
 from .logdb import db_file_size
-from .maintenance import MaintenanceSnapshot, PriceObservation
+from .maintenance import (
+    LatestMaintenanceWorker,
+    MaintenanceSnapshot,
+    PriceObservation,
+)
 from .models import Token, WalletEvent
 from .shadow_outcomes import PENDING, outcome_status
 from .rpc import Rpc
@@ -3468,6 +3472,119 @@ class App:
             return
         worker.offer(snapshot)
 
+    def _discovery_now(self) -> float:
+        return time.monotonic()
+
+    async def _wait_for_next_discovery(
+            self, stop: asyncio.Event, delay_s: float) -> None:
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=delay_s)
+        except asyncio.TimeoutError:
+            pass
+
+    def _maintenance_evidence(self, epoch: int | None) -> dict:
+        worker = getattr(self, "_maintenance_worker", None)
+        return {
+            "epoch": epoch,
+            "worker_active_epoch": (
+                worker.active_epoch if worker is not None else None),
+            "worker_pending_epoch": (
+                worker.pending_epoch if worker is not None else None),
+            "coalesced_count": (
+                worker.coalesced if worker is not None else 0),
+            "timeout_count": worker.timeouts if worker is not None else 0,
+        }
+
+    def _write_runtime_audit(
+            self, action: str, decision: str, reason: str,
+            evidence: dict) -> None:
+        try:
+            self.audit.write(
+                "runtime", action, decision=decision, reason=reason,
+                evidence=evidence)
+        except Exception:
+            pass
+
+    def _maintenance_lifecycle_event(
+            self, kind: str, snapshot: MaintenanceSnapshot) -> None:
+        decisions = {
+            "maintenance-start": "start",
+            "maintenance-done": "complete",
+            "maintenance-timeout": "timeout",
+            "maintenance-error": "error",
+            "maintenance-coalesced": "coalesced",
+        }
+        try:
+            asyncio.get_running_loop().call_soon(
+                self._write_runtime_audit,
+                kind,
+                decisions.get(kind, "observe"),
+                "maintenance-worker",
+                self._maintenance_evidence(snapshot.epoch),
+            )
+        except Exception:
+            pass
+
+    async def _discovery_loop(self, stop: asyncio.Event) -> None:
+        previous_started = None
+        attempt = 0
+        while not stop.is_set():
+            target_interval = float(self.cfg.scan_interval_s)
+            started = self._discovery_now()
+            start_gap = (None if previous_started is None
+                         else max(0.0, started - previous_started))
+            previous_started = started
+            attempt += 1
+            outcome = "complete"
+            timeout = max(10.0, float(getattr(
+                self.cfg, "scan_timeout_s",
+                max(120.0, target_interval * 3))))
+            try:
+                await asyncio.wait_for(self.scan_cycle(), timeout=timeout)
+                if self.headless:
+                    g = sum(1 for t in self.ranked if t.verdict == "🟢")
+                    self.log(f"📡 scan #{self.scanner.scans}: "
+                             f"{len(self.ranked)} on radar, {g} green, "
+                             f"{self.scanner.last_scan_s:.0f}s")
+            except asyncio.TimeoutError:
+                outcome = "timeout"
+                self.log(f"⏱ scan timeout after {timeout:.0f}s")
+                self._write_runtime_audit(
+                    "scan-timeout", "timeout", "scan-cycle",
+                    {"timeout_s": timeout})
+            except Exception as exc:
+                outcome = "error"
+                import traceback
+                self.log(f"scan error: {exc!r}")
+                try:
+                    with open(os.path.join(self.cfg.data_dir, "errors.log"),
+                              "a", encoding="utf-8") as f:
+                        f.write(f"--- {time.strftime('%F %T')}\n")
+                        f.write(traceback.format_exc())
+                except OSError:
+                    pass
+
+            duration = max(0.0, self._discovery_now() - started)
+            deadline_miss = max(0.0, duration - target_interval)
+            evidence = {
+                "attempt": attempt,
+                "target_interval_s": target_interval,
+                "start_gap_s": start_gap,
+                "duration_s": duration,
+                "deadline_miss_s": deadline_miss,
+                **self._maintenance_evidence(
+                    self.__dict__.get("_discovery_epoch")),
+            }
+            self._write_runtime_audit(
+                "discovery-epoch", outcome, "discovery-cadence", evidence)
+            if deadline_miss > 0:
+                self._write_runtime_audit(
+                    "discovery-deadline-miss", "missed",
+                    "scan-duration-exceeded-target", evidence)
+
+            wait = max(5.0, target_interval - duration)
+            await self._wait_for_next_discovery(stop, wait)
+
     async def scan_cycle(self):
         stage_t = self._scan_stage_start("scanner")
         self.ranked = await self.scanner.scan()
@@ -4095,43 +4212,14 @@ class App:
                 except asyncio.TimeoutError:
                     pass
 
+        self._maintenance_worker = LatestMaintenanceWorker(
+            self._maintenance_cycle,
+            timeout_s=float(getattr(self.cfg, "maintenance_timeout_s", 120)),
+            on_event=self._maintenance_lifecycle_event,
+        )
+
         async def scan_loop():
-            while not stop.is_set():
-                t0 = time.time()
-                try:
-                    timeout = max(10.0, float(getattr(
-                        self.cfg, "scan_timeout_s",
-                        max(120.0, float(self.cfg.scan_interval_s) * 3))))
-                    await asyncio.wait_for(self.scan_cycle(), timeout=timeout)
-                    if self.headless:
-                        g = sum(1 for t in self.ranked if t.verdict == "🟢")
-                        self.log(f"📡 scan #{self.scanner.scans}: "
-                                 f"{len(self.ranked)} on radar, {g} green, "
-                                 f"{self.scanner.last_scan_s:.0f}s")
-                except asyncio.TimeoutError:
-                    self.log(f"⏱ scan timeout after {timeout:.0f}s")
-                    self.audit.write(
-                        "runtime", "scan-timeout",
-                        decision="timeout",
-                        reason="scan-cycle",
-                        evidence={"timeout_s": timeout},
-                    )
-                except Exception as e:
-                    import traceback
-                    self.log(f"scan error: {e!r}")
-                    try:
-                        with open(os.path.join(self.cfg.data_dir,
-                                               "errors.log"), "a",
-                                  encoding="utf-8") as f:
-                            f.write(f"--- {time.strftime('%F %T')}\n")
-                            f.write(traceback.format_exc())
-                    except OSError:
-                        pass
-                wait = max(5.0, self.cfg.scan_interval_s - (time.time() - t0))
-                try:
-                    await asyncio.wait_for(stop.wait(), timeout=wait)
-                except asyncio.TimeoutError:
-                    pass
+            await self._discovery_loop(stop)
 
         async def key1_meter():
             """Hourly streamed-volume report for the key-1 WSS feeds (wallet +
@@ -4425,6 +4513,7 @@ class App:
                              f"UTC midnight")
 
         tasks = [asyncio.create_task(scan_loop()),
+                 asyncio.create_task(self._maintenance_worker.run(stop)),
                  asyncio.create_task(self.tracker.run(stop)),
                  asyncio.create_task(scout_loop()),
                  asyncio.create_task(ear_grader_loop()),

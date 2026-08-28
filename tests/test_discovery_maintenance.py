@@ -895,3 +895,284 @@ def test_worker_stops_without_starting_pending_epoch():
         assert worker.active_epoch is None
 
     asyncio.run(scenario())
+
+
+class FakeDiscoveryClock:
+    def __init__(self):
+        self.now = 0.0
+
+    def time(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += float(seconds)
+
+
+class RecordingAudit:
+    db_path = ""
+
+    def __init__(self):
+        self.rows = []
+
+    def write(self, stage, action, **fields):
+        self.rows.append((stage, action, fields))
+
+
+def test_discovery_cadence_is_independent_of_blocked_maintenance(cfg):
+    async def scenario():
+        clock = FakeDiscoveryClock()
+        starts = []
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        stop = asyncio.Event()
+        durations = iter((2.0, 3.0, 1.0))
+
+        app = App.__new__(App)
+        app.cfg = cfg
+        app.cfg._d["scan_interval_s"] = 30
+        app.cfg._d["scan_timeout_s"] = 120
+        app.cfg._d["async_maintenance_enabled"] = True
+        app.audit = RecordingAudit()
+        app.headless = False
+        app.ranked = []
+        app.scanner = SimpleNamespace(scans=0, last_scan_s=0.0)
+        app._discovery_now = clock.time
+
+        async def wait_for_next(_stop, delay):
+            if not _stop.is_set():
+                clock.advance(delay)
+                await asyncio.sleep(0)
+
+        app._wait_for_next_discovery = wait_for_next
+
+        async def maintenance(item):
+            if item.epoch == 1:
+                entered.set()
+                await release.wait()
+
+        app._maintenance_worker = LatestMaintenanceWorker(
+            maintenance, timeout_s=120)
+
+        async def scan_cycle():
+            app.scanner.scans += 1
+            starts.append(clock.time())
+            clock.advance(next(durations))
+            app._discovery_epoch = app.scanner.scans
+            await app._offer_maintenance(snapshot(app.scanner.scans))
+            if app.scanner.scans == 3:
+                stop.set()
+
+        app.scan_cycle = scan_cycle
+        worker_task = asyncio.create_task(app._maintenance_worker.run(stop))
+        try:
+            await app._discovery_loop(stop)
+            assert entered.is_set()
+            assert starts == [0.0, 30.0, 60.0]
+            assert app._maintenance_worker.active_epoch == 1
+            assert app._maintenance_worker.pending_epoch == 3
+            assert app._maintenance_worker.coalesced == 1
+        finally:
+            stop.set()
+            release.set()
+            await worker_task
+
+        epochs = [fields["evidence"] for stage, action, fields in app.audit.rows
+                  if stage == "runtime" and action == "discovery-epoch"]
+        assert [row["target_interval_s"] for row in epochs] == [30.0] * 3
+        assert [row["start_gap_s"] for row in epochs] == [None, 30.0, 30.0]
+        assert [row["duration_s"] for row in epochs] == [2.0, 3.0, 1.0]
+        assert epochs[-1]["worker_active_epoch"] == 1
+        assert epochs[-1]["worker_pending_epoch"] == 3
+        assert epochs[-1]["coalesced_count"] == 1
+        assert epochs[-1]["timeout_count"] == 0
+
+    asyncio.run(scenario())
+
+
+def test_discovery_deadline_miss_reports_actual_overrun(cfg):
+    async def scenario():
+        clock = FakeDiscoveryClock()
+        starts = []
+        stop = asyncio.Event()
+
+        app = App.__new__(App)
+        app.cfg = cfg
+        app.cfg._d["scan_interval_s"] = 30
+        app.cfg._d["scan_timeout_s"] = 120
+        app.audit = RecordingAudit()
+        app.headless = False
+        app.ranked = []
+        app.scanner = SimpleNamespace(scans=0, last_scan_s=0.0)
+        app._discovery_now = clock.time
+
+        async def wait_for_next(_stop, delay):
+            if not _stop.is_set():
+                clock.advance(delay)
+
+        app._wait_for_next_discovery = wait_for_next
+
+        async def scan_cycle():
+            app.scanner.scans += 1
+            starts.append(clock.time())
+            clock.advance(35.0 if app.scanner.scans == 1 else 1.0)
+            if app.scanner.scans == 2:
+                stop.set()
+
+        app.scan_cycle = scan_cycle
+        await app._discovery_loop(stop)
+
+        assert starts == [0.0, 40.0]
+        epoch_rows = [fields["evidence"]
+                      for stage, action, fields in app.audit.rows
+                      if stage == "runtime" and action == "discovery-epoch"]
+        assert epoch_rows[0]["target_interval_s"] == 30.0
+        assert epoch_rows[0]["duration_s"] == 35.0
+        assert epoch_rows[0]["deadline_miss_s"] == 5.0
+        assert "cadence_hit" not in epoch_rows[0]
+        misses = [fields["evidence"]
+                  for stage, action, fields in app.audit.rows
+                  if stage == "runtime"
+                  and action == "discovery-deadline-miss"]
+        assert len(misses) == 1
+        assert misses[0]["deadline_miss_s"] == 5.0
+
+    asyncio.run(scenario())
+
+
+def test_maintenance_lifecycle_audit_is_deferred_nonraising_and_bounded(cfg):
+    async def scenario():
+        app = App.__new__(App)
+        app.cfg = cfg
+        app.audit = RecordingAudit()
+        app._maintenance_worker = SimpleNamespace(
+            active_epoch=7, pending_epoch=8, coalesced=3, timeouts=2)
+        item = MaintenanceSnapshot.build(
+            epoch=7, created_at=10.0, sol_price=100.0,
+            prices={"SECRET_MINT": PriceObservation(1.0, 9.0)},
+            tokens={"SECRET_MINT": Token(mint="SECRET_MINT")},
+        )
+
+        kinds = (
+            "maintenance-start", "maintenance-done", "maintenance-timeout",
+            "maintenance-error", "maintenance-coalesced",
+        )
+        for kind in kinds:
+            assert app._maintenance_lifecycle_event(kind, item) is None
+
+        assert app.audit.rows == []
+        await asyncio.sleep(0)
+        assert [action for _stage, action, _fields in app.audit.rows] == list(kinds)
+        for stage, _action, fields in app.audit.rows:
+            assert stage == "runtime"
+            assert fields["evidence"] == {
+                "epoch": 7,
+                "worker_active_epoch": 7,
+                "worker_pending_epoch": 8,
+                "coalesced_count": 3,
+                "timeout_count": 2,
+            }
+            assert "SECRET_MINT" not in repr(fields)
+
+        class RaisingAudit:
+            def write(self, *_args, **_kwargs):
+                raise RuntimeError("sink down")
+
+        app.audit = RaisingAudit()
+        assert app._maintenance_lifecycle_event(
+            "maintenance-done", item) is None
+        await asyncio.sleep(0)
+
+    asyncio.run(scenario())
+
+
+def test_watch_shutdown_gathers_active_maintenance_before_persist(
+        cfg, monkeypatch):
+    async def scenario():
+        real_event = asyncio.Event
+        real_sleep = asyncio.sleep
+        created_events = []
+        entered = real_event()
+        release = real_event()
+        starts = []
+        order = []
+
+        class RecordingEvent(real_event):
+            def __init__(self):
+                super().__init__()
+                created_events.append(self)
+
+        async def fast_sleep(_delay):
+            await real_sleep(0)
+
+        monkeypatch.setattr(app_mod.asyncio, "Event", RecordingEvent)
+        monkeypatch.setattr(app_mod.asyncio, "sleep", fast_sleep)
+        monkeypatch.setattr(
+            app_mod.S, "jupiter_lane_configured", lambda *_: False)
+
+        app = App.__new__(App)
+        app.cfg = cfg
+        app.cfg._d["async_maintenance_enabled"] = True
+        app.cfg._d["maintenance_timeout_s"] = 120
+        app.cfg.scout._d["auto_every_min"] = 0
+        app.cfg.tracker._d["websocket"] = False
+        app.cfg.launch._d["enabled"] = False
+        app.headless = True
+        app.audit = RecordingAudit()
+        app.ws = None
+        app.poolfeed = None
+        app.poolgov = None
+        app.price_candles = None
+        app.ranked = []
+        app.poolq = asyncio.Queue()
+        app._tick_errs = {}
+        app._jupiter_tasks = set()
+        app.log = lambda *_: None
+        app._prime_ui_command_offset = lambda: None
+        app.poll_ui_commands = lambda: []
+        app._start_price_candles = lambda: None
+
+        async def tracker_run(stop):
+            await stop.wait()
+
+        app.tracker = SimpleNamespace(run=tracker_run)
+        seed = SimpleNamespace(seed=lambda *_: None)
+        app.trader = SimpleNamespace(
+            executor=None, ag=seed, devintel=seed, xheat=seed,
+            positions={}, price_observer=None)
+        app.scanner = SimpleNamespace(scans=0, last_scan_s=0.0)
+
+        async def maintenance(item):
+            starts.append(item.epoch)
+            try:
+                entered.set()
+                await release.wait()
+            finally:
+                order.append("maintenance-finished")
+
+        app._maintenance_cycle = maintenance
+
+        async def scan_cycle():
+            app.scanner.scans += 1
+            app._discovery_epoch = app.scanner.scans
+            await app._offer_maintenance(snapshot(app.scanner.scans))
+
+        app.scan_cycle = scan_cycle
+
+        def persist():
+            order.append("persist")
+            assert app._maintenance_worker.active_epoch is None
+
+        app._persist_shutdown_state = persist
+
+        watch_task = asyncio.create_task(app.watch())
+        await entered.wait()
+        assert app._maintenance_worker.offer(snapshot(2))
+        created_events[0].set()
+        release.set()
+        await watch_task
+
+        assert starts == [1]
+        assert app._maintenance_worker.pending_epoch == 2
+        assert order == ["maintenance-finished", "persist"]
+
+    asyncio.run(scenario())
