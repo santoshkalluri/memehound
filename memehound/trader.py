@@ -6259,8 +6259,14 @@ class Trader:
             except Exception:
                 continue                  # a probe must never break the sweep
             probed += 1
+            prior_bag = dict(b)
             self._record_route_verdict(b, verdict, px)
-            self.save()
+            try:
+                self.save()
+            except Exception:
+                b.clear()
+                b.update(prior_bag)
+                raise
             if verdict == "alive" and px > 0:
                 alive += 1
                 out[mint] = px

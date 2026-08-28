@@ -1,6 +1,8 @@
 """Micro-bag (real book) + stage-scaled ghost ladder (hybrid A/B),
 backtested 2026-07-24, user-approved."""
 import asyncio
+import json
+import os
 import time
 
 import pytest
@@ -440,6 +442,52 @@ def test_bag_probe_checkpoints_each_complete_verdict_before_next_probe(
         ("probe", MINT), ("verdict", MINT), ("save", None),
         ("probe", second), ("verdict", second), ("save", None),
     ]
+
+
+def test_bag_probe_save_failure_retries_same_bag_before_later_bag(
+        cfg, monkeypatch):
+    t = _bagged(cfg)
+    second = "NEXT" + MINT[4:]
+    run(t.open(micro_tok(mint=second), 0.1, "copy:LEAD", "LEAD", SOL))
+    run(t.close(second, 2.0, "trailing-stop", SOL))
+    first = t.micro_bags[MINT]
+    first.pop("probe_t", None)
+    first["route"] = "dead"
+    first["no_route_since"] = 2.0
+    first["last_px"] = 1.5
+    first.pop("last_px_t", None)
+    before = dict(first)
+    t.save()
+    probes = []
+
+    async def route_price(bag, _sol_price):
+        probes.append(bag["mint"])
+        return "alive", 3.0
+
+    real_replace = os.replace
+    failed = False
+
+    def fail_first_replace(src, dst):
+        nonlocal failed
+        if not failed and dst.endswith("trader_state.json"):
+            failed = True
+            raise OSError("injected atomic-save failure")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(t, "_bag_route_price", route_price)
+    monkeypatch.setattr("memehound.trader.os.replace", fail_first_replace)
+
+    with pytest.raises(OSError, match="injected atomic-save failure"):
+        run(t._fill_bag_prices({}, SOL))
+
+    assert first == before
+    with open(os.path.join(cfg.data_dir, "trader_state.json"),
+              encoding="utf-8") as f:
+        assert json.load(f)["micro_bags"][MINT] == before
+
+    run(t._fill_bag_prices({}, SOL))
+
+    assert probes == [MINT, MINT, second]
 
 
 def test_bag_probe_cancellation_preserves_prior_verdict_state(cfg, monkeypatch):
