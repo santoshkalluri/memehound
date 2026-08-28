@@ -2631,6 +2631,9 @@ class Trader:
                           "size_sol": sol, "token": token_snapshot(tok)},
             )
 
+    async def run_second_look(self, sol_price: float) -> None:
+        await self._second_look_sweep(sol_price)
+
     async def on_wallet_event(self, ev: WalletEvent, sol_price: float,
                               copy_allowed: bool = True,
                               observed_role: str | None = None):
@@ -6257,6 +6260,7 @@ class Trader:
                 continue                  # a probe must never break the sweep
             probed += 1
             self._record_route_verdict(b, verdict, px)
+            self.save()
             if verdict == "alive" and px > 0:
                 alive += 1
                 out[mint] = px
@@ -6694,9 +6698,6 @@ class Trader:
                 continue
             self.last_price_at[mint] = now
             await self._exit_ladder(mint, pos, tok, price, sol_price, now)
-
-        # second-look watches ride the same sweep (runs every scan)
-        await self._second_look_sweep(sol_price)
 
         # route-stop bookkeeping is per-OPEN-position; drop closed mints so a
         # re-entry starts with a clean strike count

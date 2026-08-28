@@ -32,6 +32,19 @@ def make_trader(cfg, tok):
     return Trader(cfg, cfg.data_dir, resolve_token=resolve)
 
 
+def test_refresh_never_runs_second_look(cfg, monkeypatch):
+    trader = make_trader(cfg, make_tok())
+    called = 0
+
+    async def forbidden(_sol):
+        nonlocal called
+        called += 1
+
+    monkeypatch.setattr(trader, "_second_look_sweep", forbidden)
+    run(trader.refresh({}, {}, 100.0))
+    assert called == 0
+
+
 def test_slip_skip_records_a_second_look_watch(cfg):
     t = make_trader(cfg, make_tok())
     run(t.on_wallet_event(slip_event(), 80.0))
@@ -67,7 +80,7 @@ def test_disproved_skip_reenters_at_half_size(cfg):
     t.second_look["SLIP"]["t"] = time.time() - 40 * 60
     expected = round(t._size_sol(tok, False, 80.0) * 0.5, 4)
 
-    run(t.refresh({}, {}, 80.0))
+    run(t.run_second_look(80.0))
 
     pos = t.positions["SLIP"]
     assert pos.reason == "second-look"
@@ -81,7 +94,7 @@ def test_second_look_waits_out_the_minimum_window(cfg):
     t = make_trader(cfg, make_tok(price=0.9))
     run(t.on_wallet_event(slip_event(), 80.0))
     t.second_look["SLIP"]["t"] = time.time() - 10 * 60   # too fresh
-    run(t.refresh({}, {}, 80.0))
+    run(t.run_second_look(80.0))
     assert not t.positions
     assert "SLIP" in t.second_look                       # kept for later
 
@@ -90,7 +103,7 @@ def test_second_look_watch_expires_after_90_min(cfg):
     t = make_trader(cfg, make_tok(price=0.9))
     run(t.on_wallet_event(slip_event(), 80.0))
     t.second_look["SLIP"]["t"] = time.time() - 100 * 60
-    run(t.refresh({}, {}, 80.0))
+    run(t.run_second_look(80.0))
     assert not t.positions
     assert not t.second_look                             # expired, not entered
 
@@ -99,7 +112,7 @@ def test_second_look_needs_price_at_or_above_leader_fill(cfg):
     t = make_trader(cfg, make_tok(price=0.5))            # below 0.8: skip stood
     t.second_look["SLIP"] = {"leader_px": 0.8,
                              "t": time.time() - 40 * 60, "wallet": "LEADER"}
-    run(t.refresh({}, {}, 80.0))
+    run(t.run_second_look(80.0))
     assert not t.positions
     assert "SLIP" in t.second_look
 
@@ -108,7 +121,7 @@ def test_second_look_needs_supportive_whale_flow(cfg):
     t = make_trader(cfg, make_tok(price=0.9, whale_net=0.0, large_buyers=1))
     run(t.on_wallet_event(slip_event(), 80.0))
     t.second_look["SLIP"]["t"] = time.time() - 40 * 60
-    run(t.refresh({}, {}, 80.0))
+    run(t.run_second_look(80.0))
     assert not t.positions                               # no whales behind it
 
 
@@ -117,7 +130,7 @@ def test_second_look_respects_reentry_cooldown(cfg):
     run(t.on_wallet_event(slip_event(), 80.0))
     t.second_look["SLIP"]["t"] = time.time() - 40 * 60
     t.recently_closed["SLIP"] = time.time()              # just stopped out
-    run(t.refresh({}, {}, 80.0))
+    run(t.run_second_look(80.0))
     assert not t.positions
 
 
@@ -128,7 +141,7 @@ def test_second_look_drops_a_token_that_turned_unsafe(cfg):
     t = make_trader(cfg, tok)
     t.second_look["SLIP"] = {"leader_px": 0.8,
                              "t": time.time() - 40 * 60, "wallet": "LEADER"}
-    run(t.refresh({}, {}, 80.0))
+    run(t.run_second_look(80.0))
     assert not t.positions
     assert not t.second_look                       # failed vetting: watch gone
 

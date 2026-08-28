@@ -3,6 +3,8 @@ backtested 2026-07-24, user-approved."""
 import asyncio
 import time
 
+import pytest
+
 from memehound.models import Token
 from memehound.trader import Trader
 
@@ -408,6 +410,54 @@ def test_the_probe_is_rationed_and_rotates_so_no_bag_starves(
     n = len(q.calls)
     run(t._fill_bag_prices({}, SOL))
     assert len(q.calls) == n
+
+
+def test_bag_probe_checkpoints_each_complete_verdict_before_next_probe(
+        cfg, monkeypatch):
+    t = _bagged(cfg)
+    second = "NEXT" + MINT[4:]
+    run(t.open(micro_tok(mint=second), 0.1, "copy:LEAD", "LEAD", SOL))
+    run(t.close(second, 2.0, "trailing-stop", SOL))
+    events = []
+
+    async def route_price(bag, _sol_price):
+        events.append(("probe", bag["mint"]))
+        return "dead", 0.0
+
+    def record_verdict(bag, _verdict, _price):
+        events.append(("verdict", bag["mint"]))
+
+    def save():
+        events.append(("save", None))
+
+    monkeypatch.setattr(t, "_bag_route_price", route_price)
+    monkeypatch.setattr(t, "_record_route_verdict", record_verdict)
+    monkeypatch.setattr(t, "save", save)
+
+    run(t._fill_bag_prices({}, SOL))
+
+    assert events == [
+        ("probe", MINT), ("verdict", MINT), ("save", None),
+        ("probe", second), ("verdict", second), ("save", None),
+    ]
+
+
+def test_bag_probe_cancellation_preserves_prior_verdict_state(cfg, monkeypatch):
+    t = _bagged(cfg)
+    bag = t.micro_bags[MINT]
+    bag.update(probe_t=1.0, route="dead", no_route_since=2.0)
+
+    async def cancelled(_bag, _sol_price):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(t, "_bag_route_price", cancelled)
+
+    with pytest.raises(asyncio.CancelledError):
+        run(t._fill_bag_prices({}, SOL))
+
+    assert bag["probe_t"] == 1.0
+    assert bag["route"] == "dead"
+    assert bag["no_route_since"] == 2.0
 
 
 def test_the_probe_skips_bags_the_feeds_already_priced(cfg, monkeypatch):
