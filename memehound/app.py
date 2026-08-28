@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import copy
 import json
 import math
 import os
@@ -1775,6 +1774,34 @@ class App:
         observed[mint] = observed_at
         return True
 
+    def _prune_prices(self, now: float | None = None) -> int:
+        """Drop inactive marks after one day without changing price authority."""
+        now = time.time() if now is None else float(now)
+        observed = self.__dict__.setdefault("_price_observed_at", {})
+        trader = getattr(self, "trader", None)
+        protected = set(getattr(trader, "positions", {}) or {})
+        protected.update(getattr(trader, "micro_bags", {}) or {})
+        scanner = getattr(self, "scanner", None)
+        protected.update(getattr(scanner, "tokens", {}) or {})
+        protected.update(
+            str(getattr(token, "mint", "") or "")
+            for token in (getattr(self, "ranked", []) or []))
+        protected.discard("")
+        removed = 0
+        for mint in set(self.prices) | set(observed):
+            if mint in protected:
+                continue
+            try:
+                observed_at = float(observed.get(mint, 0.0) or 0.0)
+            except (TypeError, ValueError):
+                observed_at = 0.0
+            if (not math.isfinite(observed_at)
+                    or observed_at < now - 24 * 3600):
+                self.prices.pop(mint, None)
+                observed.pop(mint, None)
+                removed += 1
+        return removed
+
     def refresh_watch_tier(self) -> dict[str, set[str]]:
         """Recompute watch seats and atomically publish collector membership."""
         from .watchmembership import (
@@ -3330,22 +3357,6 @@ class App:
             def __bool__(self):
                 return super().__bool__() and not is_holding(self.mint)
 
-        class RefreshTokens(dict):
-            """Keep copied metadata but hide stale price on a live holding."""
-
-            def _guard(self, mint, token):
-                if token is None or not is_holding(mint):
-                    return token
-                token = copy.copy(token)
-                token.price_usd = 0.0
-                return token
-
-            def get(self, mint, default=None):
-                return self._guard(mint, super().get(mint, default))
-
-            def __getitem__(self, mint):
-                return self._guard(mint, super().__getitem__(mint))
-
         def shared_after_snapshot(mint: str) -> float:
             snapshot_observation = snapshot.prices.get(mint)
             cutoff = (snapshot_observation.observed_at
@@ -3444,7 +3455,6 @@ class App:
         for mint in snapshot_only:
             if mint in prices:
                 prices[mint] = SnapshotPrice(prices[mint], mint)
-        refresh_tokens = RefreshTokens(snapshot.tokens)
         self._scan_stage_done("price-fill", stage_t)
 
         stage_t = self._scan_stage_start("position-refresh")
@@ -3457,12 +3467,13 @@ class App:
             self._merge_price(
                 mint, observation.value, observation.observed_at)
         await self.trader.refresh(
-            prices, refresh_tokens, snapshot.sol_price)
+            prices, snapshot.tokens, snapshot.sol_price)
         self._scan_stage_done("position-refresh", stage_t)
         self.trader.save()
         self._publish_radar()
         await self._resolve_bag_pairs()
         self._sync_pool_subs()
+        self._prune_prices()
 
     async def _offer_maintenance(
             self, snapshot: MaintenanceSnapshot) -> None:

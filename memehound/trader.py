@@ -37,6 +37,11 @@ from .v2gate import BlockedGate
 
 LEDGER = "ledger.jsonl"
 STATE = "trader_state.json"
+BAG_PROBE_CHECKPOINTS = "bag-probe-checkpoints.jsonl"
+
+
+class BagProbeCheckpointUncertain(OSError):
+    """The checkpoint append and its rollback could not be made durable."""
 
 
 class TraderStateStatus(Enum):
@@ -961,7 +966,14 @@ class Trader:
         self.overall_spent_usd = 0.0
         self.consec_losses = 0
         self.cooldown_until = 0.0
+        # `_load()` may save while healing a separate close journal. Bag
+        # checkpoints cannot be folded until their own replay has run.
+        self._bag_probe_replay_ready = False
         self.state_load = self._load()
+        if (self.persist
+                and self.state_load.status is TraderStateStatus.VALID):
+            self._replay_bag_probe_checkpoints()
+        self._bag_probe_replay_ready = True
 
     # ------------------------------------------------------------ persistence
 
@@ -1406,13 +1418,18 @@ class Trader:
                     if self.persist and self.executor is None else False)
         if (self.persist and self.executor is None
                 and (migrated or day_bag_split_missing)):
-            self.save()
+            self.save(fold_bag_probe_checkpoints=False)
         return load
 
-    def save(self):
+    def save(self, *, fold_bag_probe_checkpoints: bool = True):
         if not self.persist:
             return
         self._save_state()
+        if (fold_bag_probe_checkpoints
+                and self._bag_probe_replay_ready
+                and self._bag_probe_checkpoints_pending()):
+            self._fsync_data_dir()
+            self._clear_bag_probe_checkpoints()
         self.insiderflow.save()         # holder-flow state, own file
 
     def _save_state(self):
@@ -1472,6 +1489,183 @@ class Trader:
                 os.close(dfd)
         except OSError:
             pass
+
+    def _bag_probe_checkpoint_path(self) -> str:
+        return os.path.join(self.data_dir, BAG_PROBE_CHECKPOINTS)
+
+    def _bag_probe_checkpoints_pending(self) -> bool:
+        if not self.persist:
+            return False
+        try:
+            return os.path.getsize(self._bag_probe_checkpoint_path()) > 0
+        except OSError:
+            return False
+
+    def _fsync_data_dir(self) -> None:
+        dfd = os.open(self.data_dir, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+
+    def _append_bag_probe_checkpoint(self, bag: dict) -> None:
+        if not self.persist:
+            return
+        mint = str(bag.get("mint") or "")
+        route = str(bag.get("route") or "")
+        probe_t = float(bag.get("probe_t") or 0.0)
+        if (not mint or route not in {"alive", "dead", "unknown"}
+                or not math.isfinite(probe_t) or probe_t <= 0):
+            raise ValueError("invalid bag route checkpoint")
+        no_route_since = bag.get("no_route_since")
+        if no_route_since is not None:
+            no_route_since = float(no_route_since)
+            if (route != "dead" or not math.isfinite(no_route_since)
+                    or no_route_since <= 0 or no_route_since > probe_t):
+                raise ValueError("invalid bag no-route checkpoint")
+        elif route == "dead":
+            raise ValueError("dead bag checkpoint needs no_route_since")
+        row = {
+            "v": 1,
+            "mint": mint,
+            "probe_t": probe_t,
+            "route": route,
+            "no_route_since": no_route_since,
+        }
+        os.makedirs(self.data_dir, exist_ok=True)
+        path = self._bag_probe_checkpoint_path()
+        encoded = (json.dumps(row, separators=(",", ":")) + "\n").encode()
+        with open(path, "a+b") as journal:
+            # Make the journal name durable before any verdict bytes are
+            # written. If this barrier fails, callers can roll RAM back with
+            # certainty that no replayable row from this attempt exists.
+            self._fsync_data_dir()
+            journal.seek(0, os.SEEK_END)
+            start = journal.tell()
+            try:
+                if start > 0:
+                    journal.seek(-1, os.SEEK_END)
+                    torn_tail = journal.read(1) != b"\n"
+                    journal.seek(0, os.SEEK_END)
+                    if torn_tail:
+                        journal.write(b"\n")
+                journal.write(encoded)
+                journal.flush()
+                os.fsync(journal.fileno())
+            except Exception:
+                try:
+                    journal.seek(start)
+                    journal.truncate()
+                    journal.flush()
+                    os.fsync(journal.fileno())
+                except Exception as rollback_error:
+                    raise BagProbeCheckpointUncertain(
+                        "bag checkpoint append rollback failed") \
+                        from rollback_error
+                raise
+
+    @staticmethod
+    def _parse_bag_probe_checkpoint(value) -> dict | None:
+        if (not isinstance(value, dict)
+                or not isinstance(value.get("v"), int)
+                or isinstance(value.get("v"), bool)
+                or value.get("v") != 1):
+            return None
+        mint = value.get("mint")
+        route = value.get("route")
+        probe_t = value.get("probe_t")
+        if (not isinstance(mint, str) or not mint
+                or route not in {"alive", "dead", "unknown"}
+                or isinstance(probe_t, bool)
+                or not isinstance(probe_t, (int, float))):
+            return None
+        try:
+            probe_t = float(probe_t)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(probe_t) or probe_t <= 0:
+            return None
+        no_route_since = value.get("no_route_since")
+        if no_route_since is not None:
+            if (route != "dead" or isinstance(no_route_since, bool)
+                    or not isinstance(no_route_since, (int, float))):
+                return None
+            try:
+                no_route_since = float(no_route_since)
+            except (TypeError, ValueError, OverflowError):
+                return None
+            if (not math.isfinite(no_route_since)
+                    or no_route_since <= 0 or no_route_since > probe_t):
+                return None
+        elif route == "dead":
+            return None
+        return {
+            "mint": mint,
+            "probe_t": probe_t,
+            "route": route,
+            "no_route_since": (None if no_route_since is None
+                               else no_route_since),
+        }
+
+    def _apply_bag_probe_checkpoint(self, row: dict) -> bool:
+        bag = self.micro_bags.get(row["mint"])
+        if bag is None:
+            return False
+        try:
+            current_probe_t = float(bag.get("probe_t") or 0.0)
+        except (TypeError, ValueError):
+            current_probe_t = 0.0
+        if (math.isfinite(current_probe_t)
+                and current_probe_t >= row["probe_t"]):
+            return False
+        bag["probe_t"] = row["probe_t"]
+        bag["route"] = row["route"]
+        if row["no_route_since"] is None:
+            bag.pop("no_route_since", None)
+        else:
+            bag["no_route_since"] = row["no_route_since"]
+        return True
+
+    def _clear_bag_probe_checkpoints(self) -> None:
+        if not self.persist:
+            return
+        path = self._bag_probe_checkpoint_path()
+        if not os.path.exists(path):
+            return
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as journal:
+            journal.flush()
+            os.fsync(journal.fileno())
+        os.replace(tmp, path)
+        self._fsync_data_dir()
+
+    def _replay_bag_probe_checkpoints(self) -> int:
+        path = self._bag_probe_checkpoint_path()
+        try:
+            with open(path, encoding="utf-8") as journal:
+                lines = list(journal)
+        except FileNotFoundError:
+            return 0
+        latest: dict[str, dict] = {}
+        for line in lines:
+            try:
+                row = self._parse_bag_probe_checkpoint(json.loads(line))
+            except (TypeError, ValueError, json.JSONDecodeError):
+                continue
+            if row is None:
+                continue
+            prior = latest.get(row["mint"])
+            if prior is None or row["probe_t"] >= prior["probe_t"]:
+                latest[row["mint"]] = row
+        applied = 0
+        for row in latest.values():
+            if self._apply_bag_probe_checkpoint(row):
+                applied += 1
+        if applied:
+            self._save_state()
+            self._fsync_data_dir()
+        self._clear_bag_probe_checkpoints()
+        return applied
 
 
     def _retained_spent_totals(self) -> tuple[float, float]:
@@ -5916,10 +6110,16 @@ class Trader:
 
     def _fresh_feed_exit_price(self, pos: Position, tok: Token | None,
                                now: float) -> float:
-        if (not tok or not tok.price_usd
-                or now - getattr(tok, "seen_at", 0) >= 120):
+        if not tok:
             return 0.0
-        price = float(tok.price_usd)
+        try:
+            price = float(tok.price_usd)
+            age = now - float(getattr(tok, "seen_at", 0.0))
+        except (TypeError, ValueError, OverflowError):
+            return 0.0
+        if (not math.isfinite(price) or price <= 0
+                or not math.isfinite(age) or age < 0 or age >= 120):
+            return 0.0
         if pos.entry_price:
             ratio = max(price / pos.entry_price, pos.entry_price / price)
             if ratio > MAX_UNVALIDATED_EXIT_PRICE_RATIO:
@@ -6212,7 +6412,7 @@ class Trader:
         Delegates to `_probe_exit_route`, the shared primitive the position
         route stop and the dead-token reaper now use too, so a transient
         Jupiter failure defers everywhere instead of zeroing a live coin."""
-        decimals = await self._bag_decimals(b)
+        decimals = await self._bag_decimals(b, persist=False)
         if decimals is None:
             return "unknown", 0.0
         return await self._probe_exit_route(
@@ -6264,14 +6464,7 @@ class Trader:
             except Exception:
                 continue                  # a probe must never break the sweep
             probed += 1
-            prior_bag = dict(b)
-            self._record_route_verdict(b, verdict, px)
-            try:
-                self._save_state()
-            except Exception:
-                b.clear()
-                b.update(prior_bag)
-                raise
+            self._commit_bag_route_verdict(b, verdict, px)
             if verdict == "alive" and px > 0:
                 alive += 1
                 out[mint] = px
@@ -6388,7 +6581,15 @@ class Trader:
         Shared by the rationed sweep probe and the fast-path probe so the
         no-route clock is written in exactly one place — it is the field
         that can book a bag at ZERO."""
-        b["probe_t"] = time.time()
+        probe_t = time.time()
+        try:
+            previous_probe_t = float(b.get("probe_t") or 0.0)
+        except (TypeError, ValueError, OverflowError):
+            previous_probe_t = 0.0
+        if (math.isfinite(previous_probe_t) and previous_probe_t > 0
+                and probe_t <= previous_probe_t):
+            probe_t = math.nextafter(previous_probe_t, math.inf)
+        b["probe_t"] = probe_t
         if verdict == "alive" and px > 0:
             b.pop("no_route_since", None)
             b["route"] = "alive"
@@ -6404,6 +6605,20 @@ class Trader:
         else:
             b["route"] = "unknown"        # outage: verdict withheld, clock
             b.pop("no_route_since", None)   # cannot run on our blindness
+
+    def _commit_bag_route_verdict(
+            self, b: dict, verdict: str, px: float) -> None:
+        """Record one completed route verdict only after its journal lands."""
+        prior_bag = dict(b)
+        self._record_route_verdict(b, verdict, px)
+        try:
+            self._append_bag_probe_checkpoint(b)
+        except BagProbeCheckpointUncertain:
+            raise
+        except Exception:
+            b.clear()
+            b.update(prior_bag)
+            raise
 
     async def bag_route_price(self, mint: str, sol_price: float,
                               min_interval_s: float) -> float:
@@ -6427,7 +6642,12 @@ class Trader:
             verdict, px = await self._bag_route_price(b, sol_price)
         except Exception:
             return 0.0                # a probe must never break the tick
-        self._record_route_verdict(b, verdict, px)
+        try:
+            self._commit_bag_route_verdict(b, verdict, px)
+        except BagProbeCheckpointUncertain:
+            raise
+        except Exception:
+            return 0.0                # no durable verdict, so retry next tick
         return px if (verdict == "alive" and px > 0) else 0.0
 
     async def _close_micro_bag(self, mint: str, px: float, why: str,
@@ -6435,7 +6655,8 @@ class Trader:
         return await self.close_micro_bag_fraction(
             mint, px, why, 1.0, sol_price=sol_price)
 
-    async def _bag_decimals(self, b: dict) -> int | None:
+    async def _bag_decimals(
+            self, b: dict, *, persist: bool = True) -> int | None:
         value = b.get("decimals") if "decimals" in b else None
         if (isinstance(value, int) and not isinstance(value, bool)
                 and 0 <= value <= 18):
@@ -6453,7 +6674,8 @@ class Trader:
             return None
         b["decimals"] = value
         self._normalize_bag_paper_raw(b, value)
-        self.save()
+        if persist:
+            self.save()
         return value
 
     @staticmethod

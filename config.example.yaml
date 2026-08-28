@@ -6,6 +6,9 @@ rpc_url_2: ""              # optional second keyed RPC: failover + launch tape
 
 scan_interval_s: 45        # radar refresh cadence
 scan_timeout_s: 120        # abort one stuck scan before the dashboard goes stale
+async_maintenance_enabled: false  # false = same maintenance serially; it only
+                                  # rolls back concurrency, not bot behavior
+maintenance_timeout_s: 120 # timeout for one independent maintenance epoch
 enrich_top_n: 10           # deep-check (authorities/holders/rugcheck) this many per scan
 data_dir: data             # runtime state directory
 

@@ -3,20 +3,29 @@ backtested 2026-07-24, user-approved."""
 import asyncio
 import json
 import os
+import shutil
 import time
 
 import pytest
 
 from memehound.models import Token
 from memehound.maintenance import LatestMaintenanceWorker, MaintenanceSnapshot
-from memehound.trader import BAG_PROBE_FRACS, Trader
+from memehound.trader import (
+    BAG_PROBE_FRACS,
+    BagProbeCheckpointUncertain,
+    Trader,
+)
 
 MINT = "BAGMINT1111111111111111111111111111111111111"
 
 
 def run(coro):
-    return asyncio.get_event_loop_policy().new_event_loop() \
-        .run_until_complete(coro)
+    loop = asyncio.get_event_loop_policy().new_event_loop()
+    try:
+        return loop.run_until_complete(coro)
+    finally:
+        loop.run_until_complete(loop.shutdown_asyncgens())
+        loop.close()
 
 
 def micro_tok(mint=MINT, liq=12_000):
@@ -179,8 +188,9 @@ def test_ghost_stage_cycle_writes_exactly_one_final_row(cfg, tmp_path):
     g.on_price("F1", 5.0)                           # bag peak
     g.on_price("F1", 2.9)                           # bag close (terminal)
     assert g.pos["F1"]["state"] == "closed"
-    rows = [_json.loads(ln) for ln in
-            open(_os.path.join(cfg.data_dir, "ghost-ledger.jsonl"))]
+    with open(_os.path.join(cfg.data_dir, "ghost-ledger.jsonl"),
+              encoding="utf-8") as ledger:
+        rows = [_json.loads(ln) for ln in ledger]
     rows = [r for r in rows if r["mint"] == "F1"]
     finals = [r for r in rows if r.get("final")]
     assert len(finals) == 1
@@ -422,7 +432,7 @@ def test_the_probe_is_rationed_and_rotates_so_no_bag_starves(
     assert len(q.calls) == n
 
 
-def test_bag_probe_checkpoints_each_complete_verdict_before_next_probe(
+def test_bag_probe_journals_each_verdict_then_saves_full_state_once(
         cfg, monkeypatch):
     t = _bagged(cfg)
     second = "NEXT" + MINT[4:]
@@ -437,22 +447,115 @@ def test_bag_probe_checkpoints_each_complete_verdict_before_next_probe(
     def record_verdict(bag, _verdict, _price):
         events.append(("verdict", bag["mint"]))
 
+    def append_checkpoint(bag):
+        events.append(("checkpoint", bag["mint"]))
+
     def save_state():
         events.append(("save", None))
 
+    def clear_checkpoints():
+        events.append(("clear", None))
+
     monkeypatch.setattr(t, "_bag_route_price", route_price)
     monkeypatch.setattr(t, "_record_route_verdict", record_verdict)
+    monkeypatch.setattr(
+        t, "_append_bag_probe_checkpoint", append_checkpoint, raising=False)
     monkeypatch.setattr(t, "_save_state", save_state)
+    monkeypatch.setattr(
+        t, "_bag_probe_checkpoints_pending", lambda: True, raising=False)
+    monkeypatch.setattr(
+        t, "_clear_bag_probe_checkpoints", clear_checkpoints, raising=False)
 
     run(t._fill_bag_prices({}, SOL))
+    t.save()
 
     assert events == [
-        ("probe", MINT), ("verdict", MINT), ("save", None),
-        ("probe", second), ("verdict", second), ("save", None),
+        ("probe", MINT), ("verdict", MINT), ("checkpoint", MINT),
+        ("probe", second), ("verdict", second), ("checkpoint", second),
+        ("save", None), ("clear", None),
     ]
 
 
-def test_bag_probe_save_failure_retries_same_bag_before_later_bag(
+def test_bag_probe_with_missing_decimals_still_full_saves_once(
+        cfg, monkeypatch):
+    t = _bagged(cfg)
+    bag = t.micro_bags[MINT]
+    bag.pop("decimals", None)
+    bag["probe_t"] = 0.0
+
+    async def mint_info(_mint):
+        return {"decimals": 6}
+
+    t.mint_info = mint_info
+    _routed(monkeypatch, {MINT: 2.0})
+    saves = 0
+    real_save_state = t._save_state
+
+    def counted_save_state():
+        nonlocal saves
+        saves += 1
+        real_save_state()
+
+    monkeypatch.setattr(t, "_save_state", counted_save_state)
+
+    out = run(t._fill_bag_prices({}, SOL))
+
+    assert out[MINT] == pytest.approx(2.0)
+    assert bag["decimals"] == 6
+    assert saves == 0
+    t.save()
+    assert saves == 1
+
+
+def test_fast_bag_route_verdict_survives_restart_without_full_save(
+        cfg, monkeypatch):
+    t = _bagged(cfg)
+    bag = t.micro_bags[MINT]
+    bag.update(probe_t=1.0, route="alive")
+    bag.pop("no_route_since", None)
+    t.save()
+
+    async def route_price(_bag, _sol_price):
+        return "dead", 0.0
+
+    monkeypatch.setattr(t, "_bag_route_price", route_price)
+
+    assert run(t.bag_route_price(MINT, SOL, 0.0)) == 0.0
+    restarted = Trader(cfg, cfg.data_dir)
+    recovered = restarted.micro_bags[MINT]
+    assert recovered["route"] == "dead"
+    assert recovered["no_route_since"] == recovered["probe_t"]
+
+
+def test_saved_fresh_bag_mark_beats_equal_timestamp_route_journal(
+        cfg, monkeypatch):
+    t = _bagged(cfg)
+    bag = t.micro_bags[MINT]
+    bag.update(probe_t=1.0, route="alive")
+    bag.pop("no_route_since", None)
+    t.save()
+
+    async def route_price(_bag, _sol_price):
+        return "dead", 0.0
+
+    monkeypatch.setattr(t, "_bag_route_price", route_price)
+    assert run(t.bag_route_price(MINT, SOL, 0.0)) == 0.0
+    probe_t = bag["probe_t"]
+    assert bag["route"] == "dead"
+
+    assert run(t.bag_tick(MINT, 2.0, SOL)) is False
+    assert bag["probe_t"] == probe_t
+    assert bag["route"] == "alive"
+    assert "no_route_since" not in bag
+    t.save()
+
+    restarted = Trader(cfg, cfg.data_dir)
+    recovered = restarted.micro_bags[MINT]
+    assert recovered["route"] == "alive"
+    assert "no_route_since" not in recovered
+
+
+def test_bag_probe_journal_failure_retries_same_bag_before_later_bag(
         cfg, monkeypatch):
     t = _bagged(cfg)
     second = "NEXT" + MINT[4:]
@@ -472,20 +575,20 @@ def test_bag_probe_save_failure_retries_same_bag_before_later_bag(
         probes.append(bag["mint"])
         return "alive", 3.0
 
-    real_replace = os.replace
     failed = False
 
-    def fail_first_replace(src, dst):
+    def fail_first_checkpoint(_bag):
         nonlocal failed
-        if not failed and dst.endswith("trader_state.json"):
+        if not failed:
             failed = True
-            raise OSError("injected atomic-save failure")
-        return real_replace(src, dst)
+            raise OSError("injected journal failure")
 
     monkeypatch.setattr(t, "_bag_route_price", route_price)
-    monkeypatch.setattr("memehound.trader.os.replace", fail_first_replace)
+    monkeypatch.setattr(
+        t, "_append_bag_probe_checkpoint", fail_first_checkpoint,
+        raising=False)
 
-    with pytest.raises(OSError, match="injected atomic-save failure"):
+    with pytest.raises(OSError, match="injected journal failure"):
         run(t._fill_bag_prices({}, SOL))
 
     assert first == before
@@ -496,6 +599,344 @@ def test_bag_probe_save_failure_retries_same_bag_before_later_bag(
     run(t._fill_bag_prices({}, SOL))
 
     assert probes == [MINT, MINT, second]
+
+
+def test_bag_probe_journal_replays_after_crash_before_full_save(cfg):
+    t = _bagged(cfg)
+    bag = t.micro_bags[MINT]
+    bag.update(probe_t=1.0, route="dead", no_route_since=2.0)
+    t.save()
+    checkpoint = {
+        "v": 1, "mint": MINT, "probe_t": 50.0,
+        "route": "alive", "no_route_since": None,
+    }
+    path = os.path.join(cfg.data_dir, "bag-probe-checkpoints.jsonl")
+    with open(path, "w", encoding="utf-8") as journal:
+        journal.write(json.dumps(checkpoint) + "\n")
+        journal.flush()
+        os.fsync(journal.fileno())
+
+    restarted = Trader(cfg, cfg.data_dir)
+
+    assert restarted.micro_bags[MINT]["probe_t"] == 50.0
+    assert restarted.micro_bags[MINT]["route"] == "alive"
+    assert "no_route_since" not in restarted.micro_bags[MINT]
+    with open(path, encoding="utf-8") as journal:
+        assert journal.read() == ""
+
+
+def test_close_intent_recovery_cannot_clear_pending_bag_probe_replay(cfg):
+    t = _bagged(cfg)
+    close_mint = "CLOSE" + MINT[5:]
+    run(t.open(
+        micro_tok(mint=close_mint, liq=80_000),
+        0.1, "copy:LEAD", "LEAD", SOL))
+    bag = t.micro_bags[MINT]
+    bag.update(probe_t=1.0, route="dead", no_route_since=1.0)
+    t.save()
+    snapshot = os.path.join(cfg.data_dir, "pre-close-state.json")
+    shutil.copyfile(
+        os.path.join(cfg.data_dir, "trader_state.json"), snapshot)
+
+    assert run(t.close(close_mint, 2.0, "trailing-stop", SOL))
+    shutil.copyfile(snapshot, os.path.join(cfg.data_dir, "trader_state.json"))
+    intent_path = os.path.join(cfg.data_dir, "close-intents.jsonl")
+    with open(intent_path, encoding="utf-8") as intents:
+        pending = [line for line in intents if '"done"' not in line]
+    with open(intent_path, "w", encoding="utf-8") as intents:
+        intents.writelines(pending)
+
+    bag.update(probe_t=50.0, route="alive")
+    bag.pop("no_route_since", None)
+    t._append_bag_probe_checkpoint(bag)
+
+    restarted = Trader(cfg, cfg.data_dir)
+    assert close_mint not in restarted.positions
+    recovered = restarted.micro_bags[MINT]
+    assert recovered["probe_t"] == 50.0
+    assert recovered["route"] == "alive"
+    assert "no_route_since" not in recovered
+
+
+def test_bag_probe_append_isolates_a_prior_torn_tail(cfg):
+    t = _bagged(cfg)
+    bag = t.micro_bags[MINT]
+    bag.update(probe_t=1.0, route="dead", no_route_since=2.0)
+    t.save()
+    path = os.path.join(cfg.data_dir, "bag-probe-checkpoints.jsonl")
+    with open(path, "wb") as journal:
+        journal.write(b'{"v":1')
+        journal.flush()
+        os.fsync(journal.fileno())
+
+    bag.update(probe_t=50.0, route="alive")
+    bag.pop("no_route_since", None)
+    t._append_bag_probe_checkpoint(bag)
+
+    restarted = Trader(cfg, cfg.data_dir)
+    assert restarted.micro_bags[MINT]["probe_t"] == 50.0
+    assert restarted.micro_bags[MINT]["route"] == "alive"
+    assert "no_route_since" not in restarted.micro_bags[MINT]
+
+
+def test_bag_probe_timestamp_advances_when_wall_clock_does_not(
+        cfg, monkeypatch):
+    t = _bagged(cfg)
+    bag = t.micro_bags[MINT]
+    bag.update(probe_t=50.0, route="dead", no_route_since=2.0)
+    t.save()
+    monkeypatch.setattr("memehound.trader.time.time", lambda: 50.0)
+
+    t._record_route_verdict(bag, "alive", 3.0)
+    t._append_bag_probe_checkpoint(bag)
+
+    assert bag["probe_t"] > 50.0
+    restarted = Trader(cfg, cfg.data_dir)
+    assert restarted.micro_bags[MINT]["route"] == "alive"
+    assert "no_route_since" not in restarted.micro_bags[MINT]
+
+
+def test_bag_probe_replay_uses_last_row_when_timestamps_match(cfg):
+    t = _bagged(cfg)
+    t.micro_bags[MINT].update(
+        probe_t=1.0, route="dead", no_route_since=1.0)
+    t.save()
+    path = os.path.join(cfg.data_dir, "bag-probe-checkpoints.jsonl")
+    rows = [
+        {"v": 1, "mint": MINT, "probe_t": 50.0,
+         "route": "dead", "no_route_since": 50.0},
+        {"v": 1, "mint": MINT, "probe_t": 50.0,
+         "route": "alive", "no_route_since": None},
+    ]
+    with open(path, "w", encoding="utf-8") as journal:
+        for row in rows:
+            journal.write(json.dumps(row) + "\n")
+        journal.flush()
+        os.fsync(journal.fileno())
+
+    restarted = Trader(cfg, cfg.data_dir)
+    assert restarted.micro_bags[MINT]["route"] == "alive"
+    assert "no_route_since" not in restarted.micro_bags[MINT]
+
+
+def test_bag_probe_retry_repeats_directory_fsync_after_create_failure(
+        cfg, monkeypatch):
+    t = _bagged(cfg)
+    bag = t.micro_bags[MINT]
+    bag.update(probe_t=50.0, route="alive")
+    bag.pop("no_route_since", None)
+    calls = 0
+
+    def fail_first_dirsync():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OSError("injected directory fsync failure")
+
+    monkeypatch.setattr(t, "_fsync_data_dir", fail_first_dirsync)
+    with pytest.raises(OSError, match="injected directory fsync failure"):
+        t._append_bag_probe_checkpoint(bag)
+
+    t._append_bag_probe_checkpoint(bag)
+    assert calls == 2
+
+
+def test_failed_directory_fsync_cannot_replay_a_rolled_back_fast_verdict(
+        cfg, monkeypatch):
+    t = _bagged(cfg)
+    bag = t.micro_bags[MINT]
+    bag.update(probe_t=1.0, route="alive")
+    bag.pop("no_route_since", None)
+    t.save()
+
+    async def route_price(_bag, _sol_price):
+        return "dead", 0.0
+
+    def fail_dirsync():
+        raise OSError("injected directory fsync failure")
+
+    monkeypatch.setattr(t, "_bag_route_price", route_price)
+    real_dirsync = t._fsync_data_dir
+    monkeypatch.setattr(t, "_fsync_data_dir", fail_dirsync)
+
+    assert run(t.bag_route_price(MINT, SOL, 0.0)) == 0.0
+    assert bag["route"] == "alive"
+    assert bag["probe_t"] == 1.0
+    assert "no_route_since" not in bag
+
+    monkeypatch.setattr(t, "_fsync_data_dir", real_dirsync)
+    t.save()
+    restarted = Trader(cfg, cfg.data_dir)
+    recovered = restarted.micro_bags[MINT]
+    assert recovered["route"] == "alive"
+    assert recovered["probe_t"] == 1.0
+    assert "no_route_since" not in recovered
+
+
+def test_failed_journal_fsync_truncates_row_before_fast_verdict_rollback(
+        cfg, monkeypatch):
+    t = _bagged(cfg)
+    bag = t.micro_bags[MINT]
+    bag.update(probe_t=1.0, route="alive")
+    bag.pop("no_route_since", None)
+    t.save()
+
+    async def route_price(_bag, _sol_price):
+        return "dead", 0.0
+
+    real_fsync = os.fsync
+    calls = 0
+
+    def fail_first_journal_fsync(fd):
+        nonlocal calls
+        calls += 1
+        if calls == 2:  # directory barrier passes; journal file sync fails
+            raise OSError("injected journal fsync failure")
+        return real_fsync(fd)
+
+    monkeypatch.setattr(t, "_bag_route_price", route_price)
+    monkeypatch.setattr("memehound.trader.os.fsync", fail_first_journal_fsync)
+
+    assert run(t.bag_route_price(MINT, SOL, 0.0)) == 0.0
+    assert bag["route"] == "alive"
+    assert bag["probe_t"] == 1.0
+    assert "no_route_since" not in bag
+
+    monkeypatch.setattr("memehound.trader.os.fsync", real_fsync)
+    t.save()
+    restarted = Trader(cfg, cfg.data_dir)
+    recovered = restarted.micro_bags[MINT]
+    assert recovered["route"] == "alive"
+    assert recovered["probe_t"] == 1.0
+    assert "no_route_since" not in recovered
+
+
+def test_failed_journal_rollback_propagates_uncertain_state(
+        cfg, monkeypatch):
+    t = _bagged(cfg)
+    bag = t.micro_bags[MINT]
+    bag.update(probe_t=1.0, route="alive")
+    bag.pop("no_route_since", None)
+    t.save()
+
+    async def route_price(_bag, _sol_price):
+        return "dead", 0.0
+
+    real_fsync = os.fsync
+    calls = 0
+
+    def fail_append_and_rollback_fsync(fd):
+        nonlocal calls
+        calls += 1
+        if calls in {2, 3}:
+            raise OSError("injected journal fsync failure")
+        return real_fsync(fd)
+
+    monkeypatch.setattr(t, "_bag_route_price", route_price)
+    monkeypatch.setattr(
+        "memehound.trader.os.fsync", fail_append_and_rollback_fsync)
+
+    with pytest.raises(
+            BagProbeCheckpointUncertain,
+            match="checkpoint append rollback failed"):
+        run(t.bag_route_price(MINT, SOL, 0.0))
+    assert bag["route"] == "dead"
+    assert bag["probe_t"] > 1.0
+    assert bag["no_route_since"] == bag["probe_t"]
+
+
+def test_bag_probe_replay_ignores_torn_stale_and_removed_rows(cfg):
+    t = _bagged(cfg)
+    bag = t.micro_bags[MINT]
+    bag.update(probe_t=40.0, route="alive")
+    t.save()
+    path = os.path.join(cfg.data_dir, "bag-probe-checkpoints.jsonl")
+    rows = [
+        {"v": 1, "mint": MINT, "probe_t": 30.0,
+         "route": "dead", "no_route_since": 30.0},
+        {"v": 1, "mint": "REMOVED", "probe_t": 50.0,
+         "route": "dead", "no_route_since": 50.0},
+        {"v": True, "mint": MINT, "probe_t": 60.0,
+         "route": "dead", "no_route_since": 60.0},
+        {"v": 1, "mint": MINT, "probe_t": 10 ** 400,
+         "route": "dead", "no_route_since": 1.0},
+    ]
+    with open(path, "w", encoding="utf-8") as journal:
+        for row in rows:
+            journal.write(json.dumps(row) + "\n")
+        journal.write('{"v":1,"mint":"TORN"')
+        journal.flush()
+        os.fsync(journal.fileno())
+
+    restarted = Trader(cfg, cfg.data_dir)
+
+    assert restarted.micro_bags[MINT]["probe_t"] == 40.0
+    assert restarted.micro_bags[MINT]["route"] == "alive"
+    assert "REMOVED" not in restarted.micro_bags
+
+
+def test_bag_probe_full_save_failure_keeps_journal_for_restart(
+        cfg, monkeypatch):
+    t = _bagged(cfg)
+    bag = t.micro_bags[MINT]
+    bag.update(probe_t=1.0, route="dead", no_route_since=2.0)
+    t.save()
+
+    async def route_price(_bag, _sol_price):
+        return "alive", 3.0
+
+    real_save_state = t._save_state
+
+    def fail_save():
+        raise OSError("injected batch save failure")
+
+    monkeypatch.setattr(t, "_bag_route_price", route_price)
+    monkeypatch.setattr(t, "_save_state", fail_save)
+
+    run(t._fill_bag_prices({}, SOL))
+    with pytest.raises(OSError, match="injected batch save failure"):
+        t.save()
+
+    assert bag["route"] == "alive"
+    path = os.path.join(cfg.data_dir, "bag-probe-checkpoints.jsonl")
+    assert os.path.getsize(path) > 0
+
+    # The next maintenance pass must fold the already-journaled verdict even
+    # though its fresh probe timestamp means no new route request is due.
+    monkeypatch.setattr(t, "_save_state", real_save_state)
+    t.save()
+    with open(path, encoding="utf-8") as journal:
+        assert journal.read() == ""
+
+    restarted = Trader(cfg, cfg.data_dir)
+    assert restarted.micro_bags[MINT]["route"] == "alive"
+    assert "no_route_since" not in restarted.micro_bags[MINT]
+
+
+def test_bag_probe_clear_failure_is_idempotent_after_state_save(
+        cfg, monkeypatch):
+    t = _bagged(cfg)
+    t.micro_bags[MINT].update(
+        probe_t=1.0, route="dead", no_route_since=2.0)
+    t.save()
+
+    async def route_price(_bag, _sol_price):
+        return "alive", 3.0
+
+    def fail_clear():
+        raise OSError("injected journal clear failure")
+
+    monkeypatch.setattr(t, "_bag_route_price", route_price)
+    monkeypatch.setattr(
+        t, "_clear_bag_probe_checkpoints", fail_clear, raising=False)
+
+    run(t._fill_bag_prices({}, SOL))
+    with pytest.raises(OSError, match="injected journal clear failure"):
+        t.save()
+
+    restarted = Trader(cfg, cfg.data_dir)
+    assert restarted.micro_bags[MINT]["route"] == "alive"
+    assert "no_route_since" not in restarted.micro_bags[MINT]
 
 
 def test_bag_probe_cancellation_preserves_prior_verdict_state(cfg, monkeypatch):
@@ -547,6 +988,7 @@ def test_worker_timeout_at_each_bag_ladder_await_preserves_verdict_and_runs_late
         async def run_one(item):
             if item.epoch == 1:
                 await t._fill_bag_prices({}, SOL)
+                t.save()
             else:
                 latest_started.set()
 
@@ -617,7 +1059,7 @@ def test_worker_timeout_during_position_exit_quote_keeps_position_and_runs_lates
     asyncio.run(scenario())
 
 
-def test_worker_save_error_rolls_back_bag_checkpoint_and_runs_latest(
+def test_worker_batch_save_error_keeps_journaled_verdict_and_runs_latest(
         cfg, monkeypatch):
     async def scenario():
         t = await _bagged_async(cfg)
@@ -649,8 +1091,11 @@ def test_worker_save_error_rolls_back_bag_checkpoint_and_runs_latest(
         async def run_one(item):
             if item.epoch == 1:
                 await t._fill_bag_prices({}, SOL)
+                t.save()
             else:
-                assert bag == before
+                assert bag["route"] == "alive"
+                assert bag["probe_t"] > before["probe_t"]
+                assert "no_route_since" not in bag
                 latest_started.set()
 
         worker = LatestMaintenanceWorker(run_one, timeout_s=1)
@@ -663,7 +1108,11 @@ def test_worker_save_error_rolls_back_bag_checkpoint_and_runs_latest(
         await asyncio.wait_for(latest_started.wait(), timeout=1)
         await asyncio.sleep(0)
 
-        assert bag == before
+        assert bag["route"] == "alive"
+        assert bag["probe_t"] > before["probe_t"]
+        assert "no_route_since" not in bag
+        assert os.path.getsize(os.path.join(
+            cfg.data_dir, "bag-probe-checkpoints.jsonl")) > 0
         assert worker.errors == 1
         assert worker.active_epoch is None
         assert worker.pending_epoch is None
@@ -721,7 +1170,7 @@ def test_bag_checkpoint_does_not_call_unrelated_sidecar_save(
             disk_bag = json.load(state_file)["micro_bags"][MINT]
         assert bag["route"] == "alive"
         assert "no_route_since" not in bag
-        assert disk_bag == bag
+        assert disk_bag != bag
         restarted = Trader(cfg, cfg.data_dir)
         assert restarted.micro_bags[MINT] == bag
         assert sidecar_calls == 0

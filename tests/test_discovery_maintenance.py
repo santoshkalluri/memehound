@@ -57,6 +57,34 @@ def test_merge_price_rejects_invalid_observations_and_lazily_initializes():
     assert legacy_app._price_observed_at == {"M": 20.0}
 
 
+def test_price_prune_removes_only_expired_inactive_keys():
+    now = 200_000.0
+    old = now - 86_401.0
+    app = App.__new__(App)
+    app.prices = {
+        "EXPIRED": 1.0, "FRESH": 2.0, "HELD": 3.0, "BAG": 4.0,
+        "SCANNER": 5.0, "RANKED": 6.0, "NO_STAMP": 7.0,
+        "BOUNDARY": 8.0,
+    }
+    app._price_observed_at = {
+        "EXPIRED": old, "FRESH": now - 1.0, "HELD": old, "BAG": old,
+        "SCANNER": old, "RANKED": old, "STAMP_ONLY": old,
+        "BOUNDARY": now - 86_400.0,
+    }
+    app.trader = SimpleNamespace(
+        positions={"HELD": object()}, micro_bags={"BAG": {}})
+    app.scanner = SimpleNamespace(tokens={"SCANNER": Token(mint="SCANNER")})
+    app.ranked = [Token(mint="RANKED")]
+
+    removed = app._prune_prices(now)
+
+    assert removed == 3
+    assert set(app.prices) == {
+        "FRESH", "HELD", "BAG", "SCANNER", "RANKED", "BOUNDARY"}
+    assert set(app._price_observed_at) == {
+        "FRESH", "HELD", "BAG", "SCANNER", "RANKED", "BOUNDARY"}
+
+
 def test_scan_cycle_keeps_newer_jupiter_mark_over_stale_ranked_price(
         cfg, monkeypatch):
     async def scenario():
@@ -339,6 +367,7 @@ def test_maintenance_cycle_rebuilds_current_held_and_bag_demand(monkeypatch):
         app._resolve_bag_pairs = lambda: _record_async(calls, "resolve-bags")
         app._sync_pool_subs = lambda: calls.append(("sync-pools",))
         app._publish_radar = lambda: calls.append(("radar",))
+        app._prune_prices = lambda: calls.append(("prune",))
 
         async def fetch(mints):
             calls.append(("fetch", list(mints)))
@@ -358,10 +387,72 @@ def test_maintenance_cycle_rebuilds_current_held_and_bag_demand(monkeypatch):
         assert app._price_observed_at == {
             "LOCAL": 95.0, "R": 90.0, "P": 200.0, "B": 200.0}
         assert calls[2:] == [
-            ("save",), ("radar",), "resolve-bags", ("sync-pools",)]
+            ("save",), ("radar",), "resolve-bags", ("sync-pools",),
+            ("prune",)]
 
     async def _record_async(calls, label):
         calls.append(label)
+
+    asyncio.run(scenario())
+
+
+def test_maintenance_with_route_probed_bag_full_saves_trader_once(
+        cfg, monkeypatch):
+    async def scenario():
+        mint = "BAG-SAVE-ONCE"
+        trader = Trader(cfg, cfg.data_dir)
+        trader.micro_bags = {
+            mint: {
+                "mint": mint, "symbol": "BAG", "qty": 1.0,
+                "qty_raw": 1_000_000, "decimals": 6,
+                "entry_price": 1.0, "keep_px": 1.0, "peak": 1.0,
+                "last_px": 1.0, "last_px_t": 1.0, "probe_t": 0.0,
+                "route": "alive", "t": 1.0, "kind": "micro",
+            }
+        }
+
+        async def route_price(_bag, _sol_price):
+            return "alive", 2.0
+
+        monkeypatch.setattr(trader, "_bag_route_price", route_price)
+        saves = 0
+        real_save_state = trader._save_state
+
+        def counted_save_state():
+            nonlocal saves
+            saves += 1
+            real_save_state()
+
+        monkeypatch.setattr(trader, "_save_state", counted_save_state)
+
+        app = App.__new__(App)
+        app.cfg = cfg
+        app.audit = NullAudit()
+        app.trader = trader
+        app.scanner = SimpleNamespace(tokens={}, scans=1)
+        app.ranked = []
+        app.prices = {}
+        app._price_observed_at = {}
+        app._publish_radar = lambda: None
+        app._sync_pool_subs = lambda: None
+        app._prune_prices = lambda: None
+
+        async def no_fill(_mints):
+            return {}
+
+        async def no_pairs():
+            return None
+
+        monkeypatch.setattr(app, "_fetch_existing_fill_prices", no_fill)
+        monkeypatch.setattr(app, "_resolve_bag_pairs", no_pairs)
+
+        snapshot = MaintenanceSnapshot.build(
+            epoch=1, created_at=time.time(), sol_price=80.0,
+            prices={}, tokens={})
+        await app._maintenance_cycle(snapshot)
+
+        assert trader.micro_bags[mint]["route"] == "alive"
+        assert saves == 1
 
     asyncio.run(scenario())
 
@@ -441,18 +532,58 @@ def test_wallet_open_after_snapshot_uses_newer_shared_price_or_current_fill(
         _, refresh_prices, refresh_tokens, x_price, x_token_price = calls[2]
         assert refresh_prices == {
             "D": 4.0, "X": 3.0, "P": 5.0, "M": 9.0}
-        # A fill miss must not fall back to the stale held snapshot token.
-        assert refresh_tokens["M"].price_usd == 0.0
-        assert refresh_tokens["U"].price_usd == 0.0
+        # Held mints prefer current Jupiter/pool marks in refresh_prices, but a
+        # fresh DEX token remains available to Trader's guarded fallback when
+        # the preferred source has no row.
+        assert refresh_tokens["M"].price_usd == 1.0
+        assert refresh_tokens["U"].price_usd == 2.0
         assert refresh_tokens["D"].price_usd == 4.0
         assert x_price == 0.0
-        assert x_token_price == 0.0
+        assert x_token_price == 3.0
         assert snapshot.tokens["M"].price_usd == 1.0
         assert snapshot.tokens["U"].price_usd == 2.0
         assert app.prices == {
             "M": 9.0, "D": 4.0, "X": 3.0, "P": 5.0}
         assert app._price_observed_at == {
             "M": 99.0, "D": 91.0, "X": 92.0, "P": 200.0}
+
+    asyncio.run(scenario())
+
+
+def test_trader_prefers_current_mark_then_uses_only_guarded_feed_fallback(
+        cfg, monkeypatch):
+    async def scenario():
+        mint = "FALLBACK111111111111111111111111111111111"
+        now = time.time()
+        trader = Trader(cfg, cfg.data_dir, persist=False)
+        trader.positions[mint] = Position(
+            mint=mint, symbol="FALLBACK", entry_price=1.0, qty=1.0,
+            sol_in=0.1, usd_in=8.0, opened=now, reason="copy:W")
+        seen = []
+
+        async def exit_ladder(_mint, _pos, _tok, price, *_args, **_kwargs):
+            seen.append(price)
+            return False
+
+        monkeypatch.setattr(trader, "_exit_ladder", exit_ladder)
+        fresh = Token(mint=mint, price_usd=1.25, seen_at=now)
+
+        await trader.refresh({mint: 2.0}, {mint: fresh}, 80.0)
+        await trader.refresh({}, {mint: fresh}, 80.0)
+        await trader.refresh(
+            {}, {mint: Token(mint=mint, price_usd=1.25,
+                             seen_at=now - 120.0)}, 80.0)
+        await trader.refresh(
+            {}, {mint: Token(mint=mint, price_usd=100.0, seen_at=now)},
+            80.0)
+        await trader.refresh(
+            {}, {mint: Token(mint=mint, price_usd=-1.0, seen_at=now)},
+            80.0)
+        await trader.refresh(
+            {}, {mint: Token(mint=mint, price_usd=math.nan, seen_at=now)},
+            80.0)
+
+        assert seen == [2.0, 1.25]
 
     asyncio.run(scenario())
 
@@ -510,7 +641,7 @@ def test_position_close_to_bag_after_snapshot_keeps_current_membership(
 
         assert calls[0] == ("fetch", ["M", "C"])
         assert calls[1][1] == {"D": 4.0, "M": 2.0, "C": 3.0}
-        assert calls[1][2]["M"].price_usd == 0.0
+        assert calls[1][2]["M"].price_usd == 1.0
         assert calls[1][2]["C"].price_usd == 1.5
         assert "M" not in app.trader.positions
         assert "M" in app.trader.micro_bags
