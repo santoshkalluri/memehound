@@ -3565,13 +3565,16 @@ class App:
                     pass
 
             duration = max(0.0, self._discovery_now() - started)
-            deadline_miss = max(0.0, duration - target_interval)
+            deadline_miss = (0.0 if start_gap is None else
+                             max(0.0, start_gap - target_interval))
+            processing_overrun = max(0.0, duration - target_interval)
             evidence = {
                 "attempt": attempt,
                 "target_interval_s": target_interval,
                 "start_gap_s": start_gap,
                 "duration_s": duration,
                 "deadline_miss_s": deadline_miss,
+                "processing_overrun_s": processing_overrun,
                 **self._maintenance_evidence(
                     self.__dict__.get("_discovery_epoch")),
             }
@@ -3580,7 +3583,7 @@ class App:
             if deadline_miss > 0:
                 self._write_runtime_audit(
                     "discovery-deadline-miss", "missed",
-                    "scan-duration-exceeded-target", evidence)
+                    "discovery-start-late", evidence)
 
             wait = max(5.0, target_interval - duration)
             await self._wait_for_next_discovery(stop, wait)

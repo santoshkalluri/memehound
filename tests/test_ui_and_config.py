@@ -1,4 +1,7 @@
 """Formatters, charts, config semantics."""
+import asyncio
+from types import SimpleNamespace
+
 from rich.console import Console
 
 from memehound import config, ui
@@ -2640,6 +2643,97 @@ def test_deployed_discovery_maintenance_config():
     assert c.scan_timeout_s == 120
     assert c.async_maintenance_enabled is True
     assert c.maintenance_timeout_s == 120
+
+
+def _discovery_deadline_rows(cfg, first_duration, scheduling_delay):
+    async def scenario():
+        from memehound.app import App
+
+        class Clock:
+            now = 0.0
+
+            def time(self):
+                return self.now
+
+            def advance(self, seconds):
+                self.now += float(seconds)
+
+        class Audit:
+            def __init__(self):
+                self.rows = []
+
+            def write(self, stage, action, **fields):
+                self.rows.append((stage, action, fields))
+
+        clock = Clock()
+        stop = asyncio.Event()
+        app = App.__new__(App)
+        app.cfg = cfg
+        app.cfg._d["scan_interval_s"] = 30
+        app.cfg._d["scan_timeout_s"] = 120
+        app.audit = Audit()
+        app.headless = False
+        app.ranked = []
+        app.scanner = SimpleNamespace(scans=0, last_scan_s=0.0)
+        app._discovery_now = clock.time
+
+        async def wait_for_next(_stop, delay):
+            if not _stop.is_set():
+                clock.advance(delay + scheduling_delay)
+
+        async def scan_cycle():
+            app.scanner.scans += 1
+            clock.advance(first_duration if app.scanner.scans == 1 else 1.0)
+            if app.scanner.scans == 2:
+                stop.set()
+
+        app._wait_for_next_discovery = wait_for_next
+        app.scan_cycle = scan_cycle
+        await app._discovery_loop(stop)
+        return app.audit.rows
+
+    return asyncio.run(scenario())
+
+
+def _assert_actual_cadence_miss(rows, first_processing_overrun):
+    epochs = [fields for stage, action, fields in rows
+              if stage == "runtime" and action == "discovery-epoch"]
+    assert len(epochs) == 2
+    first = epochs[0]["evidence"]
+    second = epochs[1]["evidence"]
+    assert first["start_gap_s"] is None
+    assert first["deadline_miss_s"] == 0.0
+    assert first["processing_overrun_s"] == first_processing_overrun
+    assert second["target_interval_s"] == 30.0
+    assert second["start_gap_s"] == 40.0
+    assert second["deadline_miss_s"] == 10.0
+    assert second["processing_overrun_s"] == 0.0
+
+    misses = [(stage, action, fields) for stage, action, fields in rows
+              if action == "discovery-deadline-miss"]
+    assert misses == [(
+        "runtime",
+        "discovery-deadline-miss",
+        {
+            "decision": "missed",
+            "reason": "discovery-start-late",
+            "evidence": second,
+        },
+    )]
+
+
+def test_discovery_deadline_miss_includes_event_loop_scheduling_delay(cfg):
+    rows = _discovery_deadline_rows(
+        cfg, first_duration=1.0, scheduling_delay=10.0)
+
+    _assert_actual_cadence_miss(rows, first_processing_overrun=0.0)
+
+
+def test_discovery_deadline_miss_uses_actual_gap_after_scan_overrun(cfg):
+    rows = _discovery_deadline_rows(
+        cfg, first_duration=35.0, scheduling_delay=0.0)
+
+    _assert_actual_cadence_miss(rows, first_processing_overrun=5.0)
 
 
 def test_jupiter_prices_reuse_recent_cache(monkeypatch):
