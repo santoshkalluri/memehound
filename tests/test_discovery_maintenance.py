@@ -364,6 +364,160 @@ def test_maintenance_cycle_rebuilds_current_held_and_bag_demand(monkeypatch):
     asyncio.run(scenario())
 
 
+def test_wallet_open_after_snapshot_uses_newer_shared_price_or_current_fill(
+        monkeypatch):
+    async def scenario():
+        calls = []
+        tokens = {
+            "M": Token(mint="M", price_usd=1.0, seen_at=90.0),
+            "U": Token(mint="U", price_usd=2.0, seen_at=90.0),
+            "D": Token(mint="D", price_usd=4.0, seen_at=91.0),
+            "X": Token(mint="X", price_usd=3.0, seen_at=92.0),
+        }
+        snapshot = MaintenanceSnapshot.build(
+            epoch=1, created_at=100.0, sol_price=100.0,
+            prices={
+                "M": PriceObservation(1.0, 90.0),
+                "U": PriceObservation(2.0, 90.0),
+                "D": PriceObservation(4.0, 91.0),
+                "X": PriceObservation(3.0, 92.0),
+            },
+            tokens={**tokens, "P": Token(mint="P")},
+        )
+
+        class Trader:
+            persist = False
+            positions = {"P": object()}
+            micro_bags = {}
+            shadow = SimpleNamespace(marks=[])
+
+            async def refresh(self, prices, refresh_tokens, _solp):
+                await asyncio.sleep(0)
+                # A third wallet opens inside refresh's own provider-await
+                # window, after App's last static membership snapshot.
+                self.positions["X"] = object()
+                calls.append((
+                    "refresh", dict(prices), refresh_tokens,
+                    prices.get("X") or 0.0,
+                    refresh_tokens.get("X").price_usd,
+                ))
+
+            def save(self):
+                pass
+
+        app = App.__new__(App)
+        app.trader = Trader()
+        app.scanner = SimpleNamespace(tokens={}, scans=1)
+        app.audit = NullAudit()
+        # M has a shared observation newer than its snapshot observation. U
+        # has no shared replacement, so it must enter current fill demand.
+        app.prices = {"M": 9.0}
+        app._price_observed_at = {"M": 99.0}
+        app._resolve_bag_pairs = lambda: _noop_async()
+        app._sync_pool_subs = lambda: None
+        app._publish_radar = lambda: None
+
+        async def fetch(mints):
+            calls.append(("fetch", list(mints)))
+            if len(calls) == 1:
+                # Both wallets open while the first held-price request is
+                # suspended, after maintenance captured its initial demand.
+                app.trader.positions["M"] = object()
+                app.trader.positions["U"] = object()
+                return {"P": 5.0}
+            return {}
+
+        async def _noop_async():
+            pass
+
+        monkeypatch.setattr(app, "_fetch_existing_fill_prices", fetch)
+        monkeypatch.setattr(app_mod.time, "time", lambda: 200.0)
+
+        await app._maintenance_cycle(snapshot)
+
+        assert calls[:2] == [("fetch", ["P"]), ("fetch", ["U"])]
+        _, refresh_prices, refresh_tokens, x_price, x_token_price = calls[2]
+        assert refresh_prices == {
+            "D": 4.0, "X": 3.0, "P": 5.0, "M": 9.0}
+        # A fill miss must not fall back to the stale held snapshot token.
+        assert refresh_tokens["M"].price_usd == 0.0
+        assert refresh_tokens["U"].price_usd == 0.0
+        assert refresh_tokens["D"].price_usd == 4.0
+        assert x_price == 0.0
+        assert x_token_price == 0.0
+        assert snapshot.tokens["M"].price_usd == 1.0
+        assert snapshot.tokens["U"].price_usd == 2.0
+        assert app.prices == {
+            "M": 9.0, "D": 4.0, "X": 3.0, "P": 5.0}
+        assert app._price_observed_at == {
+            "M": 99.0, "D": 91.0, "X": 92.0, "P": 200.0}
+
+    asyncio.run(scenario())
+
+
+def test_position_close_to_bag_after_snapshot_keeps_current_membership(
+        monkeypatch):
+    async def scenario():
+        calls = []
+        snapshot = MaintenanceSnapshot.build(
+            epoch=1, created_at=100.0, sol_price=100.0,
+            prices={"D": PriceObservation(4.0, 91.0)},
+            tokens={
+                "M": Token(mint="M", price_usd=1.0, seen_at=95.0),
+                "C": Token(mint="C", price_usd=1.5, seen_at=95.0),
+                "D": Token(mint="D", price_usd=4.0, seen_at=91.0),
+            },
+        )
+
+        class Trader:
+            persist = False
+            positions = {"M": object(), "C": object()}
+            micro_bags = {}
+            shadow = SimpleNamespace(marks=[])
+
+            async def refresh(self, prices, refresh_tokens, _solp):
+                calls.append(("refresh", dict(prices), refresh_tokens))
+
+            def save(self):
+                pass
+
+        app = App.__new__(App)
+        app.trader = Trader()
+        app.scanner = SimpleNamespace(tokens={}, scans=1)
+        app.audit = NullAudit()
+        app.prices = {"M": 1.25, "C": 1.75}
+        app._price_observed_at = {"M": 95.0, "C": 95.0}
+        app._resolve_bag_pairs = lambda: _noop_async()
+        app._sync_pool_subs = lambda: None
+        app._publish_radar = lambda: None
+
+        async def fetch(mints):
+            calls.append(("fetch", list(mints)))
+            app.trader.positions.pop("M")
+            app.trader.micro_bags["M"] = {"last_px": 1.0}
+            app.trader.positions.pop("C")
+            return {"M": 2.0, "C": 3.0}
+
+        async def _noop_async():
+            pass
+
+        monkeypatch.setattr(app, "_fetch_existing_fill_prices", fetch)
+        monkeypatch.setattr(app_mod.time, "time", lambda: 200.0)
+
+        await app._maintenance_cycle(snapshot)
+
+        assert calls[0] == ("fetch", ["M", "C"])
+        assert calls[1][1] == {"D": 4.0, "M": 2.0, "C": 3.0}
+        assert calls[1][2]["M"].price_usd == 0.0
+        assert calls[1][2]["C"].price_usd == 1.5
+        assert "M" not in app.trader.positions
+        assert "M" in app.trader.micro_bags
+        assert "C" not in app.trader.positions
+        assert "C" not in app.trader.micro_bags
+
+    asyncio.run(scenario())
+
+
 def test_pool_price_received_after_suspended_lookup_wins_and_ticks(monkeypatch):
     async def scenario():
         entered = asyncio.Event()

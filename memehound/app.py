@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import copy
 import json
 import math
 import os
@@ -3299,16 +3300,84 @@ class App:
             self, snapshot: MaintenanceSnapshot) -> None:
         stage_t = self._scan_stage_start("price-fill")
         now = time.time()
+
+        def held_mints() -> list[str]:
+            held = list(self.trader.positions)
+            held.extend(
+                mint for mint in
+                (getattr(self.trader, "micro_bags", {}) or {})
+                if mint not in self.trader.positions)
+            return held
+
+        def is_holding(mint: str) -> bool:
+            return (mint in self.trader.positions
+                    or mint in
+                    (getattr(self.trader, "micro_bags", {}) or {}))
+
+        class SnapshotPrice(float):
+            """A discovery price that loses authority on a concurrent open."""
+
+            def __new__(cls, value, mint):
+                instance = super().__new__(cls, value)
+                instance.mint = mint
+                return instance
+
+            def __bool__(self):
+                return super().__bool__() and not is_holding(self.mint)
+
+        class RefreshTokens(dict):
+            """Keep copied metadata but hide stale price on a live holding."""
+
+            def _guard(self, mint, token):
+                if token is None or not is_holding(mint):
+                    return token
+                token = copy.copy(token)
+                token.price_usd = 0.0
+                return token
+
+            def get(self, mint, default=None):
+                return self._guard(mint, super().get(mint, default))
+
+            def __getitem__(self, mint):
+                return self._guard(mint, super().__getitem__(mint))
+
+        def shared_after_snapshot(mint: str) -> float:
+            snapshot_observation = snapshot.prices.get(mint)
+            cutoff = (snapshot_observation.observed_at
+                      if snapshot_observation is not None
+                      else snapshot.created_at)
+            try:
+                shared_price = float(self.prices.get(mint, 0.0))
+                shared_observed_at = float(
+                    self.__dict__.get("_price_observed_at", {}).get(
+                        mint, 0.0))
+            except (TypeError, ValueError):
+                return 0.0
+            if (math.isfinite(shared_price) and shared_price > 0
+                    and math.isfinite(shared_observed_at)
+                    and shared_observed_at > cutoff):
+                return shared_price
+            return 0.0
+
+        initial_holdings = set(held_mints())
         prices = {
             mint: observation.value
             for mint, observation in snapshot.prices.items()
+            if mint not in initial_holdings
         }
+        trusted_holdings = set()
+        for mint in initial_holdings:
+            shared_price = shared_after_snapshot(mint)
+            if shared_price:
+                prices[mint] = shared_price
+                trusted_holdings.add(mint)
+
         need = self._price_fill_mints(prices, now)
-        fetched_prices = {}
-        fill_completed_at = 0.0
-        if need:
-            fetched = await self._fetch_existing_fill_prices(need)
-            fill_completed_at = time.time()
+        attempted = set(need)
+        fetched_observations = {}
+
+        def accept_fetched(fetched, observed_at: float) -> set[str]:
+            accepted = set()
             for mint, price in fetched.items():
                 known = snapshot.tokens.get(mint)
                 # A quote 99.9% below last-known on a freshly seen liquid
@@ -3318,17 +3387,72 @@ class App:
                         and price < known.price_usd * 0.001):
                     continue
                 prices[mint] = price
-                fetched_prices[mint] = price
+                fetched_observations[mint] = PriceObservation(
+                    price, observed_at)
+                accepted.add(mint)
+            return accepted
+
+        if need:
+            fetched = await self._fetch_existing_fill_prices(need)
+            accepted = accept_fetched(fetched, time.time())
+            trusted_holdings.update(accepted & set(held_mints()))
+
+        # Entries can land while the first provider request is suspended.
+        # Rebuild membership once and give those mints the same shared-or-fill
+        # treatment without turning maintenance into an unbounded retry loop.
+        late_holdings = held_mints()
+        late_need = []
+        for mint in late_holdings:
+            if mint in trusted_holdings:
+                continue
+            shared_price = shared_after_snapshot(mint)
+            if shared_price:
+                prices[mint] = shared_price
+                trusted_holdings.add(mint)
+            else:
+                prices.pop(mint, None)
+                if mint not in attempted:
+                    late_need.append(mint)
+        if late_need:
+            fetched = await self._fetch_existing_fill_prices(late_need)
+            accepted = accept_fetched(fetched, time.time())
+            trusted_holdings.update(accepted & set(held_mints()))
+
+        final_holdings = set(held_mints())
+        for mint in final_holdings:
+            if mint in trusted_holdings:
+                continue
+            shared_price = shared_after_snapshot(mint)
+            if shared_price:
+                prices[mint] = shared_price
+                trusted_holdings.add(mint)
+            else:
+                # A still-newer open is safely deferred to the next cycle;
+                # it never inherits pre-open snapshot price authority.
+                prices.pop(mint, None)
+        for mint, observation in snapshot.prices.items():
+            if mint not in final_holdings:
+                prices.setdefault(mint, observation.value)
+
+        snapshot_only = set(snapshot.prices) - set(fetched_observations)
+        snapshot_only.difference_update(trusted_holdings)
+        for mint in snapshot_only:
+            if mint in prices:
+                prices[mint] = SnapshotPrice(prices[mint], mint)
+        refresh_tokens = RefreshTokens(snapshot.tokens)
         self._scan_stage_done("price-fill", stage_t)
 
         stage_t = self._scan_stage_start("position-refresh")
         for mint, observation in snapshot.prices.items():
+            if mint in final_holdings:
+                continue
             self._merge_price(
                 mint, observation.value, observation.observed_at)
-        for mint, price in fetched_prices.items():
-            self._merge_price(mint, price, fill_completed_at)
+        for mint, observation in fetched_observations.items():
+            self._merge_price(
+                mint, observation.value, observation.observed_at)
         await self.trader.refresh(
-            prices, snapshot.tokens, snapshot.sol_price)
+            prices, refresh_tokens, snapshot.sol_price)
         self._scan_stage_done("position-refresh", stage_t)
         self.trader.save()
         self._publish_radar()
