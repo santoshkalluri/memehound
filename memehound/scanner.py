@@ -9,6 +9,12 @@ from collections import deque
 
 from . import safety, sources as S
 from .audit import NullAudit, radar_gate, score_reasons, token_snapshot
+from .discovery_contract import (
+    PAIR_MARKET_FIELDS,
+    MarketAuthority,
+    MarketObservation,
+    MergeResult,
+)
 from .models import Token, is_curve_dex
 from .rpc import Rpc
 from .v2gate import HotFeed
@@ -31,13 +37,6 @@ GRAD_FIRST_SIGHT_MAX_S = 2 * 3600  # young pool first-seen = graduation; an
 BARS = "▁▂▃▄▅▆▇█"
 META_STOP = {"the", "coin", "token", "official", "solana", "sol", "pump",
              "fun", "and", "for", "with", "inu", "meme"}
-PAIR_MARKET_FIELDS = frozenset({
-    "price_usd", "liquidity_usd", "fdv", "market_cap_usd",
-    "vol_m5", "vol_h1", "vol_h24",
-    "buys_m5", "sells_m5", "buys_h1", "sells_h1",
-    "chg_m5", "chg_m30", "chg_h1", "chg_h24",
-    "pair_created_ms", "pair_address", "dex",
-})
 PAIR_SWITCH_MAX_PRICE_RATIO = 20.0
 PAIR_SWITCH_MAX_CAP_RATIO = 20.0
 # dust-pair pricing (gary, 2026-07-29): a $73 meteoradbc dust pool was first-
@@ -48,23 +47,6 @@ PAIR_SWITCH_MAX_CAP_RATIO = 20.0
 # the ratio veto only means something when the incumbent is a credible pool.
 # 50x keeps the fantasy-parasite veto intact (observed clone: 7.6x deeper).
 PAIR_DEEP_FLIP_LIQ_RATIO = 50.0
-
-
-def _has_pair_market_observation(fields: dict) -> bool:
-    """True only when a response carries a current market anchor.
-
-    Rank-only GMGN rows normalize missing changes and timestamps to zero.
-    Those zeros are metadata, not evidence that an old price is current.
-    """
-    if fields.get("pair_address") or fields.get("dex"):
-        return True
-    for key in ("price_usd", "liquidity_usd", "fdv", "market_cap_usd"):
-        try:
-            if float(fields.get(key)) > 0:
-                return True
-        except (TypeError, ValueError):
-            continue
-    return False
 
 
 def shakeout_state(prices: list) -> str:
@@ -190,12 +172,6 @@ def note_price_sample(price_hist: dict[str, deque], tok: Token,
     tok.chg_m30 = round(chg_m30, 1) if chg_m30 is not None else None
 
 
-def _mark_pair_market_fresh(tok: Token, fields: dict,
-                            ts: float | None = None) -> None:
-    if _has_pair_market_observation(fields):
-        tok._pair_market_seen_at = ts if ts is not None else time.time()
-
-
 def _far_apart(a, b, max_ratio: float) -> bool:
     try:
         left = float(a)
@@ -267,6 +243,100 @@ def merge_pair_fields(tok: Token, fields: dict,
         tok.graduated_at = (created if prev_created < created <= now + 60
                             else now)
     return applied
+
+
+def apply_market_observation(tok: Token, obs: MarketObservation, *,
+                             now: float | None = None,
+                             price_hist: dict | None = None) -> MergeResult:
+    """The single authority through which market fields reach a token.
+
+    Authority decides the merge shape (category 1C):
+    - CANONICAL_PAIR (Dex/Gecko pair rows): one whole-row merge under the
+      pair-downgrade veto; on an anchored apply the trusted-pair stamp
+      advances, monotonically — an older injected clock or provider stamp
+      can never rewind it.
+    - MARKET_EVIDENCE (GMGN): supporting metadata merges unguarded; market
+      fields merge only when no trusted pair exists or the row names the
+      SAME pool, and an anchored apply refreshes ``seen_at`` and price
+      history but never pair trust — the canonical Dex batch must stay able
+      to replace a stale/wrong GMGN pool without downgrade protection.
+    - EVIDENCE_ONLY (metadata rows, Fomo and every unknown provider):
+      supporting metadata only; canonical market fields are refused.
+
+    Only ``market_applied`` with a non-null ``observed_at`` may advance any
+    freshness, price history or claim acknowledgement downstream.
+    """
+    now = time.time() if now is None else now
+    trusted_pair = bool(getattr(tok, "_pair_market_seen_at", 0.0) or 0.0)
+    prev_pair = tok.pair_address
+    supporting_applied = False
+    market_applied = False
+    rejected = ""
+
+    if obs.authority is MarketAuthority.CANONICAL_PAIR:
+        fields = {**obs.supporting_fields, **obs.market_fields}
+        applied = merge_pair_fields(tok, fields,
+                                    protect_downgrade=trusted_pair)
+        supporting_applied = market_applied = applied
+        if (not applied and trusted_pair and obs.pair_address
+                and obs.pair_address != prev_pair):
+            rejected = "rejected-pair-downgrade"
+    else:
+        if obs.supporting_fields:
+            supporting_applied = merge_pair_fields(
+                tok, dict(obs.supporting_fields), protect_downgrade=False)
+        if not obs.market_fields:
+            pass
+        elif obs.authority is MarketAuthority.MARKET_EVIDENCE:
+            market_allowed = (not trusted_pair or (
+                obs.pair_address and obs.pair_address == tok.pair_address))
+            if market_allowed:
+                market_applied = merge_pair_fields(
+                    tok, dict(obs.market_fields),
+                    protect_downgrade=trusted_pair)
+                if not market_applied and trusted_pair:
+                    rejected = "rejected-pair-downgrade"
+            else:
+                rejected = "untrusted-pair-source"
+        else:
+            rejected = "evidence-only-source"
+
+    observed_at = None
+    if market_applied and obs.has_market_anchor:
+        observed_at = now
+        if obs.authority is MarketAuthority.CANONICAL_PAIR:
+            prev_seen = float(getattr(tok, "_pair_market_seen_at", 0.0)
+                              or 0.0)
+            tok._pair_market_seen_at = max(prev_seen, observed_at)
+        elif observed_at > tok.seen_at:
+            tok.seen_at = observed_at
+            if price_hist is not None:
+                note_price_sample(price_hist, tok, observed_at)
+    return MergeResult(
+        supporting_applied=supporting_applied,
+        market_applied=market_applied,
+        pair_changed=bool(tok.pair_address) and tok.pair_address != prev_pair,
+        observed_at=observed_at,
+        rejected_reason=rejected,
+    )
+
+
+def _sync_seen_from_pair_market(tok: Token,
+                                price_hist: dict | None = None
+                                ) -> float | None:
+    """Propagate trusted pair-market freshness into ``Token.seen_at``.
+
+    The stamp itself only ever advances inside ``apply_market_observation``
+    on an anchored canonical apply, so this sync can never invent freshness
+    — and it never moves ``seen_at`` backward.
+    """
+    market_seen_at = float(getattr(tok, "_pair_market_seen_at", 0.0) or 0.0)
+    if market_seen_at > tok.seen_at:
+        tok.seen_at = market_seen_at
+        if price_hist is not None:
+            note_price_sample(price_hist, tok, market_seen_at)
+        return market_seen_at
+    return None
 
 
 class Scanner:
@@ -447,12 +517,14 @@ class Scanner:
             if m in self.tokens:
                 self.tokens[m].boosts = max(self.tokens[m].boosts, amt)
         for m, fields in {**newp, **trend}.items():
+            # a mint on BOTH gecko pages resolves by one documented rule:
+            # the trending row is merged last and wins; the earlier new-pools
+            # sighting keeps the source label (pinned in the claims tests)
             add(m, "gecko-new" if m in newp else "gecko-trend")
             tok = self.tokens.get(m) or Token(mint=m)
-            trusted_pair = bool(getattr(tok, "_pair_market_seen_at", 0.0)
-                                or 0.0)
-            if merge_pair_fields(tok, fields, trusted_pair):
-                _mark_pair_market_fresh(tok, fields)
+            apply_market_observation(tok, MarketObservation.build(
+                source="gecko-new" if m in newp else "gecko-trend",
+                received_at=time.time(), fields=fields))
             self.tokens[m] = tok
         # seam #2: Token Book ignitions (CTO/KOL/FDV/overlap re-promotions)
         # re-enter discovery; the normal radar-gate/safety pipeline judges them
@@ -516,30 +588,17 @@ class Scanner:
                 k: v for k, v in fields.items()
                 if k not in ("_sources", "gmgn_signal_types")
             }
-            authoritative_fields = {
-                k: v for k, v in all_fields.items()
-                if k in PAIR_MARKET_FIELDS}
-            supporting_fields = {
-                k: v for k, v in all_fields.items()
-                if k not in PAIR_MARKET_FIELDS}
-            if supporting_fields:
-                merge_pair_fields(tok, supporting_fields,
-                                  protect_downgrade=False)
-            trusted_pair = bool(getattr(tok, "_pair_market_seen_at", 0.0)
-                                or 0.0)
-            incoming_pair = str(
-                authoritative_fields.get("pair_address") or "")
-            market_allowed = (not trusted_pair or (
-                incoming_pair and incoming_pair == tok.pair_address))
-            if (market_allowed and merge_pair_fields(
-                    tok, authoritative_fields,
-                    protect_downgrade=trusted_pair)):
-                # GMGN is a fresh market observation, but not canonical pair
-                # authority: the Dex batch below must still be able to replace
-                # its stale/wrong pool without downgrade protection.
-                if _has_pair_market_observation(authoritative_fields):
-                    tok.seen_at = time.time()
-                    note_price_sample(self.price_hist, tok, tok.seen_at)
+            # GMGN is a fresh market observation, but not canonical pair
+            # authority: the merge authority refreshes seen_at on an anchored
+            # apply yet never grants pair trust, so the Dex batch below can
+            # still replace its stale/wrong pool without downgrade
+            # protection.
+            apply_market_observation(
+                tok,
+                MarketObservation.build(
+                    source=min(srcs), received_at=time.time(),
+                    fields=all_fields),
+                price_hist=self.price_hist)
             self.tokens[m] = tok
             self.audit.write(
                 "gmgn", "nomination",
@@ -693,17 +752,11 @@ class Scanner:
             tok = self.tokens.get(mint) or Token(mint=mint)
             tok.sources |= srcs
             fields = fields_by_mint.get(mint) or {}
-            market_row = _has_pair_market_observation(fields)
-            trusted_pair = bool(getattr(tok, "_pair_market_seen_at", 0.0)
-                                or 0.0)
-            if merge_pair_fields(tok, fields, trusted_pair):
-                _mark_pair_market_fresh(tok, fields, now)
-            market_seen_at = float(getattr(
-                tok, "_pair_market_seen_at", 0.0) or 0.0)
-            if market_seen_at > tok.seen_at:
-                tok.seen_at = market_seen_at
-                note_price_sample(self.price_hist, tok, market_seen_at)
-            if market_row:
+            observation = MarketObservation.build(
+                source="dex-pairs", received_at=now, fields=fields)
+            apply_market_observation(tok, observation, now=now)
+            _sync_seen_from_pair_market(tok, self.price_hist)
+            if observation.has_market_anchor:
                 claim = self._discovery_claims.pop(mint, None)
                 if claim is not None:
                     self._claims_dirty = True
@@ -887,15 +940,17 @@ class Scanner:
         fields = await S.dex_token_pairs([mint])
         tok = self.tokens.get(mint) or Token(mint=mint)
         pair_fields = fields.get(mint) or {}
-        trusted_pair = bool(getattr(tok, "_pair_market_seen_at", 0.0) or 0.0)
-        if merge_pair_fields(tok, pair_fields, trusted_pair):
-            _mark_pair_market_fresh(tok, pair_fields)
-            # market fields just refreshed from a live pair fetch — stamp it,
-            # exactly like the scan loop does. resolve_token's freshness gate
-            # (era-2 repair) reads seen_at; without this every resolve of a
-            # held mint would deep_check again 120s later even though this
-            # fetch just answered.
-            tok.seen_at = time.time()
+        result = apply_market_observation(tok, MarketObservation.build(
+            source="dex-pairs", received_at=time.time(),
+            fields=pair_fields))
+        if result.observed_at is not None:
+            # market fields just refreshed from a live pair fetch — sync the
+            # freshness gate exactly like the scan loop does. resolve_token's
+            # gate (era-2 repair) reads seen_at; without this every resolve
+            # of a held mint would deep_check again 120s later even though
+            # this fetch just answered. (No price-history sample here — the
+            # scan loop owns sampling cadence.)
+            _sync_seen_from_pair_market(tok)
         tok.sources.add("manual")
         self.note_first_seen(tok)
         self.tokens[mint] = tok

@@ -428,6 +428,81 @@ def test_one_corrupt_claim_row_does_not_hide_later_valid_rows(
     assert set(scanner._discovery_claims) == {"GOOD-BEFORE", "GOOD-AFTER"}
 
 
+def test_transaction_bucket_merge_policy_is_deliberate():
+    """One documented policy for missing/zero canonical transaction buckets,
+    never accidental dict merge order (category 1C):
+
+    - a SAME-pair zero volume/liquidity IS the rug signal and overwrites
+      (except curve-phase liquidity, whose zero means "no pool to read");
+    - a DIFFERENT/absent-pair row's zero buckets are "no data" and preserve
+      the incumbent values;
+    - change fields always overwrite (zero is a real reading);
+    - market_cap_usd always overwrites (virtual-curve zeroing).
+    """
+    from memehound.scanner import merge_pair_fields
+
+    same = Token(mint="SAME", pair_address="P1", dex="raydium",
+                 price_usd=1.0, liquidity_usd=40_000.0, vol_m5=5_000.0,
+                 buys_m5=30, sells_m5=10, chg_m5=9.0, market_cap_usd=1e6)
+    assert merge_pair_fields(same, {
+        "pair_address": "P1", "dex": "raydium", "price_usd": 0.9,
+        "liquidity_usd": 0.0, "vol_m5": 0.0, "buys_m5": 0, "sells_m5": 0,
+        "chg_m5": 0.0, "market_cap_usd": 0.0,
+    })
+    assert same.liquidity_usd == 0.0        # same-pair zero = drained
+    assert same.vol_m5 == 0.0
+    assert same.chg_m5 == 0.0
+    assert same.market_cap_usd == 0.0
+    assert same.buys_m5 == 30               # zero counts stay "no data"
+    assert same.sells_m5 == 10
+
+    curve = Token(mint="CURVE", pair_address="P2", dex="pumpfun",
+                  liquidity_usd=8_000.0)
+    assert merge_pair_fields(curve, {
+        "pair_address": "P2", "dex": "pumpfun", "price_usd": 0.001,
+        "liquidity_usd": 0.0,
+    })
+    assert curve.liquidity_usd == 8_000.0   # curve zero = unknown, not rug
+
+    other = Token(mint="OTHER", pair_address="P3", dex="raydium",
+                  price_usd=1.0, liquidity_usd=40_000.0, vol_m5=5_000.0,
+                  vol_h1=20_000.0, buys_m5=30)
+    assert merge_pair_fields(other, {
+        "price_usd": 1.1, "vol_m5": 0.0, "vol_h1": 0.0, "buys_m5": 0,
+    }, protect_downgrade=False)
+    assert other.price_usd == 1.1
+    assert other.vol_m5 == 5_000.0          # absent-pair zeros preserve
+    assert other.vol_h1 == 20_000.0
+    assert other.buys_m5 == 30
+
+
+def test_gecko_double_listing_prefers_the_trending_row(cfg, monkeypatch):
+    """A mint on BOTH gecko pages resolves by one documented rule: the
+    trending row's fields win (it is merged last), and the earlier
+    new-pools sighting keeps the source label."""
+    async def gecko(kind="new_pools"):
+        if kind == "new_pools":
+            return {"BOTH": {
+                "pair_address": "POOL-NEW", "dex": "gecko",
+                "price_usd": 1.0, "liquidity_usd": 10_000.0}}
+        return {"BOTH": {
+            "pair_address": "POOL-TREND", "dex": "gecko",
+            "price_usd": 2.0, "liquidity_usd": 12_000.0}}
+
+    async def pairs(_mints):
+        return {}
+
+    scanner = scanner_with_offline_sources(cfg, monkeypatch, pairs)
+    monkeypatch.setattr("memehound.scanner.S.gecko_pools", gecko)
+
+    run(scanner.scan())
+
+    tok = scanner.tokens["BOTH"]
+    assert tok.pair_address == "POOL-TREND"
+    assert tok.price_usd == 2.0
+    assert "gecko-new" in tok.sources
+
+
 def test_pair_resolution_timeout_preserves_claim_and_scan_budget(
         cfg, monkeypatch):
     requests = []

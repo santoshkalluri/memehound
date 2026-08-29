@@ -5,7 +5,10 @@ authority, source liveness and durable acknowledgement must all derive from
 validated evidence. The ten owner acceptance cases live here under
 ``test_acceptance_*`` names as they land task by task.
 """
+import ast
+import asyncio
 import math
+import time
 
 import pytest
 
@@ -17,6 +20,35 @@ from memehound.discovery_contract import (
     SourceResult,
     error_envelope_code,
 )
+from memehound.models import Token
+from memehound.scanner import Scanner, apply_market_observation
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def offline_scanner(cfg, monkeypatch, pairs=None, gmgn=None, audit=None):
+    async def empty_list():
+        return []
+
+    async def empty_dict(*_args):
+        return {}
+
+    cfg._d["enrich_top_n"] = 0
+    monkeypatch.setattr("memehound.scanner.S.dex_profile_mints", empty_list)
+    monkeypatch.setattr("memehound.scanner.S.dex_boosted_mints", empty_dict)
+    monkeypatch.setattr("memehound.scanner.S.gecko_pools", empty_dict)
+    monkeypatch.setattr("memehound.scanner.S.gmgn_market_tokens",
+                        gmgn or empty_dict)
+    monkeypatch.setattr("memehound.scanner.S.dex_token_pairs",
+                        pairs or empty_dict)
+    return Scanner(cfg, rpc=object(), audit=audit)
+
+
+def canonical_observation(fields, source="dex-pairs", **kwargs):
+    return MarketObservation.build(
+        source=source, received_at=time.time(), fields=fields, **kwargs)
 
 
 # ------------------------------------------------------- Task 1: observation
@@ -190,3 +222,250 @@ def test_merge_result_shape_is_frozen():
                          rejected_reason="untrusted-pair-source")
     with pytest.raises(AttributeError):
         result.market_applied = True
+
+
+# --------------------------------------------- Task 2: one merge authority
+
+
+def trusted_token(mint="TOK", seen=None):
+    seen = time.time() - 600 if seen is None else seen
+    tok = Token(mint=mint, price_usd=1.0, liquidity_usd=50_000.0,
+                fdv=500_000.0, vol_m5=4_000.0, vol_h1=20_000.0,
+                buys_m5=25, sells_m5=9, chg_m5=3.0, chg_h1=12.0,
+                pair_address="DEX-REAL", dex="raydium", seen_at=seen)
+    tok._pair_market_seen_at = seen
+    return tok
+
+
+def test_acceptance_metadata_cannot_refresh_market_age(cfg, monkeypatch):
+    """Owner acceptance: metadata cannot refresh market age.
+
+    A rank-only GMGN row (zeros for changes, no anchor) reaching the REAL
+    scan loop must leave seen_at and the pair-market stamp untouched."""
+    async def gmgn(_cfg):
+        return {"META-ONLY": {
+            "_sources": {"gmgn-trending-1h"},
+            "symbol": "?", "pair_created_ms": 0,
+            "gmgn_rank": 1, "chg_m5": 0.0, "chg_h1": 0.0,
+        }}
+
+    scanner = offline_scanner(cfg, monkeypatch, gmgn=gmgn)
+    old_seen = time.time() - 600
+    tok = trusted_token("META-ONLY", seen=old_seen)
+    scanner.tokens[tok.mint] = tok
+
+    run(scanner.scan())
+
+    survivor = scanner.tokens[tok.mint]
+    assert survivor.seen_at == old_seen
+    assert survivor._pair_market_seen_at == old_seen
+    assert survivor.gmgn_rank == 1          # the metadata itself still lands
+
+
+def test_acceptance_mismatched_pool_contamination_blocked(cfg, monkeypatch):
+    """Owner acceptance: mismatched-pool contamination blocked.
+
+    A GMGN row naming a DIFFERENT pool than the trusted Dex pair cannot leak
+    price, liquidity, volume, buy/sell or change fields — and with no
+    canonical Dex row this scan, freshness must not move either."""
+    async def gmgn(_cfg):
+        return {"GUARDED": {
+            "_sources": {"gmgn-hot-1h"},
+            "pair_address": "GMGN-OTHER-POOL", "dex": "unknown",
+            "price_usd": 999.0, "liquidity_usd": 9_999_999.0,
+            "fdv": 5.0e9, "market_cap_usd": 4.0e9,
+            "vol_m5": 8.8e6, "vol_h1": 9.9e6, "vol_h24": 1.0e7,
+            "buys_m5": 500, "sells_m5": 1, "buys_h1": 700, "sells_h1": 2,
+            "chg_m5": 44.0, "chg_h1": 99.0, "chg_h24": 400.0,
+            "gmgn_rank": 2,
+        }}
+
+    scanner = offline_scanner(cfg, monkeypatch, gmgn=gmgn)
+    old_seen = time.time() - 600
+    tok = trusted_token("GUARDED", seen=old_seen)
+    scanner.tokens[tok.mint] = tok
+
+    run(scanner.scan())
+
+    survivor = scanner.tokens[tok.mint]
+    assert survivor.pair_address == "DEX-REAL"
+    assert survivor.dex == "raydium"
+    assert survivor.price_usd == 1.0
+    assert survivor.liquidity_usd == 50_000.0
+    assert survivor.fdv == 500_000.0
+    assert survivor.vol_m5 == 4_000.0
+    assert survivor.vol_h1 == 20_000.0
+    assert survivor.vol_h24 == 0.0
+    assert survivor.buys_m5 == 25 and survivor.sells_m5 == 9
+    assert survivor.buys_h1 == 0 and survivor.sells_h1 == 0
+    assert survivor.chg_m5 == 3.0 and survivor.chg_h1 == 12.0
+    assert survivor.seen_at == old_seen
+    assert survivor._pair_market_seen_at == old_seen
+    assert survivor.gmgn_rank == 2          # supporting evidence still flows
+
+
+def test_canonical_dex_can_replace_an_untrusted_gmgn_pair(cfg, monkeypatch):
+    async def gmgn(_cfg):
+        return {"FLIP": {
+            "_sources": {"gmgn-trending-5m"},
+            "pair_address": "GMGN-POOL", "dex": "meteora",
+            "price_usd": 1.0, "liquidity_usd": 30_000.0,
+        }}
+
+    async def pairs(_mints):
+        return {"FLIP": {
+            "pair_address": "DEX-CANON", "dex": "raydium",
+            "price_usd": 1.05, "liquidity_usd": 42_000.0,
+        }}
+
+    scanner = offline_scanner(cfg, monkeypatch, pairs=pairs, gmgn=gmgn)
+    run(scanner.scan())
+
+    tok = scanner.tokens["FLIP"]
+    assert tok.pair_address == "DEX-CANON"
+    assert tok.dex == "raydium"
+    assert tok.price_usd == 1.05
+    assert tok._pair_market_seen_at > 0
+    assert tok.seen_at == tok._pair_market_seen_at
+
+
+def test_acceptance_timestamp_regression_blocked():
+    """Owner acceptance: timestamp regression blocked.
+
+    Neither an injected older clock nor an older provider stamp may rewind
+    pair-market freshness or seen_at once a newer observation exists."""
+    now = time.time()
+    tok = trusted_token("REWIND", seen=now - 5)
+    observation = canonical_observation(
+        {"pair_address": "DEX-REAL", "dex": "raydium", "price_usd": 1.1},
+        provider_at=now - 4_000)
+    result = apply_market_observation(tok, observation, now=now - 3_600)
+
+    assert result.market_applied
+    assert tok._pair_market_seen_at == now - 5      # never moved backward
+    assert tok.seen_at == now - 5
+
+
+def test_future_provider_stamp_gains_no_future_freshness():
+    now = time.time()
+    tok = Token(mint="FUTURE")
+    observation = canonical_observation(
+        {"pair_address": "P", "dex": "raydium", "price_usd": 2.0},
+        provider_at=now + 9_999)
+    result = apply_market_observation(tok, observation, now=now)
+
+    assert result.observed_at == now
+    assert tok._pair_market_seen_at == now          # receipt-clamped
+
+
+def test_nan_and_negative_market_values_gain_no_freshness():
+    now = time.time()
+    tok = Token(mint="GARBAGE")
+    observation = canonical_observation({
+        "price_usd": float("nan"), "liquidity_usd": -5.0,
+        "fdv": float("inf"), "market_cap_usd": True,
+    })
+    result = apply_market_observation(tok, observation, now=now)
+
+    assert result.observed_at is None
+    assert float(getattr(tok, "_pair_market_seen_at", 0.0) or 0.0) == 0.0
+    assert tok.seen_at == 0.0
+    assert not math.isnan(tok.price_usd or 0.0)
+
+
+def test_evidence_only_observation_cannot_apply_market_fields():
+    tok = trusted_token("EVIDENCE")
+    before_price = tok.price_usd
+    observation = canonical_observation(
+        {"price_usd": 77.0, "pair_address": "FOMO-POOL", "symbol": "F"},
+        source="fomo:trending")
+    result = apply_market_observation(tok, observation)
+
+    assert observation.authority is MarketAuthority.EVIDENCE_ONLY
+    assert not result.market_applied
+    assert result.observed_at is None
+    assert result.rejected_reason == "evidence-only-source"
+    assert tok.price_usd == before_price
+    assert tok.pair_address == "DEX-REAL"
+
+
+def test_deep_check_obeys_the_same_market_authority_as_scan(cfg, monkeypatch):
+    """The plan calls this resolve_one(); on this tree the on-demand
+    resolution path is Scanner.deep_check(). Same rules: a dust-pool
+    downgrade is refused and gains no freshness; a same-pair refresh
+    advances it."""
+    responses = [
+        {"DEMAND": {  # dust downgrade: must be refused entirely
+            "pair_address": "DUST", "dex": "test",
+            "price_usd": 90.0, "liquidity_usd": 90.0}},
+        {"DEMAND": {  # honest same-pair refresh
+            "pair_address": "DEX-REAL", "dex": "raydium",
+            "price_usd": 1.2, "liquidity_usd": 51_000.0}},
+    ]
+
+    async def pairs(_mints):
+        return responses.pop(0)
+
+    async def no_enrich(_tok):
+        return None
+
+    scanner = offline_scanner(cfg, monkeypatch, pairs=pairs)
+    monkeypatch.setattr(scanner.enricher, "enrich", no_enrich)
+    old_seen = time.time() - 300
+    tok = trusted_token("DEMAND", seen=old_seen)
+    scanner.tokens[tok.mint] = tok
+
+    run(scanner.deep_check("DEMAND"))
+    assert tok.pair_address == "DEX-REAL"
+    assert tok.price_usd == 1.0
+    assert tok.seen_at == old_seen
+    assert tok._pair_market_seen_at == old_seen
+
+    run(scanner.deep_check("DEMAND"))
+    assert tok.price_usd == 1.2
+    assert tok.seen_at > old_seen
+    assert tok._pair_market_seen_at == tok.seen_at
+
+
+def test_freshness_writes_live_only_in_the_merge_authority():
+    """AST tripwire: every ``seen_at``/``_pair_market_seen_at`` attribute
+    write in scanner.py and sources.py must live inside one of the named
+    authority functions. A new direct write anywhere else is exactly how a
+    consolidation quietly regresses."""
+    import memehound.scanner as scanner_module
+    import memehound.sources as sources_module
+
+    allowed = {"apply_market_observation", "_sync_seen_from_pair_market"}
+    offenders = []
+    for module in (scanner_module, sources_module):
+        tree = ast.parse(open(module.__file__, encoding="utf-8").read())
+        stack: list[str] = []
+
+        class Visitor(ast.NodeVisitor):
+            def visit_FunctionDef(self, node):
+                stack.append(node.name)
+                self.generic_visit(node)
+                stack.pop()
+
+            visit_AsyncFunctionDef = visit_FunctionDef
+
+            def visit_Assign(self, node):
+                for target in node.targets:
+                    self._check(target)
+                self.generic_visit(node)
+
+            def visit_AugAssign(self, node):
+                self._check(node.target)
+                self.generic_visit(node)
+
+            def _check(self, target):
+                if (isinstance(target, ast.Attribute)
+                        and target.attr in ("seen_at",
+                                            "_pair_market_seen_at")):
+                    where = stack[-1] if stack else "<module>"
+                    if where not in allowed:
+                        offenders.append(
+                            f"{module.__name__}.{where}:{target.lineno}")
+
+        Visitor().visit(tree)
+    assert not offenders, offenders
