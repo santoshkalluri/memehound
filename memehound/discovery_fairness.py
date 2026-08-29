@@ -168,3 +168,139 @@ class EnrichmentReceipt:
     lane: str
     selected_at: float
     budget_epoch: int
+
+
+# ------------------------------------------------------------- the selector
+
+# age promotion climbs this ladder one lane per crossed threshold and
+# stops at fresh-event: promotion can rescue the starving, never mint
+# held/wallet authority
+PROMOTION_LADDER = (
+    DiscoveryLane.BACKGROUND,
+    DiscoveryLane.REEXAMINE,
+    DiscoveryLane.RETRY,
+    DiscoveryLane.SOCIAL_CURATED,
+    DiscoveryLane.FRESH_EVENT,
+)
+
+DEFAULT_PROMOTE_AFTER_S = {
+    DiscoveryLane.BACKGROUND: 600.0,
+    DiscoveryLane.REEXAMINE: 480.0,
+    DiscoveryLane.RETRY: 360.0,
+    DiscoveryLane.SOCIAL_CURATED: 300.0,
+}
+
+
+class FairDiscoverySelector:
+    """Deterministic smooth weighted round-robin over the six lanes.
+
+    Each pick, every ACTIVE lane (due rows, positive weight) accrues its
+    weight as credit; the richest lane is served (ties break toward the
+    stronger lane in LANE_ORDER) and pays the active total back. The
+    result is proportional interleave with a hard bound: a lane of weight
+    ``w`` among active total ``W`` is served within ``ceil(W / w)`` picks
+    — no nonempty lane can starve. Credits live in memory only and reset
+    for lanes with nothing due, so a restart with identical persisted
+    rows selects identically (fairness carries through row age, not a
+    second fragile state file).
+
+    Within a lane rows serve oldest ``first_received_at`` first with the
+    mint as the deterministic tie-break; a caller may instead supply
+    ``order_key`` per row (the enrichment path passes radar rank for
+    background rows — ordinary radar facts, not source privilege).
+    Duplicate nominations of one mint collapse to the strongest lane and
+    consume ONE slot. Rows whose ``next_attempt_at`` is in the future are
+    untouchable: age promotion never bypasses backoff or pacing.
+    """
+
+    def __init__(self, weights=None, promote_after_s=None):
+        self.weights = dict(DEFAULT_WEIGHTS)
+        for lane, weight in (weights or {}).items():
+            lane = lane if isinstance(lane, DiscoveryLane) \
+                else DiscoveryLane(str(lane))
+            self.weights[lane] = max(0, int(weight))
+        self.promote_after_s = dict(DEFAULT_PROMOTE_AFTER_S)
+        if promote_after_s is not None:
+            self.promote_after_s = {}
+            for lane, threshold in promote_after_s.items():
+                lane = lane if isinstance(lane, DiscoveryLane) \
+                    else DiscoveryLane(str(lane))
+                self.promote_after_s[lane] = float(threshold or 0.0)
+        self._credit: dict[DiscoveryLane, float] = \
+            dict.fromkeys(LANE_ORDER, 0.0)
+
+    def promoted_lane(self, lane: DiscoveryLane,
+                      age_s: float) -> DiscoveryLane:
+        """One lane upward per crossed threshold, ladder-capped below
+        held authority. A missing/zero threshold stops the ladder."""
+        if lane not in PROMOTION_LADDER:
+            return lane
+        index = PROMOTION_LADDER.index(lane)
+        remaining = max(0.0, float(age_s))
+        while index < len(PROMOTION_LADDER) - 1:
+            threshold = float(
+                self.promote_after_s.get(PROMOTION_LADDER[index]) or 0.0)
+            if threshold <= 0 or remaining < threshold:
+                break
+            remaining -= threshold
+            index += 1
+        return PROMOTION_LADDER[index]
+
+    def service_bound_picks(self, lane: DiscoveryLane,
+                            active=None) -> int:
+        """Deterministic worst-case picks before ``lane`` is served among
+        ``active`` lanes (default: all)."""
+        import math
+        lanes = list(active) if active is not None else list(LANE_ORDER)
+        weight = max(1, int(self.weights.get(lane, 1)))
+        total = sum(max(0, int(self.weights.get(l, 0))) for l in lanes)
+        return max(1, math.ceil(total / weight))
+
+    def select(self, rows, budget: int, now: float
+               ) -> tuple[DiscoveryWorkRow, ...]:
+        budget = max(0, int(budget))
+        if budget == 0:
+            return ()
+        now = float(now)
+        # due rows only; duplicate mints collapse to the strongest
+        # effective (promotion-adjusted) lane, oldest sighting on ties
+        best: dict[str, tuple[int, tuple, DiscoveryWorkRow]] = {}
+        for row in rows or ():
+            if row.next_attempt_at > now:
+                continue
+            lane = self.promoted_lane(
+                row.lane, now - float(row.first_received_at))
+            within = (tuple(row.order_key) if row.order_key
+                      else (float(row.first_received_at),))
+            lane_index = LANE_ORDER.index(lane)
+            best_entry = best.get(row.mint)
+            if best_entry is None or (lane_index, within) < \
+                    (best_entry[0], best_entry[1]):
+                best[row.mint] = (lane_index, within, row)
+        queues: dict[DiscoveryLane, list] = {lane: [] for lane in LANE_ORDER}
+        for lane_index, within, row in best.values():
+            queues[LANE_ORDER[lane_index]].append((within, str(row.mint),
+                                                   row))
+        for lane in LANE_ORDER:
+            if queues[lane]:
+                queues[lane].sort()
+                queues[lane].reverse()      # pop() serves the oldest
+            else:
+                self._credit[lane] = 0.0    # no banked burst from empties
+        chosen: list[DiscoveryWorkRow] = []
+        while len(chosen) < budget:
+            active = [lane for lane in LANE_ORDER
+                      if queues[lane] and self.weights.get(lane, 0) > 0]
+            if not active:
+                break
+            total = sum(self.weights[lane] for lane in active)
+            for lane in active:
+                self._credit[lane] += self.weights[lane]
+            pick = max(active,
+                       key=lambda lane: (self._credit[lane],
+                                         -LANE_ORDER.index(lane)))
+            self._credit[pick] -= total
+            chosen.append(queues[pick].pop()[2])
+            if not queues[pick]:
+                self._credit[pick] = 0.0
+        return tuple(chosen)

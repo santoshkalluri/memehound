@@ -121,3 +121,182 @@ def test_work_rows_are_immutable():
     with pytest.raises(Exception):
         row.lane = DiscoveryLane.HELD_OR_WALLET
     assert row.next_attempt_at == 0.0               # due immediately
+
+
+# ---------------------------------------- Task 2: weighted fair selection
+
+
+def _row(mint, lane, at, *, recon=True, due=0.0, key=()):
+    return DiscoveryWorkRow(mint=mint, lane=lane, first_received_at=at,
+                            reconstructible=recon, next_attempt_at=due,
+                            order_key=key)
+
+
+def _selector(**kwargs):
+    from memehound.discovery_fairness import FairDiscoverySelector
+    return FairDiscoverySelector(**kwargs)
+
+
+def test_held_is_served_first_but_cannot_consume_every_slot():
+    sel = _selector()
+    rows = [_row(f"H{i}", DiscoveryLane.HELD_OR_WALLET, 100.0 + i)
+            for i in range(100)]
+    rows += [_row(f"F{i}", DiscoveryLane.FRESH_EVENT, 200.0 + i)
+             for i in range(5)]
+    picked = sel.select(rows, budget=12, now=1000.0)
+    assert picked[0].mint == "H0"                     # held served first
+    fresh = [r for r in picked if r.lane is DiscoveryLane.FRESH_EVENT]
+    assert len(fresh) == 5                            # flood cannot shut fresh out
+    assert len(picked) == 12
+
+
+def test_fresh_and_retry_alternate_by_configured_weights():
+    sel = _selector(promote_after_s={})       # pure weight shape, no ladder
+    rows = [_row(f"F{i}", DiscoveryLane.FRESH_EVENT, 100.0 + i)
+            for i in range(20)]
+    rows += [_row(f"R{i}", DiscoveryLane.RETRY, 100.0 + i)
+             for i in range(20)]
+    picked = sel.select(rows, budget=14, now=1000.0)
+    lanes = [r.lane for r in picked]
+    # weights 4:3 over 14 slots -> 8 fresh, 6 retry, interleaved (no lane
+    # runs more than two in a row under a 4:3 ratio)
+    assert lanes.count(DiscoveryLane.FRESH_EVENT) == 8
+    assert lanes.count(DiscoveryLane.RETRY) == 6
+    for i in range(len(lanes) - 2):
+        assert len({lanes[i], lanes[i + 1], lanes[i + 2]}) > 1
+
+
+def test_background_receives_one_slot_within_total_weight_selections():
+    sel = _selector(promote_after_s={})       # pure weight shape, no ladder
+    rows = []
+    for lane in DiscoveryLane:
+        rows += [_row(f"{lane.value}-{i}", lane, 100.0 + i)
+                 for i in range(30)]
+    total = sum(DEFAULT_WEIGHTS.values())
+    picked = sel.select(rows, budget=total, now=1000.0)
+    lanes = {r.lane for r in picked}
+    assert lanes == set(DiscoveryLane)                # every lane served
+    assert sum(1 for r in picked
+               if r.lane is DiscoveryLane.BACKGROUND) >= 1
+
+
+def test_oldest_first_within_a_lane_with_mint_tiebreak():
+    sel = _selector()
+    rows = [_row("B", DiscoveryLane.RETRY, 50.0),
+            _row("A", DiscoveryLane.RETRY, 50.0),
+            _row("C", DiscoveryLane.RETRY, 10.0)]
+    picked = sel.select(rows, budget=3, now=1000.0)
+    assert [r.mint for r in picked] == ["C", "A", "B"]
+
+
+def test_age_promotion_climbs_one_lane_per_threshold_never_to_held():
+    from memehound.discovery_fairness import FairDiscoverySelector
+    sel = FairDiscoverySelector(promote_after_s={
+        DiscoveryLane.BACKGROUND: 600.0, DiscoveryLane.REEXAMINE: 480.0,
+        DiscoveryLane.RETRY: 360.0, DiscoveryLane.SOCIAL_CURATED: 300.0})
+    assert sel.promoted_lane(DiscoveryLane.BACKGROUND, 10.0) \
+        is DiscoveryLane.BACKGROUND
+    assert sel.promoted_lane(DiscoveryLane.BACKGROUND, 700.0) \
+        is DiscoveryLane.REEXAMINE
+    assert sel.promoted_lane(DiscoveryLane.BACKGROUND, 1200.0) \
+        is DiscoveryLane.RETRY
+    assert sel.promoted_lane(DiscoveryLane.BACKGROUND, 10.0 ** 9) \
+        is DiscoveryLane.FRESH_EVENT                  # capped below held
+    assert sel.promoted_lane(DiscoveryLane.HELD_OR_WALLET, 10.0 ** 9) \
+        is DiscoveryLane.HELD_OR_WALLET
+    # a disabled threshold stops the ladder at that lane
+    stuck = FairDiscoverySelector(promote_after_s={
+        DiscoveryLane.BACKGROUND: 600.0, DiscoveryLane.REEXAMINE: 0.0})
+    assert stuck.promoted_lane(DiscoveryLane.BACKGROUND, 10.0 ** 9) \
+        is DiscoveryLane.REEXAMINE
+
+
+def test_promotion_rescues_the_oldest_starved_background_row():
+    """An aged background row must outrank fresher background work by
+    climbing lanes — the exact 'oldest is rescued' guarantee."""
+    sel = _selector(promote_after_s={DiscoveryLane.BACKGROUND: 600.0})
+    rows = [_row(f"B{i}", DiscoveryLane.BACKGROUND, 990.0, key=(i,))
+            for i in range(50)]
+    rows.append(_row("OLD", DiscoveryLane.BACKGROUND, 100.0))  # age 900
+    picked = sel.select(rows, budget=4, now=1000.0)
+    assert "OLD" in {r.mint for r in picked}
+
+
+def test_duplicate_nominations_for_one_mint_consume_one_slot():
+    sel = _selector(promote_after_s={})       # literal lanes, no ladder
+    rows = [_row("M", DiscoveryLane.BACKGROUND, 100.0),
+            _row("M", DiscoveryLane.SOCIAL_CURATED, 120.0),
+            _row("M", DiscoveryLane.FRESH_EVENT, 130.0),
+            _row("X", DiscoveryLane.BACKGROUND, 90.0)]
+    picked = sel.select(rows, budget=4, now=1000.0)
+    assert [r.mint for r in picked].count("M") == 1
+    assert {r.mint for r in picked} == {"M", "X"}
+    # the strongest lane's row is the one that consumed the slot
+    m = next(r for r in picked if r.mint == "M")
+    assert m.lane is DiscoveryLane.FRESH_EVENT
+
+
+def test_rows_not_yet_due_are_untouchable_even_when_ancient():
+    """Retry backoff stays authoritative: age promotion cannot bypass
+    next_attempt_at or provider pacing."""
+    sel = _selector()
+    rows = [_row("DUE", DiscoveryLane.RETRY, 100.0),
+            _row("LATER", DiscoveryLane.RETRY, 1.0, due=2000.0)]
+    picked = sel.select(rows, budget=5, now=1000.0)
+    assert [r.mint for r in picked] == ["DUE"]
+
+
+def test_selection_is_stable_across_restart_for_identical_rows():
+    rows = []
+    import random
+    rnd = random.Random(11)
+    lanes = list(DiscoveryLane)
+    for i in range(200):
+        rows.append(_row(f"M{i}", rnd.choice(lanes),
+                         1000.0 - rnd.randrange(0, 3600)))
+    first = _selector().select(list(rows), budget=25, now=1000.0)
+    second = _selector().select(list(rows), budget=25, now=1000.0)
+    assert [r.mint for r in first] == [r.mint for r in second]
+
+
+def test_property_invariants_over_random_populations():
+    """No duplicates, at most budget, only input rows, inputs unmutated,
+    and — with budget at least the total weight — every lane holding due
+    rows is served within its deterministic bound."""
+    import random
+
+    from memehound.discovery_fairness import FairDiscoverySelector
+
+    total = sum(DEFAULT_WEIGHTS.values())
+    lanes = list(DiscoveryLane)
+    for seed in range(40):
+        rnd = random.Random(seed)
+        rows = []
+        for i in range(rnd.randrange(1, 120)):
+            rows.append(_row(
+                f"M{i}", rnd.choice(lanes),
+                1000.0 - rnd.randrange(0, 7200),
+                recon=bool(rnd.randrange(2)),
+                due=(2000.0 if rnd.random() < 0.1 else 0.0)))
+        snapshot = list(rows)
+        budget = rnd.randrange(0, 40)
+        # both selector shapes must uphold the base invariants; the
+        # lane-service bound is asserted on the promotion-free shape,
+        # where original lane labels ARE the effective lanes
+        ladder = FairDiscoverySelector().select(list(rows), budget=budget,
+                                                now=1000.0)
+        picked = FairDiscoverySelector(promote_after_s={}).select(
+            rows, budget=budget, now=1000.0)
+        for out in (ladder, picked):
+            mints = [r.mint for r in out]
+            assert len(mints) == len(set(mints))      # no duplicates
+            assert len(out) <= budget
+            assert set(out) <= set(snapshot)          # only input rows
+            assert all(r.next_attempt_at <= 1000.0 for r in out)
+        assert rows == snapshot                       # nothing mutated
+        if budget >= total:
+            due_lanes = {r.lane for r in rows if r.next_attempt_at <= 1000.0}
+            unique_due = {r.mint for r in rows if r.next_attempt_at <= 1000.0}
+            served = {r.lane for r in picked}
+            if len(unique_due) >= budget:
+                assert due_lanes <= served            # nonempty lanes served
