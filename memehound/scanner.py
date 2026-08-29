@@ -15,6 +15,14 @@ from .discovery_contract import (
     MarketObservation,
     MergeResult,
 )
+from .discovery_work import (
+    DiscoveryNomination,
+    DiscoveryWork,
+    DiscoveryWorkLoadError,
+    DiscoveryWorkStore,
+    NominationResult,
+    is_solana_mint,
+)
 from .models import Token, is_curve_dex
 from .rpc import Rpc
 from .v2gate import HotFeed
@@ -22,6 +30,13 @@ from .v2gate import HotFeed
 PRUNE_AFTER_S = 24 * 3600
 DISCOVERY_CLAIM_MAX = 5000
 DISCOVERY_CLAIMS_FILE = "discovery-claims.json"
+# The destructive producers can hand over at most 20 + 10 + 10 + 30 + 40
+# callback nominations (launch-recheck, x-wave, x-first, ag-alert, foreign
+# births) plus 200 queued 1D recovery nominations per drain. The durable
+# inbox reserves this many candidate slots so evidence-only rows can never
+# crowd out an ownership handover; partial transfer cannot be rolled back
+# into the producers' queues. Pinned against the producers' actual bounds.
+EVENT_DRAIN_RESERVATION = 310
 # Shared HTTP can spend three 12s attempts plus ~5.8s retry backoff/jitter.
 # Leave that contract intact while reserving most of the outer 120s scan budget
 # for enrichment, strategy, and exits.
@@ -321,6 +336,21 @@ def apply_market_observation(tok: Token, obs: MarketObservation, *,
     )
 
 
+def _nomination_kind(source: str) -> str:
+    """Normalized nomination kind for one destructive-callback source."""
+    if source == "launch-recheck":
+        return "recheck"
+    if source in ("x-wave", "x-first"):
+        return "social"
+    if source == "ag-alert":
+        return "curated"
+    if source.startswith("birth:"):
+        return "birth"
+    if source.startswith("pumpportal-backfill:"):
+        return "recovery"
+    return "candidate"
+
+
 def _sync_seen_from_pair_market(tok: Token,
                                 price_hist: dict | None = None
                                 ) -> float | None:
@@ -403,39 +433,67 @@ class Scanner:
         # Destructive discovery callbacks hand ownership to the scanner. Keep
         # the claim until Dex returns a market row; an empty/failed lookup is
         # not an examination and must not consume a one-shot nomination.
+        # Category 1B port: behind discovery.inbox_enabled the registry IS
+        # the durable DiscoveryWorkStore (same file, schema v2, lossless v1
+        # migration including FIX-5 parks); flag off keeps the legacy dict
+        # and the v1 file format exactly.
+        self.inbox_enabled = getattr(dcfg, "inbox_enabled", False) is True
         self._discovery_claims: dict[str, dict] = {}
         self._claims_path = os.path.join(
             getattr(cfg, "data_dir", "data"), DISCOVERY_CLAIMS_FILE)
         self._claims_dirty = False
-        try:
-            with open(self._claims_path, encoding="utf-8") as file:
-                raw_claims = json.load(file)
-            now = time.time()
-            for mint, row in raw_claims.items():
-                if not isinstance(row, dict):
-                    continue
-                try:
-                    claimed_at = float(row.get("claimed_at") or 0)
-                    sources = {
-                        str(source) for source in row.get("sources") or []
-                        if str(source)}
-                except (TypeError, ValueError):
-                    continue
-                if (isinstance(mint, str) and mint and sources
-                        and 0 <= now - claimed_at <= PRUNE_AFTER_S):
-                    restored = {"sources": sources,
-                                "claimed_at": claimed_at}
-                    if row.get("deferred"):
-                        restored["deferred"] = True   # parked (FIX-5)
-                    self._discovery_claims[mint] = restored
-        except (OSError, ValueError, TypeError, AttributeError):
-            pass
-        for row in self._discovery_claims.values():
-            if row.get("deferred"):
-                continue                    # parked rows never counted
-            for source in row["sources"]:
-                self._claims_by_source[source] = \
-                    self._claims_by_source.get(source, 0) + 1
+        self._staged_claims: dict[str, dict] | None = None
+        if self.inbox_enabled:
+            work_limit = min(DISCOVERY_CLAIM_MAX, max(1, int(
+                getattr(dcfg, "work_limit", DISCOVERY_CLAIM_MAX)
+                or DISCOVERY_CLAIM_MAX)))
+            self.discovery_work = DiscoveryWorkStore(
+                self._claims_path,
+                max_items=work_limit,
+                candidate_reserve=min(EVENT_DRAIN_RESERVATION, work_limit),
+                retry_base_s=float(
+                    getattr(dcfg, "retry_base_s", 5.0) or 5.0),
+                retry_cap_s=float(
+                    getattr(dcfg, "retry_cap_s", 300.0) or 300.0),
+                receipt_clock=time.time,
+            )
+            for work in self.discovery_work.snapshot().values():
+                if work.parked:
+                    continue            # parked rows never counted (FIX-5)
+                for source in work.candidate_sources:
+                    self._claims_by_source[source] = \
+                        self._claims_by_source.get(source, 0) + 1
+        else:
+            self.discovery_work = None
+            try:
+                with open(self._claims_path, encoding="utf-8") as file:
+                    raw_claims = json.load(file)
+                now = time.time()
+                for mint, row in raw_claims.items():
+                    if not isinstance(row, dict):
+                        continue
+                    try:
+                        claimed_at = float(row.get("claimed_at") or 0)
+                        sources = {
+                            str(source) for source in row.get("sources") or []
+                            if str(source)}
+                    except (TypeError, ValueError):
+                        continue
+                    if (isinstance(mint, str) and mint and sources
+                            and 0 <= now - claimed_at <= PRUNE_AFTER_S):
+                        restored = {"sources": sources,
+                                    "claimed_at": claimed_at}
+                        if row.get("deferred"):
+                            restored["deferred"] = True   # parked (FIX-5)
+                        self._discovery_claims[mint] = restored
+            except (OSError, ValueError, TypeError, AttributeError):
+                pass
+            for row in self._discovery_claims.values():
+                if row.get("deferred"):
+                    continue                    # parked rows never counted
+                for source in row["sources"]:
+                    self._claims_by_source[source] = \
+                        self._claims_by_source.get(source, 0) + 1
         self.enricher = safety.Enricher(rpc, cfg)
         self.tokens: dict[str, Token] = {}
         self.history: dict[str, deque] = {}     # mint -> recent scores
@@ -514,16 +572,265 @@ class Scanner:
         self._claims_dirty = True
         return row
 
+    # ---- category 1B port: one registry seam for both modes. Flag off,
+    # these read the legacy dict exactly; flag on, the durable inbox. The
+    # admission/fairness layer above is identical either way.
+
+    def _registry_pending(self) -> int:
+        if self.inbox_enabled:
+            return (self.discovery_work.pending_count
+                    + len(self._staged_claims or ()))
+        return len(self._discovery_claims)
+
+    def _registry_capacity(self) -> int:
+        if self.inbox_enabled:
+            return self.discovery_work.max_items
+        return DISCOVERY_CLAIM_MAX
+
+    def _registry_claim_row(self, mint: str):
+        """(admitted sources, claimed_at) for a registered mint, parked
+        included — the age/lane surfaces treat both modes identically.
+        Evidence-only inbox rows (no policy source) never surface here:
+        provenance cannot buy a lane."""
+        if self.inbox_enabled:
+            work = self.discovery_work.get(mint)
+            if work is None or not work.candidate_sources:
+                return None
+            return work.candidate_sources, work.first_received_at
+        claim = self._discovery_claims.get(mint)
+        if claim is None:
+            return None
+        return claim["sources"], claim["claimed_at"]
+
+    def _work_counters_drop(self, work: DiscoveryWork) -> None:
+        """Mirror of ``_drop_claim``'s counter bookkeeping for store rows."""
+        if work.parked:
+            return                          # parked rows never counted
+        for source in work.candidate_sources:
+            count = self._claims_by_source.get(source, 0) - 1
+            if count > 0:
+                self._claims_by_source[source] = count
+            else:
+                self._claims_by_source.pop(source, None)
+
+    def _sync_discovery_work(self) -> None:
+        try:
+            self.discovery_work.sync()
+        except (OSError, DiscoveryWorkLoadError):
+            pass                # persistence trouble never blocks a scan
+
+    def _expire_discovery_work(self, now: float) -> None:
+        try:
+            expired = self.discovery_work.expire(
+                now=now, max_age_s=PRUNE_AFTER_S)
+        except (OSError, DiscoveryWorkLoadError):
+            return              # rows retained; the store retries later
+        for work in expired:
+            self._work_counters_drop(work)
+            self.audit.write(
+                "radar", "discovery-claim", mint=work.mint,
+                decision="expire", reason="nomination-aged-out",
+                evidence={"sources": sorted(work.sources),
+                          "age_s": round(now - work.first_received_at, 1)},
+            )
+
+    def _readmit_parked_work(self, now: float) -> None:
+        """FIX-5 re-admission on the store: parked one-shots activate
+        oldest-first as their sources' active counts drain — and with
+        enforcement off there is no cap, so everything activates."""
+        parked = sorted(
+            (work.first_received_at, mint)
+            for mint, work in self.discovery_work.snapshot().items()
+            if work.parked)
+        for _at, mint in parked:
+            work = self.discovery_work.get(mint)
+            if work is None or not work.parked:
+                continue
+            if (self.fairness_enabled and self.source_claim_max
+                    and not any(
+                        self._claims_by_source.get(source, 0)
+                        < self.source_claim_max
+                        for source in work.candidate_sources)):
+                continue                      # still parked under pressure
+            try:
+                released = self.discovery_work.set_parked(work, False)
+            except (OSError, DiscoveryWorkLoadError):
+                return                        # keep the rest parked for now
+            if released is None:
+                continue
+            for source in released.candidate_sources:
+                self._claims_by_source[source] = \
+                    self._claims_by_source.get(source, 0) + 1
+            self.audit.write(
+                "radar", "discovery-claim", mint=mint,
+                decision="admit", reason="source-cap-drained",
+                evidence={"sources": sorted(released.sources),
+                          "parked_s": round(
+                              now - released.first_received_at, 1)},
+            )
+
+    def _claim_into_work(self, mint, src: str, now: float,
+                         staged: dict, offer) -> None:
+        """Admission plus staging for one destructive nomination (armed).
+
+        Verdicts and counters are exactly the legacy claim() flow; rows
+        stage in memory and flush durably in ONE batch at the same point
+        the legacy path saves its claims file. A malformed mint is a
+        terminal audited drop — never a 24h retry obligation."""
+        if not is_solana_mint(mint):
+            self.audit.write(
+                "radar", "discovery-claim", mint=mint,
+                decision="drop", reason="invalid-mint",
+                evidence={"source": src},
+            )
+            return
+        row = staged.get(mint)
+        work = self.discovery_work.get(mint)
+        if row is None and work is None:
+            verdict = self._admit_new_claim(mint, src, now)
+            if verdict == "refuse":
+                return
+            parked = verdict == "defer"
+            staged[mint] = {"sources": {src}, "parked": parked}
+            if not parked:
+                self._claims_by_source[src] = \
+                    self._claims_by_source.get(src, 0) + 1
+                offer(mint, src)
+            return
+        if row is not None:
+            parked = row["parked"]
+            if src not in row["sources"]:
+                row["sources"].add(src)
+                if not parked:
+                    self._claims_by_source[src] = \
+                        self._claims_by_source.get(src, 0) + 1
+        else:
+            parked = work.parked
+            entry = staged.setdefault(
+                mint, {"sources": set(), "parked": parked})
+            if src not in work.sources and src not in entry["sources"]:
+                entry["sources"].add(src)
+                if not parked:
+                    self._claims_by_source[src] = \
+                        self._claims_by_source.get(src, 0) + 1
+        if not parked:
+            offer(mint, src)         # parked (FIX-5): owed, not offered yet
+
+    def _flush_staged_claims(self, staged: dict, now: float) -> None:
+        """Persist one scan's staged nominations in a single durable
+        rewrite — ownership transfers before any later provider parsing
+        or pair fetch can fail/cancel the scan."""
+        self._staged_claims = None
+        if not staged:
+            self._sync_discovery_work()
+            return
+        nominations = []
+        parked_mints = set()
+        for mint, row in sorted(staged.items()):
+            if row["parked"]:
+                parked_mints.add(mint)
+            for src in sorted(row["sources"]):
+                nominations.append(DiscoveryNomination(
+                    mint=mint, source=src, source_at=now, received_at=now,
+                    kind=_nomination_kind(src)))
+        try:
+            results = self.discovery_work.nominate_many(
+                nominations, parked_mints=parked_mints)
+        except (OSError, DiscoveryWorkLoadError):
+            return          # memory retained + dirty; the store retries
+        rejected = [nomination for nomination, result
+                    in zip(nominations, results)
+                    if result is NominationResult.REJECTED]
+        if rejected:
+            for nomination in rejected:
+                # reconcile the optimistic admission counter
+                if nomination.mint in parked_mints:
+                    continue
+                count = self._claims_by_source.get(nomination.source, 0) - 1
+                if count > 0:
+                    self._claims_by_source[nomination.source] = count
+                else:
+                    self._claims_by_source.pop(nomination.source, None)
+            self.audit.write(
+                "radar", "discovery-claim",
+                decision="drop", reason="claim-registry-full-or-invalid",
+                evidence={"count": len(rejected),
+                          "sources": sorted({nomination.source
+                                             for nomination in rejected}),
+                          "sample_mints": [nomination.mint
+                                           for nomination in rejected[:5]],
+                          "limit": self.discovery_work.max_items},
+            )
+
+    def _stage_work_ack(self, mint: str, snapshot_work, staged_acks: dict,
+                        result: MergeResult) -> None:
+        """Compare-before-transition on store generations: an examination
+        may only consume the row generation it actually looked at."""
+        if snapshot_work is None:
+            return
+        current = self.discovery_work.current_generation(snapshot_work)
+        if current is None:
+            row = self.discovery_work.get(mint)
+            if row is not None:
+                self.audit.write(
+                    "radar", "discovery-claim", mint=mint,
+                    decision="retain", reason="newer-nomination",
+                    evidence={"sources": sorted(row.sources),
+                              "claimed_at": row.first_received_at,
+                              "examined_at":
+                                  snapshot_work.first_received_at},
+                )
+            return
+        staged_acks[mint] = (current, result)
+
+    def _settle_work_acks(self, staged_acks: dict, now: float) -> None:
+        """Acknowledge one scan's genuine examinations in one durable
+        mutation, with the same ledger counts and audit receipts the
+        legacy per-claim ack produced."""
+        if not staged_acks:
+            return
+        works = [work for work, _result in staged_acks.values()]
+        try:
+            acknowledged, _deferred = self.discovery_work.settle(
+                works, now=now, acknowledgements=list(staged_acks))
+        except (OSError, DiscoveryWorkLoadError):
+            return              # rows stay owed; the store retries
+        for mint in acknowledged:
+            work, result = staged_acks[mint]
+            self._work_counters_drop(work)
+            self.fairness_ledger.count(
+                fairness.classify_lane(
+                    work.candidate_sources,
+                    claim_age_s=now - work.first_received_at,
+                    retry_after_s=self.retry_after_s), "acknowledged")
+            evidence = {"sources": sorted(work.sources),
+                        "age_s": round(now - work.first_received_at, 1),
+                        "market_applied": (bool(result.market_applied)
+                                           if result is not None else True)}
+            if result is not None and result.rejected_reason:
+                evidence["rejected"] = result.rejected_reason
+            self.audit.write(
+                "radar", "discovery-claim", mint=mint,
+                decision="ack", reason="market-row", evidence=evidence,
+            )
+
     def _durable_capacity_admit(self, mint: str, src: str, lane,
                                 now: float) -> bool:
         """Registry-capacity half of durable admission: room, or shed the
         oldest reconstructible above the floor — never another durable."""
-        if len(self._discovery_claims) < DISCOVERY_CLAIM_MAX:
+        if self._registry_pending() < self._registry_capacity():
             return True
-        victims = sorted(
-            (row["claimed_at"], victim_mint)
-            for victim_mint, row in self._discovery_claims.items()
-            if fairness.is_reconstructible(row["sources"]))
+        if self.inbox_enabled:
+            victims = sorted(
+                (work.first_received_at, victim_mint)
+                for victim_mint, work
+                in self.discovery_work.snapshot().items()
+                if fairness.is_reconstructible(work.sources))
+        else:
+            victims = sorted(
+                (row["claimed_at"], victim_mint)
+                for victim_mint, row in self._discovery_claims.items()
+                if fairness.is_reconstructible(row["sources"]))
         if len(victims) <= self.reconstructible_reserve:
             self.fairness_ledger.count(lane, "refused")
             self.audit.write(
@@ -535,13 +842,34 @@ class Scanner:
             )
             return False
         victim_at, victim_mint = victims[0]       # oldest sheds first
-        victim = self._drop_claim(victim_mint)
+        if self.inbox_enabled:
+            victim_work = self.discovery_work.get(victim_mint)
+            try:
+                shed_ok = (victim_work is not None
+                           and self.discovery_work.shed(victim_work))
+            except (OSError, DiscoveryWorkLoadError):
+                shed_ok = False
+            if not shed_ok:
+                # the row moved or persistence refused: no room was made,
+                # so this durable cannot be admitted honestly
+                self.fairness_ledger.count(lane, "refused")
+                self.audit.write(
+                    "radar", "discovery-claim", mint=mint,
+                    decision="refuse", reason="no-reconstructible-victim",
+                    evidence={"source": src, "victim": victim_mint},
+                )
+                return False
+            self._work_counters_drop(victim_work)
+            victim_sources = victim_work.sources
+        else:
+            victim = self._drop_claim(victim_mint)
+            victim_sources = victim["sources"]
         self.fairness_ledger.count(
-            fairness.classify_lane(victim["sources"]), "shed")
+            fairness.classify_lane(victim_sources), "shed")
         self.audit.write(
             "radar", "discovery-claim", mint=victim_mint,
             decision="shed", reason="durable-displacement",
-            evidence={"sources": sorted(victim["sources"]),
+            evidence={"sources": sorted(victim_sources),
                       "age_s": round(now - victim_at, 1),
                       "displaced_by": mint},
         )
@@ -565,12 +893,12 @@ class Scanner:
         reconstructible (logged) but never another durable. Refusals
         are audited; provider polling continues either way."""
         if not self.fairness_enabled:
-            if len(self._discovery_claims) >= DISCOVERY_CLAIM_MAX:
+            if self._registry_pending() >= self._registry_capacity():
                 self.audit.write(
                     "radar", "discovery-claim", mint=mint,
                     decision="drop", reason="claim-registry-full",
                     evidence={"source": src,
-                              "limit": DISCOVERY_CLAIM_MAX},
+                              "limit": self._registry_capacity()},
                 )
                 return "refuse"
             return "admit"
@@ -588,8 +916,9 @@ class Scanner:
             )
             return "refuse"
         if reconstructible:
-            ceiling = max(0, DISCOVERY_CLAIM_MAX - self.durable_reserve)
-            if len(self._discovery_claims) >= ceiling:
+            ceiling = max(0, self._registry_capacity()
+                          - self.durable_reserve)
+            if self._registry_pending() >= ceiling:
                 self.fairness_ledger.count(lane, "refused")
                 self.audit.write(
                     "radar", "discovery-claim", mint=mint,
@@ -645,52 +974,71 @@ class Scanner:
             found.setdefault(mint, set()).add(src)
 
         now = time.time()
-        for mint, claim in list(self._discovery_claims.items()):
-            if now - claim["claimed_at"] <= PRUNE_AFTER_S:
-                continue
-            self._drop_claim(mint)
-            self.audit.write(
-                "radar", "discovery-claim", mint=mint,
-                decision="expire", reason="nomination-aged-out",
-                evidence={"sources": sorted(claim["sources"]),
-                          "age_s": round(now - claim["claimed_at"], 1)},
-            )
+        if self.inbox_enabled:
+            self._expire_discovery_work(now)
+            # parked one-shots re-admit as their source's active count
+            # drains (FIX-5): oldest first, each scan, before the merge
+            self._readmit_parked_work(now)
+            for mint, work in self.discovery_work.snapshot().items():
+                if work.parked or not work.candidate_sources:
+                    continue          # parked: owed, not offered; pure
+                                      # evidence: provenance, never work
+                found.setdefault(mint, set()).update(work.candidate_sources)
+            staged: dict[str, dict] = {}
+            self._staged_claims = staged
+        else:
+            for mint, claim in list(self._discovery_claims.items()):
+                if now - claim["claimed_at"] <= PRUNE_AFTER_S:
+                    continue
+                self._drop_claim(mint)
+                self.audit.write(
+                    "radar", "discovery-claim", mint=mint,
+                    decision="expire", reason="nomination-aged-out",
+                    evidence={"sources": sorted(claim["sources"]),
+                              "age_s": round(now - claim["claimed_at"], 1)},
+                )
 
-        # parked one-shots re-admit as their source's active count drains
-        # (FIX-5): oldest first, each scan, before the merge below — and
-        # with enforcement off there is no cap, so everything activates
-        for at_mint in sorted(
-                (claim["claimed_at"], mint) for mint, claim
-                in self._discovery_claims.items() if claim.get("deferred")):
-            mint = at_mint[1]
-            claim = self._discovery_claims[mint]
-            if (self.fairness_enabled and self.source_claim_max
-                    and not any(
-                        self._claims_by_source.get(source, 0)
-                        < self.source_claim_max
-                        for source in claim["sources"])):
-                continue                      # still parked under pressure
-            claim.pop("deferred", None)
-            for source in claim["sources"]:
-                self._claims_by_source[source] = \
-                    self._claims_by_source.get(source, 0) + 1
-            self._claims_dirty = True
-            self.audit.write(
-                "radar", "discovery-claim", mint=mint,
-                decision="admit", reason="source-cap-drained",
-                evidence={"sources": sorted(claim["sources"]),
-                          "parked_s": round(now - claim["claimed_at"], 1)},
-            )
+            # parked one-shots re-admit as their source's active count
+            # drains (FIX-5): oldest first, each scan, before the merge
+            # below — and with enforcement off there is no cap, so
+            # everything activates
+            for at_mint in sorted(
+                    (claim["claimed_at"], mint) for mint, claim
+                    in self._discovery_claims.items()
+                    if claim.get("deferred")):
+                mint = at_mint[1]
+                claim = self._discovery_claims[mint]
+                if (self.fairness_enabled and self.source_claim_max
+                        and not any(
+                            self._claims_by_source.get(source, 0)
+                            < self.source_claim_max
+                            for source in claim["sources"])):
+                    continue                  # still parked under pressure
+                claim.pop("deferred", None)
+                for source in claim["sources"]:
+                    self._claims_by_source[source] = \
+                        self._claims_by_source.get(source, 0) + 1
+                self._claims_dirty = True
+                self.audit.write(
+                    "radar", "discovery-claim", mint=mint,
+                    decision="admit", reason="source-cap-drained",
+                    evidence={"sources": sorted(claim["sources"]),
+                              "parked_s": round(
+                                  now - claim["claimed_at"], 1)},
+                )
 
-        for mint, claim in self._discovery_claims.items():
-            if claim.get("deferred"):
-                continue                      # parked: owed, not offered
-            found.setdefault(mint, set()).update(claim["sources"])
+            for mint, claim in self._discovery_claims.items():
+                if claim.get("deferred"):
+                    continue                  # parked: owed, not offered
+                found.setdefault(mint, set()).update(claim["sources"])
 
         def claim(mint, src):
             # Provider callbacks are external-input boundaries. Empty/non-text
             # mints are terminally invalid, not retryable Dex requests.
             if not isinstance(mint, str) or not mint:
+                return
+            if self.inbox_enabled:
+                self._claim_into_work(mint, src, now, staged, add)
                 return
             pending = self._discovery_claims.get(mint)
             if pending is None:
@@ -787,7 +1135,10 @@ class Scanner:
                 pass
         # Claims are durable before any later provider parsing or pair fetch
         # can fail/cancel the scan.
-        self._save_discovery_claims()
+        if self.inbox_enabled:
+            self._flush_staged_claims(staged, now)
+        else:
+            self._save_discovery_claims()
         for m, fields in gmgn.items():
             if not isinstance(fields, dict):
                 fields = {}          # a malformed provider row degrades to
@@ -1059,10 +1410,10 @@ class Scanner:
                     held = bool(self.held_check(mint))
                 except Exception:
                     held = False
-            claim = self._discovery_claims.get(mint)
-            claim_age = (now - claim["claimed_at"]) if claim else None
+            claim = self._registry_claim_row(mint)
+            claim_age = (now - claim[1]) if claim else None
             if claim is not None:
-                first = float(claim["claimed_at"])
+                first = float(claim[1])
             else:
                 tok = self.tokens.get(mint)
                 first = float(tok.first_seen) if tok is not None else now
@@ -1105,13 +1456,13 @@ class Scanner:
                     held = bool(self.held_check(tok.mint))
                 except Exception:
                     held = False
-            claim = self._discovery_claims.get(tok.mint)
-            claim_age = (now - claim["claimed_at"]) if claim else None
+            claim = self._registry_claim_row(tok.mint)
+            claim_age = (now - claim[1]) if claim else None
             lane = fairness.classify_lane(
                 tok.sources, held=held,
                 reexamine=tok.mint in reexamine_mints,
                 claim_age_s=claim_age, retry_after_s=self.retry_after_s)
-            first = (float(claim["claimed_at"]) if claim
+            first = (float(claim[1]) if claim
                      else float(tok.first_seen))
             rows.append(fairness.DiscoveryWorkRow(
                 mint=tok.mint, lane=lane, first_received_at=first,
@@ -1220,8 +1571,14 @@ class Scanner:
         # the claim generations this scan is about to examine: an ack later
         # must only consume the row it actually looked at (a nomination that
         # lands while the pair request is in flight stays owed)
-        examined_claims = {mint: claim["claimed_at"]
-                           for mint, claim in self._discovery_claims.items()}
+        if self.inbox_enabled:
+            examined_works = self.discovery_work.snapshot()
+            examined_claims: dict[str, float] = {}
+            staged_acks: dict[str, tuple] = {}
+        else:
+            examined_claims = {
+                mint: claim["claimed_at"]
+                for mint, claim in self._discovery_claims.items()}
 
         # category 1E: the fairness selector allocates the pair-resolution
         # batch across lanes. Enforcement off = legacy (everything found is
@@ -1277,7 +1634,7 @@ class Scanner:
                 reason="timeout",
                 evidence={"timeout_s": PAIR_RESOLUTION_TIMEOUT_S,
                           "mints": len(resolve),
-                          "pending_claims": len(self._discovery_claims)},
+                          "pending_claims": self._registry_pending()},
             )
         now = time.time()
         for mint, srcs in found.items():
@@ -1289,14 +1646,21 @@ class Scanner:
             result = apply_market_observation(tok, observation, now=now)
             _sync_seen_from_pair_market(tok, self.price_hist)
             if observation.has_market_anchor:
-                self._ack_discovery_claim(
-                    mint, examined_at=examined_claims.get(mint), now=now,
-                    result=result)
+                if self.inbox_enabled:
+                    self._stage_work_ack(mint, examined_works.get(mint),
+                                         staged_acks, result)
+                else:
+                    self._ack_discovery_claim(
+                        mint, examined_at=examined_claims.get(mint),
+                        now=now, result=result)
             self.note_first_seen(tok)
             self.note_graduation(tok)
             self.tokens[mint] = tok
 
-        self._save_discovery_claims()
+        if self.inbox_enabled:
+            self._settle_work_acks(staged_acks, now)
+        else:
+            self._save_discovery_claims()
 
         # rank on what we have, then deep-check the most interesting
         candidates = [t for t in self.tokens.values()
@@ -1473,7 +1837,8 @@ class Scanner:
             del self.price_hist[mint]
         self._stale_audited &= alive
         for mint in [m for m in self._pair_served_at
-                     if m not in alive and m not in self._discovery_claims]:
+                     if m not in alive
+                     and self._registry_claim_row(m) is None]:
             del self._pair_served_at[mint]
         for cache in (self._obs_gen, self._obs_fp):
             for mint in [m for m in cache if m not in alive]:

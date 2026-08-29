@@ -314,6 +314,14 @@ class DiscoveryWorkStore:
     def get(self, mint: str) -> DiscoveryWork | None:
         return self._items.get(mint)
 
+    def snapshot(self) -> dict[str, DiscoveryWork]:
+        """A point-in-time copy of every row (rows are immutable)."""
+        return dict(self._items)
+
+    @property
+    def pending_count(self) -> int:
+        return len(self._items)
+
     @property
     def mutation_locked(self) -> bool:
         """Whether external effects must wait for persistence recovery."""
