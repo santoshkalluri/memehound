@@ -1127,11 +1127,12 @@ class Scanner:
             tok = by_mint[row.mint]
             if tok.mint in reexamine_mints and tok not in candidates:
                 safety.score(tok, self.cfg)   # score before enrichment
+            served = (row.served_lane or row.lane).value
             receipts[tok.mint] = fairness.EnrichmentReceipt(
-                lane=row.lane.value, selected_at=now,
-                budget_epoch=self.scans + 1)
-            seat_lanes[row.lane.value] = seat_lanes.get(row.lane.value,
-                                                        0) + 1
+                lane=served, selected_at=now,
+                budget_epoch=self.scans + 1,
+                origin_lane=row.lane.value)   # FIX-6: both attributions
+            seat_lanes[served] = seat_lanes.get(served, 0) + 1
             top.append(tok)
         self.last_enrich_seats = dict(seat_lanes)
         if top:
@@ -1181,6 +1182,8 @@ class Scanner:
                 "deferred": counters["deferred"],
                 "refused": counters["refused"],
                 "shed": counters["shed"],
+                "promoted_in": counters["promoted_in"],
+                "promoted_out": counters["promoted_out"],
                 "delay_p50_s": p50,
                 "delay_p95_s": p95,
                 "service_bound_s": round(
@@ -1240,19 +1243,24 @@ class Scanner:
 
         picked = self.fair_selector.select(pair_rows, self.pair_batch,
                                            sel_now)
-        if self.fairness_enabled and len(resolve) > len(picked):
-            keep = {row.mint for row in picked}
-            for row in pair_rows:
-                if row.mint in keep:
-                    self.fairness_ledger.count(row.lane, "selected")
-                    self.fairness_ledger.note_delay(row.lane, _wait(row))
-                else:
-                    self.fairness_ledger.count(row.lane, "deferred")
-            resolve = [row.mint for row in picked]
-        elif self.fairness_enabled:
-            for row in pair_rows:
-                self.fairness_ledger.count(row.lane, "selected")
-                self.fairness_ledger.note_delay(row.lane, _wait(row))
+        if self.fairness_enabled:
+            # FIX-6 dual attribution: service lands on the lane that
+            # actually SERVED the row; the origin stays visible through
+            # promoted_out/promoted_in. Backlog (queued/oldest) and
+            # deferral remain origin-attributed — they happened there.
+            for row in picked:
+                served = row.served_lane or row.lane
+                self.fairness_ledger.count(served, "selected")
+                self.fairness_ledger.note_delay(served, _wait(row))
+                if served is not row.lane:
+                    self.fairness_ledger.count(row.lane, "promoted_out")
+                    self.fairness_ledger.count(served, "promoted_in")
+            if len(resolve) > len(picked):
+                keep = {row.mint for row in picked}
+                for row in pair_rows:
+                    if row.mint not in keep:
+                        self.fairness_ledger.count(row.lane, "deferred")
+                resolve = [row.mint for row in picked]
         for mint in resolve:
             self._pair_served_at[mint] = sel_now
 

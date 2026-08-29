@@ -287,11 +287,17 @@ def test_property_invariants_over_random_populations():
                                                 now=1000.0)
         picked = FairDiscoverySelector(promote_after_s={}).select(
             rows, budget=budget, now=1000.0)
+        from dataclasses import replace as _replace
         for out in (ladder, picked):
             mints = [r.mint for r in out]
             assert len(mints) == len(set(mints))      # no duplicates
             assert len(out) <= budget
-            assert set(out) <= set(snapshot)          # only input rows
+            # only input rows come back — modulo the served_lane the
+            # selection stamps on its COPIES (FIX-6); originals untouched
+            originals = set(snapshot)
+            assert all(_replace(r, served_lane=None) in originals
+                       for r in out)
+            assert all(r.served_lane is not None for r in out)
             assert all(r.next_attempt_at <= 1000.0 for r in out)
         assert rows == snapshot                       # nothing mutated
         if budget >= total:
@@ -908,8 +914,9 @@ def test_scan_writes_the_fairness_snapshot_for_the_passive_pulse(
     assert payload["lanes"]["retry"]["service_bound_s"] > 0
     for lane_row in payload["lanes"].values():
         for key in ("queued", "due", "selected", "deferred", "refused",
-                    "shed", "acknowledged", "oldest_wait_s",
-                    "delay_p50_s", "delay_p95_s", "service_bound_s"):
+                    "shed", "acknowledged", "promoted_in", "promoted_out",
+                    "oldest_wait_s", "delay_p50_s", "delay_p95_s",
+                    "service_bound_s"):
             assert key in lane_row
 
     # enforced: the same file says so and carries the seat split
@@ -1245,3 +1252,72 @@ def test_timed_out_strategy_is_retried_next_wakeup(cfg, monkeypatch):
     asyncio.run(app.scan_cycle())                 # retried and completes
     assert app.calls.count(("fresh-green", "GREEN")) == 1
     assert app._evaluated_obs_gen.get("GREEN") == 1
+
+
+# ---------------- audit FIX-6: dual lane attribution (origin vs served)
+
+
+def test_selected_rows_carry_both_origin_and_served_lane():
+    """Audit FIX-6: rows were SCHEDULED under their promoted lane but
+    RECORDED under their origin lane, bending seat/service numbers.
+    Selection now returns rows carrying both: ``lane`` stays the origin
+    intent, ``served_lane`` is the lane the scheduler actually served."""
+    sel = _selector(promote_after_s={DiscoveryLane.BACKGROUND: 600.0,
+                                     DiscoveryLane.REEXAMINE: 480.0,
+                                     DiscoveryLane.RETRY: 360.0,
+                                     DiscoveryLane.SOCIAL_CURATED: 300.0})
+    rows = [_row("OLD", DiscoveryLane.BACKGROUND, -1000.0),  # age 2000s:
+                                                             # full ladder
+            _row("NEW", DiscoveryLane.RETRY, 995.0)]         # unpromoted
+    picked = {r.mint: r for r in sel.select(rows, budget=2, now=1000.0)}
+    assert picked["OLD"].lane is DiscoveryLane.BACKGROUND    # origin kept
+    assert picked["OLD"].served_lane is DiscoveryLane.FRESH_EVENT
+    assert picked["NEW"].lane is DiscoveryLane.RETRY
+    assert picked["NEW"].served_lane is DiscoveryLane.RETRY
+
+
+def test_ledger_counts_service_under_served_lane_with_origin_visible(
+        cfg, monkeypatch):
+    """FIX-6 end to end: a promoted background row's service must land
+    on the lane that actually served it, with the promotion visible from
+    both sides (promoted_out on the origin, promoted_in on the served
+    lane) — and the snapshot file exposes both."""
+    import json
+    import os
+    import time
+
+    from memehound.models import Token
+
+    _fair_cfg(cfg, pair_batch=5)
+    requests = []
+
+    async def pairs(mints):
+        requests.append(list(mints))
+        return {}
+
+    scanner = _offline_scanner(cfg, monkeypatch, pairs)
+    now = time.time()
+    aged = Token(mint="OLDBG")
+    aged.first_seen = now - 3600.0                 # promotes to fresh-event
+    scanner.tokens["OLDBG"] = aged
+
+    async def profiles():
+        return ["OLDBG"]
+
+    monkeypatch.setattr("memehound.scanner.S.dex_profile_mints", profiles)
+    _run(scanner.scan())
+
+    assert "OLDBG" in requests[0]                  # served via promotion
+    counters = scanner.fairness_ledger.counters
+    from memehound.discovery_fairness import DiscoveryLane as L
+    assert counters[L.FRESH_EVENT]["selected"] == 1      # served lane
+    assert counters[L.BACKGROUND]["selected"] == 0       # not the origin
+    assert counters[L.BACKGROUND]["promoted_out"] == 1   # origin visible
+    assert counters[L.FRESH_EVENT]["promoted_in"] == 1
+    path = os.path.join(cfg.data_dir, "discovery-fairness.json")
+    with open(path, encoding="utf-8") as fh:
+        payload = json.load(fh)
+    assert payload["lanes"]["fresh-event"]["selected"] == 1
+    assert payload["lanes"]["fresh-event"]["promoted_in"] == 1
+    assert payload["lanes"]["background"]["promoted_out"] == 1
+    assert payload["lanes"]["background"]["queued"] == 1  # backlog = origin

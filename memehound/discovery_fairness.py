@@ -150,7 +150,10 @@ def classify_lane(sources, *, held: bool = False, reexamine: bool = False,
 @dataclass(frozen=True)
 class DiscoveryWorkRow:
     """One schedulable unit of discovery work — immutable by design: the
-    selector may reorder rows, never rewrite them."""
+    selector may reorder rows, never rewrite them. ``lane`` is the
+    ORIGIN intent; selection returns copies with ``served_lane`` filled
+    (audit FIX-6: scheduling under a promoted lane while recording under
+    the origin bent seat/service telemetry — both are now carried)."""
     mint: str
     lane: DiscoveryLane
     first_received_at: float
@@ -158,16 +161,19 @@ class DiscoveryWorkRow:
     next_attempt_at: float = 0.0    # 0 = due now; promotion never bypasses it
     order_key: tuple = ()           # optional within-lane priority (radar
                                     # rank); () = oldest-first
+    served_lane: DiscoveryLane | None = None   # set on SELECTED copies
 
 
 @dataclass(frozen=True)
 class EnrichmentReceipt:
     """Audit-only provenance handed to the enricher with a selected token:
-    which lane spent the seat, when, and in which budget epoch. The
+    which lane spent the seat (the SERVED lane), when, in which budget
+    epoch, and the origin intent lane (FIX-6 dual attribution). The
     enricher never learns source weights and never guesses priority."""
     lane: str
     selected_at: float
     budget_epoch: int
+    origin_lane: str = ""
 
 
 class FairnessLedger:
@@ -176,7 +182,8 @@ class FairnessLedger:
     rejection. Counters are cumulative for the process; delays are
     bounded reservoirs (newest 200 per lane) for p50/p95 reporting."""
 
-    KEYS = ("selected", "deferred", "refused", "shed", "acknowledged")
+    KEYS = ("selected", "deferred", "refused", "shed", "acknowledged",
+            "promoted_in", "promoted_out")
 
     def __init__(self):
         from collections import deque
@@ -357,6 +364,7 @@ class FairDiscoverySelector:
             else:
                 self._credit[lane] = 0.0    # no banked burst from empties
         chosen: list[DiscoveryWorkRow] = []
+        from dataclasses import replace as _replace
         while len(chosen) < budget:
             active = [lane for lane in LANE_ORDER
                       if queues[lane] and self.weights.get(lane, 0) > 0]
@@ -369,7 +377,11 @@ class FairDiscoverySelector:
                        key=lambda lane: (self._credit[lane],
                                          -LANE_ORDER.index(lane)))
             self._credit[pick] -= total
-            chosen.append(queues[pick].pop()[2])
+            # FIX-6: the returned copy names the lane that actually
+            # served it; the original row (and its origin lane) is
+            # untouched
+            chosen.append(_replace(queues[pick].pop()[2],
+                                   served_lane=pick))
             if not queues[pick]:
                 self._credit[pick] = 0.0
         return tuple(chosen)
