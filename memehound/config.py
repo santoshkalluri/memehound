@@ -898,8 +898,14 @@ DEFAULTS = {
                                 # first deployment only redistributes the
                                 # existing pair batch and the existing
                                 # enrich_top_n seats.
-        "fairness_enabled": False,  # THE enforcement flag; rollback is
-                                # this one flag back to false
+        "fairness_enabled": False,  # scheduler/seats/admission
+                                # enforcement flag; rollback is this one
+                                # flag back to false
+        "strategy_dedupe": False,   # once-per-changed-observation
+                                # strategy evaluation — ITS OWN flag, so
+                                # the scheduler can arm without it
+                                # (validator F1: arm only after the
+                                # fingerprint's field list is trusted)
         "pair_batch": 400,          # mints served pair resolution per scan
                                 # under enforcement (>= any normal found
                                 # set; a flood defers, never drops)

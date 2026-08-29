@@ -771,7 +771,10 @@ pumpportal:                # extra subscriptions on the ONE allowed socket
 #                           # p95 delay improves, no lane exceeds its service
 #                           # bound and entry/exit priority telemetry is
 #                           # unchanged. Rollback is this ONE flag.
-#   fairness_enabled: true          # THE enforcement flag (default false)
+#   fairness_enabled: true          # scheduler/seats/admission flag (default false)
+#   strategy_dedupe: true           # once-per-changed-observation strategy
+#                                   # evaluation — its OWN flag (default false);
+#                                   # arm it separately, after the scheduler
 #   pair_batch: 400                 # mints served pair resolution per scan
 #   retry_after_s: 90               # a claim unacked this long is a retry
 #   weights:                        # deficit round-robin shares; 0 = lane off

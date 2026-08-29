@@ -368,6 +368,10 @@ class Scanner:
 
         self.fairness_enabled = bool(getattr(dcfg, "fairness_enabled",
                                              False))
+        # F1(b): the strategy dedupe arms on its OWN flag so the
+        # scheduler/seats/admission can deploy independently of it
+        self.strategy_dedupe = bool(getattr(dcfg, "strategy_dedupe",
+                                            False))
         self.pair_batch = max(1, int(getattr(dcfg, "pair_batch", 400)
                                      or 400))
         self.retry_after_s = float(getattr(dcfg, "retry_after_s", 90) or 90)

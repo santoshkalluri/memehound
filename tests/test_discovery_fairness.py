@@ -722,13 +722,16 @@ def test_observation_generations_advance_only_on_changed_market_truth(
     assert scanner.fair_selector.weights == DEFAULT_WEIGHTS
 
 
-def _cycle_app(cfg, tokens, gens, *, fairness):
+def _cycle_app(cfg, tokens, gens, *, fairness, dedupe=None):
     """Minimal App wired for scan_cycle strategy accounting."""
     import asyncio
     from collections import deque
 
     from memehound.app import App
     from memehound.audit import NullAudit
+
+    if dedupe is None:
+        dedupe = fairness
 
     class Shadow:
         marks = []
@@ -777,6 +780,7 @@ def _cycle_app(cfg, tokens, gens, *, fairness):
         last_scan_s = 0.1
         price_hist = {}
         fairness_enabled = fairness
+        strategy_dedupe = dedupe
 
         def __init__(self):
             self.tokens = {t.mint: t for t in tokens}
@@ -1088,3 +1092,50 @@ def test_validator_attack_inflow_identity_change_is_a_new_generation(
     state["next"] = {"walletB": 90.0}           # same wallet, new value
     _run(scanner.scan())
     assert scanner.observation_generation("MINT") == 4
+
+
+def test_strategy_dedupe_arms_independently_of_the_scheduler_flag(
+        cfg, monkeypatch):
+    """Validator F1(b): the scheduler/seats/admission
+    (discovery.fairness_enabled) and the strategy dedupe
+    (discovery.strategy_dedupe) are SEPARATE flags — arming the scheduler
+    must not silently arm the dedupe, and the dedupe can run without the
+    scheduler."""
+    import asyncio
+
+    from memehound import app as app_mod
+    from memehound.models import Token
+
+    async def sol_price():
+        return 100.0
+
+    monkeypatch.setattr(app_mod.S, "sol_price", sol_price)
+
+    # scheduler on, dedupe off: every wakeup evaluates (legacy behavior)
+    tok = Token(mint="GREEN", symbol="G", score=50.0)
+    tok.verdict = "🟢"
+    app = _cycle_app(cfg, [tok], {"GREEN": 1}, fairness=True, dedupe=False)
+    asyncio.run(app.scan_cycle())
+    asyncio.run(app.scan_cycle())
+    assert app.calls.count(("fresh-green", "GREEN")) == 2
+
+    # dedupe on, scheduler off: generations gate evaluation
+    tok2 = Token(mint="GREEN2", symbol="G", score=50.0)
+    tok2.verdict = "🟢"
+    app2 = _cycle_app(cfg, [tok2], {"GREEN2": 1}, fairness=False,
+                      dedupe=True)
+    asyncio.run(app2.scan_cycle())
+    asyncio.run(app2.scan_cycle())
+    assert app2.calls.count(("fresh-green", "GREEN2")) == 1
+
+
+def test_scanner_reads_the_strategy_dedupe_flag(cfg, monkeypatch):
+    async def pairs(_mints):
+        return {}
+
+    scanner = _offline_scanner(cfg, monkeypatch, pairs)
+    assert scanner.strategy_dedupe is False        # default off
+    cfg._d["discovery"] = {"strategy_dedupe": True}
+    armed = _offline_scanner(cfg, monkeypatch, pairs)
+    assert armed.strategy_dedupe is True
+    assert armed.fairness_enabled is False         # still independent

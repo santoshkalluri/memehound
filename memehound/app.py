@@ -2815,14 +2815,15 @@ class App:
                            limit=limit)
 
     def _strategy_targets(self) -> list:
-        """Category 1E task 5 (under discovery.fairness_enabled): each
-        CHANGED market observation runs the ranked strategies once —
-        however many sources nominated the mint and however many wakeups
-        re-serve the same unchanged observation. Dedupe, not a cooldown: a
-        newer generation (real market move, verdict/phase flip, flow
-        trigger) evaluates again. Flag off: every ranked token, exactly as
-        before."""
-        if not getattr(self.scanner, "fairness_enabled", False):
+        """Category 1E task 5 (under discovery.strategy_dedupe — its OWN
+        flag, so the scheduler can arm without it): each CHANGED market
+        observation runs the ranked strategies once — however many
+        sources nominated the mint and however many wakeups re-serve the
+        same unchanged observation. Dedupe, not a cooldown: a newer
+        generation (real market move, verdict/phase flip, enrichment
+        finding, flow trigger) evaluates again. Flag off: every ranked
+        token, exactly as before."""
+        if not getattr(self.scanner, "strategy_dedupe", False):
             return self.ranked
         targets = []
         evaluated = self._evaluated_obs_gen

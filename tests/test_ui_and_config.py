@@ -3747,6 +3747,7 @@ def test_discovery_fairness_defaults_off_with_bounded_shares():
     cfg = config.load("nonexistent.yaml")
     d = cfg.discovery
     assert d.fairness_enabled is False
+    assert d.strategy_dedupe is False
     assert d.pair_batch > 0
     assert d.retry_after_s > 0
     assert d.source_claim_max > 0
