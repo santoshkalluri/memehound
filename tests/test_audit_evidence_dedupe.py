@@ -156,3 +156,30 @@ def test_stages_are_independent_and_slim_reaches_db(cfg, monkeypatch):
     assert payloads[0]["evidence"]["score"] == 42.0          # first: full
     assert payloads[-1]["evidence"]["evidence_ref"] == "hourly"   # repeat: slim
     assert "score" not in payloads[-1]["evidence"]
+
+
+def test_snapshot_and_slim_rows_carry_the_price_anchor(cfg, monkeypatch):
+    """Category 1C passive validation found ~0.4% of freshness advances
+    whose audit sheet could not SHOW their anchor: price-only GMGN track
+    rows, because token_snapshot never serialized price_usd. The full sheet
+    and the slim rescue both carry it now, so market-age updates stay
+    audit-verifiable against their market-bearing source result."""
+    from memehound.audit import token_snapshot
+    from memehound.models import Token
+
+    tok = Token(mint="M-PRICE", symbol="PX", price_usd=0.00042)
+    sheet = token_snapshot(tok)
+    assert sheet["price_usd"] == 0.00042
+    assert "price_usd" in EVIDENCE_KEEP_ON_SLIM
+
+    trail = make_trail(cfg)
+    freeze(monkeypatch, 1000.0)
+    fat = dict(FAT, price_usd=0.00042)
+    trail.write("gmgn", "nomination", mint="M-PRICE", decision="nominate",
+                reason="gmgn", evidence=dict(fat))
+    freeze(monkeypatch, 1045.0)
+    trail.write("gmgn", "nomination", mint="M-PRICE", decision="nominate",
+                reason="gmgn", evidence=dict(fat))
+    slim = rows(cfg)[-1]
+    assert slim["evidence"]["evidence_ref"] == "hourly"
+    assert slim["evidence"]["price_usd"] == 0.00042

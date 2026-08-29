@@ -717,6 +717,177 @@ def test_http_200_malformed_body_is_invalid_not_quietly_empty(monkeypatch):
     assert ledger.row("dex-pairs")["last_success_age_s"] is not None
 
 
+# -------------------------------- Task 5: disprove-pass hardening (review)
+
+
+def test_reserved_token_attributes_never_merge_from_provider_rows():
+    """Fresh-context disprove pass: a provider row naming an INTERNAL token
+    attribute (freshness stamps, identity, lifecycle) must be quarantined at
+    the contract boundary — the merge authority's guarantee cannot rest on
+    adapters merely happening not to emit those keys."""
+    now = time.time()
+    tok = trusted_token("SMUGGLE", seen=now - 50)
+    tok.first_seen = now - 5_000
+    evil = {
+        "seen_at": 9e17, "_pair_market_seen_at": 9e17, "first_seen": 1.0,
+        "graduated_at": 9e17, "first_seen_price": 123.0,
+        "mint": "OTHER-MINT", "sources": {"evil"}, "_sources": {"evil"},
+        "price_usd": 2.0, "gmgn_rank": 4,
+    }
+    for source in ("fomo:x", "gmgn-trending-1h", "dex-pairs"):
+        observation = MarketObservation.build(
+            source=source, received_at=now, fields=dict(evil))
+        for key in ("seen_at", "_pair_market_seen_at", "first_seen",
+                    "graduated_at", "first_seen_price", "mint", "sources",
+                    "_sources"):
+            assert key not in observation.supporting_fields, (source, key)
+            assert key not in observation.market_fields, (source, key)
+        apply_market_observation(tok, observation, now=now)
+
+    assert tok.mint == "SMUGGLE"
+    assert tok.seen_at < 9e16
+    assert tok._pair_market_seen_at < 9e16
+    assert tok.first_seen == now - 5_000
+    assert tok.graduated_at == 0.0
+    assert tok.first_seen_price is None
+    assert tok.gmgn_rank == 4               # honest metadata still flowed
+
+
+def test_non_mapping_provider_row_degrades_instead_of_aborting_scan(
+        cfg, monkeypatch):
+    """A per-mint row that is not a dict is a malformed response, not a
+    reason to abort the scan: the claim stays owed and nothing merges."""
+    responses = [
+        {"WEIRD": "not-a-dict-at-all"},
+        {"WEIRD": ["also", "not", "a", "dict"]},
+        {"WEIRD": _market_row("WEIRD")},
+    ]
+
+    async def pairs(_mints):
+        return responses.pop(0) if responses else {}
+
+    scanner = offline_scanner(cfg, monkeypatch, pairs=pairs)
+    queue = ["WEIRD"]
+
+    def drain():
+        out, queue[:] = list(queue), []
+        return out
+
+    scanner.launch_recheck = drain
+    run(scanner.scan())                       # string row: no crash, no ack
+    assert "WEIRD" in scanner._discovery_claims
+    assert scanner.tokens["WEIRD"].seen_at == 0.0
+    run(scanner.scan())                       # list row: same
+    assert "WEIRD" in scanner._discovery_claims
+    run(scanner.scan())                       # the real row finally acks
+    assert "WEIRD" not in scanner._discovery_claims
+
+
+def test_error_envelope_code_never_carries_provider_text():
+    """A secret stuffed into the envelope's code slot must not survive into
+    error codes: only status-number-shaped codes pass through."""
+    assert error_envelope_code({"code": 403}) == "403"
+    assert error_envelope_code({"code": "429"}) == "429"
+    assert error_envelope_code({"code": -1}) == "-1"
+    leaked = error_envelope_code(
+        {"code": "sk-LIVE-DEADBEEF-REFLECTED-APIKEY"})
+    assert leaked == "error-code"
+    assert "sk-LIVE" not in leaked
+    assert error_envelope_code({"code": {"nested": "junk"}}) == "error-code"
+
+
+# ------------------------------------------- Task 5: Fomo isolation contract
+
+
+def test_acceptance_fomo_fields_evidence_only(cfg, monkeypatch):
+    """Owner acceptance: Fomo fields are evidence-only.
+
+    Category 2 will supply untrusted observations through this same typed
+    contract. A fake ``fomo:trending`` row carrying a full market payload
+    may add provenance and metadata, but cannot set the canonical pair,
+    price, liquidity, market cap, volume, buys/sells, market freshness,
+    another provider's source health, or an acknowledgement without its own
+    examination."""
+    from memehound import gmgn_meter
+    from memehound import sources as S
+    from memehound.discovery_contract import SourceLedger
+
+    ledger = SourceLedger()
+    monkeypatch.setattr(S, "SOURCE_LEDGER", ledger)
+    meter_before = gmgn_meter.snapshot()
+
+    async def pairs(_mints):
+        return {}
+
+    scanner = offline_scanner(cfg, monkeypatch, pairs=pairs)
+    queue = ["FOMO-COIN"]
+
+    def drain():
+        out, queue[:] = list(queue), []
+        return out
+
+    scanner.launch_recheck = drain
+    run(scanner.scan())                        # claim pending, unexamined
+    assert "FOMO-COIN" in scanner._discovery_claims
+
+    old_seen = time.time() - 400
+    tok = trusted_token("FOMO-COIN", seen=old_seen)
+    scanner.tokens[tok.mint] = tok
+    hist_before = dict(scanner.price_hist)
+
+    observation = MarketObservation.build(
+        source="fomo:trending", received_at=time.time(), fields={
+            "pair_address": "FOMO-POOL", "dex": "fomoswap",
+            "price_usd": 123.0, "liquidity_usd": 9_999_999.0,
+            "market_cap_usd": 5.0e8, "fdv": 6.0e8,
+            "vol_m5": 1e6, "vol_h1": 2e6, "vol_h24": 3e6,
+            "buys_m5": 400, "sells_m5": 3, "buys_h1": 900, "sells_h1": 9,
+            "chg_m5": 55.0, "chg_h1": 150.0,
+            "symbol": "FOMO", "fomo_trending_rank": 2,
+        })
+    result = apply_market_observation(tok, observation,
+                                      price_hist=scanner.price_hist)
+
+    assert observation.authority is MarketAuthority.EVIDENCE_ONLY
+    assert not result.market_applied
+    assert result.observed_at is None
+    assert result.rejected_reason == "evidence-only-source"
+    # canonical Dex fields are untouched, to the last bucket
+    assert tok.pair_address == "DEX-REAL" and tok.dex == "raydium"
+    assert tok.price_usd == 1.0 and tok.liquidity_usd == 50_000.0
+    assert tok.fdv == 500_000.0 and tok.market_cap_usd == 0.0
+    assert tok.vol_m5 == 4_000.0 and tok.vol_h1 == 20_000.0
+    assert tok.vol_h24 == 0.0
+    assert tok.buys_m5 == 25 and tok.sells_m5 == 9
+    assert tok.buys_h1 == 0 and tok.sells_h1 == 0
+    assert tok.chg_m5 == 3.0 and tok.chg_h1 == 12.0
+    # market freshness and price history are untouched
+    assert tok.seen_at == old_seen
+    assert tok._pair_market_seen_at == old_seen
+    assert dict(scanner.price_hist) == hist_before
+    # provenance and metadata still flow
+    assert result.supporting_applied
+    assert tok.symbol == "FOMO"
+    assert tok.fomo_trending_rank == 2
+    # no acknowledgement without its own examination
+    assert "FOMO-COIN" in scanner._discovery_claims
+    # and no other provider's source health moved
+    assert ledger.rows() == []
+    after = gmgn_meter.snapshot()
+    assert after["last_ok"] == meter_before["last_ok"]
+    assert after["last_attempt"] == meter_before["last_attempt"]
+    assert after["calls"] == meter_before["calls"]
+
+
+def test_every_unknown_provider_defaults_to_evidence_only():
+    from memehound.discovery_contract import source_authority_ceiling
+
+    for source in ("fomo:trending", "fomo-solana-campaigns", "birdeye",
+                   "telegram:whale-room", "mystery.future.provider", ""):
+        assert source_authority_ceiling(source) is \
+            MarketAuthority.EVIDENCE_ONLY, source
+
+
 def test_freshness_writes_live_only_in_the_merge_authority():
     """AST tripwire: every ``seen_at``/``_pair_market_seen_at`` attribute
     write in scanner.py and sources.py must live inside one of the named
@@ -728,7 +899,8 @@ def test_freshness_writes_live_only_in_the_merge_authority():
     allowed = {"apply_market_observation", "_sync_seen_from_pair_market"}
     offenders = []
     for module in (scanner_module, sources_module):
-        tree = ast.parse(open(module.__file__, encoding="utf-8").read())
+        with open(module.__file__, encoding="utf-8") as fh:
+            tree = ast.parse(fh.read())
         stack: list[str] = []
 
         class Visitor(ast.NodeVisitor):

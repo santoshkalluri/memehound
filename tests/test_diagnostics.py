@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 
 def run(coro):
-    return asyncio.new_event_loop().run_until_complete(coro)
+    return asyncio.run(coro)
 
 
 def by_name(snapshot):

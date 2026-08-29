@@ -49,6 +49,16 @@ PAIR_MARKET_FIELDS = frozenset({
 # observation (mirrors the scanner's freshness rule, bool/NaN-proofed).
 _ANCHOR_FIELDS = ("price_usd", "liquidity_usd", "fdv", "market_cap_usd")
 _IDENTITY_FIELDS = ("pair_address", "dex")
+# Internal Token bookkeeping a provider row may NEVER name: identity,
+# freshness stamps and lifecycle anchors. The merge authority's guarantees
+# cannot rest on adapters merely happening not to emit these keys — the
+# fresh-context disprove pass showed a row carrying "seen_at" would
+# otherwise ride the supporting merge straight past every guard. Keys with
+# a leading underscore are private bookkeeping and quarantined wholesale.
+_RESERVED_TOKEN_FIELDS = frozenset({
+    "mint", "sources", "seen_at", "first_seen", "graduated_at",
+    "first_seen_price",
+})
 
 
 class MarketAuthority(Enum):
@@ -156,10 +166,16 @@ class MarketObservation:
         if provider_at is not None and (
                 not _finite(provider_at) or provider_at < 0):
             provider_at = None       # a garbage provider stamp is no stamp
+        if not isinstance(fields, Mapping):
+            fields = {}              # a non-mapping row is malformed, not
+                                     # a reason to abort the caller's scan
         market: dict = {}
         supporting: dict = {}
-        for key, value in dict(fields or {}).items():
+        for key, value in dict(fields).items():
             key = str(key)
+            if key.startswith("_") or key in _RESERVED_TOKEN_FIELDS:
+                continue             # internal bookkeeping never arrives
+                                     # from a provider — quarantined
             if key in PAIR_MARKET_FIELDS:
                 if _valid_market_value(key, value):
                     market[key] = value
@@ -228,7 +244,13 @@ def error_envelope_code(payload) -> str:
         return ""
     code = payload.get("code")
     if code is not None and str(code) not in ("0", ""):
-        return str(code)[:64]
+        # only status-number-shaped codes pass through: the code slot is
+        # provider-controlled text, and anything else (a reflected token
+        # included) collapses to a classified constant
+        text = str(code)
+        if text.lstrip("-").isdigit() and len(text) <= 12:
+            return text
+        return "error-code"
     if payload.get("error"):
         return "error"
     return ""

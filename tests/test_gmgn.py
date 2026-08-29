@@ -90,7 +90,7 @@ def test_scanner_merges_gmgn_nomination_and_audits(cfg, monkeypatch):
     monkeypatch.setattr("memehound.safety.Enricher.enrich", enrich)
 
     scanner = Scanner(cfg, rpc=object(), audit=AuditTrail(cfg))
-    ranked = asyncio.new_event_loop().run_until_complete(scanner.scan())
+    ranked = asyncio.run(scanner.scan())
 
     assert ranked and ranked[0].mint == "GMGN"
     assert "gmgn-trending-5m" in ranked[0].sources
@@ -189,7 +189,7 @@ def test_gmgn_signal_keeps_embedded_risk_data(monkeypatch, cfg):
 
     monkeypatch.setattr("memehound.sources._gmgn_json", fake_json)
 
-    out = asyncio.new_event_loop().run_until_complete(S._gmgn_signals(cfg.gmgn))
+    out = asyncio.run(S._gmgn_signals(cfg.gmgn))
 
     assert out["M"]["gmgn_rug_ratio"] == 0.4
     assert out["M"]["gmgn_is_wash_trading"] is True
@@ -213,7 +213,7 @@ def test_gmgn_hot_searches_batch_intervals_with_params(monkeypatch, cfg):
 
     monkeypatch.setattr("memehound.sources._gmgn_json", fake_json)
 
-    out = asyncio.new_event_loop().run_until_complete(
+    out = asyncio.run(
         S._gmgn_hot_searches(cfg.gmgn))
 
     assert len(calls) == 1
@@ -245,7 +245,7 @@ def test_gmgn_track_tokens_aggregates_actual_buy_flow(monkeypatch, cfg):
 
     monkeypatch.setattr("memehound.sources.gmgn_track_trades", fake_trades)
 
-    out = asyncio.new_event_loop().run_until_complete(
+    out = asyncio.run(
         S._gmgn_track_tokens(cfg.gmgn))
     fields = out["MEME"]
 
@@ -278,7 +278,7 @@ def test_gmgn_track_wallets_ignore_quote_asset_buys(monkeypatch, cfg):
 
     monkeypatch.setattr("memehound.sources.gmgn_track_trades", fake_trades)
 
-    out = asyncio.new_event_loop().run_until_complete(S.gmgn_track_wallets(cfg.gmgn))
+    out = asyncio.run(S.gmgn_track_wallets(cfg.gmgn))
 
     assert out == [("MEMEBUY", "gmgn-smartmoney"),
                    ("COSTBUY", "gmgn-smartmoney")]
@@ -293,7 +293,7 @@ def test_gmgn_rate_limit_backoff_blocks_cli_calls(monkeypatch, cfg):
         "HTTP 429 RATE_LIMIT_BANNED resets soon (~246s remaining)")
 
     monkeypatch.setattr("asyncio.create_subprocess_exec", fail_if_called)
-    out = asyncio.new_event_loop().run_until_complete(
+    out = asyncio.run(
         S._gmgn_json(["market", "trending", "--chain", "sol"]))
 
     assert out is None
@@ -326,7 +326,7 @@ def test_gmgn_rate_limit_backoff_reads_failed_stdout(monkeypatch):
     monkeypatch.setattr("asyncio.create_subprocess_exec", fake_exec)
     monkeypatch.setattr("memehound.sources._gmgn_wait_for_budget", no_wait)
 
-    out = asyncio.new_event_loop().run_until_complete(
+    out = asyncio.run(
         S._gmgn_json(["market", "trending", "--chain", "sol"]))
 
     assert out is None
@@ -351,7 +351,7 @@ def test_gmgn_budget_waits_when_tokens_exhausted(monkeypatch):
     S._gmgn_last_call = 0.0
     monkeypatch.setattr("memehound.sources.asyncio.sleep", fake_sleep)
 
-    asyncio.new_event_loop().run_until_complete(S._gmgn_wait_for_budget(2))
+    asyncio.run(S._gmgn_wait_for_budget(2))
 
     assert sleeps and sleeps[0] > 0
     (S.GMGN_RATE_PER_S, S.GMGN_BURST, S.GMGN_MIN_CALL_INTERVAL_S,
@@ -410,7 +410,7 @@ def test_gmgn_deep_does_not_rewind_fresh_pair_market_fields(cfg, monkeypatch):
     tok._pair_market_seen_at = time.time()
 
     enricher = safety.Enricher(Rpc(), cfg)
-    asyncio.new_event_loop().run_until_complete(enricher.enrich(tok))
+    asyncio.run(enricher.enrich(tok))
 
     assert tok.price_usd == 0.000000007072
     assert tok.fdv == 7.0
@@ -503,7 +503,7 @@ def test_scanner_keeps_dex_market_cap_after_gmgn_deep(cfg, monkeypatch):
     monkeypatch.setattr("memehound.safety.S.gecko_trades", no_trades)
 
     scanner = Scanner(cfg, rpc=Rpc())
-    ranked = asyncio.new_event_loop().run_until_complete(scanner.scan())
+    ranked = asyncio.run(scanner.scan())
 
     assert ranked and ranked[0].mint == "M"
     assert ranked[0].symbol == "LIVE"
@@ -556,7 +556,7 @@ def test_scanner_caps_gmgn_deep_checks_per_scan(cfg, monkeypatch):
     monkeypatch.setattr("memehound.safety.Enricher.enrich", enrich)
 
     scanner = Scanner(cfg, rpc=object())
-    asyncio.new_event_loop().run_until_complete(scanner.scan())
+    asyncio.run(scanner.scan())
 
     assert len(seen) == 3
     assert all(len(allowed) == 1 for _mint, allowed in seen)
@@ -582,7 +582,7 @@ def test_gmgn_cannot_vouch_for_authorities(cfg, monkeypatch):
     monkeypatch.setattr("memehound.safety.S.gmgn_token_deep", deep)
     e = Enricher(SimpleNamespace(mint_info=none), cfg)
     tok = Token(mint="M", symbol="T")
-    asyncio.new_event_loop().run_until_complete(e.enrich(tok))
+    asyncio.run(e.enrich(tok))
     assert tok.mint_renounced is None            # gmgn can't vouch
     assert tok.freeze_renounced is None
     assert tok.gmgn_rug_ratio == 0.05            # other gmgn fields merge
@@ -609,7 +609,7 @@ def test_enricher_routes_honeypot_probe_to_candidate_organization(
     enricher = safety.Enricher(SimpleNamespace(mint_info=none), cfg)
     tok = Token(mint="M", symbol="T")
 
-    asyncio.new_event_loop().run_until_complete(enricher.enrich(tok))
+    asyncio.run(enricher.enrich(tok))
 
     assert seen == [(FREE_CANDIDATES, "candidate_enrichment")]
     assert tok.roundtrip_pct == 98.0

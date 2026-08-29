@@ -46,7 +46,11 @@ def _db_retention_config(acfg, data_dir: str) -> dict:
 # Valuation fields rescued onto a deduped ("slim") row. Deliberately short:
 # price, market cap and the liquidity needed to tell a real quote from a stale
 # or fabricated one. Everything else can be re-derived or lived without.
-EVIDENCE_KEEP_ON_SLIM = ("fdv", "market_cap_usd", "liquidity_usd")
+# price_usd joined in category 1C: the passive freshness validation found
+# price-only GMGN track anchors that no audit sheet could show, making a
+# market-age update unverifiable against its market-bearing source result.
+EVIDENCE_KEEP_ON_SLIM = ("price_usd", "fdv", "market_cap_usd",
+                         "liquidity_usd")
 
 
 class AuditTrail:
@@ -196,6 +200,7 @@ def token_snapshot(tok) -> dict:
         "momentum": tok.momentum,
         "trend": tok.trend,
         "verdict": tok.verdict,
+        "price_usd": tok.price_usd,
         "liquidity_usd": round(tok.liquidity_usd, 2),
         "fdv": round(tok.fdv, 2),
         "market_cap_usd": round(tok.market_cap_usd, 2),
