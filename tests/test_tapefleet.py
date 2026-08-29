@@ -122,6 +122,69 @@ def test_coverage_names_the_shard_carrying_each_assignment():
     assert isinstance(coverage["m1"]["connected"], bool)
 
 
+def test_migration_off_keeps_dead_primary_layout():
+    """Pinned legacy: without recovery.tape_migration the fleet never moves
+    a critical mint off a disconnected primary."""
+    a = make_tape("a", max_subs=3)
+    b = make_tape("b", max_subs=3)
+    a.ws.connected = False
+    b.ws.connected = True
+    fleet = TapeFleet([a, b])
+    fleet.sync(["crit1", "m1"], critical={"crit1"})
+    assert "crit1" in a.ws.wanted                 # stays on the dead primary
+    assert fleet.coverage()["crit1"]["connected"] is False
+
+
+def test_critical_assignments_migrate_off_a_dead_shard_when_room_exists():
+    a = make_tape("a", max_subs=3)
+    b = make_tape("b", max_subs=3)
+    a.ws.connected = False
+    b.ws.connected = True
+    fleet = TapeFleet([a, b])
+    fleet.migrate_on_disconnect = True
+    fleet.sync(["crit1", "m1"], critical={"crit1"})
+    assert "crit1" in b.ws.wanted and "crit1" not in a.ws.wanted
+    assert fleet.coverage()["crit1"] == {"shard": "b", "connected": True}
+    # no capacity anywhere alive: the critical stays visible as uncovered
+    c = make_tape("c", max_subs=2)
+    d = make_tape("d", max_subs=1)
+    c.ws.connected = False
+    d.ws.connected = True
+    starved = TapeFleet([c, d])
+    starved.migrate_on_disconnect = True
+    starved.sync(["critA", "critB"], critical={"critA", "critB"})
+    # d's one slot went to critA; critB cannot move and shows as uncovered
+    assert "critA" in d.ws.wanted
+    assert "critB" in c.ws.wanted
+    assert "critB" in starved.uncovered()
+
+
+def test_migration_is_sticky_and_rebalances_without_duplicate_delivery():
+    """Once migrated, a critical mint stays on its living shard even after
+    the primary reconnects (no flap-back double subscription); it moves
+    again only when its CURRENT shard dies, and every sync keeps the
+    assignment on exactly one shard."""
+    a = make_tape("a", max_subs=3)
+    b = make_tape("b", max_subs=3)
+    a.ws.connected = False
+    b.ws.connected = True
+    fleet = TapeFleet([a, b])
+    fleet.migrate_on_disconnect = True
+    wanted = ["crit1", "m1"]
+    fleet.sync(wanted, critical={"crit1"})
+    assert "crit1" in b.ws.wanted
+
+    a.ws.connected = True                          # primary heals
+    fleet.sync(wanted, critical={"crit1"})
+    assert "crit1" in b.ws.wanted                  # sticky: no flap-back
+    assert "crit1" not in a.ws.wanted              # exactly one shard
+
+    b.ws.connected = False                         # the holder dies
+    fleet.sync(wanted, critical={"crit1"})
+    assert "crit1" in a.ws.wanted                  # migrates again
+    assert "crit1" not in b.ws.wanted
+
+
 def test_fleet_aggregates_wanted_and_stats():
     a = make_tape("a")
     b = make_tape("b")

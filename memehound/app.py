@@ -1673,6 +1673,12 @@ class App:
         self.ws: WsFeed | None = None
         self.poolfeed: WsFeed | None = None     # tick-level exit subscriptions
         self.poolgov = None                     # PoolFeedGovernor when budgeted
+        # category 1D: durable gap ledger + reconcilers, built in watch()
+        self.gapstore = None
+        self.tapereconciler = None
+        self._gap_events: deque = deque(maxlen=200)
+        self._gap_snapshots: dict[str, list[str]] = {}
+        self._wallet_gap_watch: dict[str, dict] = {}
         self.pair_to_mint: dict[str, str] = {}
         self.poolq: asyncio.Queue = asyncio.Queue(maxsize=200)
         self._pool_last: dict[str, float] = {}
@@ -2026,6 +2032,26 @@ class App:
                 ranked.append((usd, pair, mint))
         ranked.sort(reverse=True)
         return [(pair, mint) for _, pair, mint in ranked[:cap]]
+
+    def _tape_critical_mints(self) -> list[str]:
+        """Snapshot of the mints whose MISSED tape actually matters
+        (category 1D task 4): open positions, subscribed fast bags, top
+        radar candidates and young active launches — never the complete
+        tape inventory. Capped by recovery.tape_max_mints; taken at gap
+        detection so recovery answers the outage, not a later roster."""
+        rcfg = getattr(self.cfg, "recovery", None)
+        cap = int(getattr(rcfg, "tape_max_mints", 12) or 12)
+        out: list[str] = list(self.trader.positions)
+        out += list(self._bag_subs.values())
+        out += list(self.scanner.tape_wants)
+        lane = getattr(self, "launchlane", None)
+        if lane is not None:
+            now = time.time()
+            for mint, launch in list(lane.launches.items()):
+                if (now - launch.t0 <= 900 and not launch.complete
+                        and launch.trades_seen > 0):
+                    out.append(mint)
+        return list(dict.fromkeys(m for m in out if m))[:max(1, cap)]
 
     async def _pool_tick(self, mint: str) -> bool:
         """One pool-activity trigger: fetch a fresh price and run the exit
@@ -3951,6 +3977,200 @@ class App:
             launchlane.tape = self.tapefeed
             self.log("🚀 launch lane armed (paper): watching pump.fun creates")
 
+        # ---- category 1D: durable gap ledger + source-specific reconcilers.
+        # RECORDING is always on: gap rows are health truth, written on rare
+        # lifecycle events into a file the passive pulse can read. Every
+        # recovery LANE stays dark until its own recovery.* flag arms it.
+        from .feedgap import FeedGapStore, RecoveryBudget, TapeGapReconciler
+        rcfg = getattr(self.cfg, "recovery", None)
+        self.gapstore = FeedGapStore(
+            os.path.join(self.cfg.data_dir, "feed-gaps.json"))
+        boot_at = time.time()
+
+        def _gap_event(kind):
+            def enqueue(feed_name, shard, _generation, boundary):
+                # provider loops never block or await recovery: enqueue a
+                # small immutable event and return
+                self._gap_events.append(
+                    (kind, feed_name, shard, dict(boundary)))
+            return enqueue
+
+        def _wire_gap(feed_obj, feed_name=None, shard=None):
+            if feed_name is not None:            # WsFeed legs name themselves
+                feed_obj.gap_feed = feed_name
+                feed_obj.gap_shard = shard
+            feed_obj.on_gap_open = _gap_event("open")
+            feed_obj.on_gap_reconnected = _gap_event("reconnected")
+
+        def _feed_legs(feed):
+            primary = getattr(feed, "_primary", None)
+            return [primary, feed._mirror] if primary is not None else [feed]
+
+        if self.ws is not None:
+            for leg in _feed_legs(self.ws):
+                _wire_gap(leg, "wallet-ws", leg.name)
+        if self.poolfeed is not None:
+            for leg in _feed_legs(self.poolfeed):
+                _wire_gap(leg, "pool", leg.name)
+        if launchlane is not None:
+            tape_shards = (self.tapefeed.feeds
+                           if hasattr(self.tapefeed, "feeds")
+                           else [self.tapefeed])
+            for shard_feed in tape_shards:
+                _wire_gap(shard_feed.ws)         # already named tape/<shard>
+            _wire_gap(programfeed)               # names itself pumpportal
+            self.tapefeed.migrate_on_disconnect = bool(
+                getattr(rcfg, "tape_migration", False)) \
+                if hasattr(self.tapefeed, "migrate_on_disconnect") else False
+            if bool(getattr(rcfg, "tape_backfill", False)):
+                self.tapereconciler = TapeGapReconciler(
+                    self.rpc, self.gapstore,
+                    RecoveryBudget(
+                        os.path.join(self.cfg.data_dir,
+                                     "recovery-tape-spent.json"),
+                        int(getattr(rcfg, "tape_rpc_per_day", 0) or 0)),
+                    tape_sink_teed, self.log,
+                    max_pages=int(getattr(rcfg, "max_pages_per_gap", 3) or 3),
+                    max_mints=int(getattr(rcfg, "tape_max_mints", 12) or 12),
+                    max_gap_age_s=float(
+                        getattr(rcfg, "tape_max_gap_age_s", 900) or 900),
+                    audit=self.audit)
+                self.log("🩹 tape gap backfill armed (critical mints, "
+                         f"{self.tapereconciler.budget.per_day}/day budget)")
+        async def _dispatch_gap_recovery(gap_id: str, feed_name: str,
+                                         wallet_catchup: bool):
+            """Route one reconnected gap to its lane. Terminal states are
+            earned: a lane that is off marks the truth (partial), never
+            recovered."""
+            gap = self.gapstore.get(gap_id)
+            if gap is None or gap.terminal:
+                return
+            if feed_name == "wallet-ws":
+                since = gap.boundary.get("disconnected_mono")
+                if not isinstance(since, (int, float)):
+                    self.gapstore.mark_partial(
+                        gap.id, reason="no-monotonic-boundary")
+                    return
+                behind = self.tracker.wallets_behind(float(since))
+                if wallet_catchup and behind:
+                    self.tracker.enqueue_gap_catchup(behind, gap.boundary)
+                # recovery is proven by the sweep, not by the reconnect:
+                # the watch below marks recovered only once every behind
+                # wallet's exact cursor walker has caught up
+                self._wallet_gap_watch[gap.id] = {
+                    "since_mono": float(since), "behind": len(behind)}
+            elif feed_name == "tape":
+                if self.tapereconciler is not None:
+                    snapshot = self._gap_snapshots.pop(
+                        gap.id, None) or self._tape_critical_mints()
+                    await self.tapereconciler.recover(gap, snapshot)
+                else:
+                    self.gapstore.mark_partial(
+                        gap.id, reason="tape-backfill-off")
+            else:
+                self.gapstore.mark_partial(gap.id, reason="no-reconciler")
+
+        async def gap_recovery_loop():
+            """Consume feed lifecycle events into the durable ledger and
+            run each lane's bounded reconciler (category 1D)."""
+            wallet_catchup = bool(
+                getattr(rcfg, "wallet_reconnect_catchup", False))
+            wallet_max_age = float(
+                getattr(rcfg, "wallet_max_gap_age_s", 6 * 3600) or 0)
+            # boot sweep: obligations inherited from a previous process are
+            # resolved honestly — replayed where a lane can, marked where
+            # it cannot; never silently dropped, never faked recovered
+            for gap in list(self.gapstore.rows()):
+                if gap.terminal or gap.started_at >= boot_at:
+                    continue
+                try:
+                    if gap.feed == "wallet-ws":
+                        if self.tracker.cursor_store is not None:
+                            self.gapstore.mark_partial(
+                                gap.id, reason="restart-replay-via-cursors")
+                        else:
+                            self.gapstore.mark_irrecoverable(
+                                gap.id, reason="restart-without-cursors")
+                    elif (gap.feed == "tape"
+                            and self.tapereconciler is not None):
+                        await self.tapereconciler.recover(
+                            gap, self._tape_critical_mints())
+                    else:
+                        self.gapstore.mark_partial(
+                            gap.id, reason="no-reconciler")
+                except Exception:
+                    self.gapstore.mark_partial(
+                        gap.id, reason="reconciler-error")
+            # wallet cursors too old to replay were skipped at track():
+            # one aggregated irrecoverable row keeps that span visible
+            skipped = list(self.tracker.cursor_restore_skipped)
+            if skipped:
+                gap = self.gapstore.open_gap(
+                    "wallet-ws", "restart", at=boot_at,
+                    wallets=len(skipped),
+                    oldest_age_s=round(max(age for _w, age in skipped), 1))
+                self.gapstore.close_transport(gap.id, at=boot_at)
+                self.gapstore.mark_irrecoverable(
+                    gap.id, reason="gap-older-than-max-age")
+            while not stop.is_set():
+                while self._gap_events:
+                    kind, feed_name, shard, boundary = \
+                        self._gap_events.popleft()
+                    try:
+                        if kind == "open":
+                            gap = self.gapstore.open_gap(
+                                feed_name, shard,
+                                at=boundary.get("disconnected_at"),
+                                **boundary)
+                            if feed_name == "tape":
+                                # snapshot the critical set AT detection
+                                self._gap_snapshots[gap.id] = \
+                                    self._tape_critical_mints()
+                                while len(self._gap_snapshots) > 50:
+                                    self._gap_snapshots.pop(
+                                        next(iter(self._gap_snapshots)))
+                        else:
+                            for gap in self.gapstore.open_gaps(feed_name):
+                                if gap.shard != shard:
+                                    continue
+                                self.gapstore.close_transport(
+                                    gap.id,
+                                    at=boundary.get("reconnected_at"))
+                                await _dispatch_gap_recovery(
+                                    gap.id, feed_name, wallet_catchup)
+                    except Exception as exc:
+                        key = "gap-" + type(exc).__name__
+                        if time.time() - self._tick_errs.get(key, 0) > 3600:
+                            self._tick_errs[key] = time.time()
+                            self.log(f"⚠ gap recovery {type(exc).__name__}:"
+                                     f" {exc}")
+                # wallet gaps resolve when the exact cursor walkers have
+                # swept every wallet that was behind the boundary
+                for gap_id, info in list(self._wallet_gap_watch.items()):
+                    gap = self.gapstore.get(gap_id)
+                    if gap is None or gap.terminal:
+                        self._wallet_gap_watch.pop(gap_id, None)
+                        continue
+                    still = len(self.tracker.wallets_behind(
+                        info["since_mono"]))
+                    if still == 0:
+                        self.gapstore.mark_recovered(
+                            gap_id, rows=info["behind"],
+                            evidence={"wallets": info["behind"],
+                                      "sweep": "cursor-walker"})
+                        self._wallet_gap_watch.pop(gap_id, None)
+                    elif (wallet_max_age
+                          and time.time() - gap.started_at > wallet_max_age):
+                        self.gapstore.mark_partial(
+                            gap_id, reason="catchup-timeout",
+                            rows=max(0, info["behind"] - still))
+                        self._wallet_gap_watch.pop(gap_id, None)
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=2.0)
+                    return
+                except asyncio.TimeoutError:
+                    pass
+
         async def tick_loop():
             """Consume pool-activity triggers: fresh price + exit check in ~2s.
 
@@ -4578,6 +4798,7 @@ class App:
             tasks.append(asyncio.create_task(self.poolfeed.run(stop)))
             if self.poolgov is not None:
                 tasks.append(asyncio.create_task(pool_wss_governor()))
+        tasks.append(asyncio.create_task(gap_recovery_loop()))
         if launchlane is not None:
             tasks.append(asyncio.create_task(launchlane.run(stop)))
             tasks.append(asyncio.create_task(programfeed.run(stop)))

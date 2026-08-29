@@ -511,6 +511,260 @@ def test_failed_checkpoint_freezes_durable_advancement(tmp_path,
     assert WalletCursorStore(path).restore("W")["sig"] == "SECOND"
 
 
+# ----------------------- Task 4: tape backfill for critical mints
+
+
+def _trade_log(mint32: bytes, sol_lamports: int, user32: bytes,
+               is_buy: bool = True) -> str:
+    import base64
+    import struct
+
+    from memehound.launch import TRADE_EVENT_DISC
+
+    raw = (TRADE_EVENT_DISC + mint32 + struct.pack("<Q", sol_lamports)
+           + struct.pack("<Q", 10 ** 9) + bytes([1 if is_buy else 0])
+           + user32 + b"\x00" * 24)
+    return "Program data: " + base64.b64encode(raw).decode()
+
+
+def _b58(raw: bytes) -> str:
+    from solders.pubkey import Pubkey
+    return str(Pubkey(raw))
+
+
+MINT32 = bytes(range(32))
+USER32 = bytes(range(2, 34))
+
+
+class _TapeRpc:
+    """Mint history: rows carry blockTime; txs carry tape Program data."""
+
+    def __init__(self, rows):
+        # rows: mint -> newest-first [(sig, block_time, log_line or None)]
+        self.rows = rows
+        self.sig_calls = 0
+        self.fetched = []
+
+    async def signatures(self, mint, limit=100, before=None):
+        self.sig_calls += 1
+        chain = self.rows.get(mint, [])
+        sigs = [sig for sig, _bt, _log in chain]
+        start = sigs.index(before) + 1 if before else 0
+        return [{"signature": sig, "err": None, "blockTime": bt}
+                for sig, bt, _log in chain[start:start + limit]]
+
+    async def transaction(self, sig):
+        self.fetched.append(sig)
+        for chain in self.rows.values():
+            for row_sig, bt, log in chain:
+                if row_sig == sig:
+                    return {"blockTime": bt,
+                            "meta": {"logMessages": [log] if log else []}}
+        return None
+
+
+def _budget(tmp_path, per_day=1000, name="recovery-tape-spent.json"):
+    from memehound.feedgap import RecoveryBudget
+    return RecoveryBudget(str(tmp_path / name), per_day)
+
+
+def _reconciler(tmp_path, rpc, store, emitted, per_day=1000, **kwargs):
+    from memehound.feedgap import TapeGapReconciler
+    return TapeGapReconciler(
+        rpc, store, _budget(tmp_path, per_day), emitted.append,
+        say=lambda *_: None, **kwargs)
+
+
+def test_tape_backfill_replays_critical_mints_exactly(tmp_path):
+    """A bounded, boundary-proven replay: only transactions inside the gap
+    window are fetched, decoded with the live tape decoder, deduplicated by
+    signature, and the gap is RECOVERED with replay evidence."""
+    import asyncio
+
+    mint = _b58(MINT32)
+    store = store_at(tmp_path)
+    gap = store.open_gap("tape", "tape1", at=1000.0)
+    store.close_transport(gap.id, at=1060.0)
+
+    rpc = _TapeRpc({mint: [
+        ("AFTER", 1100, _trade_log(MINT32, 9_000_000_000, USER32)),
+        ("IN2", 1050, _trade_log(MINT32, 2_000_000_000, USER32)),
+        ("IN1", 1010, _trade_log(MINT32, 1_000_000_000, USER32)),
+        ("BEFORE", 900, _trade_log(MINT32, 8_000_000_000, USER32)),
+    ]})
+    emitted = []
+    reconciler = _reconciler(tmp_path, rpc, store, emitted)
+
+    result = asyncio.run(reconciler.recover(store.get(gap.id), [mint],
+                                            now=1100.0))
+
+    assert result.state is GapState.RECOVERED
+    assert rpc.fetched == ["IN1", "IN2"]           # gap window, oldest first
+    assert result.recovered_rows == 2
+    assert result.oldest_recovered_at == 1010
+    assert result.boundary.get("mints") == 1
+    assert [round(e["sol"], 1) for e in emitted] == [1.0, 2.0]
+    assert all(e["kind"] == "trade" for e in emitted)
+
+    # duplicate delivery is impossible: replaying the same gap again emits
+    # nothing new (deduplicated by signature)
+    before = len(emitted)
+    second = store.open_gap("tape", "tape1", at=1000.0)
+    store.close_transport(second.id, at=1060.0)
+    asyncio.run(reconciler.recover(store.get(second.id), [mint], now=1100.0))
+    assert len(emitted) == before
+
+
+def test_acceptance_partial_recovery_honesty(tmp_path):
+    """Owner acceptance: partial recovery honesty.
+
+    When the page cap stops the walk before the boundary is proven, the gap
+    is PARTIAL with its reason and the recovered rows counted — never
+    RECOVERED, never silently complete."""
+    import asyncio
+
+    mint = _b58(MINT32)
+    store = store_at(tmp_path)
+    gap = store.open_gap("tape", "tape1", at=1000.0)
+    store.close_transport(gap.id, at=1060.0)
+
+    rows = [(f"S{i}", 1055 - i, _trade_log(MINT32, 1_000_000_000, USER32))
+            for i in range(30)]                    # never reaches pre-gap
+    rpc = _TapeRpc({mint: rows})
+    emitted = []
+    reconciler = _reconciler(tmp_path, rpc, store, emitted,
+                             max_pages=2, page_limit=10)
+
+    result = asyncio.run(reconciler.recover(store.get(gap.id), [mint],
+                                            now=1100.0))
+
+    assert result.state is GapState.PARTIAL
+    assert result.reason == "pages-capped"
+    assert result.recovered_rows == len(emitted) > 0
+
+
+def test_acceptance_recovery_budget_enforced(tmp_path):
+    """Owner acceptance: recovery budget enforcement.
+
+    Every recovery lane spends through its own persisted day governor:
+    hourly pro-rata allowance, restart carry that never refunds the day,
+    and an exhausted ration stops the replay mid-flight with an honest
+    PARTIAL — never an unbounded backfill."""
+    import asyncio
+    import calendar
+    import time as time_mod
+
+    from memehound.feedgap import RecoveryBudget
+
+    path = str(tmp_path / "recovery-tape-spent.json")
+    noon = calendar.timegm(time_mod.strptime(
+        "2026-08-29 12:00:00", "%Y-%m-%d %H:%M:%S"))
+    budget = RecoveryBudget(path, per_day=48)
+    # hourly pro-rata with the one-hour headstart: 13/24ths at noon
+    assert budget.allowance(noon) == 26.0
+    for _ in range(26):
+        assert budget.spend(now=noon)
+    assert not budget.spend(now=noon)              # ration bound
+    budget.flush()
+
+    restarted = RecoveryBudget(path, per_day=48)   # restart carries the day
+    assert not restarted.spend(now=noon)           # never refunded
+    assert restarted.spend(now=noon + 6 * 3600)    # accrues later
+
+    # zero budget = the lane cannot spend at all (fail closed)
+    assert not RecoveryBudget(str(tmp_path / "z.json"), per_day=0).spend()
+
+    # and the reconciler stops at the ration with an honest partial
+    mint = _b58(MINT32)
+    store = store_at(tmp_path)
+    gap = store.open_gap("tape", "tape1", at=1000.0)
+    store.close_transport(gap.id, at=1060.0)
+    rpc = _TapeRpc({mint: [
+        ("IN2", 1050, _trade_log(MINT32, 2_000_000_000, USER32)),
+        ("IN1", 1010, _trade_log(MINT32, 1_000_000_000, USER32)),
+        ("BEFORE", 900, None),
+    ]})
+    emitted = []
+    reconciler = _reconciler(tmp_path, rpc, store, emitted, per_day=2)
+    result = asyncio.run(reconciler.recover(store.get(gap.id), [mint],
+                                            now=1100.0))
+    assert result.state is GapState.PARTIAL
+    assert result.reason == "budget-exhausted"
+
+
+def test_ancient_tape_gap_is_marked_irrecoverable_not_replayed(tmp_path):
+    import asyncio
+
+    mint = _b58(MINT32)
+    store = store_at(tmp_path)
+    started = time.time() - 3600
+    gap = store.open_gap("tape", "tape1", at=started)
+    store.close_transport(gap.id, at=started + 3590)
+    rpc = _TapeRpc({mint: []})
+    emitted = []
+    reconciler = _reconciler(tmp_path, rpc, store, emitted,
+                             max_gap_age_s=900)
+
+    result = asyncio.run(reconciler.recover(store.get(gap.id), [mint]))
+
+    assert result.state is GapState.IRRECOVERABLE
+    assert result.reason == "gap-older-than-max-age"
+    assert rpc.sig_calls == 0                      # nothing spent on it
+    assert emitted == []
+
+
+def test_acceptance_shard_failure_isolation(tmp_path):
+    """Owner acceptance: shard failure isolation.
+
+    One tape shard dying neither takes the fleet down nor hides: the living
+    shard keeps streaming its assignments, the dead shard's assignments are
+    named uncovered, and with migration armed the critical set moves to the
+    living shard while ordinary assignments stay honestly uncovered."""
+    from types import SimpleNamespace
+
+    from memehound.feeds import HeliusMintTape, TapeFleet
+
+    def tape(name, connected):
+        t = HeliusMintTape.__new__(HeliusMintTape)
+        t.name = name
+        t.mb_per_day = 100.0
+        t.ration = "daily"
+        t.events = {}
+        t.last_event = 0.0
+        t.shedding = False
+        t._day = None
+        t._day_start_bytes = 0
+        t.spent_path = None
+        t._carry_mb = 0.0
+        t._persisted = 0.0
+        t.say = lambda *_: None
+        t.on_event = lambda *_: None
+        t.ws = SimpleNamespace(
+            wanted=set(), max_subs=4, bytes_in=0, subscribed=set(),
+            connected=connected,
+            want=lambda m, priority=100, _t=t: _t.ws.wanted.add(m),
+            unwant=lambda m, _t=t: _t.ws.wanted.discard(m))
+        return t
+
+    alive = tape("alive", True)
+    dead = tape("dead", False)
+    fleet = TapeFleet([dead, alive])              # the PRIMARY is the dead one
+    fleet.migrate_on_disconnect = True
+    fleet.sync(["pos1", "m1", "m2", "m3"], critical={"pos1"})
+    # force some ordinary assignment onto the dead shard for the proof
+    if not fleet.uncovered():
+        fleet._assigned["m3"] = dead
+        dead.ws.wanted.add("m3")
+        alive.ws.unwant("m3")
+    assert fleet.coverage()["pos1"]["connected"] is True    # critical moved
+    uncovered = fleet.uncovered()
+    assert uncovered                                        # named, not hidden
+    rows = {row["shard"]: row for row in fleet.health()}
+    assert rows["dead"]["connected"] is False
+    assert rows["alive"]["connected"] is True
+    assert rows["alive"]["assigned"] > 0                    # isolation held
+
+
 def test_persist_failure_keeps_serving_in_memory(tmp_path, monkeypatch):
     """A failed checkpoint must not take the ledger down with it: rows stay
     correct in memory, and the next successful save writes them."""

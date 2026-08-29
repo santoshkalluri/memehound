@@ -338,3 +338,233 @@ class FeedGapStore:
             "oldest_open_age_s": oldest_open,
             "oldest_pending_age_s": oldest_pending,
         }
+
+
+class RecoveryBudget:
+    """One recovery lane's daily RPC ration — the house governor shape.
+
+    Hourly pro-rata accrual through the UTC day with a one-hour headstart,
+    a persisted spent file so restarts never refund the day (the 2026-07-07
+    lesson: 8 same-day restarts each granted a fresh budget), and a refused
+    spend consumes nothing. ``per_day`` 0 means the lane may not spend at
+    all — recovery is a convenience lane and fails closed."""
+
+    def __init__(self, path: str, per_day: int):
+        self.path = str(path)
+        self.per_day = max(0, int(per_day))
+        self._day: int | None = None
+        self._count = 0
+        self._persisted = 0.0
+
+    def allowance(self, now: float | None = None) -> float:
+        now = time.time() if now is None else float(now)
+        g = time.gmtime(now)
+        utc_s = g.tm_hour * 3600 + g.tm_min * 60 + g.tm_sec
+        return self.per_day * min(1.0, (utc_s + 3600) / 86400.0)
+
+    def _roll_day(self, now: float) -> None:
+        day = time.gmtime(now).tm_yday
+        if day == self._day:
+            return
+        self._day = day
+        self._count = 0
+        try:                       # restart carry: never refund the day
+            with open(self.path, encoding="utf-8") as fh:
+                row = json.load(fh)
+            if int(row.get("day", -1)) == day:
+                self._count = int(row.get("calls", 0) or 0)
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+
+    def spend(self, n: int = 1, now: float | None = None) -> bool:
+        """Charge n calls to the lane's ration; False = refused (and
+        nothing is consumed)."""
+        if self.per_day <= 0:
+            return False
+        now = time.time() if now is None else float(now)
+        self._roll_day(now)
+        if self._count + n > self.allowance(now):
+            return False
+        self._count += n
+        if now - self._persisted >= 30:
+            self.flush(now)
+        return True
+
+    def flush(self, now: float | None = None) -> None:
+        now = time.time() if now is None else float(now)
+        self._persisted = now
+        try:
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"day": self._day, "calls": self._count}, fh)
+            os.replace(tmp, self.path)
+        except OSError:
+            pass
+
+    def stats(self, now: float | None = None) -> dict:
+        now = time.time() if now is None else float(now)
+        self._roll_day(now)
+        return {"per_day": self.per_day, "day_calls": self._count,
+                "allowance": round(self.allowance(now), 1)}
+
+
+class TapeGapReconciler:
+    """Bounded mint-tape replay for CRITICAL mints after an observed gap.
+
+    For each critical mint, pages getSignaturesForAddress bounded by the
+    gap's [started_at, reconnected_at] block-time window and the page cap,
+    fetches only in-window transactions, decodes them with the SAME live
+    tape decoder (launch.parse_trade_event over "Program data:" log lines)
+    and emits normal trade events, deduplicated by signature. The verdict
+    is honest: RECOVERED only when every mint's pre-gap boundary was proven
+    by paging past it; a page cap, budget exhaustion or a fetch miss marks
+    PARTIAL with the reason; a gap older than max_gap_age_s is
+    IRRECOVERABLE and costs nothing. Trades that land in the seconds
+    between socket reconnect and per-mint resubscription remain part of
+    the transport imprecision the live tape always had — the window is
+    never widened past the boundary, so replay can never double-count a
+    live-delivered trade from before the disconnect."""
+
+    def __init__(self, rpc, store: FeedGapStore, budget: RecoveryBudget,
+                 emit, say, *, max_pages: int = 3, page_limit: int = 100,
+                 max_mints: int = 12, max_gap_age_s: float = 900.0,
+                 audit=None):
+        from .launch import parse_trade_event   # lazy: pulls solders
+        self._parse_trade = parse_trade_event
+        self.rpc = rpc
+        self.store = store
+        self.budget = budget
+        self.emit = emit
+        self.say = say
+        self.max_pages = max(1, int(max_pages))
+        self.page_limit = max(1, int(page_limit))
+        self.max_mints = max(1, int(max_mints))
+        self.max_gap_age_s = float(max_gap_age_s)
+        self.audit = audit
+        self._seen_sigs: dict[str, None] = {}
+
+    def _sig_seen(self, sig: str) -> bool:
+        if sig in self._seen_sigs:
+            return True
+        self._seen_sigs[sig] = None
+        while len(self._seen_sigs) > 4000:
+            self._seen_sigs.pop(next(iter(self._seen_sigs)))
+        return False
+
+    def _decode_and_emit(self, tx) -> int:
+        import base64
+        emitted = 0
+        logs = ((tx or {}).get("meta") or {}).get("logMessages") or []
+        for line in logs:
+            if not isinstance(line, str) \
+                    or not line.startswith("Program data: "):
+                continue
+            try:
+                raw = base64.b64decode(line[14:])
+            except Exception:
+                continue
+            trade = self._parse_trade(raw)
+            if trade:
+                self.emit({"kind": "trade", **trade})
+                emitted += 1
+        return emitted
+
+    async def _replay_mint(self, mint: str, start: float, end: float
+                           ) -> tuple[int, float | None, str]:
+        """(events emitted, oldest block time emitted, stop reason).
+        Reason "" means the pre-gap boundary was proven for this mint."""
+        todo: list[str] = []
+        before = None
+        proven = False
+        for _page in range(self.max_pages):
+            if not self.budget.spend():
+                return 0, None, "budget-exhausted"
+            try:
+                sigs = await self.rpc.signatures(
+                    mint, limit=self.page_limit,
+                    **({"before": before} if before else {}))
+            except Exception:
+                return 0, None, "signatures-error"
+            if not sigs:
+                proven = True          # history bottom is a proven boundary
+                break
+            for row in sigs:
+                block_time = row.get("blockTime")
+                if block_time is None:
+                    continue           # unbounded row: cannot place it
+                if block_time < start:
+                    proven = True
+                    break
+                if block_time <= end and row.get("err") is None:
+                    todo.append(row["signature"])
+            if proven:
+                break
+            before = sigs[-1]["signature"]
+        reason = "" if proven else "pages-capped"
+        emitted = 0
+        oldest: float | None = None
+        for sig in reversed(todo):     # oldest-first, like every replay lane
+            if self._sig_seen(sig):
+                continue
+            if not self.budget.spend():
+                return emitted, oldest, "budget-exhausted"
+            try:
+                tx = await self.rpc.transaction(sig)
+            except Exception:
+                tx = None
+            if tx is None:
+                reason = reason or "tx-fetch-miss"
+                continue
+            count = self._decode_and_emit(tx)
+            if count:
+                emitted += count
+                block_time = tx.get("blockTime")
+                if isinstance(block_time, (int, float)):
+                    oldest = (block_time if oldest is None
+                              else min(oldest, block_time))
+        return emitted, oldest, reason
+
+    async def recover(self, gap: FeedGap, mints,
+                      now: float | None = None) -> FeedGap:
+        """Reconcile one tape gap against a SNAPSHOT of the critical set.
+        Returns the gap's terminal row."""
+        now = time.time() if now is None else float(now)
+        if now - gap.started_at > self.max_gap_age_s:
+            return self.store.mark_irrecoverable(
+                gap.id, reason="gap-older-than-max-age")
+        start = gap.started_at
+        end = gap.reconnected_at or now
+        mints = list(dict.fromkeys(mints))[:self.max_mints]
+        total = 0
+        oldest: float | None = None
+        pages_reason = ""
+        for mint in mints:
+            emitted, mint_oldest, reason = await self._replay_mint(
+                mint, start, end)
+            total += emitted
+            if mint_oldest is not None:
+                oldest = (mint_oldest if oldest is None
+                          else min(oldest, mint_oldest))
+            if reason and not pages_reason:
+                pages_reason = reason
+            if reason == "budget-exhausted":
+                break
+        if self.audit is not None:
+            self.audit.write(
+                "ingest", "tape-gap-recovery",
+                decision=("partial" if pages_reason else "recovered"),
+                reason=pages_reason or "boundary-proven",
+                evidence={"gap": gap.id, "mints": len(mints),
+                          "events": total,
+                          "span_s": round(max(0.0, end - start), 1)},
+            )
+        if pages_reason:
+            return self.store.mark_partial(
+                gap.id, reason=pages_reason, rows=total,
+                oldest_recovered_at=oldest)
+        return self.store.mark_recovered(
+            gap.id, rows=total, oldest_recovered_at=oldest,
+            evidence={"mints": len(mints),
+                      "span_s": round(max(0.0, end - start), 1),
+                      "window_end": end})
+

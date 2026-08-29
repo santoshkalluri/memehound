@@ -322,6 +322,13 @@ class TapeFleet:
         self.feeds = feeds
         self.ws = self                # LaunchLane calls tape.ws.want(mint)
         self._assigned: dict[str, object] = {}
+        # category 1D (recovery.tape_migration): critical assignments leave
+        # a DISCONNECTED shard when a connected one has room. Migration is
+        # sticky — the mint stays on its living shard even after the old
+        # one heals (flapping back would double-subscribe during the
+        # reshard window and double-count trades) and moves again only when
+        # its current shard dies. False = legacy: critical always primary.
+        self.migrate_on_disconnect = False
 
     # -------------------------------------------------- tape interface
     @property
@@ -379,6 +386,18 @@ class TapeFleet:
         for mint in wanted:
             if mint in critical:
                 feed = primary
+                if self.migrate_on_disconnect:
+                    feed = self._assigned.get(mint) or primary
+                    if not feed.connected:
+                        live = [f for f in self.feeds
+                                if f.connected and not f.shedding
+                                and room[id(f)] > 0]
+                        if live:
+                            feed = min(live, key=lambda f:
+                                       (f.ws.max_subs - room[id(f)])
+                                       / max(1, f.ws.max_subs))
+                        # no living shard with room: the assignment stays
+                        # where it is and shows as uncovered in health()
             else:
                 feed = self._assigned.get(mint)
                 if feed is None or feed.shedding or room[id(feed)] <= 0:
