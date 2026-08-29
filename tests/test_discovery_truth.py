@@ -427,6 +427,154 @@ def test_deep_check_obeys_the_same_market_authority_as_scan(cfg, monkeypatch):
     assert tok._pair_market_seen_at == tok.seen_at
 
 
+# ------------------------------------------------ Task 3: parse-true health
+
+
+class _GmgnProc:
+    def __init__(self, stdout=b"", stderr=b"", returncode=0):
+        self._stdout, self._stderr = stdout, stderr
+        self.returncode = returncode
+
+    async def communicate(self):
+        return self._stdout, self._stderr
+
+    def kill(self):
+        return None
+
+    async def wait(self):
+        return None
+
+
+def _drive_gmgn(monkeypatch, stdout: bytes):
+    from memehound import sources as S
+
+    async def ready():
+        return True
+
+    async def no_wait(_weight):
+        return None
+
+    async def fake_exec(*_args, **_kwargs):
+        return _GmgnProc(stdout)
+
+    monkeypatch.setattr(S, "_gmgn_config_ok", ready)
+    monkeypatch.setattr(S, "_gmgn_wait_for_budget", no_wait)
+    monkeypatch.setattr(S.gmgn_budget, "should_refuse", lambda: False)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    return run(S._gmgn_json(["market", "trending"]))
+
+
+def test_acceptance_malformed_success_stays_unhealthy(monkeypatch, tmp_path):
+    """Owner acceptance: malformed-success stays unhealthy.
+
+    A provider process exiting zero with garbage, a wrong top-level type or
+    an error envelope never advances the success clock — the persisted
+    health row still reads down."""
+    from memehound import gmgn_meter
+    from memehound.feedhealth import gmgn_direct_row
+
+    for stdout in (b"exit-zero-garbage", b"[broken", b"5",
+                   b'{"code":500,"msg":"server error"}'):
+        assert _drive_gmgn(monkeypatch, stdout) is None, stdout
+    gmgn_meter.flush()
+
+    row = gmgn_direct_row(str(tmp_path), enabled=True)
+    assert row["state"] == "down"
+    assert row["age_s"] is None                    # no success, ever
+    assert row["last_invalid_age_s"] is not None
+    assert row["consecutive_failures"] == 4
+    assert row["last_outcome"] == "invalid"
+
+
+def test_acceptance_provider_healthy_only_after_valid_parse(monkeypatch,
+                                                            tmp_path):
+    """Owner acceptance: provider healthy only after valid parse.
+
+    The same call path that stayed down on garbage flips healthy the moment
+    output parses into the expected success shape — and only then."""
+    from memehound import gmgn_meter
+    from memehound.feedhealth import gmgn_direct_row
+
+    assert _drive_gmgn(monkeypatch, b"still-not-json") is None
+    gmgn_meter.flush()
+    assert gmgn_direct_row(str(tmp_path), enabled=True)["state"] == "down"
+
+    parsed = _drive_gmgn(
+        monkeypatch, b'{"code":0,"data":[{"address":"MINT"}]}')
+    assert parsed == {"code": 0, "data": [{"address": "MINT"}]}
+    gmgn_meter.flush()
+    row = gmgn_direct_row(str(tmp_path), enabled=True)
+    assert row["state"] == "ok"
+    assert row["consecutive_failures"] == 0
+    assert row["last_outcome"] == "ok"
+
+
+def test_acceptance_transient_stays_pending_unknown(cfg, monkeypatch):
+    """Owner acceptance: transient stays pending/unknown.
+
+    A transport-level nothing (no HTTP response) is the provider never
+    deciding: the source ledger records TRANSIENT — not invalid, not
+    success — and a pending nomination stays claimed for retry instead of
+    being consumed."""
+    from memehound import sources as S
+    from memehound.discovery_contract import SourceLedger, SourceOutcome
+
+    ledger = SourceLedger()
+    monkeypatch.setattr(S, "SOURCE_LEDGER", ledger)
+
+    async def no_response(_url, **_kwargs):
+        return None
+
+    monkeypatch.setattr("memehound.sources.HTTP.get_json", no_response)
+    assert run(S.dex_token_pairs(["MINT-A"])) == {}
+    row = ledger.row("dex-pairs")
+    assert row["last_outcome"] == "transient"
+    assert row["last_success_age_s"] is None
+    assert row["last_invalid_age_s"] is None
+    assert row["consecutive_failures"] == 1
+
+    # and the discovery claim survives exactly that transient outcome
+    async def transient_pairs(_mints):
+        return {}
+
+    scanner = offline_scanner(cfg, monkeypatch, pairs=transient_pairs)
+    queue = ["PENDING"]
+
+    def drain():
+        out, queue[:] = list(queue), []
+        return out
+
+    scanner.launch_recheck = drain
+    run(scanner.scan())
+    assert "PENDING" in scanner._discovery_claims
+
+
+def test_http_200_malformed_body_is_invalid_not_quietly_empty(monkeypatch):
+    """A 200 body of the wrong shape is a completed-but-invalid response.
+    The caller still degrades to empty, but health must say invalid."""
+    from memehound import sources as S
+    from memehound.discovery_contract import SourceLedger
+
+    ledger = SourceLedger()
+    monkeypatch.setattr(S, "SOURCE_LEDGER", ledger)
+
+    async def wrong_shape(_url, **_kwargs):
+        return ["not", "a", "pairs", "object"]
+
+    monkeypatch.setattr("memehound.sources.HTTP.get_json", wrong_shape)
+    assert run(S.dex_token_pairs(["MINT-A"])) == {}
+    assert ledger.row("dex-pairs")["last_outcome"] == "invalid"
+
+    async def null_pairs(_url, **_kwargs):
+        return {"schemaVersion": "1.0.0", "pairs": None}
+
+    monkeypatch.setattr("memehound.sources.HTTP.get_json", null_pairs)
+    assert run(S.dex_token_pairs(["MINT-A"])) == {}
+    # DexScreener answers "no pairs" as null: a documented, valid empty
+    assert ledger.row("dex-pairs")["last_outcome"] == "empty"
+    assert ledger.row("dex-pairs")["last_success_age_s"] is not None
+
+
 def test_freshness_writes_live_only_in_the_merge_authority():
     """AST tripwire: every ``seen_at``/``_pair_market_seen_at`` attribute
     write in scanner.py and sources.py must live inside one of the named

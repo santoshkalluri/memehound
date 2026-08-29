@@ -94,21 +94,55 @@ def age_fmt(s: float | None) -> str:
 
 def gmgn_direct_row(data_dir: str, *, enabled: bool,
                     now: float | None = None) -> dict:
-    """Direct daemon GMGN health, based on its last successful provider call."""
+    """Direct daemon GMGN health, based on its last successful provider call.
+
+    The state verdict keys off last SUCCESS alone — an attempt is not
+    health. The row also carries the attempt/success/invalid split
+    (category 1C): ``last_attempt_age_s`` / ``last_success_age_s`` /
+    ``last_invalid_age_s``, the failure streak, the last outcome,
+    ``attempting`` (fresh attempts landing while success stays old — trying
+    but failing, never to be read as merely quiet), and ``due_age_s`` (how
+    overdue the next ATTEMPT is against the feed's normal cadence; 0 while
+    on schedule, None when never attempted).
+    """
     if not enabled:
+        # a disabled feed carries no health claims at all — the exact
+        # three-key shape is pinned (worst_state must read it as harmless)
         return {"name": "gmgn-dir", "age_s": None, "state": "off"}
     now = now or time.time()
+
+    def _age(stamp) -> float | None:
+        try:
+            stamp = float(stamp or 0.0)
+        except (TypeError, ValueError):
+            return None
+        return max(0.0, now - stamp) if stamp > 0 else None
+
+    age = attempt_age = invalid_age = None
+    failures = 0
+    last_outcome = ""
     try:
         with open(os.path.join(data_dir, "gmgn-spent.json"),
                   encoding="utf-8") as fh:
             payload = json.load(fh)
-        last_ok = float(payload.get("last_ok") or 0.0)
-        age = max(0.0, now - last_ok) if last_ok > 0 else None
+        age = _age(payload.get("last_ok"))
+        attempt_age = _age(payload.get("last_attempt"))
+        invalid_age = _age(payload.get("last_invalid"))
+        failures = max(0, int(payload.get("consecutive_failures") or 0))
+        last_outcome = str(payload.get("last_outcome") or "")
     except (OSError, TypeError, ValueError, json.JSONDecodeError):
-        age = None
+        pass
     state = ("down" if age is None or age > GMGN_WARN_S
              else "stale" if age > GMGN_OK_S else "ok")
-    return {"name": "gmgn-dir", "age_s": age, "state": state}
+    attempting = (state != "ok" and attempt_age is not None
+                  and attempt_age <= GMGN_OK_S)
+    due_age = (None if attempt_age is None
+               else max(0.0, attempt_age - GMGN_OK_S))
+    return {"name": "gmgn-dir", "age_s": age, "state": state,
+            "last_attempt_age_s": attempt_age, "last_success_age_s": age,
+            "last_invalid_age_s": invalid_age,
+            "consecutive_failures": failures, "last_outcome": last_outcome,
+            "attempting": attempting, "due_age_s": due_age}
 
 
 def source_rows(data_dir: str, now: float | None = None, *,

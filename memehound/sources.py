@@ -17,6 +17,12 @@ from contextlib import suppress
 from datetime import datetime
 
 from . import gmgn_budget, gmgn_cache, gmgn_meter, jupiter_meter
+from .discovery_contract import (
+    SourceLedger,
+    SourceOutcome,
+    SourceResult,
+    payload_outcome,
+)
 from .http import HTTP
 from .jupiter_priority import (
     DEVELOPER,
@@ -354,6 +360,43 @@ def _first(*values):
     return None
 
 
+# One row per discovery feed: attempt/success/invalid separation for the
+# daemon's own dashboard (category 1C). In-process only — the passive pulse
+# keeps reading published files.
+SOURCE_LEDGER = SourceLedger()
+
+
+def _http_rows(source: str, res, key: str | None = None) -> list:
+    """Rows from one discovery HTTP list response, health-classified.
+
+    ``key`` names the container ("pairs", "data"); ``None`` means the
+    response itself must be the list. No response is TRANSIENT (the provider
+    never decided); an HTTP-200 body of the wrong shape is INVALID, never a
+    quiet empty; an explicit null container is the provider's documented
+    "nothing found" and counts as a valid EMPTY. Callers always receive a
+    list — the degrade-to-empty contract is unchanged.
+    """
+    at = time.time()
+    if res is None:
+        SOURCE_LEDGER.note(source, SourceOutcome.TRANSIENT, at=at,
+                           error_code="no-response")
+        return []
+    rows = res if key is None else (
+        res.get(key) if isinstance(res, dict) else None)
+    if rows is None and key is not None and isinstance(res, dict) \
+            and key in res:
+        SOURCE_LEDGER.note(source, SourceOutcome.EMPTY, at=at)
+        return []
+    if not isinstance(rows, list):
+        SOURCE_LEDGER.note(source, SourceOutcome.INVALID, at=at,
+                           error_code="malformed-body")
+        return []
+    SOURCE_LEDGER.note(
+        source,
+        SourceOutcome.SUCCESS if rows else SourceOutcome.EMPTY, at=at)
+    return rows
+
+
 def _json_from_stdout(text: str):
     text = (text or "").strip()
     if not text:
@@ -375,7 +418,8 @@ def _json_from_stdout(text: str):
 
 async def dex_profile_mints() -> list[str]:
     """Latest paid token profiles — teams spending on visibility."""
-    rows = await HTTP.get_json(f"{DEX}/token-profiles/latest/v1") or []
+    rows = _http_rows("dex-profiles",
+                      await HTTP.get_json(f"{DEX}/token-profiles/latest/v1"))
     return [r["tokenAddress"] for r in rows
             if isinstance(r, dict) and r.get("chainId") == "solana"
             and r.get("tokenAddress")]
@@ -383,7 +427,8 @@ async def dex_profile_mints() -> list[str]:
 
 async def dex_boosted_mints() -> dict[str, int]:
     """Actively boosted tokens -> boost units bought."""
-    rows = await HTTP.get_json(f"{DEX}/token-boosts/latest/v1") or []
+    rows = _http_rows("dex-boosts",
+                      await HTTP.get_json(f"{DEX}/token-boosts/latest/v1"))
     return {r["tokenAddress"]: int(_f(r.get("totalAmount"), 0)) for r in rows
             if isinstance(r, dict) and r.get("chainId") == "solana"
             and r.get("tokenAddress")}
@@ -459,7 +504,9 @@ async def dex_token_pairs(mints: list[str]) -> dict[str, dict]:
     urls = [f"{DEX}/latest/dex/tokens/{','.join(batch)}"
             for batch in batches if batch]
     for res in await asyncio.gather(*(HTTP.get_json(url) for url in urls)):
-        for p in (res or {}).get("pairs") or []:
+        for p in _http_rows("dex-pairs", res, "pairs"):
+            if not isinstance(p, dict):
+                continue
             mint = (p.get("baseToken") or {}).get("address")
             if not mint or p.get("chainId") != "solana":
                 continue
@@ -484,7 +531,9 @@ async def gecko_pools(kind: str = "new_pools") -> dict[str, dict]:
     """kind: new_pools | trending_pools. Returns mint -> partial Token fields."""
     res = await HTTP.get_json(f"{GECKO}/networks/solana/{kind}?page=1")
     out: dict[str, dict] = {}
-    for row in (res or {}).get("data") or []:
+    for row in _http_rows(f"gecko-{kind}", res, "data"):
+        if not isinstance(row, dict):
+            continue
         a = row.get("attributes") or {}
         rel = row.get("relationships") or {}
         base = ((rel.get("base_token") or {}).get("data") or {}).get("id") or ""
@@ -573,9 +622,19 @@ async def _gmgn_config_ok() -> bool:
     return _gmgn_ready[1]
 
 
-async def _gmgn_json(args: list[str], timeout: float = 25.0):
+async def _gmgn_call(args: list[str], timeout: float = 25.0) -> SourceResult:
+    """One GMGN CLI invocation as a typed SourceResult.
+
+    Exit zero proves only that the CLI process returned; SUCCESS/EMPTY
+    require output parsed into the expected success shape. Raw provider
+    text (stdout/stderr can reflect access tokens) never leaves this frame:
+    error codes are classified constants, and only the rate-limit parser
+    reads the raw message.
+    """
+    attempted = time.time()
     if not await _gmgn_config_ok():
-        return None
+        return SourceResult(SourceOutcome.REJECTED, None, attempted,
+                            time.time(), "unavailable")
     cmd = [GMGN_CLI, *args]
     if "--raw" not in cmd:
         cmd.append("--raw")
@@ -589,14 +648,16 @@ async def _gmgn_json(args: list[str], timeout: float = 25.0):
                 # may_flush=False: no disk write while _gmgn_cli_sem is held.
                 gmgn_meter.record(args, "skipped_backoff", weight,
                                   may_flush=False)
-                return None
+                return SourceResult(SourceOutcome.REJECTED, None, attempted,
+                                    time.time(), "backoff")
             if gmgn_budget.should_refuse():
                 # fleet-wide daily ceiling (bot + walletminer combined).
                 # Miner hits its lower ceiling first; the bot only refuses at
                 # the day ceiling, where safety falls back to gmgn_cache.
                 gmgn_meter.record(args, "skipped_budget", weight,
                                   may_flush=False)
-                return None
+                return SourceResult(SourceOutcome.REJECTED, None, attempted,
+                                    time.time(), "budget")
             await _gmgn_wait_for_budget(weight)
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -607,27 +668,47 @@ async def _gmgn_json(args: list[str], timeout: float = 25.0):
             out, err = await _communicate_or_kill(proc, timeout)
     except asyncio.TimeoutError:
         gmgn_meter.record(args, "timeout", weight)
-        return None
+        return SourceResult(SourceOutcome.TRANSIENT, None, attempted,
+                            time.time(), "timeout")
     except OSError:
         gmgn_meter.record(args, "error", weight)
-        return None
+        return SourceResult(SourceOutcome.TRANSIENT, None, attempted,
+                            time.time(), "transport")
+    received = time.time()
     if proc.returncode != 0:
         msg = (err + b"\n" + out).decode("utf-8", "replace")
         was = _gmgn_backoff_until
         _gmgn_note_rate_limit(msg)
         # The only 429 signal this code actually has: _gmgn_note_rate_limit
         # pushed the backoff out. Everything else is an undifferentiated
-        # non-zero exit — do not invent finer categories than that.
-        gmgn_meter.record(
-            args, "rate_limited" if _gmgn_backoff_until > was else "failed",
-            weight)
-        return None
+        # non-zero exit — do not invent finer categories than that. Either
+        # way the provider never decided: unknown stays unknown.
+        rate_limited = _gmgn_backoff_until > was
+        gmgn_meter.record(args, "rate_limited" if rate_limited else "failed",
+                          weight)
+        return SourceResult(
+            SourceOutcome.TRANSIENT, None, attempted, received,
+            "rate-limited" if rate_limited else f"exit-{proc.returncode}")
     parsed = _json_from_stdout(out.decode("utf-8", "replace"))
-    # Exit zero proves only that the CLI process returned. Liveness requires a
-    # parseable provider response; otherwise garbage stdout paints the feed
-    # green while every caller receives None.
-    gmgn_meter.record(args, "ok" if parsed is not None else "failed", weight)
-    return parsed
+    outcome, code = payload_outcome(parsed)
+    if outcome in (SourceOutcome.SUCCESS, SourceOutcome.EMPTY):
+        gmgn_meter.record(args, "ok", weight)
+        return SourceResult(outcome, parsed, attempted, received)
+    # completed-but-invalid: exit-zero garbage, wrong top-level type, error
+    # envelope, or a success envelope with its data container missing. The
+    # meter counts it as "failed" (historical vocabulary) with a separate
+    # invalid stamp; callers receive None, exactly as for any other failure.
+    gmgn_meter.record(args, "invalid", weight)
+    return SourceResult(SourceOutcome.INVALID, None, attempted, received,
+                        code or "invalid")
+
+
+async def _gmgn_json(args: list[str], timeout: float = 25.0):
+    result = await _gmgn_call(args, timeout)
+    if result.error_code != "unavailable":
+        # an unconfigured/absent CLI is a disabled feed, not an attempt
+        SOURCE_LEDGER.note("gmgn", result)
+    return result.value if result.ok else None
 
 
 def _gmgn_on(gcfg) -> bool:

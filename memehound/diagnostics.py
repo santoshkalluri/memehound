@@ -288,6 +288,25 @@ def passive_snapshot(cfg, app, radar_meta: dict | None, *,
             "WARN" if (cap_all and spent_all >= cap_all) else "OK",
             " · ".join(parts)))
 
+    # discovery feed truth (category 1C): the in-process source ledger's
+    # attempt/success/invalid split, one fragment per feed. Absent until the
+    # first attempt — this snapshot never invents health.
+    ledger_rows = S.SOURCE_LEDGER.rows(now)
+    if ledger_rows:
+        parts = []
+        status = "OK"
+        for row in ledger_rows:
+            outcome = row["last_outcome"] or "?"
+            fragment = f"{row['source']} {outcome}"
+            failures = row["consecutive_failures"]
+            if failures > 1:
+                fragment += f" x{failures}"
+            parts.append(fragment)
+            if outcome in ("invalid", "transient") and failures >= 2:
+                status = "WARN"
+        rows.append(DiagnosticRow("providers", "discovery feeds", status,
+                                  " · ".join(parts)))
+
     if active_rows:
         rows.extend(active_rows)
     else:
@@ -390,5 +409,17 @@ async def _probe_gmgn(cfg, timeout_s: float, now: float) -> DiagnosticRow:
     if live["state"] == "ok":
         return DiagnosticRow("providers", "gmgn", "OK",
                              f"daemon success {age} ago")
-    return DiagnosticRow("providers", "gmgn", "WARN",
-                         f"daemon feed {live['state']}; last success {age} ago")
+    # not ok: say what IS happening, not just how old the last success is —
+    # a fresh attempt ending invalid is a different disease from silence
+    detail = f"daemon feed {live['state']}; last success {age} ago"
+    attempt_age = live.get("last_attempt_age_s")
+    if attempt_age is not None:
+        detail += f", last attempt {age_fmt(attempt_age)} ago"
+        outcome = live.get("last_outcome") or ""
+        failures = int(live.get("consecutive_failures") or 0)
+        if outcome and outcome != "ok":
+            detail += f" ({outcome}"
+            if failures > 1:
+                detail += f" x{failures}"
+            detail += ")"
+    return DiagnosticRow("providers", "gmgn", "WARN", detail)

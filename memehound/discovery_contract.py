@@ -26,6 +26,7 @@ or trading dependencies.
 from __future__ import annotations
 
 import math
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
@@ -231,3 +232,104 @@ def error_envelope_code(payload) -> str:
     if payload.get("error"):
         return "error"
     return ""
+
+
+# Keys under which providers ship their row container. GMGN's CLI envelopes
+# use "data"; several routes answer bare lists or {"rank"/"list"/...} maps.
+_PAYLOAD_CONTAINER_KEYS = ("data", "rank", "list", "items", "tokens")
+
+
+def payload_outcome(payload) -> tuple[SourceOutcome, str]:
+    """Classify one parsed provider payload into (outcome, error_code).
+
+    The expected success shapes are a list of rows, a mapping carrying a row
+    container, or a plain non-envelope mapping that IS the payload. A JSON
+    null, a bare scalar, an error envelope, a success envelope with its data
+    container missing, and a non-container data value are all
+    completed-but-INVALID — never success, never unknown. An explicitly
+    null/empty container is a documented valid EMPTY result.
+    """
+    if payload is None:
+        return SourceOutcome.INVALID, "unparseable"
+    if isinstance(payload, list):
+        return (SourceOutcome.SUCCESS if payload
+                else SourceOutcome.EMPTY), ""
+    if isinstance(payload, Mapping):
+        code = error_envelope_code(payload)
+        if code:
+            return SourceOutcome.INVALID, f"error-envelope-{code}"
+        for key in _PAYLOAD_CONTAINER_KEYS:
+            if key in payload:
+                value = payload[key]
+                if value is None:
+                    return SourceOutcome.EMPTY, ""
+                if isinstance(value, (list, Mapping)):
+                    return (SourceOutcome.SUCCESS if value
+                            else SourceOutcome.EMPTY), ""
+                return SourceOutcome.INVALID, "malformed-data"
+        if "code" in payload or "msg" in payload:
+            # a success envelope that never shipped its data container
+            return SourceOutcome.INVALID, "missing-data"
+        return (SourceOutcome.SUCCESS if payload
+                else SourceOutcome.EMPTY), ""
+    return SourceOutcome.INVALID, "wrong-top-level-type"
+
+
+class SourceLedger:
+    """In-process attempt/success/invalid separation, one row per source.
+
+    Liveness truth for discovery feeds: ``last_attempt`` advances for every
+    completed or transient call, ``last_success`` only for a parsed valid
+    (possibly empty) response, ``last_invalid`` for completed-but-malformed
+    output. REJECTED results (backoff/budget suppressions) are not attempts
+    and touch nothing. Error codes stored here are classified constants,
+    never raw provider text — reflected secrets cannot survive into health.
+    """
+
+    def __init__(self):
+        self._rows: dict[str, dict] = {}
+
+    def note(self, source: str, outcome, at: float | None = None,
+             error_code: str = "") -> None:
+        if isinstance(outcome, SourceResult):
+            error_code = error_code or outcome.error_code
+            at = outcome.received_at if at is None else at
+            outcome = outcome.outcome
+        if outcome is SourceOutcome.REJECTED:
+            return
+        at = time.time() if at is None else float(at)
+        row = self._rows.setdefault(str(source), {
+            "last_attempt": 0.0, "last_success": 0.0, "last_invalid": 0.0,
+            "consecutive_failures": 0, "last_outcome": "",
+            "last_error_code": "",
+        })
+        row["last_attempt"] = max(row["last_attempt"], at)
+        row["last_outcome"] = outcome.value
+        row["last_error_code"] = str(error_code)[:64]
+        if outcome in (SourceOutcome.SUCCESS, SourceOutcome.EMPTY):
+            row["last_success"] = max(row["last_success"], at)
+            row["consecutive_failures"] = 0
+        else:
+            if outcome is SourceOutcome.INVALID:
+                row["last_invalid"] = max(row["last_invalid"], at)
+            row["consecutive_failures"] += 1
+
+    @staticmethod
+    def _age(now: float, stamp: float) -> float | None:
+        return max(0.0, now - stamp) if stamp > 0 else None
+
+    def row(self, source: str, now: float | None = None) -> dict:
+        now = time.time() if now is None else float(now)
+        raw = self._rows.get(str(source)) or {}
+        return {
+            "source": str(source),
+            "last_attempt_age_s": self._age(now, raw.get("last_attempt", 0.0)),
+            "last_success_age_s": self._age(now, raw.get("last_success", 0.0)),
+            "last_invalid_age_s": self._age(now, raw.get("last_invalid", 0.0)),
+            "consecutive_failures": int(raw.get("consecutive_failures", 0)),
+            "last_outcome": raw.get("last_outcome", ""),
+            "last_error_code": raw.get("last_error_code", ""),
+        }
+
+    def rows(self, now: float | None = None) -> list[dict]:
+        return [self.row(source, now) for source in sorted(self._rows)]

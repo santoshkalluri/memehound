@@ -143,3 +143,77 @@ def test_dir_size_cached_within_ttl_recomputed_after(tmp_path):
     assert d._dir_size(str(tmp_path), now=1000.0 + d._DIR_SIZE_TTL_S - 1) == 100
     # past the TTL: re-walked, new file counted
     assert d._dir_size(str(tmp_path), now=1000.0 + d._DIR_SIZE_TTL_S + 1) == 150
+
+
+def test_gmgn_probe_details_attempt_and_invalid_when_unhealthy(tmp_path, cfg,
+                                                               monkeypatch):
+    """Category 1C: when the daemon feed is not ok the probe must say what
+    IS happening — fresh attempts ending invalid — not just how old the
+    last success is."""
+    import json
+
+    from memehound import diagnostics
+
+    now = 20_000.0
+    cfg._d["data_dir"] = str(tmp_path)
+    cfg.gmgn._d["enabled"] = True
+    (tmp_path / "gmgn-spent.json").write_text(json.dumps({
+        "last_ok": now - 700,
+        "last_attempt": now - 3,
+        "last_invalid": now - 3,
+        "consecutive_failures": 12,
+        "last_outcome": "invalid",
+    }))
+
+    async def interactive_false_green():
+        raise AssertionError("diagnostics must not probe the interactive PATH")
+
+    monkeypatch.setattr("memehound.diagnostics.S._gmgn_config_ok",
+                        interactive_false_green)
+    row = run(diagnostics._probe_gmgn(cfg, timeout_s=0.1, now=now))
+
+    assert row.status == "WARN"
+    assert "12m" in row.detail          # last success age
+    assert "attempt" in row.detail      # attempts are landing…
+    assert "invalid" in row.detail      # …and ending invalid
+
+
+def test_passive_snapshot_reports_discovery_source_ledger(cfg, monkeypatch):
+    """The daemon's own dashboard shows the per-source attempt/success/
+    invalid split for the discovery HTTP feeds."""
+    import time as _time
+
+    from memehound import sources as S
+    from memehound.diagnostics import passive_snapshot
+    from memehound.discovery_contract import SourceLedger, SourceOutcome
+
+    ledger = SourceLedger()
+    now = _time.time()
+    ledger.note("dex-pairs", SourceOutcome.SUCCESS, at=now - 5)
+    ledger.note("gecko-new_pools", SourceOutcome.INVALID, at=now - 3,
+                error_code="malformed-body")
+    ledger.note("gecko-new_pools", SourceOutcome.INVALID, at=now - 2,
+                error_code="malformed-body")
+    monkeypatch.setattr(S, "SOURCE_LEDGER", ledger)
+
+    app = SimpleNamespace(tracker=SimpleNamespace(wallets={}))
+    snapshot = passive_snapshot(cfg, app, {"t": now, "scans": 1,
+                                           "scan_s": 1.0}, now=now)
+    row = by_name(snapshot)["discovery feeds"]
+    assert "dex-pairs" in row.detail
+    assert "invalid" in row.detail
+    assert "gecko-new_pools" in row.detail
+    assert row.status == "WARN"         # a source is completing invalid
+
+
+def test_passive_snapshot_discovery_row_absent_before_any_attempt(
+        cfg, monkeypatch):
+    from memehound import sources as S
+    from memehound.diagnostics import passive_snapshot
+    from memehound.discovery_contract import SourceLedger
+
+    monkeypatch.setattr(S, "SOURCE_LEDGER", SourceLedger())
+    app = SimpleNamespace(tracker=SimpleNamespace(wallets={}))
+    snapshot = passive_snapshot(cfg, app, {"t": 100.0, "scans": 1,
+                                           "scan_s": 1.0}, now=110.0)
+    assert "discovery feeds" not in by_name(snapshot)

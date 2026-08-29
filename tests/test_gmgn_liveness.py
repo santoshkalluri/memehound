@@ -132,3 +132,82 @@ def test_diagnostics_reports_daemon_liveness_not_interactive_cli(tmp_path,
     assert row.status == "WARN"
     assert "daemon" in row.detail
     assert "12m" in row.detail
+
+
+def test_gmgn_direct_row_separates_attempt_success_and_invalid(tmp_path):
+    """Category 1C: the health row carries the attempt/success/invalid
+    split, the failure streak, the last outcome and how overdue the next
+    attempt is — never the single word "ok" standing in for all of them.
+    The state verdict still keys off last SUCCESS alone."""
+    from memehound.feedhealth import GMGN_OK_S, gmgn_direct_row
+
+    now = time.time()
+    path = tmp_path / "gmgn-spent.json"
+    path.write_text(json.dumps({
+        "day": time.gmtime(now).tm_yday,
+        "calls": 30,
+        "outcomes": {"ok": 10, "failed": 20},
+        "last_ok": now - 700,
+        "last_attempt": now - 2,
+        "last_invalid": now - 2,
+        "consecutive_failures": 9,
+        "last_outcome": "invalid",
+    }))
+
+    row = gmgn_direct_row(str(tmp_path), enabled=True, now=now)
+    assert row["state"] == "down"                 # success age rules state
+    assert 699 <= row["age_s"] <= 701
+    assert 1 <= row["last_attempt_age_s"] <= 3
+    assert 699 <= row["last_success_age_s"] <= 701
+    assert 1 <= row["last_invalid_age_s"] <= 3
+    assert row["consecutive_failures"] == 9
+    assert row["last_outcome"] == "invalid"
+    assert row["attempting"] is True              # trying but not succeeding
+    assert row["due_age_s"] == 0.0                # attempts are on schedule
+
+    idle = gmgn_direct_row(str(tmp_path), enabled=True,
+                           now=now + GMGN_OK_S + 100)
+    assert idle["due_age_s"] >= 100               # nobody even attempting
+
+
+def test_gmgn_direct_row_without_new_fields_stays_readable(tmp_path):
+    from memehound.feedhealth import gmgn_direct_row
+
+    now = time.time()
+    (tmp_path / "gmgn-spent.json").write_text(json.dumps({
+        "last_ok": now - 10,
+    }))
+    row = gmgn_direct_row(str(tmp_path), enabled=True, now=now)
+    assert row["state"] == "ok"
+    assert row["last_attempt_age_s"] is None
+    assert row["last_invalid_age_s"] is None
+    assert row["consecutive_failures"] == 0
+    assert row["attempting"] is False
+
+
+def test_pulse_sources_marks_attempting_but_failing_gmgn(tmp_path, cfg):
+    """The pulse SOURCES panel must not read as a quiet feed when the
+    daemon is attempting and failing: the age gets an '!' marker."""
+    import json as _json
+
+    from rich.console import Console
+
+    from memehound.pulse import _sources
+
+    now = time.time()
+    cfg._d["data_dir"] = str(tmp_path)
+    cfg.gmgn._d["enabled"] = True
+    (tmp_path / "gmgn-spent.json").write_text(_json.dumps({
+        "day": time.gmtime(now).tm_yday,
+        "last_ok": now - 700,
+        "last_attempt": now - 2,
+        "last_invalid": now - 2,
+        "consecutive_failures": 9,
+        "last_outcome": "invalid",
+    }))
+
+    console = Console(record=True, width=100)
+    console.print(_sources(str(tmp_path), cfg))
+    out = console.export_text()
+    assert "gmgn-dir" in out
+    assert "!" in out

@@ -613,3 +613,159 @@ def test_enricher_routes_honeypot_probe_to_candidate_organization(
 
     assert seen == [(FREE_CANDIDATES, "candidate_enrichment")]
     assert tok.roundtrip_pct == 98.0
+
+
+# --------------------------------------------------- category 1C: parse-true
+
+
+class _FakeProc:
+    def __init__(self, stdout=b"", stderr=b"", returncode=0):
+        self._stdout = stdout
+        self._stderr = stderr
+        self.returncode = returncode
+
+    async def communicate(self):
+        return self._stdout, self._stderr
+
+    def kill(self):
+        return None
+
+    async def wait(self):
+        return None
+
+
+def _gmgn_call_with(monkeypatch, stdout=b"", stderr=b"", returncode=0,
+                    args=("market", "trending")):
+    async def ready():
+        return True
+
+    async def no_wait(_weight):
+        return None
+
+    async def fake_exec(*_args, **_kwargs):
+        return _FakeProc(stdout, stderr, returncode)
+
+    monkeypatch.setattr(S, "_gmgn_config_ok", ready)
+    monkeypatch.setattr(S, "_gmgn_wait_for_budget", no_wait)
+    monkeypatch.setattr(S.gmgn_budget, "should_refuse", lambda: False)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    return asyncio.run(S._gmgn_json(list(args)))
+
+
+def test_gmgn_false_green_outputs_stay_invalid_not_successful(monkeypatch):
+    """Exit zero proves only that the CLI returned. Invalid JSON, a JSON
+    null, a wrong top-level type, an error envelope and a success envelope
+    with its required data missing are all completed-but-invalid: the
+    attempt clock advances, the success clock must not."""
+    from memehound import gmgn_meter
+
+    cases = [
+        (b"not-json-at-all", "unparseable"),
+        (b"null", "unparseable"),
+        (b'"just a string"', "wrong-top-level"),
+        (b"5", "wrong-top-level"),
+        (b'{"code":403,"msg":"denied"}', "error-envelope"),
+        (b'{"code":0,"msg":"success"}', "missing-data"),
+        (b'{"code":0,"data":"not-a-container"}', "malformed-data"),
+    ]
+    for n, (stdout, _why) in enumerate(cases, start=1):
+        assert _gmgn_call_with(monkeypatch, stdout=stdout) is None, stdout
+        snapshot = gmgn_meter.snapshot()
+        assert snapshot["outcomes"]["ok"] == 0, stdout
+        assert snapshot["outcomes"]["failed"] == n, stdout
+        assert snapshot["last_ok"] == 0, stdout
+        assert snapshot["last_invalid"] > 0, stdout
+        assert snapshot["last_outcome"] == "invalid", stdout
+        assert snapshot["consecutive_failures"] == n, stdout
+        assert snapshot["last_attempt"] > 0, stdout
+
+
+def test_gmgn_empty_success_still_advances_liveness(monkeypatch):
+    """A documented valid empty result IS success: the feed answered and
+    honestly had nothing. Both the bare list and the code-0 envelope with
+    an explicitly null/empty data container count."""
+    from memehound import gmgn_meter
+
+    assert _gmgn_call_with(monkeypatch, stdout=b"[]") == []
+    assert _gmgn_call_with(
+        monkeypatch, stdout=b'{"code":0,"data":[]}') == {"code": 0,
+                                                         "data": []}
+    assert _gmgn_call_with(
+        monkeypatch, stdout=b'{"code":0,"data":null}') == {"code": 0,
+                                                           "data": None}
+    snapshot = gmgn_meter.snapshot()
+    assert snapshot["outcomes"]["ok"] == 3
+    assert snapshot["last_ok"] > 0
+    assert snapshot["last_invalid"] == 0
+    assert snapshot["consecutive_failures"] == 0
+    assert snapshot["last_outcome"] == "ok"
+
+
+def test_gmgn_valid_parse_resets_consecutive_failures(monkeypatch):
+    from memehound import gmgn_meter
+
+    assert _gmgn_call_with(monkeypatch, stdout=b"garbage") is None
+    assert _gmgn_call_with(monkeypatch, stdout=b"more-garbage") is None
+    assert _gmgn_call_with(
+        monkeypatch, stdout=b'{"code":0,"data":[{"address":"M"}]}'
+    ) is not None
+    snapshot = gmgn_meter.snapshot()
+    assert snapshot["consecutive_failures"] == 0
+    assert snapshot["last_outcome"] == "ok"
+    assert snapshot["last_ok"] >= snapshot["last_invalid"] > 0
+
+
+def test_gmgn_transient_timeout_stays_unknown_not_invalid(monkeypatch):
+    """A timeout is the provider never deciding: it advances the attempt
+    clock and the failure streak but must not claim the output was
+    invalid — unknown stays unknown."""
+    from memehound import gmgn_meter
+
+    async def ready():
+        return True
+
+    async def no_wait(_weight):
+        return None
+
+    class HangingProc(_FakeProc):
+        async def communicate(self):
+            await asyncio.sleep(30)
+
+    async def fake_exec(*_args, **_kwargs):
+        return HangingProc()
+
+    monkeypatch.setattr(S, "_gmgn_config_ok", ready)
+    monkeypatch.setattr(S, "_gmgn_wait_for_budget", no_wait)
+    monkeypatch.setattr(S.gmgn_budget, "should_refuse", lambda: False)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+
+    assert asyncio.run(S._gmgn_json(["market", "trending"],
+                                    timeout=0.01)) is None
+    snapshot = gmgn_meter.snapshot()
+    assert snapshot["outcomes"]["timeout"] == 1
+    assert snapshot["last_ok"] == 0
+    assert snapshot["last_invalid"] == 0
+    assert snapshot["consecutive_failures"] == 1
+    assert snapshot["last_outcome"] == "timeout"
+
+
+def test_gmgn_reflected_secrets_never_reach_meter_state(monkeypatch,
+                                                        tmp_path):
+    """Server-reflected credentials in provider output must never survive
+    into the persisted meter state or any retained error text."""
+    from memehound import gmgn_meter
+
+    secret = "sk-live-REFLECTED-SECRET-42"
+    monkeypatch.setattr(S, "GMGN_KEY", secret)
+    stderr = (f"denied for key {secret}: HTTP 429 RATE_LIMIT "
+              f"~60s remaining").encode()
+    was_backoff = S._gmgn_backoff_until
+    try:
+        assert _gmgn_call_with(monkeypatch, stdout=b"", stderr=stderr,
+                               returncode=1) is None
+        gmgn_meter.flush()
+        state_text = (tmp_path / "gmgn-spent.json").read_text()
+        assert secret not in state_text
+        assert secret not in json.dumps(gmgn_meter.snapshot())
+    finally:
+        S._gmgn_backoff_until = was_backoff

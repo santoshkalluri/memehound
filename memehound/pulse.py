@@ -504,8 +504,12 @@ def _sources(data_dir: str, cfg, max_rows: int = 12) -> Panel:
            "down": Text("●", style="red"),
            "off": Text("·", style="dim")}
     for r in rows[:max(3, max_rows)]:
+        # "12m!" = last SUCCESS is 12m old while fresh attempts keep landing
+        # and failing — never to be read as a merely quiet feed (1C).
+        marker = "!" if r.get("attempting") else ""
         t.add_row(dot[r["state"]], Text(r["name"], style="bold"),
-                  Text(age_fmt(r["age_s"]), style="dim"))
+                  Text(age_fmt(r["age_s"]) + marker,
+                       style="yellow" if marker else "dim"))
     worst = worst_state(rows)
     style = {"ok": "green", "stale": "yellow", "down": "red"}[worst]
     gate_text, gate_style = v2gate_line(data_dir, cfg)
