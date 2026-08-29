@@ -1,0 +1,233 @@
+"""Typed discovery truth contracts: observations, merges, source results.
+
+Category 1C consolidation. Every market freshness, pair authority and source
+liveness claim in discovery must derive from validated evidence:
+
+- ``MarketObservation`` classifies one provider row: which fields are
+  canonical market claims, which are supporting metadata, and whether the row
+  carries a usable market anchor at all. Rank-only zeros, bool-as-number
+  garbage, non-finite values and malformed pair identities are stripped here,
+  before any merge can see them.
+- ``MarketAuthority`` is the ceiling a SOURCE has earned. Dex/Gecko pair
+  sources are canonical pair authorities; GMGN is market evidence that may
+  refresh fields under guard but never pair trust; every unknown provider
+  (Fomo included) defaults to evidence-only and cannot touch canonical
+  market fields (Fomo compatibility contract).
+- ``SourceResult``/``SourceOutcome`` type one provider call: exit status or
+  HTTP 200 alone is never success — only output parsed into the expected
+  shape is (the exit-0-garbage lesson).
+- ``MergeResult`` is the single merge authority's receipt: only
+  ``market_applied`` with a non-null ``observed_at`` may advance market
+  freshness, price history or claim acknowledgement.
+
+This module holds types and validation only — no scanner, provider, network
+or trading dependencies.
+"""
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping
+from dataclasses import dataclass
+from enum import Enum
+from types import MappingProxyType
+from typing import Generic, TypeVar
+
+T = TypeVar("T")
+
+# Canonical pair-market claims. Anything outside this set is supporting
+# metadata (rank, social, security, provenance) and can never refresh
+# price/liquidity/volume age. scanner.py imports this as its authority split.
+PAIR_MARKET_FIELDS = frozenset({
+    "price_usd", "liquidity_usd", "fdv", "market_cap_usd",
+    "vol_m5", "vol_h1", "vol_h24",
+    "buys_m5", "sells_m5", "buys_h1", "sells_h1",
+    "chg_m5", "chg_m30", "chg_h1", "chg_h24",
+    "pair_created_ms", "pair_address", "dex",
+})
+# The subset whose finite positive value makes a row a CURRENT market
+# observation (mirrors the scanner's freshness rule, bool/NaN-proofed).
+_ANCHOR_FIELDS = ("price_usd", "liquidity_usd", "fdv", "market_cap_usd")
+_IDENTITY_FIELDS = ("pair_address", "dex")
+
+
+class MarketAuthority(Enum):
+    """How far one observation's market claims are allowed to reach."""
+
+    CANONICAL_PAIR = "canonical-pair"    # may set pair identity and trust
+    MARKET_EVIDENCE = "market-evidence"  # market fields under guard, no trust
+    EVIDENCE_ONLY = "evidence-only"      # metadata/provenance only
+
+
+class SourceOutcome(Enum):
+    """The parsed truth of one provider call."""
+
+    SUCCESS = "success"      # parsed into the expected success shape
+    EMPTY = "empty"          # valid response, genuinely nothing to report
+    INVALID = "invalid"      # completed but malformed/error envelope
+    TRANSIENT = "transient"  # timeout/429/5xx/transport: provider never decided
+    REJECTED = "rejected"    # refused before the request (budget, backoff)
+
+
+# Sources whose pair rows are canonical: they alone may establish pair trust.
+_CANONICAL_SOURCE_ROOTS = frozenset({"dex", "gecko", "manual"})
+# Sources granted market-evidence authority: fields may refresh under guard,
+# pair identity is never trusted from them.
+_MARKET_EVIDENCE_SOURCE_ROOTS = frozenset({"gmgn"})
+
+
+def source_authority_ceiling(source: str) -> MarketAuthority:
+    """The maximum authority a source name has earned. Unknown providers —
+    Fomo and every future adapter — default to evidence-only."""
+    root = str(source or "").lower()
+    for separator in (":", "-", "."):
+        root = root.split(separator, 1)[0]
+    if root in _CANONICAL_SOURCE_ROOTS:
+        return MarketAuthority.CANONICAL_PAIR
+    if root in _MARKET_EVIDENCE_SOURCE_ROOTS:
+        return MarketAuthority.MARKET_EVIDENCE
+    return MarketAuthority.EVIDENCE_ONLY
+
+
+def _finite(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) \
+        and math.isfinite(value)
+
+
+def _require_finite(name: str, value: float) -> float:
+    if not _finite(value):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    return float(value)
+
+
+def _valid_market_value(key: str, value) -> bool:
+    """True when one canonical market field carries a usable typed value.
+
+    Bool-as-number, non-finite numbers and malformed pair identity are
+    rejected here so no merge downstream can ever see them.
+    """
+    if key in _IDENTITY_FIELDS:
+        return isinstance(value, str)
+    if key == "pair_created_ms":
+        return _finite(value) and value >= 0
+    return _finite(value)
+
+
+def has_market_anchor(fields: Mapping) -> bool:
+    """True only when a row carries a CURRENT market anchor: a non-empty
+    pair identity or a finite positive valuation. Zeros, bools, NaN and
+    infinities are metadata noise, not evidence that an old price is
+    current."""
+    for key in _IDENTITY_FIELDS:
+        value = fields.get(key)
+        if isinstance(value, str) and value:
+            return True
+    for key in _ANCHOR_FIELDS:
+        value = fields.get(key)
+        if _finite(value) and value > 0:
+            return True
+    return False
+
+
+@dataclass(frozen=True)
+class MarketObservation:
+    """One validated provider row, split by authority.
+
+    ``market_fields`` are the canonical pair-market claims that survived
+    validation; ``supporting_fields`` is everything else. For evidence-only
+    sources the canonical field names are quarantined: they stay visible in
+    ``market_fields`` for audit but the merge authority refuses them, and
+    they never leak into ``supporting_fields``.
+    """
+
+    source: str
+    pair_address: str
+    market_fields: Mapping
+    supporting_fields: Mapping
+    provider_at: float | None
+    received_at: float
+    authority: MarketAuthority
+    has_market_anchor: bool
+
+    @classmethod
+    def build(cls, *, source: str, received_at: float, fields: Mapping,
+              provider_at: float | None = None) -> "MarketObservation":
+        received = _require_finite("received_at", received_at)
+        if provider_at is not None and (
+                not _finite(provider_at) or provider_at < 0):
+            provider_at = None       # a garbage provider stamp is no stamp
+        market: dict = {}
+        supporting: dict = {}
+        for key, value in dict(fields or {}).items():
+            key = str(key)
+            if key in PAIR_MARKET_FIELDS:
+                if _valid_market_value(key, value):
+                    market[key] = value
+                continue             # malformed canonical values are dropped
+            supporting[key] = value
+        anchor = has_market_anchor(market)
+        ceiling = source_authority_ceiling(source)
+        authority = ceiling if market else MarketAuthority.EVIDENCE_ONLY
+        return cls(
+            source=str(source or ""),
+            pair_address=str(market.get("pair_address") or ""),
+            market_fields=MappingProxyType(market),
+            supporting_fields=MappingProxyType(supporting),
+            provider_at=provider_at,
+            received_at=received,
+            authority=authority,
+            has_market_anchor=anchor,
+        )
+
+
+@dataclass(frozen=True)
+class SourceResult(Generic[T]):
+    """One provider call's typed outcome. ``attempted_at`` always advances a
+    source's attempt clock; only ``SUCCESS``/``EMPTY`` may advance its
+    success clock."""
+
+    outcome: SourceOutcome
+    value: T | None
+    attempted_at: float
+    received_at: float
+    error_code: str = ""
+
+    def __post_init__(self):
+        _require_finite("attempted_at", self.attempted_at)
+        _require_finite("received_at", self.received_at)
+
+    @property
+    def ok(self) -> bool:
+        return self.outcome in (SourceOutcome.SUCCESS, SourceOutcome.EMPTY)
+
+
+@dataclass(frozen=True)
+class MergeResult:
+    """Receipt from the single market-merge authority. Only
+    ``market_applied`` with a non-null ``observed_at`` may advance
+    ``_pair_market_seen_at``, ``Token.seen_at``, price history or claim
+    acknowledgement."""
+
+    supporting_applied: bool
+    market_applied: bool
+    pair_changed: bool
+    observed_at: float | None
+    rejected_reason: str = ""
+
+
+def error_envelope_code(payload) -> str:
+    """A provider error envelope's code, or "" for a success shape.
+
+    Many providers (GMGN CLI included) answer failures with exit 0 / HTTP 200
+    and the refusal inside the body: ``{"code": N, "msg": ...}`` with a
+    non-zero code, or an ``error`` key. Such a response parsed is still not a
+    success — treating it as one painted the feed green while every caller
+    received nothing.
+    """
+    if not isinstance(payload, Mapping):
+        return ""
+    code = payload.get("code")
+    if code is not None and str(code) not in ("0", ""):
+        return str(code)[:64]
+    if payload.get("error"):
+        return "error"
+    return ""
