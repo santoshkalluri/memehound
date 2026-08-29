@@ -658,6 +658,50 @@ def test_untrack_cancels_an_awaiting_listener_before_late_action(
     assert actions == []
 
 
+def test_wallets_behind_selects_only_cursors_predating_the_gap(cfg):
+    t = make(cfg)
+    for name in ("A", "B", "C"):
+        t.track(name)
+    gap_mono = 1000.0
+    t._wallet_polled_at.update({"A": 900.0, "B": 1100.0})
+    t._wallet_tracked_at["C"] = 950.0          # tracked, never polled
+    behind = t.wallets_behind(gap_mono)
+    assert set(behind) == {"A", "C"}           # B progressed during the gap
+
+
+def test_reconnect_catchup_preempts_next_slices_without_starving(cfg):
+    cfg.tracker._d["poll_floor_s"] = 3.0
+    cfg.tracker._d["fallback_poll_s"] = 6
+    t = make(cfg)
+    wallets = ["A", "B", "C", "D"]
+    for w in wallets:
+        t.track(w, priority=80)
+
+    assert t.next_poll_slice(wallets, ws_live=True) == ["A", "B"]
+    accepted = t.enqueue_gap_catchup(["D", "C"], {"disconnected_mono": 1.0})
+    assert accepted == 2
+    # the gap wallets ride the very next slice, in the order given, and the
+    # slice budget is unchanged (no starvation beyond the reported bound)
+    assert t.next_poll_slice(wallets, ws_live=True) == ["D", "C"]
+    # the cycle still completes: nothing was lost, nothing double-slotted
+    remaining = t.next_poll_slice(wallets, ws_live=True)
+    assert set(remaining) <= {"A", "B", "C", "D"}
+    observed = ["A", "B", "D", "C"] + remaining
+    while len(set(observed)) < len(wallets):
+        observed += t.next_poll_slice(wallets, ws_live=True)
+    assert set(observed) == set(wallets)
+
+
+def test_catchup_cap_and_membership_bound_the_urgent_slice(cfg):
+    t = make(cfg)
+    for name in ("A", "B", "C"):
+        t.track(name)
+    t.catchup_max = 2
+    accepted = t.enqueue_gap_catchup(["A", "B", "C", "GHOST"], {})
+    assert accepted == 2                       # capped, untracked ignored
+    assert "GHOST" not in t._catchup_pending
+
+
 def test_run_does_not_credit_old_generation_poll_to_retracked_wallet(cfg):
     started = asyncio.Event()
     release = asyncio.Event()

@@ -318,6 +318,199 @@ def test_acceptance_reconnect_is_transport_recovery_only(tmp_path):
     assert health["recovery_pending"] == 1     # connected never hides this
 
 
+# ------------------------------- Task 3: wallet cursors across restart
+
+
+def _scripted_rpc(chain):
+    """Newest-first signature chain with paging, recording tx fetches."""
+    class Rpc:
+        def __init__(self):
+            self.fetched = []
+            self.chain = list(chain)
+
+        async def signatures(self, _addr, limit=25, before=None):
+            start = self.chain.index(before) + 1 if before else 0
+            return [{"signature": sig, "err": None, "blockTime": 1000 - i}
+                    for i, sig in enumerate(self.chain[start:start + limit],
+                                            start=start)]
+
+        async def transaction(self, sig):
+            self.fetched.append(sig)
+            return {"transaction": "ok"}
+
+    return Rpc()
+
+
+def _offline_tracker(cfg, rpc, monkeypatch, store=None):
+    from memehound import tracker as tracker_mod
+    from memehound.tracker import Tracker
+
+    async def sol_price():
+        return 100.0
+
+    monkeypatch.setattr(tracker_mod.S, "sol_price", sol_price)
+    monkeypatch.setattr(tracker_mod, "parse_swaps", lambda *_args: [])
+    tracker = Tracker(cfg, rpc)
+    tracker.cursor_store = store
+    return tracker
+
+
+def run_coro(coro):
+    import asyncio
+    return asyncio.run(coro)
+
+
+def test_acceptance_restart_persists_wallet_cursors(cfg, tmp_path,
+                                                    monkeypatch):
+    """Owner acceptance: restart persistence.
+
+    A poll-committed cursor survives the process: a brand-new Tracker on a
+    fresh boot restores it at track() time instead of baselining at latest
+    — the downtime span stays owed."""
+    from memehound.wallet_cursor_store import WalletCursorStore
+
+    path = str(tmp_path / "wallet-cursors.json")
+    rpc = _scripted_rpc(["OLD"])
+    store = WalletCursorStore(path)
+    first = _offline_tracker(cfg, rpc, monkeypatch, store)
+    first.track("W")
+    run_coro(first.poll_wallet("W"))               # baselines at OLD
+    assert first.cursor["W"] == "OLD"
+    store.flush(force=True)
+    del first                                      # the process is gone
+
+    second = _offline_tracker(cfg, rpc, monkeypatch,
+                              WalletCursorStore(path))
+    second.track("W")
+    assert second.cursor["W"] == "OLD"             # restored, not baselined
+
+
+def test_acceptance_cursor_replay_is_exact_after_restart(cfg, tmp_path,
+                                                         monkeypatch):
+    """Owner acceptance: cursor replay exactness.
+
+    With cursor OLD durable and 31 transactions landed while the daemon was
+    down, the restarted tracker replays exactly N0..N30, oldest first, no
+    skips, no duplicates, and only then advances the durable cursor."""
+    from memehound.wallet_cursor_store import WalletCursorStore
+
+    path = str(tmp_path / "wallet-cursors.json")
+    store = WalletCursorStore(path)
+    store.note("W", "OLD", at=time.time() - 60)
+    store.flush(force=True)
+
+    rpc = _scripted_rpc([f"N{i}" for i in reversed(range(31))] + ["OLD"])
+    tracker = _offline_tracker(cfg, rpc, monkeypatch,
+                               WalletCursorStore(path))
+    tracker.track("W")
+    for _ in range(10):
+        run_coro(tracker.poll_wallet("W"))
+
+    assert rpc.fetched == [f"N{i}" for i in range(31)]     # exact + ordered
+    assert tracker.cursor["W"] == "N30"
+    tracker.cursor_store.flush(force=True)
+    assert WalletCursorStore(path).restore("W")["sig"] == "N30"
+
+
+def test_acceptance_duplicate_signatures_process_once(cfg, monkeypatch):
+    """Owner acceptance: duplicate-signature idempotence.
+
+    The same signature arriving through the fast path and again through the
+    replay walker is fetched and emitted exactly once."""
+    from memehound import tracker as tracker_mod
+
+    rpc = _scripted_rpc(["NEW", "OLD"])
+    tracker = _offline_tracker(cfg, rpc, monkeypatch)
+    monkeypatch.setattr(tracker_mod, "parse_swaps", lambda *_args: [{
+        "side": "BUY", "mint": "M", "token_amount": 1.0,
+        "sol_amount": 1.0, "ts": 1.0}])
+    tracker.track("W")
+    tracker.cursor["W"] = "OLD"
+
+    run_coro(tracker.process_sig("W", "NEW"))      # fast path first
+    for _ in range(3):
+        run_coro(tracker.poll_wallet("W"))         # replay walker second
+
+    assert rpc.fetched == ["NEW"]                  # one fetch
+    assert [event.sig for event in tracker.feed] == ["NEW"]   # one emit
+    assert tracker.cursor["W"] == "NEW"
+
+
+def test_untrack_retrack_cannot_consume_prior_cursor_obligation(
+        cfg, tmp_path, monkeypatch):
+    """A re-tracked wallet is a NEW ownership generation: the prior owner's
+    durable cursor is forgotten at untrack, and the fresh generation
+    baselines instead of replaying the old owner's span."""
+    from memehound.wallet_cursor_store import WalletCursorStore
+
+    path = str(tmp_path / "wallet-cursors.json")
+    store = WalletCursorStore(path)
+    rpc = _scripted_rpc(["OLD"])
+    tracker = _offline_tracker(cfg, rpc, monkeypatch, store)
+    tracker.track("W")
+    run_coro(tracker.poll_wallet("W"))
+    assert store.restore("W")["sig"] == "OLD"
+
+    tracker.untrack("W")
+    assert store.restore("W") is None              # obligation died with it
+    tracker.track("W")
+    assert "W" not in tracker.cursor               # baselines fresh
+
+
+def test_ancient_stored_cursor_is_skipped_and_recorded(cfg, tmp_path,
+                                                       monkeypatch):
+    """A stored cursor older than the wallet lane's maximum gap age is NOT
+    replayed — arbitrary history must not flood the walker — and the skip
+    is recorded for the ledger to mark irrecoverable, never faked."""
+    from memehound.wallet_cursor_store import WalletCursorStore
+
+    path = str(tmp_path / "wallet-cursors.json")
+    store = WalletCursorStore(path)
+    store.note("W", "ANCIENT", at=time.time() - 8 * 3600)
+    store.flush(force=True)
+
+    tracker = _offline_tracker(cfg, _scripted_rpc(["LATEST"]), monkeypatch,
+                               WalletCursorStore(path))
+    tracker.cursor_max_age_s = 6 * 3600
+    tracker.track("W")
+    assert "W" not in tracker.cursor
+    assert [row[0] for row in tracker.cursor_restore_skipped] == ["W"]
+    assert tracker.cursor_restore_skipped[0][1] >= 7 * 3600
+
+
+def test_failed_checkpoint_freezes_durable_advancement(tmp_path,
+                                                       monkeypatch):
+    """A write failure keeps the file at its last good truth and the rows
+    dirty for retry — restart replays from further back, never claims
+    durability it does not have."""
+    import os as os_module
+
+    from memehound.wallet_cursor_store import WalletCursorStore
+
+    path = str(tmp_path / "wallet-cursors.json")
+    store = WalletCursorStore(path)
+    store.note("W", "FIRST")
+    assert store.flush(force=True)
+
+    real_replace = os_module.replace
+    fail = {"on": True}
+
+    def flaky(src, dst):
+        if fail["on"] and dst.endswith("wallet-cursors.json"):
+            raise OSError("disk full")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr("memehound.wallet_cursor_store.os.replace", flaky)
+    store.note("W", "SECOND")
+    assert not store.flush(force=True)             # frozen, counted
+    assert store.failed_flushes >= 1
+    assert WalletCursorStore(path).restore("W")["sig"] == "FIRST"
+
+    fail["on"] = False
+    assert store.flush(force=True)                 # retry succeeds
+    assert WalletCursorStore(path).restore("W")["sig"] == "SECOND"
+
+
 def test_persist_failure_keeps_serving_in_memory(tmp_path, monkeypatch):
     """A failed checkpoint must not take the ledger down with it: rows stay
     correct in memory, and the next successful save writes them."""

@@ -70,8 +70,20 @@ class Tracker:
         self._generation_counter = 0
         self._poll_gap_before: dict[str, str] = {}
         self._poll_gap_latest: dict[str, str] = {}
+        self._poll_gap_latest_bt: dict[str, float | None] = {}
         self._poll_gap_rows: dict[str, OrderedDict[str, None]] = {}
         self._poll_gap_ready: set[str] = set()
+        # durable wallet cursors + reconnect catch-up (category 1D task 3).
+        # cursor_store None = both lanes off, byte-for-byte legacy. The app
+        # attaches a WalletCursorStore under recovery.wallet_cursor_persist;
+        # enqueue_gap_catchup only ever runs under
+        # recovery.wallet_reconnect_catchup.
+        self.cursor_store = None
+        self.cursor_max_age_s = 6 * 3600.0   # older durable gaps are marked
+                                             # irrecoverable, never replayed
+        self.catchup_max = 25                # wallets per urgent slice
+        self._catchup_pending: deque[str] = deque()
+        self.cursor_restore_skipped: list[tuple[str, float]] = []
         self._poll_duration_total = 0.0
         self._poll_duration_count = 0
         self._poll_priority_burst = 0
@@ -104,12 +116,16 @@ class Tracker:
     # ------------------------------------------------------------ membership
 
     def track(self, addr: str, label: str = "manual", priority: int = 100):
-        if addr not in self.wallets:
+        fresh_membership = addr not in self.wallets
+        if fresh_membership:
             self._generation_counter += 1
             self._wallet_generation[addr] = self._generation_counter
         self.wallets[addr] = label
         self.priorities[addr] = priority
         self._wallet_tracked_at.setdefault(addr, time.monotonic())
+        if (fresh_membership and self.cursor_store is not None
+                and addr not in self.cursor):
+            self._restore_cursor(addr)
         if self.ws is not None:
             self.ws.want(
                 addr, priority=priority,
@@ -119,6 +135,10 @@ class Tracker:
         self.wallets.pop(addr, None)
         self.priorities.pop(addr, None)
         self.cursor.pop(addr, None)
+        if self.cursor_store is not None:
+            # the durable obligation dies with membership: a re-tracked
+            # generation baselines fresh, never consumes this owner's span
+            self.cursor_store.forget(addr)
         self._wallet_polled_at.pop(addr, None)
         self._wallet_tracked_at.pop(addr, None)
         self._wallet_generation.pop(addr, None)
@@ -126,6 +146,7 @@ class Tracker:
         self._fetch_retry_gap.pop(addr, None)
         self._poll_gap_before.pop(addr, None)
         self._poll_gap_latest.pop(addr, None)
+        self._poll_gap_latest_bt.pop(addr, None)
         self._poll_gap_rows.pop(addr, None)
         self._poll_gap_ready.discard(addr)
         for key in [key for key in self._fetch_retry if key[0] == addr]:
@@ -139,6 +160,90 @@ class Tracker:
                 task.cancel()
         if self.ws is not None:
             self.ws.unwant(addr)      # topup loop unsubscribes on its next pass
+
+    # ------------------------------------------- durable cursors (cat. 1D)
+
+    def _restore_cursor(self, addr: str) -> None:
+        """Rehydrate a poll-committed cursor at track() time so the first
+        poll replays the downtime span through the existing exact gap
+        walker. A first-ever wallet has no row and baselines as always. A
+        row older than cursor_max_age_s is skipped and RECORDED — the span
+        is irrecoverable by policy, marked, never silently dropped."""
+        row = self.cursor_store.restore(addr)
+        if not row:
+            return
+        age = max(0.0, time.time() - float(row.get("updated_at") or 0.0))
+        if age > float(self.cursor_max_age_s or 0.0):
+            self.cursor_restore_skipped.append((addr, age))
+            self.cursor_store.forget(addr)
+            self.audit.write(
+                "ingest", "cursor-restore", wallet=addr,
+                decision="skip", reason="gap-older-than-max-age",
+                evidence={"age_s": round(age, 1),
+                          "max_age_s": self.cursor_max_age_s,
+                          "sig": row.get("sig")},
+            )
+            return
+        self.cursor[addr] = row["sig"]
+        self.audit.write(
+            "ingest", "cursor-restore", wallet=addr,
+            decision="restore", reason="durable-cursor",
+            evidence={"age_s": round(age, 1), "sig": row.get("sig")},
+        )
+
+    def _commit_cursor(self, addr: str, sig: str,
+                       block_time: float | None = None) -> None:
+        """The ONE place a poll-committed cursor advances. Mirrors the
+        boundary into the durable store when one is attached; a failed
+        store write freezes durable advancement, never the live sweep."""
+        self.cursor[addr] = sig
+        if self.cursor_store is not None:
+            self.cursor_store.note(
+                addr, sig, block_time=block_time,
+                generation=self._wallet_generation.get(addr))
+
+    def wallets_behind(self, since_mono: float) -> list[str]:
+        """Wallets whose poll progress predates the gap: their cursors may
+        be missing events. Wallets that progressed during the gap (mirror
+        leg, polling) need nothing. Priority order, copy tiers first."""
+        out = [
+            wallet for wallet in self.wallets
+            if self._wallet_polled_at.get(
+                wallet, self._wallet_tracked_at.get(
+                    wallet, self._poll_started_at)) < since_mono
+        ]
+        out.sort(key=lambda wallet: (self.priorities.get(wallet, 100),
+                                     wallet))
+        return out
+
+    def enqueue_gap_catchup(self, wallets, boundary=None) -> int:
+        """Reconnect-priority slices (1D task 3): the given wallets ride
+        the very next poll slices ahead of the rotation. The slice budget
+        is unchanged and the cap bounds the reorder, so background wallets
+        are never starved beyond the already-reported full-sweep bound plus
+        this bounded burst. Membership is checked; unknown wallets are
+        ignored."""
+        cap = max(0, int(self.catchup_max or 0))
+        queued = set(self._catchup_pending)
+        accepted = 0
+        for wallet in wallets or ():
+            if accepted >= cap:
+                break
+            if wallet in self.wallets and wallet not in queued:
+                self._catchup_pending.append(wallet)
+                queued.add(wallet)
+                accepted += 1
+        if accepted:
+            self.audit.write(
+                "ingest", "gap-catchup",
+                decision="enqueue", reason="ws-reconnect",
+                evidence={"wallets": accepted,
+                          "boundary": {k: v for k, v in
+                                       dict(boundary or {}).items()
+                                       if isinstance(v, (int, float, str,
+                                                         bool))}},
+            )
+        return accepted
 
     # ------------------------------------------------------------ pipeline
 
@@ -477,6 +582,7 @@ class Tracker:
             if not self._membership_current(addr, generation) or not sigs:
                 return []
             latest = sigs[0]["signature"]
+            latest_bt = sigs[0].get("blockTime")
             retries = [sig for wallet, sig in self._fetch_retry
                        if wallet == addr]
             overflow = self._fetch_retry_overflow.get(addr)
@@ -484,7 +590,7 @@ class Tracker:
                 retries = list(overflow) + [sig for sig in retries
                                              if sig not in overflow]
             if not retries:
-                self.cursor[addr] = latest
+                self._commit_cursor(addr, latest, latest_bt)
                 return []
             events: list[WalletEvent] = []
             for sig in retries[:self.cfg.tracker.max_tx_per_poll]:
@@ -492,7 +598,7 @@ class Tracker:
             if (not any(wallet == addr for wallet, _sig in self._fetch_retry)
                     and addr not in self._fetch_retry_overflow
                     and self._membership_current(addr, generation)):
-                self.cursor[addr] = latest
+                self._commit_cursor(addr, latest, latest_bt)
             return events
 
         boundary = recovery_anchor or last
@@ -509,7 +615,9 @@ class Tracker:
                 return []
             if not self._membership_current(addr, generation) or not sigs:
                 return []
-            self._poll_gap_latest.setdefault(addr, sigs[0]["signature"])
+            if addr not in self._poll_gap_latest:
+                self._poll_gap_latest[addr] = sigs[0]["signature"]
+                self._poll_gap_latest_bt[addr] = sigs[0].get("blockTime")
             cursor_found = False
             for row in sigs:
                 signature = row["signature"]
@@ -565,10 +673,11 @@ class Tracker:
                 backlog.pop(sig, None)
         if (not backlog and self._membership_current(addr, generation)):
             latest = self._poll_gap_latest.pop(addr)
+            latest_bt = self._poll_gap_latest_bt.pop(addr, None)
             self._poll_gap_rows.pop(addr, None)
             self._poll_gap_ready.discard(addr)
             self._fetch_retry_gap.pop(addr, None)
-            self.cursor[addr] = latest
+            self._commit_cursor(addr, latest, latest_bt)
         return events
 
     def poll_pace(self, n_wallets: int, ws_live: bool) -> float:
@@ -615,8 +724,19 @@ class Tracker:
                         if self._poll_duration_count else 0.0)
         budget = max(1, int(interval / (pace + observed_rpc)))
         pending = list(self._poll_pending)
+        # reconnect catch-up (1D): gap-affected wallets ride the front of
+        # the next slices INSIDE the same budget — the slice size and pace
+        # are unchanged, so the interval bound and the reported full-sweep
+        # bound both still hold; only the rotation order moves.
         selected = []
-        for _ in range(min(budget, len(pending))):
+        while self._catchup_pending and len(selected) < budget:
+            wallet = self._catchup_pending.popleft()
+            if wallet in active and wallet not in selected:
+                selected.append(wallet)
+        if selected:
+            chosen = set(selected)
+            pending = [wallet for wallet in pending if wallet not in chosen]
+        for _ in range(min(budget - len(selected), len(pending))):
             index = 0
             first_priority = self.priorities.get(pending[0], 100)
             if (first_priority < POLL_BACKGROUND_PRIORITY_MIN
@@ -705,6 +825,10 @@ class Tracker:
         finally:
             for w in workers:
                 w.cancel()
+            if self.cursor_store is not None:
+                # clean shutdown forces a checkpoint: the durable cursors
+                # are exactly the poll-committed boundaries at stop time
+                self.cursor_store.flush(force=True)
 
 
 async def _cache_serve(rpc: Rpc, cache, addr: str, horizon: float,
