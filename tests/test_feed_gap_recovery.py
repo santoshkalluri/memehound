@@ -248,6 +248,76 @@ def test_unknown_gap_id_transitions_are_harmless(tmp_path):
     assert store.get("nope") is None
 
 
+# ------------------------------------- Task 2: transport lifecycle -> ledger
+
+
+def wire_ledger(feed, store):
+    """The app's wiring shape: transport lifecycle callbacks record gap
+    truth in the durable ledger. Non-blocking by construction — the
+    callbacks only transition ledger rows."""
+    def opened(feed_name, shard, generation, boundary):
+        store.open_gap(feed_name, shard, **boundary)
+
+    def reconnected(feed_name, shard, _generation, _boundary):
+        for gap in store.open_gaps(feed_name):
+            if gap.shard == shard:
+                store.close_transport(gap.id)
+
+    feed.on_gap_open = opened
+    feed.on_gap_reconnected = reconnected
+
+
+def test_acceptance_disconnect_detected_as_durable_gap(tmp_path):
+    """Owner acceptance: disconnect detection.
+
+    Losing an established wallet stream records a durable OPEN gap with the
+    disconnect boundary — visible before any reconnect happens."""
+    from memehound.ws import WsFeed
+
+    store = store_at(tmp_path)
+    ws = WsFeed("https://x", lambda *_: None, lambda *_: None)
+    ws.gap_feed = "wallet-ws"
+    ws.gap_shard = "primary"
+    wire_ledger(ws, store)
+
+    ws._note_connected()
+    ws._note_disconnected(intentional=False)
+
+    gaps = store.open_gaps("wallet-ws")
+    assert len(gaps) == 1
+    assert gaps[0].state is GapState.OPEN
+    assert gaps[0].boundary["disconnected_at"] > 0
+    # durable: a fresh store (the restart view) sees the same obligation
+    assert store_at(tmp_path).open_gaps("wallet-ws")
+
+
+def test_acceptance_reconnect_is_transport_recovery_only(tmp_path):
+    """Owner acceptance: reconnect.
+
+    Resubscription success moves the gap to RECOVERY_PENDING — connected
+    again, missed span still owed. It never becomes RECOVERED by transport
+    alone."""
+    from memehound.ws import WsFeed
+
+    store = store_at(tmp_path)
+    ws = WsFeed("https://x", lambda *_: None, lambda *_: None)
+    ws.gap_feed = "wallet-ws"
+    ws.gap_shard = "primary"
+    wire_ledger(ws, store)
+
+    ws._note_connected()
+    ws._note_disconnected(intentional=False)
+    ws._note_connected()                       # transport healed
+
+    assert ws.connected
+    rows = store.rows()
+    assert len(rows) == 1
+    assert rows[0].state is GapState.RECOVERY_PENDING
+    assert rows[0].state is not GapState.RECOVERED
+    health = store.health()
+    assert health["recovery_pending"] == 1     # connected never hides this
+
+
 def test_persist_failure_keeps_serving_in_memory(tmp_path, monkeypatch):
     """A failed checkpoint must not take the ledger down with it: rows stay
     correct in memory, and the next successful save writes them."""

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 
 
 class WsFeed:
@@ -33,6 +34,17 @@ class WsFeed:
         self.notifications = 0
         self.bytes_in = 0            # streamed volume is metered (20 cr/MB)
         self._req_id = 0
+        # -- gap lifecycle (category 1D): losing an ESTABLISHED stream opens
+        # exactly one gap until the next successful connect; every connect
+        # increments the generation. Callbacks are synchronous, non-blocking
+        # and never awaited by this loop — consumers enqueue and return.
+        # gap_feed "" keeps the whole seam inert (legacy behavior).
+        self.generation = 0          # successful connects, monotonic
+        self.gap_feed = ""           # e.g. "wallet-ws" — "" = no reporting
+        self.gap_shard = ""          # defaults to the feed's display name
+        self.on_gap_open = None      # cb(feed, shard, generation, boundary)
+        self.on_gap_reconnected = None
+        self._gap_open = False
 
     def want(self, wallet: str, priority: int = 100,
              generation: int | None = None):
@@ -49,6 +61,41 @@ class WsFeed:
 
     def _ordered(self, wallets) -> list[str]:
         return sorted(wallets, key=lambda w: (self.priority.get(w, 100), w))
+
+    # ------------------------------------------------------- gap lifecycle
+
+    def _emit_gap(self, callback, boundary: dict):
+        if callback is None or not self.gap_feed:
+            return
+        try:
+            callback(self.gap_feed, self.gap_shard or self.name,
+                     self.generation, boundary)
+        except Exception:
+            pass                     # a listener bug never kills the feed
+
+    def _note_connected(self):
+        """A session is established: new generation; a pending gap becomes
+        transport-recovered — which is NOT event recovery (the consumer's
+        ledger keeps owing the missed span)."""
+        self.connected = True
+        self.generation += 1
+        if self._gap_open:
+            self._gap_open = False
+            self._emit_gap(self.on_gap_reconnected, {
+                "reconnected_at": time.time(),
+                "reconnected_mono": time.monotonic()})
+
+    def _note_disconnected(self, intentional: bool):
+        """The session ended. Only losing an ESTABLISHED stream opens a gap
+        (a failed reconnect attempt during an outage is the same outage),
+        and an intentional shutdown creates no recovery obligation."""
+        if self.connected and not intentional and not self._gap_open:
+            self._gap_open = True
+            self._emit_gap(self.on_gap_open, {
+                "disconnected_at": time.time(),
+                "disconnected_mono": time.monotonic(),
+                "generation": self.generation})
+        self.connected = False
 
     async def _subscribe(self, ws, wallet: str):
         self._req_id += 1
@@ -139,7 +186,7 @@ class WsFeed:
                         self.url, ping_interval=20, ping_timeout=60,
                         close_timeout=5,
                         max_size=2 ** 22, open_timeout=15) as ws:
-                    self.connected = True
+                    self._note_connected()
                     self.subscribed.clear()
                     self.sub_wallet.clear()
                     self.sub_generation.clear()
@@ -176,7 +223,7 @@ class WsFeed:
                              f"retry in {self._backoff:.0f}s — polling covers the gap")
             else:
                 cap = 60.0
-            self.connected = False
+            self._note_disconnected(intentional=stop.is_set())
             if stop.is_set():
                 return
             try:

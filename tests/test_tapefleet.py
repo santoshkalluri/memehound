@@ -88,6 +88,40 @@ def test_fleet_routes_around_a_shedding_feed():
     assert fleet.shedding
 
 
+def test_one_healthy_shard_cannot_hide_a_dead_one():
+    """Category 1D: fleet-level any(connected) stays (pinned interface) but
+    per-shard health must expose the dead shard and every assignment it is
+    silently not covering."""
+    a = make_tape("a", max_subs=3)
+    b = make_tape("b", max_subs=3)
+    a.ws.connected = True
+    b.ws.connected = False
+    fleet = TapeFleet([a, b])
+    fleet.sync(["crit1", "m1", "m2", "m3"], critical={"crit1"})
+    on_b = [m for m, row in fleet.coverage().items() if row["shard"] == "b"]
+    assert on_b                                   # sharding used both feeds
+    assert fleet.connected is True                # legacy interface pinned
+    rows = {row["shard"]: row for row in fleet.health()}
+    assert rows["b"]["connected"] is False
+    assert rows["b"]["uncovered"] == len(on_b)
+    assert rows["a"]["uncovered"] == 0
+    assert sorted(fleet.uncovered()) == sorted(on_b)
+    stats = fleet.stats()
+    assert stats["shards_down"] == 1
+    assert stats["uncovered"] == len(on_b)
+
+
+def test_coverage_names_the_shard_carrying_each_assignment():
+    a = make_tape("a", max_subs=2)
+    b = make_tape("b", max_subs=2)
+    a.ws.connected = True
+    fleet = TapeFleet([a, b])
+    fleet.want("m1")
+    coverage = fleet.coverage()
+    assert coverage["m1"]["shard"] in ("a", "b")
+    assert isinstance(coverage["m1"]["connected"], bool)
+
+
 def test_fleet_aggregates_wanted_and_stats():
     a = make_tape("a")
     b = make_tape("b")

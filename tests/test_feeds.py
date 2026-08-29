@@ -133,6 +133,86 @@ def test_ws_notification_keeps_subscription_generation_across_retrack(cfg):
     assert tracker.sigq.empty()
 
 
+def test_ws_feed_reports_one_gap_per_disconnect_and_generation_per_connect():
+    """Category 1D: losing an established stream opens exactly ONE gap —
+    repeated failed reconnect attempts do not multiply it — and every
+    successful (re)connect increments the connection generation and reports
+    the gap reconnected."""
+    events = []
+    ws = WsFeed("https://x", lambda *_: None, lambda *_: None)
+    ws.gap_feed = "wallet-ws"
+    ws.gap_shard = "primary"
+    ws.on_gap_open = lambda *a: events.append(("open", a))
+    ws.on_gap_reconnected = lambda *a: events.append(("reconnected", a))
+
+    ws._note_connected()                       # first connect: no gap
+    assert ws.generation == 1
+    assert events == []
+    ws._note_disconnected(intentional=False)   # the stream died
+    ws._note_disconnected(intentional=False)   # failed retry: same outage
+    assert [kind for kind, _ in events] == ["open"]
+    kind, (feed, shard, generation, boundary) = events[0]
+    assert (feed, shard, generation) == ("wallet-ws", "primary", 1)
+    assert boundary["disconnected_at"] > 0
+    ws._note_connected()                       # back up
+    assert ws.generation == 2
+    assert [kind for kind, _ in events] == ["open", "reconnected"]
+    _, (_, _, generation, _) = events[1]
+    assert generation == 2
+    ws._note_disconnected(intentional=False)   # a second outage: a new gap
+    assert [kind for kind, _ in events] == ["open", "reconnected", "open"]
+
+
+def test_ws_feed_intentional_shutdown_creates_no_recovery_obligation():
+    events = []
+    ws = WsFeed("https://x", lambda *_: None, lambda *_: None)
+    ws.gap_feed = "wallet-ws"
+    ws.on_gap_open = lambda *a: events.append(a)
+    ws._note_connected()
+    ws._note_disconnected(intentional=True)    # operator stop, not an outage
+    assert events == []
+
+
+def test_ws_feed_never_connected_start_is_not_a_gap():
+    events = []
+    ws = WsFeed("https://x", lambda *_: None, lambda *_: None)
+    ws.gap_feed = "wallet-ws"
+    ws.on_gap_open = lambda *a: events.append(a)
+    ws._note_disconnected(intentional=False)   # handshake never succeeded
+    assert events == []
+
+
+def test_ws_feed_gap_listener_error_never_kills_the_feed():
+    ws = WsFeed("https://x", lambda *_: None, lambda *_: None)
+    ws.gap_feed = "wallet-ws"
+
+    def boom(*_a):
+        raise RuntimeError("listener bug")
+
+    ws.on_gap_open = boom
+    ws.on_gap_reconnected = boom
+    ws._note_connected()
+    ws._note_disconnected(intentional=False)   # must not raise
+    ws._note_connected()
+
+
+def test_pumpportal_reports_gaps_with_generations():
+    events = []
+    pp = PumpPortalCreates(lambda *_: None, lambda *_: None)
+    pp.on_gap_open = lambda *a: events.append(("open", a))
+    pp.on_gap_reconnected = lambda *a: events.append(("reconnected", a))
+    pp._note_connected()
+    assert pp.generation == 1 and events == []
+    pp._note_disconnected(intentional=False)
+    pp._note_disconnected(intentional=False)
+    pp._note_connected()
+    pp._note_disconnected(intentional=True)
+    kinds = [kind for kind, _ in events]
+    assert kinds == ["open", "reconnected"]
+    _, (feed, shard, generation, _boundary) = events[0]
+    assert (feed, shard, generation) == ("pumpportal", "primary", 1)
+
+
 def test_create_logs_normalize_to_create_event():
     seen = []
     fh = firehose(seen.append)

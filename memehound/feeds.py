@@ -75,6 +75,10 @@ class HeliusMintTape:
                          logs_cb=self._on_logs,
                          name=("tape feed" if self.name == "helius-tape"
                                else f"tape feed ({self.name})"))
+        # gap lifecycle identity (category 1D): shard = this keyed feed.
+        # Reporting stays inert until the app attaches ws.on_gap_* callbacks.
+        self.ws.gap_feed = "tape"
+        self.ws.gap_shard = self.name
 
     def _load_carry(self, day: int) -> float:
         if not self.spent_path:
@@ -397,10 +401,43 @@ class TapeFleet:
     def spent_today_mb(self) -> float:
         return sum(f.spent_today_mb() for f in self.feeds)
 
+    # ------------------------------------------- per-shard truth (cat. 1D)
+    # fleet-level any(connected) is the pinned legacy interface; these rows
+    # exist so one healthy shard can never make a dead one look healthy.
+
+    def coverage(self) -> dict[str, dict]:
+        """mint -> {shard, connected}: which keyed feed carries each
+        assignment and whether that feed is actually streaming."""
+        return {mint: {"shard": feed.name, "connected": bool(feed.connected)}
+                for mint, feed in self._assigned.items()}
+
+    def uncovered(self) -> list[str]:
+        """Assignments currently riding a disconnected shard — subscribed on
+        paper, receiving nothing."""
+        return sorted(mint for mint, feed in self._assigned.items()
+                      if not feed.connected)
+
+    def health(self) -> list[dict]:
+        """One honest row per shard."""
+        rows = []
+        for feed in self.feeds:
+            assigned = sum(1 for f in self._assigned.values() if f is feed)
+            rows.append({
+                "shard": feed.name,
+                "connected": bool(feed.connected),
+                "shedding": bool(feed.shedding),
+                "wanted": len(feed.ws.wanted),
+                "assigned": assigned,
+                "uncovered": 0 if feed.connected else assigned,
+            })
+        return rows
+
     def stats(self) -> dict:
         return {"source": self.name,
                 "bytes_in": self.bytes_in,
                 "shedding": self.shedding,
+                "shards_down": sum(1 for f in self.feeds if not f.connected),
+                "uncovered": len(self.uncovered()),
                 "spent_today_mb": round(self.spent_today_mb(), 1),
                 "feeds": [f.stats() for f in self.feeds]}
 
@@ -484,6 +521,41 @@ class PumpPortalCreates:
         self.day_metered = 0       # PumpSwap-pool events: the 0.01 SOL/10k ones
         self.mirror_enqueued = 0
         self._persisted = 0.0
+        # gap lifecycle (category 1D), the WsFeed shape: one gap per lost
+        # established session, a generation per successful connect, and an
+        # intentional stop creates no recovery obligation
+        self.generation = 0
+        self.on_gap_open = None      # cb(feed, shard, generation, boundary)
+        self.on_gap_reconnected = None
+        self._gap_open = False
+
+    # ------------------------------------------------------- gap lifecycle
+
+    def _emit_gap(self, callback, boundary: dict):
+        if callback is None:
+            return
+        try:
+            callback("pumpportal", "primary", self.generation, boundary)
+        except Exception:
+            pass                     # a listener bug never kills the feed
+
+    def _note_connected(self):
+        self.connected = True
+        self.generation += 1
+        if self._gap_open:
+            self._gap_open = False
+            self._emit_gap(self.on_gap_reconnected, {
+                "reconnected_at": time.time(),
+                "reconnected_mono": time.monotonic()})
+
+    def _note_disconnected(self, intentional: bool):
+        if self.connected and not intentional and not self._gap_open:
+            self._gap_open = True
+            self._emit_gap(self.on_gap_open, {
+                "disconnected_at": time.time(),
+                "disconnected_mono": time.monotonic(),
+                "generation": self.generation})
+        self.connected = False
 
     # ------------------------------------------- account-trade budget
 
@@ -805,7 +877,7 @@ class PumpPortalCreates:
                             self.url, ping_interval=20, ping_timeout=60,
                             close_timeout=5, max_size=2 ** 20,
                             open_timeout=15) as ws:
-                        self.connected = True
+                        self._note_connected()
                         self._trade_subs.clear()   # fresh socket, no subs yet
                         self._trade_generations.clear()
                         self._reconnect_requested = False
@@ -841,7 +913,10 @@ class PumpPortalCreates:
                     if not stop.is_set():
                         self.say(f"🛰 pumpportal dropped ({type(e).__name__}),"
                                  f" retry in {backoff:.0f}s")
-                self.connected = False
+                # a roster-generation reconnect is intentional: the same
+                # socket comes straight back and no events were at risk
+                self._note_disconnected(
+                    intentional=stop.is_set() or self._reconnect_requested)
                 if stop.is_set():
                     return
                 try:
