@@ -783,6 +783,28 @@ def test_non_mapping_provider_row_degrades_instead_of_aborting_scan(
     assert "WEIRD" not in scanner._discovery_claims
 
 
+def test_non_mapping_gmgn_row_degrades_instead_of_aborting_scan(
+        cfg, monkeypatch):
+    """The gmgn feed path read row fields before coercion, so one non-dict
+    row aborted the entire scan — every other provider's rows died with it.
+    Malformed rows now degrade exactly like the dex path: source provenance
+    only, nothing merges, the scan completes."""
+    async def gmgn(_cfg):
+        return {"WEIRD": "not-a-dict-at-all",
+                "ALSO-WEIRD": ["not", "a", "dict"],
+                "GOOD": {"_sources": {"gmgn-hot-1h"}, "gmgn_rank": 3,
+                         "price_usd": 1.0}}
+
+    scanner = offline_scanner(cfg, monkeypatch, gmgn=gmgn)
+    run(scanner.scan())
+
+    assert scanner.tokens["GOOD"].gmgn_rank == 3
+    assert scanner.tokens["GOOD"].price_usd == 1.0
+    assert "gmgn" in scanner.tokens["WEIRD"].sources
+    assert scanner.tokens["WEIRD"].seen_at == 0.0
+    assert scanner.tokens["WEIRD"].price_usd == 0.0
+
+
 def test_error_envelope_code_never_carries_provider_text():
     """A secret stuffed into the envelope's code slot must not survive into
     error codes: only status-number-shaped codes pass through."""

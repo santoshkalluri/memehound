@@ -576,6 +576,10 @@ class Scanner:
         # can fail/cancel the scan.
         self._save_discovery_claims()
         for m, fields in gmgn.items():
+            if not isinstance(fields, dict):
+                fields = {}          # a malformed provider row degrades to
+                                     # provenance only — it must not abort
+                                     # the whole scan (dex-path rule)
             srcs = set(fields.get("_sources") or {"gmgn"})
             for src in srcs:
                 add(m, src)
