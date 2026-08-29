@@ -459,3 +459,212 @@ def test_app_wires_held_check_to_actual_trader_state(cfg, tmp_path):
     assert app.scanner.held_check("POSMINT") is True
     assert app.scanner.held_check("BAGMINT") is True
     assert app.scanner.held_check("UNRELATED") is False
+
+
+# ------------------------- Task 4: fair enrichment seats, no new spend
+
+
+def _radar_fields(mint, *, vol=5_000.0, liq=50_000.0, age_s=300):
+    import time
+    return {
+        "symbol": mint[:6], "price_usd": 1.0, "liquidity_usd": liq,
+        "vol_m5": vol, "vol_h1": vol * 4, "buys_m5": 20, "sells_m5": 5,
+        "chg_m5": 5.0, "pair_created_ms": int((time.time() - age_s) * 1000),
+        "pair_address": f"PAIR-{mint}", "dex": "test",
+    }
+
+
+def _seed_candidate(scanner, mint, *, score_vol, first_seen=None,
+                    sources=None):
+    import time
+
+    from memehound.models import Token
+    from memehound.scanner import (MarketObservation,
+                                   _sync_seen_from_pair_market,
+                                   apply_market_observation)
+
+    tok = Token(mint=mint)
+    tok.sources = set(sources or {"profile"})
+    apply_market_observation(tok, MarketObservation.build(
+        source="dex-pairs", received_at=time.time(),
+        fields=_radar_fields(mint, vol=score_vol)))
+    _sync_seen_from_pair_market(tok)
+    if first_seen is not None:
+        tok.first_seen = first_seen
+    scanner.tokens[mint] = tok
+    return tok
+
+
+class _EnrichSpy:
+    def __init__(self, real):
+        self.real = real
+        self.calls = []
+
+    async def __call__(self, tok, receipt=None):
+        self.calls.append((tok.mint, receipt))
+
+
+def test_acceptance_top10_starves_older_social_coin_without_fairness(
+        cfg, monkeypatch):
+    """Owner sketch, the RED half pinned as the legacy truth: a stream of
+    already-high-score background coins keeps an older, eligible
+    social/retry coin outside the ten deep-enrichment seats forever."""
+    import time
+
+    cfg._d["enrich_top_n"] = 10
+
+    async def pairs(_mints):
+        return {}
+
+    scanner = _offline_scanner(cfg, monkeypatch, pairs)
+    cfg._d["enrich_top_n"] = 10                    # helper zeroed it
+    now = time.time()
+    for i in range(15):                            # high-score background
+        _seed_candidate(scanner, f"BG{i:02d}", score_vol=50_000.0 + i)
+    starved = _seed_candidate(scanner, "SOCIAL", score_vol=3_000.0,
+                              first_seen=now - 1800.0, sources={"x-wave"})
+    scanner._discovery_claims["SOCIAL"] = {
+        "sources": {"x-wave"}, "claimed_at": now - 1800.0}
+    spy = _EnrichSpy(scanner.enricher.enrich)
+    monkeypatch.setattr(scanner.enricher, "enrich", spy)
+
+    _run(scanner.scan())
+
+    enriched = {mint for mint, _r in spy.calls}
+    assert len(enriched) == 10
+    assert "SOCIAL" not in enriched                # the starvation, pinned
+    assert starved.score > 0                       # eligible, just outranked
+
+
+def test_acceptance_fair_seats_serve_starved_lanes_without_gate_changes(
+        cfg, monkeypatch):
+    """The GREEN half: with fairness enforced the SAME ten seats spread
+    across eligible lanes — the starved social coin and the held coin are
+    examined — while eligibility still comes from ordinary radar facts
+    (an unresolved claim with no market row cannot buy a seat) and the
+    seat count never grows."""
+    import time
+
+    async def pairs(_mints):
+        return {}
+
+    _fair_cfg(cfg, pair_batch=400, promote_after_s={})
+    scanner = _offline_scanner(cfg, monkeypatch, pairs)
+    cfg._d["enrich_top_n"] = 10                    # helper zeroed it
+    now = time.time()
+    for i in range(15):
+        _seed_candidate(scanner, f"BG{i:02d}", score_vol=50_000.0 + i)
+    # same score as the flood but a week older: under radar-fact ordering
+    # its AGE buys it nothing inside the background lane
+    _seed_candidate(scanner, "OLDBG", score_vol=50_000.0,
+                    first_seen=now - 7 * 86400.0)
+    _seed_candidate(scanner, "SOCIAL", score_vol=3_000.0,
+                    first_seen=now - 1800.0, sources={"x-wave"})
+    scanner._discovery_claims["SOCIAL"] = {
+        "sources": {"x-wave"}, "claimed_at": now - 1800.0}
+    held = _seed_candidate(scanner, "HELDMINT", score_vol=2_500.0)
+    scanner.held_check = lambda mint: mint == "HELDMINT"
+    # an unresolved claim with NO market fields: durable, but not radar
+    # eligible — fairness guarantees examination of the eligible, never a
+    # seat for the unexamined
+    scanner._discovery_claims["NOFACTS"] = {
+        "sources": {"x-wave"}, "claimed_at": now - 3600.0}
+    spy = _EnrichSpy(scanner.enricher.enrich)
+    monkeypatch.setattr(scanner.enricher, "enrich", spy)
+
+    _run(scanner.scan())
+
+    enriched = {mint for mint, _r in spy.calls}
+    assert len(enriched) <= 10                     # the existing ten seats
+    assert "SOCIAL" in enriched                    # starved lane served
+    assert "HELDMINT" in enriched                  # held lane served
+    assert "NOFACTS" not in enriched               # no facts, no seat
+    # background seats still follow ordinary radar facts (the scanner's
+    # rank order): the week-old same-score row buys nothing with age
+    bg = enriched - {"SOCIAL", "HELDMINT"}
+    assert bg and bg <= {f"BG{i:02d}" for i in range(15)}
+    assert "OLDBG" not in enriched
+    # receipts carry lane provenance for audit, and only for the selected
+    receipts = {mint: r for mint, r in spy.calls}
+    assert receipts["SOCIAL"] is not None
+    assert receipts["SOCIAL"].lane in ("social-curated", "retry")
+    assert receipts["HELDMINT"].lane == "held-or-wallet"
+    # the seat allocation is audited once with the lane split
+    assert held.score > 0
+
+
+def test_fair_enrichment_never_costs_more_than_legacy(cfg, monkeypatch):
+    """Cost parity: for the same fixture, enforcement enriches at most as
+    many coins as legacy (reexamine extras INCLUDED — legacy appends them
+    beyond the ten, fairness makes them compete for the same seats), and
+    the deep/tape sub-budgets stay subsets of the seat list."""
+    import time
+
+    async def pairs(_mints):
+        return {}
+
+    def build(flag):
+        import copy
+        local = type(cfg)(copy.deepcopy(cfg._d))
+        # isolated stores: the legacy run's persisted reexamine TTL must
+        # not suppress the fair run's re-examination
+        local._d["data_dir"] = cfg._d["data_dir"] + (
+            "-fair" if flag else "-legacy")
+        if flag:
+            local._d["discovery"] = {
+                "fairness_enabled": True, "pair_batch": 400}
+        scanner = _offline_scanner(local, monkeypatch, pairs)
+        local._d["enrich_top_n"] = 10
+        now = time.time()
+        for i in range(12):
+            _seed_candidate(scanner, f"BG{i:02d}", score_vol=50_000.0 + i)
+        # a rejected big-mover earns a re-examination
+        local.radar._d["re_examine_day_pct"] = 200
+        mover = _seed_candidate(scanner, "MOVER", score_vol=0.0)
+        mover.chg_h24 = 900.0
+        mover.vol_m5 = 0.0                         # fails the radar gate
+        spy = _EnrichSpy(scanner.enricher.enrich)
+        monkeypatch.setattr(scanner.enricher, "enrich", spy)
+        _run(scanner.scan())
+        return spy, scanner
+
+    legacy_spy, _ = build(flag=False)
+    fair_spy, fair_scanner = build(flag=True)
+
+    legacy = {mint for mint, _r in legacy_spy.calls}
+    fair_set = {mint for mint, _r in fair_spy.calls}
+    assert len(legacy) == 11                       # ten seats + reexamine
+    assert len(fair_set) <= 10                     # never more than legacy
+    assert "MOVER" in fair_set                     # reexamine lane served
+    allowed = fair_scanner.enricher.gecko_tape_allowed
+    assert allowed is None or allowed <= fair_set
+
+
+def test_seat_selection_changes_who_not_what_gates_apply(cfg, monkeypatch):
+    """Fairness guarantees examination, not approval: a coin served
+    through a priority lane still gets its ordinary verdict from the
+    unchanged gates."""
+    import time
+
+    async def pairs(_mints):
+        return {}
+
+    _fair_cfg(cfg, pair_batch=400)
+    scanner = _offline_scanner(cfg, monkeypatch, pairs)
+    cfg._d["enrich_top_n"] = 2
+    now = time.time()
+    bad = _seed_candidate(scanner, "BADSOCIAL", score_vol=3_000.0,
+                          first_seen=now - 1800.0, sources={"x-wave"})
+    scanner._discovery_claims["BADSOCIAL"] = {
+        "sources": {"x-wave"}, "claimed_at": now - 1800.0}
+
+    async def enrich(tok, receipt=None):
+        if tok.mint == "BADSOCIAL":
+            tok.rug_score = 90_000.0               # enrichment finds a rug
+            tok.rug_risks = ["danger"]
+
+    monkeypatch.setattr(scanner.enricher, "enrich", enrich)
+    ranked = _run(scanner.scan())
+
+    assert bad.verdict != "🟢"                     # served, then judged
+    assert any(t.mint == "BADSOCIAL" for t in ranked)

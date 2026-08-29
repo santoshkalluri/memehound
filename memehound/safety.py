@@ -104,6 +104,8 @@ class Enricher:
         self.tape_window = None                   # streamed tape (radar.tape_stream)
         self.gecko_tape_allowed: set[str] | None = None   # None = uncapped
         self._sem = asyncio.Semaphore(4)
+        self.receipts: dict[str, object] = {}     # 1E audit-only seat
+                                                  # provenance, bounded
 
     def prune(self, alive: set):
         """Drop cache rows for mints the scanner no longer tracks."""
@@ -112,7 +114,16 @@ class Enricher:
             for mint in [m for m in cache if m not in alive]:
                 del cache[mint]
 
-    async def enrich(self, tok: Token):
+    async def enrich(self, tok: Token, receipt=None):
+        # category 1E: the receipt is audit-only provenance (which lane
+        # spent the seat, when, which budget epoch). The enricher never
+        # learns source weights and never guesses priority — selection
+        # upstream decides WHO is examined, these checks decide what the
+        # examination says.
+        if receipt is not None:
+            self.receipts[tok.mint] = receipt
+            while len(self.receipts) > 64:
+                self.receipts.pop(next(iter(self.receipts)))
         async with self._sem:
             now = time.time()
 

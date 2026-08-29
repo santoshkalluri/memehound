@@ -992,13 +992,15 @@ def test_freshness_writes_live_only_in_the_merge_authority():
     exactly how a consolidation quietly regresses. safety.py joined the
     watch after the 1C validator's WARN-1: the enricher merged GMGN deep
     market fields outside the authority."""
+    import memehound.discovery_fairness as fairness_module
     import memehound.safety as safety_module
     import memehound.scanner as scanner_module
     import memehound.sources as sources_module
 
     allowed = {"apply_market_observation", "_sync_seen_from_pair_market"}
     offenders = []
-    for module in (scanner_module, sources_module, safety_module):
+    for module in (scanner_module, sources_module, safety_module,
+                   fairness_module):
         with open(module.__file__, encoding="utf-8") as fh:
             tree = ast.parse(fh.read())
         stack: list[str] = []

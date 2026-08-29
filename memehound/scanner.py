@@ -380,7 +380,13 @@ class Scanner:
         self.fair_selector = fairness.FairDiscoverySelector(
             weights=_plain(getattr(dcfg, "weights", None)),
             promote_after_s=_plain(getattr(dcfg, "promote_after_s", None)))
+        # the enrichment seats keep their own credit state: seat fairness
+        # must not be distorted by who won the pair batch this scan
+        self.fair_enrich_selector = fairness.FairDiscoverySelector(
+            weights=_plain(getattr(dcfg, "weights", None)),
+            promote_after_s=_plain(getattr(dcfg, "promote_after_s", None)))
         self.fairness_ledger = fairness.FairnessLedger()
+        self.last_enrich_seats: dict[str, int] = {}
         self._pair_served_at: dict[str, float] = {}   # in-memory rotation
         self._claims_by_source: dict[str, int] = {}
         # Destructive discovery callbacks hand ownership to the scanner. Keep
@@ -936,6 +942,72 @@ class Scanner:
             ))
         return rows
 
+    def _fair_enrichment_seats(self, candidates: list, reexamine: list,
+                               now: float, receipts: dict) -> list:
+        """Allocate the EXISTING enrich_top_n seats across eligible lanes.
+
+        Eligibility precedes selection: only radar-passing candidates (or
+        this scan's re-examinations) may take a seat — a durable claim
+        with no market facts cannot buy examination it has no evidence
+        for, and a seat is examination, never approval. Background rows
+        keep ordinary radar order inside their lane (score rank as the
+        selector's order_key); service lanes serve oldest-first. Each
+        selected token gets an audit-only EnrichmentReceipt; the enricher
+        never learns source weights."""
+        seats = max(0, int(self.cfg.enrich_top_n))
+        if seats <= 0:
+            return []
+        rows: list = []
+        by_mint: dict[str, Token] = {}
+        reexamine_mints = {t.mint for t in reexamine}
+        pool = list(candidates)
+        pool += [t for t in reexamine
+                 if t.mint not in {c.mint for c in candidates}]
+        for rank, tok in enumerate(pool):
+            held = False
+            if self.held_check is not None:
+                try:
+                    held = bool(self.held_check(tok.mint))
+                except Exception:
+                    held = False
+            claim = self._discovery_claims.get(tok.mint)
+            claim_age = (now - claim["claimed_at"]) if claim else None
+            lane = fairness.classify_lane(
+                tok.sources, held=held,
+                reexamine=tok.mint in reexamine_mints,
+                claim_age_s=claim_age, retry_after_s=self.retry_after_s)
+            first = (float(claim["claimed_at"]) if claim
+                     else float(tok.first_seen))
+            rows.append(fairness.DiscoveryWorkRow(
+                mint=tok.mint, lane=lane, first_received_at=first,
+                reconstructible=fairness.is_reconstructible(tok.sources),
+                order_key=((rank,) if lane is fairness.DiscoveryLane
+                           .BACKGROUND else ()),
+            ))
+            by_mint[tok.mint] = tok
+        picked = self.fair_enrich_selector.select(rows, seats, now)
+        top: list[Token] = []
+        seat_lanes: dict[str, int] = {}
+        for row in picked:
+            tok = by_mint[row.mint]
+            if tok.mint in reexamine_mints and tok not in candidates:
+                safety.score(tok, self.cfg)   # score before enrichment
+            receipts[tok.mint] = fairness.EnrichmentReceipt(
+                lane=row.lane.value, selected_at=now,
+                budget_epoch=self.scans + 1)
+            seat_lanes[row.lane.value] = seat_lanes.get(row.lane.value,
+                                                        0) + 1
+            top.append(tok)
+        self.last_enrich_seats = dict(seat_lanes)
+        if top:
+            self.audit.write(
+                "radar", "enrich-seats", decision="select",
+                reason="fairness",
+                evidence={"epoch": self.scans + 1, "seats": seats,
+                          "used": len(top), "lanes": seat_lanes},
+            )
+        return top
+
     async def scan(self) -> list[Token]:
         t0 = time.time()
         found = await self._discover()
@@ -1015,16 +1087,26 @@ class Scanner:
         for tok in candidates:
             safety.score(tok, self.cfg)
         candidates.sort(key=lambda t: t.score, reverse=True)
-        top = candidates[: self.cfg.enrich_top_n]
         # a drive-by-rejected mint that has since MOVED gets force-enriched so
         # its verdict is recomputed on fresh data, not the stale reject
         reexamine = self._reexamine_candidates(now)
-        if reexamine:
-            seen = {t.mint for t in top}
-            for tok in reexamine:
-                if tok.mint not in seen:
-                    top.append(tok)
-                    safety.score(tok, self.cfg)   # score before enrich select
+        receipts: dict[str, fairness.EnrichmentReceipt] = {}
+        if self.fairness_enabled:
+            # category 1E: the SAME enrich_top_n seats, allocated across
+            # eligible lanes. Eligibility stays ordinary radar facts —
+            # selection changes who is examined, never what gates apply —
+            # and reexamine extras now compete for the existing seats
+            # instead of stretching past them (spend can only shrink).
+            top = self._fair_enrichment_seats(candidates, reexamine, now,
+                                              receipts)
+        else:
+            top = candidates[: self.cfg.enrich_top_n]
+            if reexamine:
+                seen = {t.mint for t in top}
+                for tok in reexamine:
+                    if tok.mint not in seen:
+                        top.append(tok)
+                        safety.score(tok, self.cfg)  # score before enrich
         # streamed-tape wants: the launch lane's tape sync subscribes these
         # (radar leaders are the near-entry tier, spec §8); gecko pulls are
         # capped to the first few so the 0.45rps pacer can't serialize the
@@ -1046,7 +1128,12 @@ class Scanner:
                     t.mint for t in top[:deep_n]
                 }
             try:
-                await asyncio.gather(*(self.enricher.enrich(t) for t in top))
+                # the receipt kwarg rides only where a seat was actually
+                # allocated — the legacy path keeps its exact call shape
+                await asyncio.gather(
+                    *((self.enricher.enrich(t, receipt=receipts[t.mint])
+                       if t.mint in receipts else self.enricher.enrich(t))
+                      for t in top))
             finally:
                 self.enricher.gmgn_deep_allowed = None
             for tok in top:
