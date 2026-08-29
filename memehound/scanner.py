@@ -763,15 +763,58 @@ class Scanner:
 
     @staticmethod
     def _market_fingerprint(tok: Token) -> tuple:
-        """What the ranked strategies actually read, timestamps excluded:
-        an identical provider re-serve fingerprints identically, a real
-        market move / verdict flip / flow trigger does not."""
+        """EVERYTHING the ranked strategy lanes read, timestamps excluded:
+        an identical provider re-serve fingerprints identically; a real
+        market move, verdict/phase flip, enrichment finding or flow
+        trigger does not.
+
+        F1 TRAP (validator 2026-08-29): this tuple is the strategy
+        dedupe's ENTIRE eyesight. The original version omitted
+        enrichment-derived fields, so an identical re-serve plus
+        tape_organic None->71 left changed_mints empty and the dedupe
+        skipped the token the very scan its fresh-green gate
+        (score.organic_unknown_passes false) opened. Any NEW field a
+        strategy lane starts reading MUST be added here, or the dedupe
+        goes blind to its changes.
+
+        The field list is the audited read-set of trader.py's five lanes
+        plus scan_cycle's triggers (audit 2026-08-29):
+        - market truth (all lanes, sizing, radar triggers): pair_address,
+          dex, price_usd, liquidity_usd, market_cap_usd, fdv, vol_m5,
+          vol_h1, buys_m5, sells_m5, chg_m5/h1/h24;
+        - verdicts and structure: verdict (every lane), phase
+          (accum/re-look veto + scan_cycle trigger), shakeout
+          (fresh-green dip veto), confluence (accum/re-look stack; set by
+          app-side annotate, so a flip lands one scan later), symbol
+          (fresh-green ticker cooldown), graduated_at (fresh-green
+          graduation-age mode);
+        - enrichment findings: tape_organic (fresh-green unknown gate +
+          smart-inflow/whale-fomo/re-look organics), roundtrip_pct
+          (every lane's honeypot bar), safety (require_safety),
+          mint_renounced/freeze_renounced (re-look/accum authority bar);
+        - flow: inflow_proven ITEMS — identities and usd values, the
+          entry reason names the wallets and the alert sums the money —
+          inflow_promising (inflow-lite quorum), large_buyers,
+          whale_net_sol, flow_breadth, whale_buy (whale-fomo + triggers).
+
+        Deliberately excluded: score/momentum/trend (velocity decays
+        move them every scan by construction; their gate-bearing inputs
+        are all fingerprinted above) and trader-side state such as
+        insiderflow/regime/cooldowns (consulted at evaluation time, not
+        token observations). Age crossing a maximum by wall clock alone
+        is also not a change — time-only aging can only ADD a refusal.
+        """
         return (
             tok.pair_address, tok.dex, tok.price_usd, tok.liquidity_usd,
             tok.market_cap_usd, tok.fdv, tok.vol_m5, tok.vol_h1,
             tok.buys_m5, tok.sells_m5, tok.chg_m5, tok.chg_h1, tok.chg_h24,
-            tok.verdict, tok.phase, len(tok.inflow_proven),
-            tok.large_buyers, tok.whale_net_sol, tok.whale_buy,
+            tok.verdict, tok.phase, tok.shakeout, tok.confluence,
+            tok.symbol, tok.graduated_at,
+            tok.tape_organic, tok.roundtrip_pct, tok.safety,
+            tok.mint_renounced, tok.freeze_renounced,
+            tuple(sorted(tok.inflow_proven.items())), tok.inflow_promising,
+            tok.large_buyers, tok.whale_net_sol, tok.flow_breadth,
+            tok.whale_buy,
         )
 
     def observation_generation(self, mint: str) -> int:

@@ -1000,3 +1000,91 @@ def test_endless_held_arrivals_cannot_starve_the_rest_across_rounds():
         served_other += sum(1 for r in picked
                             if r.lane is not DiscoveryLane.HELD_OR_WALLET)
     assert served_other >= 15                     # ~half the slots over time
+
+
+# -------- validator remediation (2026-08-29): F1 fingerprint blind spots
+
+
+def _reserve_scanner(cfg, monkeypatch, mutate):
+    """One candidate, identical provider re-serve every scan, a fake
+    enricher applying `mutate` to the token from scan 2 on — the
+    validator's F1 attack shape."""
+    import time
+
+    fields = _radar_fields("MINT")
+
+    async def pairs(mints):
+        return {m: dict(fields) for m in mints if m == "MINT"}
+
+    scanner = _offline_scanner(cfg, monkeypatch, pairs)
+    cfg._d["enrich_top_n"] = 1
+
+    async def profiles():
+        return ["MINT"]
+
+    monkeypatch.setattr("memehound.scanner.S.dex_profile_mints", profiles)
+    state = {"scans": 0}
+
+    async def enrich(tok, receipt=None):
+        state["scans"] += 1
+        if state["scans"] >= 2:
+            mutate(tok)
+
+    monkeypatch.setattr(scanner.enricher, "enrich", enrich)
+    return scanner
+
+
+@pytest.mark.parametrize("field,value", [
+    ("tape_organic", 71.0),          # fresh-green live-armed gate
+    ("roundtrip_pct", 55.0),         # every lane's honeypot bar
+    # rug_score flows into tok.safety at the post-enrich rescore — the
+    # require_safety bar every lane reads; a direct safety= set would be
+    # clobbered by that same rescore, so pin the upstream finding
+    ("rug_score", 50_000.0),
+    ("inflow_promising", 3),         # inflow-lite quorum
+    ("mint_renounced", True),        # re-look/accum authority bar
+    ("freeze_renounced", True),
+    ("flow_breadth", 0.8),           # whale-fomo condition
+    ("graduated_at", 1_700_000_000.0),  # fresh-green graduation age
+    ("confluence", 3),               # accum/re-look stack trigger
+])
+def test_validator_attack_enrichment_change_is_a_new_generation(
+        cfg, monkeypatch, field, value):
+    """Validator F1 (blocking): an identical provider re-serve while
+    ENRICHMENT flips a strategy-read field must be a new observation
+    generation — the demo was tape_organic None->71 with changed_mints
+    empty, skipping the token the very scan its gate opened."""
+    scanner = _reserve_scanner(cfg, monkeypatch,
+                               lambda tok: setattr(tok, field, value))
+
+    _run(scanner.scan())
+    assert scanner.observation_generation("MINT") == 1
+    _run(scanner.scan())                        # re-serve + enrich mutation
+    assert "MINT" in scanner.changed_mints, field
+    assert scanner.observation_generation("MINT") == 2
+    _run(scanner.scan())                        # steady state: no thrash
+    assert "MINT" not in scanner.changed_mints
+    assert scanner.observation_generation("MINT") == 2
+
+
+def test_validator_attack_inflow_identity_change_is_a_new_generation(
+        cfg, monkeypatch):
+    """Validator F1: inflow_proven IDENTITIES and VALUES are strategy
+    truth (the entry reason names the wallets, the alert sums the usd) —
+    same length with different wallets must still bump the generation."""
+    state = {}
+
+    def mutate(tok):
+        tok.inflow_proven = state.get("next", {"walletA": 50.0})
+
+    scanner = _reserve_scanner(cfg, monkeypatch, mutate)
+    _run(scanner.scan())
+    _run(scanner.scan())                        # walletA appears
+    assert scanner.observation_generation("MINT") == 2
+    state["next"] = {"walletB": 50.0}           # same len, new identity
+    _run(scanner.scan())
+    assert "MINT" in scanner.changed_mints
+    assert scanner.observation_generation("MINT") == 3
+    state["next"] = {"walletB": 90.0}           # same wallet, new value
+    _run(scanner.scan())
+    assert scanner.observation_generation("MINT") == 4
