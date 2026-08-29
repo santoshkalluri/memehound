@@ -171,3 +171,44 @@ def test_finalize_writes_outcome_row(cfg):
     # from t (outcome/finalize time) — both must be present and t0 < t.
     assert rows[-1]["t0"] == round(l.t0, 3)
     assert rows[-1]["t0"] < rows[-1]["t"]
+
+
+def test_backfilled_trade_uses_block_time_for_age_math(cfg):
+    """1D validator WARN-B pin: a gap-recovered dev sell / buyer print
+    carries the tx blockTime — replaying it ten minutes later must record
+    the age the trade actually happened at, never the recovery time. A
+    tagged trade without a usable block time is refused outright."""
+    from memehound.launch import LaunchLane
+
+    class T:
+        executor = None
+        positions = {}
+    lane = LaunchLane(cfg, rpc=None, trader=T(), log=lambda *_: None)
+    t0 = time.time() - 600                      # launch born 10 min ago
+    lane.launches["M"] = make_launch(mint="M", t0=t0)
+
+    # dev sell at block-second-5, replayed NOW: age is 5s, not 600s
+    lane.on_event({"kind": "trade", "mint": "M", "user": "C", "sol": 0.5,
+                   "tok": 1000.0, "is_buy": False,
+                   "backfill": True, "ts": t0 + 5.0})
+    launch = lane.launches["M"]
+    assert launch.dev_sold is True
+    assert abs(launch.dev_sold_age_s - 5.0) < 1e-6
+
+    # first-100 buyer timing honors the real block time the same way
+    lane.on_event({"kind": "trade", "mint": "M", "user": "early", "sol": 0.8,
+                   "tok": 500.0, "is_buy": True,
+                   "backfill": True, "ts": t0 + 7.0})
+    assert abs(launch.buyers["early"]["t"] - 7.0) < 1e-6
+
+    # unplaceable tagged trade: refused, nothing recorded
+    before = launch.trades_seen
+    lane.on_event({"kind": "trade", "mint": "M", "user": "ghost", "sol": 1.0,
+                   "tok": 100.0, "is_buy": True, "backfill": True})
+    assert launch.trades_seen == before
+    assert "ghost" not in launch.buyers
+
+    # live trades keep arrival-time semantics (unchanged transport)
+    lane.on_event({"kind": "trade", "mint": "M", "user": "live", "sol": 0.3,
+                   "tok": 200.0, "is_buy": True})
+    assert launch.buyers["live"]["t"] >= 599.0

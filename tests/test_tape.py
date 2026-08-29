@@ -128,3 +128,48 @@ def test_tape_window_bounds_and_thin_returns_none():
     for i in range(WINDOW_MINTS + 10):             # mint LRU bound
         w4.note(f"m{i}", "w", 0.1, True, now=now + i)
     assert len(w4.mints) <= WINDOW_MINTS + 1
+
+
+def test_backfilled_trade_lands_at_its_block_time_not_arrival_time():
+    """1D validator WARN-B pin: a gap-recovered trade replayed minutes
+    later must enter the window at its REAL block time. Stamping arrival
+    time made a block-second-5 trade pollute velocity/timing math as if it
+    had just printed."""
+    import time
+    from memehound.tape import MIN_TRADES, WINDOW_TTL_S, TapeWindow
+
+    now = time.time()
+    w = TapeWindow()
+    for i in range(MIN_TRADES + 5):                 # live padding, in window
+        w.note_event({"kind": "trade", "mint": "M", "user": f"w{i}",
+                      "sol": 0.1, "is_buy": True}, now=now)
+    # a backfilled trade whose block time is already outside the TTL must
+    # be invisible to the snapshot — arrival-time stamping would have made
+    # it look one second old
+    w.note_event({"kind": "trade", "mint": "M", "user": "ghost",
+                  "sol": 9.9, "is_buy": True, "backfill": True,
+                  "ts": now - WINDOW_TTL_S - 60})
+    snap = w.snapshot("M", 150.0, now=now)
+    assert snap is not None
+    assert all(t["wallet"] != "ghost" for t in snap)
+
+    # an in-window backfilled trade carries its real ts into the schema
+    w.note_event({"kind": "trade", "mint": "M", "user": "replayed",
+                  "sol": 0.5, "is_buy": False, "backfill": True,
+                  "ts": now - 120.0})
+    snap = w.snapshot("M", 150.0, now=now)
+    row = next(t for t in snap if t["wallet"] == "replayed")
+    assert row["ts"] == now - 120.0
+    assert row["side"] == "sell"
+
+    # a tagged trade with no usable block time cannot be placed honestly
+    # and is dropped — it must never default to "now"
+    before = len(w.mints["M"])
+    w.note_event({"kind": "trade", "mint": "M", "user": "unplaced",
+                  "sol": 1.0, "is_buy": True, "backfill": True})
+    assert len(w.mints["M"]) == before
+
+    # live events keep stamping arrival time (unchanged transport)
+    w.note_event({"kind": "trade", "mint": "M", "user": "live",
+                  "sol": 0.2, "is_buy": True}, now=now)
+    assert w.mints["M"][-1]["ts"] == now

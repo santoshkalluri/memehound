@@ -3950,9 +3950,9 @@ class App:
                     _ll(ev)
                     if ev.get("kind") == "trade":
                         try:
-                            _w.note(ev["mint"], ev.get("user") or "",
-                                    float(ev.get("sol") or 0.0),
-                                    bool(ev.get("is_buy")))
+                            # note_event honors backfill-tagged block time
+                            # (WARN-B): replay never stamps arrival time
+                            _w.note_event(ev)
                         except Exception:
                             pass
                 self.log("🎞 streamed tape on — radar leaders score from "

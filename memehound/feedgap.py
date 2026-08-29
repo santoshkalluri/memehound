@@ -456,8 +456,18 @@ class TapeGapReconciler:
             self._seen_sigs.pop(next(iter(self._seen_sigs)))
 
     def _decode_and_emit(self, tx) -> int:
+        """Replayed trades are TAGGED (1D validator WARN-B): every event
+        carries ``backfill=True`` plus the tx blockTime as ``ts`` so
+        consumers use the REAL trade time in age/decay math. Without the
+        tag they stamped arrival time — a block-second-5 trade polluted
+        velocity windows and dev-sell age as if it printed at recovery
+        time."""
         import base64
         emitted = 0
+        block_time = (tx or {}).get("blockTime")
+        if isinstance(block_time, bool) \
+                or not isinstance(block_time, (int, float)):
+            block_time = None
         logs = ((tx or {}).get("meta") or {}).get("logMessages") or []
         for line in logs:
             if not isinstance(line, str) \
@@ -469,7 +479,10 @@ class TapeGapReconciler:
                 continue
             trade = self._parse_trade(raw)
             if trade:
-                self.emit({"kind": "trade", **trade})
+                event = {"kind": "trade", "backfill": True, **trade}
+                if block_time is not None:
+                    event["ts"] = float(block_time)
+                self.emit(event)
                 emitted += 1
         return emitted
 

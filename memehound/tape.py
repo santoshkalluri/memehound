@@ -120,6 +120,22 @@ class TapeWindow:
                   "sol": sol, "ts": now})
         self.noted += 1
 
+    def note_event(self, ev: dict, now: float | None = None):
+        """Normalized trade-event adapter (the app's tape sink). A live
+        event stamps arrival time; a ``backfill``-tagged event (gap
+        recovery) carries the tx blockTime as ``ts``, so a replayed
+        block-second-5 trade lands in the window AT second 5 — recovery
+        time never masquerades as trade time. A tagged event with no
+        usable ts cannot be placed honestly and is dropped."""
+        if ev.get("backfill"):
+            ts = ev.get("ts")
+            if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+                return
+            now = float(ts)
+        self.note(ev["mint"], ev.get("user") or "",
+                  float(ev.get("sol") or 0.0), bool(ev.get("is_buy")),
+                  now=now)
+
     def snapshot(self, mint: str, solp: float,
                  now: float | None = None) -> list[dict] | None:
         """Fresh trades in analyze() schema, or None when too thin to judge

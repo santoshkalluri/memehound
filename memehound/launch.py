@@ -665,22 +665,35 @@ class LaunchLane:
                  f"(watching {len(self.launches)})")
 
     def _intake_trade(self, tr: dict):
-        """The launch tape (snipers/bundles/dev-sells), zero marginal RPC."""
+        """The launch tape (snipers/bundles/dev-sells), zero marginal RPC.
+
+        ``backfill``-tagged trades (gap recovery) carry the tx blockTime as
+        ``ts``: age math uses the REAL trade time, so a replayed
+        block-second-5 dev sell records 5s, not the recovery delay. A
+        tagged trade without a usable ts cannot be placed honestly and is
+        refused — a replay must never masquerade as live tape."""
         l = self.launches.get(tr["mint"])
         if l is None:
             return
+        if tr.get("backfill"):
+            at = tr.get("ts")
+            if isinstance(at, bool) or not isinstance(at, (int, float)):
+                return
+            at = float(at)
+        else:
+            at = time.time()
         l.trades_seen += 1
         if tr["user"] == l.creator and not tr["is_buy"]:
             if not l.dev_sold:
                 l.dev_sold = True
-                l.dev_sold_age_s = time.time() - l.t0
+                l.dev_sold_age_s = max(0.0, at - l.t0)
             return
         b = l.buyers.get(tr["user"])
         if b is None:
             if len(l.buyers) >= 100:      # first-100 window is the signal
                 return
             b = l.buyers[tr["user"]] = {"tok": 0.0, "sol": 0.0,
-                                        "t": time.time() - l.t0}
+                                        "t": max(0.0, at - l.t0)}
         b["tok"] += tr["tok"] if tr["is_buy"] else -tr["tok"]
         if tr["is_buy"]:
             b["sol"] += tr["sol"]

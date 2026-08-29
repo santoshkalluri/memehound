@@ -828,6 +828,32 @@ def test_transiently_missed_signature_stays_owed_for_later_replay(tmp_path):
     assert rpc.fetched.count("IN1") == 1           # success never refetched
 
 
+def test_backfilled_trades_carry_block_time_and_backfill_tag(tmp_path):
+    """1D validator WARN-B pin: a replayed trade must never masquerade as
+    live tape. Every emitted backfill event carries the tx blockTime as
+    ``ts`` plus a ``backfill`` tag, so consumers can use the REAL trade
+    time in age/decay math instead of stamping recovery time."""
+    import asyncio
+
+    mint = _b58(MINT32)
+    store = store_at(tmp_path)
+    gap = store.open_gap("tape", "tape1", at=1000.0)
+    store.close_transport(gap.id, at=1060.0)
+    rpc = _TapeRpc({mint: [
+        ("IN2", 1050, _trade_log(MINT32, 2_000_000_000, USER32)),
+        ("IN1", 1010, _trade_log(MINT32, 1_000_000_000, USER32)),
+        ("BEFORE", 900, None),
+    ]})
+    emitted = []
+    reconciler = _reconciler(tmp_path, rpc, store, emitted)
+
+    asyncio.run(reconciler.recover(store.get(gap.id), [mint], now=1100.0))
+
+    assert [e["ts"] for e in emitted] == [1010, 1050]
+    assert all(e["backfill"] is True for e in emitted)
+    assert all(e["kind"] == "trade" for e in emitted)
+
+
 def test_acceptance_shard_failure_isolation(tmp_path):
     """Owner acceptance: shard failure isolation.
 
