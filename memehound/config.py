@@ -939,6 +939,36 @@ DEFAULTS = {
                                 # displacing list rows at this count
         "pulse_slack_scans": 10,    # service-bound slack for the pulse's
                                 # starvation warning (telemetry only)
+        # ---- category 1B port (2026-08-29): three staged flags, all
+        # default false. Flag-off behavior is current main exactly.
+        # Arming order is enforced at load: the per-source schedules and
+        # the wake owner both require the inbox swap under them.
+        "inbox_enabled": False,     # stage 1 — DiscoveryWorkStore replaces
+                                # the legacy claim registry (same file,
+                                # schema v2, lossless migration including
+                                # FIX-5 parked claims)
+        "source_aware_enabled": False,  # stage 2 — collection runs on the
+                                # per-source clocks below instead of
+                                # polling every provider every scan
+        "wake_enabled": False,      # stage 3 — the serialized owner loop:
+                                # pending durable work wakes a bounded
+                                # incremental epoch within
+                                # incremental_wake_s
+        "source_intervals_s": {     # owner-approved 1B cadences; consulted
+                                # ONLY when source_aware_enabled is true
+            "event-drains": 5.0,
+            "gecko-lists": 30.0,
+            "dex-lists": 60.0,
+            "gmgn-flow": 60.0,
+            "gmgn-market": 300.0,
+            "full-reexamine": 45.0,
+        },
+        "incremental_batch_mints": 20,  # due-inbox mints per wake epoch
+        "incremental_wake_s": 5,    # the <=5s pending-work wake bound
+        "retry_base_s": 5,          # inbox/source retry backoff bounds
+        "retry_cap_s": 300,
+        "work_limit": 5000,         # durable inbox ceiling (= the legacy
+                                # DISCOVERY_CLAIM_MAX)
     },
     "fees": {
         "priority_estimate": False, # record Helius getPriorityFeeEstimate
@@ -1074,6 +1104,20 @@ def load(path: str = "config.yaml") -> Section:
         with open(path, encoding="utf-8") as f:
             user = yaml.safe_load(f) or {}
     cfg = _merge(DEFAULTS, user)
+    # category 1B port: staged discovery flags must be booleans, and the
+    # later stages cannot arm without the inbox swap under them — a config
+    # that asks for schedules or wakes over the legacy registry is a
+    # contradiction, refused loudly at load rather than half-honored.
+    discovery_cfg = cfg["discovery"]
+    for flag in ("inbox_enabled", "source_aware_enabled", "wake_enabled"):
+        if type(discovery_cfg.get(flag)) is not bool:
+            raise ValueError(f"discovery.{flag} must be boolean")
+    if ((discovery_cfg["source_aware_enabled"]
+            or discovery_cfg["wake_enabled"])
+            and not discovery_cfg["inbox_enabled"]):
+        raise ValueError(
+            "discovery.source_aware_enabled and discovery.wake_enabled "
+            "require discovery.inbox_enabled (the 1B port arms in stages)")
     # env overrides
     if os.environ.get("MEMEHOUND_RPC_URL"):
         cfg["rpc_url"] = os.environ["MEMEHOUND_RPC_URL"]

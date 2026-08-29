@@ -797,6 +797,33 @@ pumpportal:                # extra subscriptions on the ONE allowed socket
 #   reconstructible_reserve: 250    # shed floor: durables stop displacing
 #                                   # list rows at this count (sheds are audited)
 #   pulse_slack_scans: 10           # starvation-warning slack (telemetry only)
+#                           # ---- category 1B port (2026-08-29): staged
+#                           # source-aware discovery, all three flags default
+#                           # false (flag-off = current behavior exactly).
+#                           # ARMING ORDER is enforced at load: the schedules
+#                           # and the wake owner require the inbox first.
+#   inbox_enabled: true             # stage 1 — durable DiscoveryWorkStore
+#                                   # replaces the legacy claim registry (same
+#                                   # file, schema v2, lossless migration incl.
+#                                   # parked claims). Rollback: flag off; v2
+#                                   # rows keep loading read-only when off.
+#   source_aware_enabled: true      # stage 2 — poll each provider at its own
+#                                   # cadence below instead of every scan
+#   wake_enabled: true              # stage 3 — serialized owner loop: pending
+#                                   # durable work wakes a bounded incremental
+#                                   # epoch within incremental_wake_s
+#   source_intervals_s:             # owner-approved 1B cadences (armed only
+#     event-drains: 5               # with source_aware_enabled; budgets and
+#     gecko-lists: 30               # per-host pacers are untouched either way)
+#     dex-lists: 60
+#     gmgn-flow: 60
+#     gmgn-market: 300
+#     full-reexamine: 45
+#   incremental_batch_mints: 20     # due-inbox mints per wake epoch
+#   incremental_wake_s: 5           # the <=5s pending-work wake bound
+#   retry_base_s: 5                 # inbox/source retry backoff bounds
+#   retry_cap_s: 300
+#   work_limit: 5000                # durable inbox ceiling
 
 fees:
   priority_estimate: false # record Helius getPriorityFeeEstimate (recommended

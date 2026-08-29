@@ -2,6 +2,8 @@
 import asyncio
 from types import SimpleNamespace
 
+import pytest
+import yaml
 from rich.console import Console
 
 from memehound import config, ui
@@ -2643,6 +2645,65 @@ def test_deployed_discovery_maintenance_config():
     assert c.scan_timeout_s == 120
     assert c.async_maintenance_enabled is True
     assert c.maintenance_timeout_s == 120
+
+
+def test_category_1b_port_flags_default_off_with_exact_cadences(tmp_path):
+    """The 1B port arms in three stages, every stage default false —
+    flag-off is current main exactly, and the deployed config (which
+    names none of these keys) must resolve to all-off."""
+    c = config.load(str(tmp_path / "none.yaml"))
+
+    assert c.discovery.inbox_enabled is False
+    assert c.discovery.source_aware_enabled is False
+    assert c.discovery.wake_enabled is False
+    assert c.discovery.source_intervals_s.as_dict() == {
+        "event-drains": 5.0,
+        "gecko-lists": 30.0,
+        "dex-lists": 60.0,
+        "gmgn-flow": 60.0,
+        "gmgn-market": 300.0,
+        "full-reexamine": 45.0,
+    }
+    assert c.discovery.incremental_batch_mints == 20
+    assert c.discovery.incremental_wake_s == 5
+    assert c.discovery.retry_base_s == 5
+    assert c.discovery.retry_cap_s == 300
+    assert c.discovery.work_limit == 5000
+
+    deployed = config.load("config.yaml")
+    assert deployed.discovery.inbox_enabled is False
+    assert deployed.discovery.source_aware_enabled is False
+    assert deployed.discovery.wake_enabled is False
+
+
+@pytest.mark.parametrize("flag", [
+    "inbox_enabled", "source_aware_enabled", "wake_enabled",
+])
+@pytest.mark.parametrize("value", ["true", 1, None])
+def test_category_1b_flags_must_be_boolean(tmp_path, flag, value):
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump({"discovery": {flag: value}}),
+                    encoding="utf-8")
+    with pytest.raises(ValueError):
+        config.load(str(path))
+
+
+@pytest.mark.parametrize("flag", ["source_aware_enabled", "wake_enabled"])
+def test_category_1b_stages_cannot_arm_without_the_inbox(tmp_path, flag):
+    """Schedules or wakes over the legacy registry are a contradiction:
+    refused loudly at load, never half-honored."""
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump({"discovery": {flag: True}}),
+                    encoding="utf-8")
+    with pytest.raises(ValueError):
+        config.load(str(path))
+
+    path.write_text(yaml.safe_dump(
+        {"discovery": {flag: True, "inbox_enabled": True}}),
+        encoding="utf-8")
+    loaded = config.load(str(path))
+    assert getattr(loaded.discovery, flag) is True
+    assert loaded.discovery.inbox_enabled is True
 
 
 def _discovery_deadline_rows(cfg, first_duration, scheduling_delay):
