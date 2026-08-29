@@ -1615,6 +1615,18 @@ class App:
         # per file, or every stale hot.json costs two lines an hour
         self.scanner.v2hot.log = self.log
         self.tracker = Tracker(cfg, self.rpc, audit=self.audit)
+        # category 1D (recovery.wallet_cursor_persist): the durable cursor
+        # store must exist BEFORE any wallet is tracked — track() is where
+        # a stored cursor is restored into the exact gap walker
+        _rcfg = getattr(cfg, "recovery", None)
+        self.tracker.catchup_max = int(
+            getattr(_rcfg, "wallet_catchup_max", 25) or 25)
+        self.tracker.cursor_max_age_s = float(
+            getattr(_rcfg, "wallet_max_gap_age_s", 21600) or 21600)
+        if bool(getattr(_rcfg, "wallet_cursor_persist", False)):
+            from .wallet_cursor_store import WalletCursorStore
+            self.tracker.cursor_store = WalletCursorStore(
+                os.path.join(cfg.data_dir, "wallet-cursors.json"))
         self.store = scout_mod.Store(cfg.data_dir)
         # B1 (scout.bench_enabled): the bench rides this store's save/add
         # paths for the whole process lifetime — tier evictions land there

@@ -727,6 +727,35 @@ pumpportal:                # extra subscriptions on the ONE allowed socket
   trade_events_per_day: 20000   # visible cap + carry file (data/pumpportal-events.json)
   roster_sync_s: 60        # reconcile subs to the tracker roster this often
 
+# recovery:                 # category 1D stream-gap recovery. Gap RECORDING
+#                           # (data/feed-gaps.json — the pulse and dashboard
+#                           # read it) is always on; every recovery LANE below
+#                           # is its own default-off flag with its own
+#                           # persisted day governor, so rollback is one flag.
+#                           # ROLLOUT: one lane at a time, 24h of paper
+#                           # observation between, in this order — cursors,
+#                           # wallet catch-up, tape migration, pump
+#                           # reconciliation, held-pool refresh, tape
+#                           # backfill. Abort a lane on duplicate events,
+#                           # priority-lane delay, cursor regression,
+#                           # unbounded backlog or unexplained RPC increase.
+#   wallet_cursor_persist: true     # durable poll cursors: restarts replay the
+#                                   # downtime span exactly (data/wallet-cursors.json)
+#   wallet_reconnect_catchup: true  # wallets behind a WS gap ride the next slices
+#   wallet_catchup_max: 25          # urgent wallets per gap
+#   wallet_max_gap_age_s: 21600     # older spans: marked irrecoverable, not replayed
+#   tape_migration: true            # critical tape subs leave a dead shard (sticky)
+#   pump_reconcile: true            # outage-only Pump birth/migration replay
+#   pump_rpc_per_day: 1500          # its governor: data/recovery-pump-spent.json
+#   pump_max_events: 40             # decoded nominations per gap
+#   pump_max_gap_age_s: 900
+#   held_pool_refresh: true         # held positions + subscribed fast bags re-mark
+#   tape_backfill: true             # bounded critical-mint tape replay (LAST lane)
+#   tape_rpc_per_day: 1500          # its governor: data/recovery-tape-spent.json
+#   tape_max_mints: 12              # critical snapshot cap per gap
+#   tape_max_gap_age_s: 900
+#   max_pages_per_gap: 3            # signature pages per walk
+
 fees:
   priority_estimate: false # record Helius getPriorityFeeEstimate (recommended
                            # level, µ-lamports/CU) on every paper fill's

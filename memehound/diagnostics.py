@@ -210,6 +210,100 @@ def _logdb_row(cfg) -> DiagnosticRow:
                          f"{rows:,} events, {_fmt_bytes(size)}")
 
 
+_GAP_LEDGER_CACHE: dict[str, tuple] = {}   # path -> ((mtime, size), payload)
+
+
+def _feed_gap_payload(path: str):
+    import json
+
+    try:
+        stt = os.stat(path)
+    except OSError:
+        return None
+    key = (stt.st_mtime, stt.st_size)
+    hit = _GAP_LEDGER_CACHE.get(path)
+    if hit and hit[0] == key:
+        return hit[1]
+    try:
+        with open(path, encoding="utf-8") as fh:
+            payload = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    _GAP_LEDGER_CACHE[path] = (key, payload)
+    return payload
+
+
+def _feed_gap_rows(cfg, app, now: float) -> list[DiagnosticRow]:
+    """Gap truth for the dashboard (category 1D task 7). The durable ledger
+    file is the source — no file, no claims — and ``connected=True`` can
+    never hide ``recovery-pending``: anything open or pending WARNs. The
+    live process adds per-shard coverage and cursor-store age."""
+    rows: list[DiagnosticRow] = []
+    payload = _feed_gap_payload(os.path.join(cfg.data_dir, "feed-gaps.json"))
+    if payload is not None:
+        counts = {"open": 0, "recovery-pending": 0, "recovered": 0,
+                  "partial": 0, "irrecoverable": 0}
+        oldest = None
+        for row in payload.get("gaps") or []:
+            if not isinstance(row, dict):
+                continue
+            state = str(row.get("state") or "")
+            if state in counts:
+                counts[state] += 1
+            if state in ("open", "recovery-pending"):
+                try:
+                    age = max(0.0, now - float(row.get("started_at")))
+                except (TypeError, ValueError):
+                    continue
+                oldest = age if oldest is None else max(oldest, age)
+        try:
+            total_irrecoverable = int(payload.get("irrecoverable_total") or 0)
+        except (TypeError, ValueError):
+            total_irrecoverable = 0
+        pending = counts["recovery-pending"]
+        status = "WARN" if (counts["open"] or pending) else "OK"
+        oldest_text = f", oldest {oldest:.0f}s" if oldest is not None else ""
+        rows.append(DiagnosticRow(
+            "providers", "feed gaps", status,
+            f"open {counts['open']} · pending {pending}{oldest_text} · "
+            f"recovered {counts['recovered']} · partial {counts['partial']}"
+            f" · irrecoverable {counts['irrecoverable']}"
+            f" (total {total_irrecoverable})"))
+
+    parts: list[str] = []
+    status = "OK"
+    shard_health = getattr(getattr(app, "tapefeed", None), "health", None)
+    if callable(shard_health):
+        try:
+            shard_rows = shard_health()
+        except Exception:
+            shard_rows = []
+        for row in shard_rows:
+            mark = "✓" if row.get("connected") else "✗"
+            fragment = f"{row.get('shard')} {mark}"
+            if row.get("uncovered"):
+                fragment += f" ({row['uncovered']} uncovered)"
+            if not row.get("connected"):
+                status = "WARN"
+            parts.append(fragment)
+    store = getattr(getattr(app, "tracker", None), "cursor_store", None)
+    if store is not None:
+        try:
+            stats = store.stats(now)
+        except TypeError:
+            stats = store.stats()
+        oldest_age = stats.get("oldest_age_s")
+        age_text = "—" if oldest_age is None else f"{oldest_age:.0f}s"
+        parts.append(f"cursors {stats.get('rows', 0)} (oldest {age_text}, "
+                     f"failed {stats.get('failed_flushes', 0)})")
+    if parts:
+        rows.append(DiagnosticRow("providers", "feed shards", status,
+                                  " · ".join(parts)))
+    return rows
+
+
 def passive_snapshot(cfg, app, radar_meta: dict | None, *,
                      now: float | None = None,
                      active_rows: list[DiagnosticRow] | None = None,
@@ -306,6 +400,9 @@ def passive_snapshot(cfg, app, radar_meta: dict | None, *,
                 status = "WARN"
         rows.append(DiagnosticRow("providers", "discovery feeds", status,
                                   " · ".join(parts)))
+
+    # live-feed gap truth (category 1D): the durable ledger + shard health
+    rows.extend(_feed_gap_rows(cfg, app, now))
 
     if active_rows:
         rows.extend(active_rows)

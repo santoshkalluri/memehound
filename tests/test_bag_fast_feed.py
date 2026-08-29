@@ -29,8 +29,7 @@ BAG2 = "BAGFAST2222222222222222222222222222222222222"
 
 
 def run(coro):
-    return asyncio.get_event_loop_policy().new_event_loop() \
-        .run_until_complete(coro)
+    return asyncio.run(coro)     # closes its loop: clean under -W error
 
 
 class FakeFeed:

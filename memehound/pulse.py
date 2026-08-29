@@ -489,6 +489,34 @@ def v2gate_line(data_dir: str, cfg) -> tuple[str, str]:
     return f"v2 gate: {s['state']} — {s['detail']}", "red"
 
 
+def _gap_line(data_dir: str) -> tuple[str, str]:
+    """One honest line from the durable gap ledger (category 1D): open and
+    pending obligations in yellow — reconnect never reads as coverage —
+    and the resolved history with its explicit irrecoverable count. No
+    ledger file, no claims ("" hides the line)."""
+    payload = _json(os.path.join(data_dir, "feed-gaps.json"), None)
+    if not isinstance(payload, dict):
+        return "", "dim"
+    counts = {"open": 0, "recovery-pending": 0, "recovered": 0,
+              "partial": 0, "irrecoverable": 0}
+    for row in payload.get("gaps") or []:
+        state = (str(row.get("state") or "")
+                 if isinstance(row, dict) else "")
+        if state in counts:
+            counts[state] += 1
+    try:
+        total_irrecoverable = int(payload.get("irrecoverable_total") or 0)
+    except (TypeError, ValueError):
+        total_irrecoverable = 0
+    pending = counts["recovery-pending"]
+    if counts["open"] or pending:
+        return (f"gaps: {counts['open']} open · {pending} pending · "
+                f"irrecoverable {total_irrecoverable}", "yellow")
+    return (f"gaps: recovered {counts['recovered']} · partial "
+            f"{counts['partial']} · irrecoverable {counts['irrecoverable']}"
+            f" (total {total_irrecoverable})", "dim")
+
+
 def _sources(data_dir: str, cfg, max_rows: int = 12) -> Panel:
     from .feedhealth import age_fmt, source_rows, worst_state
     gcfg = getattr(cfg, "gmgn", None)
@@ -513,7 +541,12 @@ def _sources(data_dir: str, cfg, max_rows: int = 12) -> Panel:
     worst = worst_state(rows)
     style = {"ok": "green", "stale": "yellow", "down": "red"}[worst]
     gate_text, gate_style = v2gate_line(data_dir, cfg)
-    return Panel(Group(t, Text(gate_text, style=gate_style)),
+    body = [t]
+    gap_text, gap_style = _gap_line(data_dir)
+    if gap_text:
+        body.append(Text(gap_text, style=gap_style))
+    body.append(Text(gate_text, style=gate_style))
+    return Panel(Group(*body),
                  box=box.ROUNDED,
                  title="[bold]SOURCES[/] [bright_black]file heartbeats[/]",
                  title_align="left", border_style=style)

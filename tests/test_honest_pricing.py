@@ -32,7 +32,7 @@ def _default_exact_entry_quote(monkeypatch):
 
 
 def run(coro):
-    return asyncio.get_event_loop_policy().new_event_loop().run_until_complete(coro)
+    return asyncio.run(coro)     # closes its loop: clean under -W error
 
 
 def make_tok(mint="MINT1", price=1.0, **over):
@@ -49,7 +49,8 @@ def ledger_rows(t: Trader, kind=None):
     path = os.path.join(t.data_dir, "ledger.jsonl")
     if not os.path.exists(path):
         return []
-    rows = [json.loads(l) for l in open(path, encoding="utf-8")]
+    with open(path, encoding="utf-8") as fh:
+        rows = [json.loads(l) for l in fh]
     return [r for r in rows if kind is None or r.get("kind") == kind]
 
 

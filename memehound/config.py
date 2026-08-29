@@ -850,6 +850,42 @@ DEFAULTS = {
                                     # 20k/day caps worst case at 0.02 SOL
         "roster_sync_s": 60,        # reconcile subs to the tracker roster
     },
+    "recovery": {               # category 1D stream-gap recovery. Gap
+                                # RECORDING (data/feed-gaps.json) is always
+                                # on; every recovery LANE below is its own
+                                # default-off flag with its own persisted
+                                # day governor, so rollback is one flag.
+                                # Rollout order (plan 2026-08-28, one lane
+                                # per 24h of paper observation): cursors ->
+                                # wallet catch-up -> tape migration -> pump
+                                # reconciliation -> held-pool refresh ->
+                                # tape backfill. Abort a lane on duplicate
+                                # events, priority-lane delay, cursor
+                                # regression, unbounded backlog or an
+                                # unexplained RPC increase.
+        "wallet_cursor_persist": False,  # durable poll cursors: restarts
+                                # replay the downtime span exactly
+                                # (data/wallet-cursors.json)
+        "wallet_reconnect_catchup": False,  # wallets behind a WS gap ride
+                                # the front of the next poll slices
+        "wallet_catchup_max": 25,        # urgent wallets per gap
+        "wallet_max_gap_age_s": 21600,   # older wallet spans are marked
+                                # irrecoverable, never blindly replayed
+        "tape_migration": False,         # critical tape subs leave a dead
+                                # shard for a connected one (sticky)
+        "tape_backfill": False,          # bounded critical-mint tape replay
+        "tape_rpc_per_day": 1500,        # data/recovery-tape-spent.json
+        "tape_max_mints": 12,            # critical snapshot cap per gap
+        "tape_max_gap_age_s": 900,
+        "pump_reconcile": False,         # outage-only Pump birth/migration
+                                # replay -> pumpportal-backfill:* claims
+        "pump_rpc_per_day": 1500,        # data/recovery-pump-spent.json
+        "pump_max_events": 40,           # decoded nominations per gap
+        "pump_max_gap_age_s": 900,
+        "max_pages_per_gap": 3,          # signature pages per walk
+        "held_pool_refresh": False,      # held positions + subscribed fast
+                                # bags re-mark right after a pool gap
+    },
     "fees": {
         "priority_estimate": False, # record Helius getPriorityFeeEstimate
                                     # (recommended) on each paper fill —

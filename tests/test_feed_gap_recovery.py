@@ -1053,3 +1053,66 @@ def test_persist_failure_keeps_serving_in_memory(tmp_path, monkeypatch):
     store.mark_partial(gap.id, reason="later", at=3.0)   # save succeeds
     reloaded = store_at(tmp_path)
     assert reloaded.get(gap.id).state is GapState.PARTIAL
+
+
+# ---------------------- Task 7: rollout surfaces + adversarial gate
+
+
+
+def test_cursor_store_stats_expose_oldest_age(tmp_path):
+    from memehound.wallet_cursor_store import WalletCursorStore
+
+    store = WalletCursorStore(str(tmp_path / "wallet-cursors.json"))
+    assert store.stats()["oldest_age_s"] is None
+    store.note("W1", "S1", at=1000.0)
+    store.note("W2", "S2", at=1600.0)
+    stats = store.stats(now=1660.0)
+    assert stats["oldest_age_s"] == 660.0
+    assert stats["rows"] == 2
+
+
+def test_restart_mid_replay_resumes_without_skipping(cfg, tmp_path,
+                                                     monkeypatch):
+    """Adversarial gate: a crash in the middle of a gap replay loses no
+    signature — the durable cursor stays at the boundary until the whole
+    backlog drains, so the restarted walker covers the full span."""
+    from memehound.wallet_cursor_store import WalletCursorStore
+
+    path = str(tmp_path / "wallet-cursors.json")
+    store = WalletCursorStore(path)
+    store.note("W", "OLD", at=time.time() - 60)
+    store.flush(force=True)
+
+    chain = [f"N{i}" for i in reversed(range(12))] + ["OLD"]
+    rpc = _scripted_rpc(chain)
+    first = _offline_tracker(cfg, rpc, monkeypatch, WalletCursorStore(path))
+    first.track("W")
+    run_coro(first.poll_wallet("W"))               # partial progress only
+    first.cursor_store.flush(force=True)
+    assert first.cursor.get("W") == "OLD"          # boundary not consumed
+    del first                                      # crash mid-replay
+
+    rpc2 = _scripted_rpc(chain)
+    second = _offline_tracker(cfg, rpc2, monkeypatch,
+                              WalletCursorStore(path))
+    second.track("W")
+    assert second.cursor["W"] == "OLD"
+    for _ in range(6):
+        run_coro(second.poll_wallet("W"))
+    assert set(rpc2.fetched) == {f"N{i}" for i in range(12)}   # no skips
+    assert second.cursor["W"] == "N11"
+
+
+def test_roster_change_mid_catchup_cannot_deliver_stale_work(cfg):
+    """Adversarial gate: a wallet untracked (and re-tracked) after being
+    queued for catch-up never rides the urgent slice as its old owner."""
+    from memehound.tracker import Tracker
+
+    tracker = Tracker(cfg, rpc=None)
+    for name in ("A", "B"):
+        tracker.track(name, priority=80)
+    tracker.enqueue_gap_catchup(["A", "B"], {})
+    tracker.untrack("A")
+    selected = tracker.next_poll_slice(["B"], ws_live=True)
+    assert "A" not in selected
+    assert "B" in selected

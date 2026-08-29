@@ -217,3 +217,70 @@ def test_passive_snapshot_discovery_row_absent_before_any_attempt(
     snapshot = passive_snapshot(cfg, app, {"t": 100.0, "scans": 1,
                                            "scan_s": 1.0}, now=110.0)
     assert "discovery feeds" not in by_name(snapshot)
+
+
+
+def test_passive_snapshot_reports_feed_gap_truth(cfg):
+    from memehound.diagnostics import passive_snapshot
+    from memehound.feedgap import FeedGapStore
+
+    os.makedirs(cfg.data_dir, exist_ok=True)
+    store = FeedGapStore(os.path.join(cfg.data_dir, "feed-gaps.json"))
+    store.open_gap("tape", "tape2", at=350.0)
+    pending = store.open_gap("wallet-ws", "primary", at=380.0)
+    store.close_transport(pending.id, at=390.0)
+    done = store.open_gap("pool", "primary", at=100.0)
+    store.close_transport(done.id, at=101.0)
+    store.mark_irrecoverable(done.id, reason="x")
+
+    app = SimpleNamespace(tracker=SimpleNamespace(wallets={}))
+    snapshot = passive_snapshot(
+        cfg, app, {"t": 400.0, "scans": 1, "scan_s": 1.0}, now=400.0)
+    row = by_name(snapshot)["feed gaps"]
+
+    # connected=True can never hide recovery-pending: pending alone WARNs
+    assert row.status == "WARN"
+    assert "open 1" in row.detail
+    assert "pending 1" in row.detail
+    assert "oldest 50s" in row.detail
+    assert "irrecoverable 1 (total 1)" in row.detail
+
+
+def test_passive_snapshot_never_invents_feed_gap_health(cfg):
+    from memehound.diagnostics import passive_snapshot
+
+    os.makedirs(cfg.data_dir, exist_ok=True)
+    app = SimpleNamespace(tracker=SimpleNamespace(wallets={}))
+    snapshot = passive_snapshot(
+        cfg, app, {"t": 400.0, "scans": 1, "scan_s": 1.0}, now=400.0)
+    assert "feed gaps" not in by_name(snapshot)   # no ledger, no claims
+
+
+def test_passive_snapshot_shard_row_shows_dead_shard_and_cursor_age(cfg):
+    from memehound.diagnostics import passive_snapshot
+
+    os.makedirs(cfg.data_dir, exist_ok=True)
+
+    class Store:
+        def stats(self, now=None):
+            return {"rows": 5, "dirty": 0, "failed_flushes": 1,
+                    "oldest_age_s": 42.0}
+
+    app = SimpleNamespace(
+        tracker=SimpleNamespace(wallets={}, cursor_store=Store()),
+        tapefeed=SimpleNamespace(health=lambda: [
+            {"shard": "helius-tape", "connected": True, "shedding": False,
+             "wanted": 3, "assigned": 3, "uncovered": 0},
+            {"shard": "tape2", "connected": False, "shedding": False,
+             "wanted": 2, "assigned": 2, "uncovered": 2},
+        ]))
+    snapshot = passive_snapshot(
+        cfg, app, {"t": 400.0, "scans": 1, "scan_s": 1.0}, now=400.0)
+    row = by_name(snapshot)["feed shards"]
+
+    assert row.status == "WARN"                   # one dead shard = warn
+    assert "tape2 ✗" in row.detail
+    assert "2 uncovered" in row.detail
+    assert "helius-tape ✓" in row.detail
+    assert "cursors 5" in row.detail
+    assert "failed 1" in row.detail

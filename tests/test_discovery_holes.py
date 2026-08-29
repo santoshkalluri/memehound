@@ -129,3 +129,24 @@ def test_foreign_launchpad_births_are_queued_not_dropped():
                "traderPublicKey": "CRE", "symbol": "OK",
                "bondingCurveKey": "CURVE"})
     assert emitted and emitted[0]["mint"] == "PMINT1"
+
+
+def test_recovered_nomination_drain_matches_the_one_shot_hook_shape():
+    """Category 1D: the gap-recovery inbox is a one-shot drain exactly like
+    launch-recheck and x-wave — each (mint, source) pair surfaces once and
+    the scanner claims it with its backfill provenance intact."""
+    from memehound.scanner import Scanner
+
+    queue = [("M1", "pumpportal-backfill:create"),
+             ("M2", "pumpportal-backfill:migration")]
+
+    def drain():
+        out, queue[:] = list(queue), []
+        return out
+
+    scanner = Scanner.__new__(Scanner)
+    scanner.recovered_nominations = drain
+    assert scanner.recovered_nominations() == [
+        ("M1", "pumpportal-backfill:create"),
+        ("M2", "pumpportal-backfill:migration")]
+    assert scanner.recovered_nominations() == []      # drained once

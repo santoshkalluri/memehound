@@ -83,7 +83,7 @@ def test_ws_feed_preempts_sensor_when_copy_wallet_arrives_at_cap():
         await asyncio.gather(task, return_exceptions=True)
         return ws
 
-    ws = asyncio.new_event_loop().run_until_complete(run())
+    ws = asyncio.run(run())
     assert [m["method"] for m in sent[:2]] == ["logsUnsubscribe", "logsSubscribe"]
     assert sent[1]["params"][0]["mentions"] == ["copy"]
     assert "sensor" not in ws.subscribed
@@ -398,7 +398,7 @@ def test_insider_smart_buyer_loses_magnet(cfg, monkeypatch):
     async def fake_funding(rpc, wallet, sigs=None):
         return "TREASURY"                      # same funder as the launch
     monkeypatch.setattr("memehound.launch.funding_source", fake_funding)
-    asyncio.new_event_loop().run_until_complete(ln_._vet_smart())
+    asyncio.run(ln_._vet_smart())
     assert ln_.launches["M1"].smart_buyers == {"SHILL": "insider"}
     assert any("insider" in s for s in said)
     # insider buys stop counting toward smart flow

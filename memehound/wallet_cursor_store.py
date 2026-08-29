@@ -135,6 +135,11 @@ class WalletCursorStore:
         row = self._rows.get(str(wallet))
         return dict(row) if row else None
 
-    def stats(self) -> dict:
+    def stats(self, now: float | None = None) -> dict:
+        now = time.time() if now is None else float(now)
+        oldest = min((row["updated_at"] for row in self._rows.values()),
+                     default=None)
         return {"rows": len(self._rows), "dirty": self._dirty,
-                "failed_flushes": self.failed_flushes}
+                "failed_flushes": self.failed_flushes,
+                "oldest_age_s": (None if oldest is None
+                                 else max(0.0, now - oldest))}

@@ -85,7 +85,8 @@ class HeliusMintTape:
             return 0.0
         try:
             import json
-            d = json.load(open(self.spent_path, encoding="utf-8"))
+            with open(self.spent_path, encoding="utf-8") as fh:
+                d = json.load(fh)
             return float(d["mb"]) if int(d.get("day", -1)) == day else 0.0
         except (OSError, ValueError, KeyError):
             return 0.0
@@ -236,7 +237,8 @@ class PoolFeedGovernor:
             return 0.0
         try:
             import json
-            d = json.load(open(self.spent_path, encoding="utf-8"))
+            with open(self.spent_path, encoding="utf-8") as fh:
+                d = json.load(fh)
             return float(d["mb"]) if int(d.get("day", -1)) == day else 0.0
         except (OSError, ValueError, KeyError):
             return 0.0
@@ -583,7 +585,8 @@ class PumpPortalCreates:
             return 0, 0
         try:
             import json
-            d = json.load(open(self.spent_path, encoding="utf-8"))
+            with open(self.spent_path, encoding="utf-8") as fh:
+                d = json.load(fh)
             if int(d.get("day", -1)) == day:
                 return int(d.get("events", 0)), int(d.get("metered", 0))
         except (OSError, ValueError, KeyError):

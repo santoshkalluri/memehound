@@ -3690,3 +3690,51 @@ def test_page6_folds_partial_closes_into_one_coin_row(cfg):
                    "symbol": "RETCATE", "pnl_usd": -1.0, "price": 1.0,
                    "entry_price": 2.0, "reason": "stop-loss"})
     assert len(ui.pnl_coin_rows(closes)) == 2
+
+
+
+def test_recovery_lanes_default_off_with_bounded_budgets():
+    """Category 1D task 7: every recovery lane ships DARK and independently
+    flagged, with explicit budgets — rollback is one flag, never a deploy."""
+    cfg = config.load("/nonexistent.yaml")
+    r = cfg.recovery
+    assert r.wallet_cursor_persist is False
+    assert r.wallet_reconnect_catchup is False
+    assert r.tape_migration is False
+    assert r.tape_backfill is False
+    assert r.pump_reconcile is False
+    assert r.held_pool_refresh is False
+    assert r.wallet_catchup_max > 0
+    assert r.wallet_max_gap_age_s > 0
+    assert r.tape_rpc_per_day > 0 and r.pump_rpc_per_day > 0
+    assert r.tape_max_mints > 0 and r.pump_max_events > 0
+    assert r.max_pages_per_gap > 0
+    assert r.tape_max_gap_age_s > 0 and r.pump_max_gap_age_s > 0
+
+
+def test_pulse_gap_line_reads_the_ledger_file(tmp_path):
+    from memehound.feedgap import FeedGapStore
+    from memehound.pulse import _gap_line
+
+    # no ledger yet: no claims
+    text, style = _gap_line(str(tmp_path))
+    assert text == ""
+
+    store = FeedGapStore(str(tmp_path / "feed-gaps.json"))
+    gap = store.open_gap("wallet-ws", "primary", at=100.0)
+    text, style = _gap_line(str(tmp_path))
+    assert "1 open" in text and style == "yellow"
+
+    store.close_transport(gap.id, at=110.0)
+    text, style = _gap_line(str(tmp_path))
+    assert "1 pending" in text and style == "yellow"
+
+    store.mark_recovered(gap.id, rows=3, evidence={"cursor": "C"})
+    text, style = _gap_line(str(tmp_path))
+    assert "recovered 1" in text and style == "dim"
+
+    second = store.open_gap("tape", "tape1", at=200.0)
+    store.close_transport(second.id, at=201.0)
+    store.mark_irrecoverable(second.id, reason="x")
+    text, _style = _gap_line(str(tmp_path))
+    assert "irrecoverable 1" in text

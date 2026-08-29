@@ -90,7 +90,7 @@ def test_parked_launch_tape_keeps_only_positions(cfg, monkeypatch):
     lane.launches["YOUNG"] = make_launch(mint="YOUNG", curve="C1")
     lane.launches["HELD"] = make_launch(mint="HELD", curve="C2")
     lane._lane_ok = False
-    asyncio.new_event_loop().run_until_complete(lane._sweep())
+    asyncio.run(lane._sweep())
     assert lane.tape.calls[-1] == (["HELD"], {"HELD"})
 
 
@@ -121,13 +121,13 @@ def test_graduation_nominates_early_buyers(cfg):
         "early":  {"tok": 1.0, "sol": 0.8, "t": 5.0},
         "later":  {"tok": 1.0, "sol": 0.5, "t": 90.0},
     }
-    asyncio.new_event_loop().run_until_complete(lane._finalize(l))
+    asyncio.run(lane._finalize(l))
     assert lane.winner_buyers == ["early", "later"]      # t-ordered
     # a faded launch nominates nobody
     lane.winner_buyers.clear()
     dead = make_launch(mint="M2", peak_sol=5.0, sol_raised=1.0)
     dead.buyers = {"early": {"tok": 1.0, "sol": 0.8, "t": 5.0}}
-    asyncio.new_event_loop().run_until_complete(lane._finalize(dead))
+    asyncio.run(lane._finalize(dead))
     assert lane.winner_buyers == []
 
 
@@ -161,9 +161,10 @@ def test_finalize_writes_outcome_row(cfg):
     lane = LaunchLane(cfg, rpc=None, trader=T(), log=lambda *_: None)
     l = make_launch(complete=True, peak_sol=80.0, sol_raised=79.0)
     l.name_wave = 4.0
-    asyncio.new_event_loop().run_until_complete(lane._finalize(l))
+    asyncio.run(lane._finalize(l))
     path = os.path.join(cfg.data_dir, "launches.jsonl")
-    rows = [json.loads(ln) for ln in open(path)]
+    with open(path, encoding="utf-8") as fh:
+        rows = [json.loads(ln) for ln in fh]
     assert rows[-1]["mint"] == "M" and rows[-1]["outcome"] == "graduated"
     assert rows[-1]["wave"] == 4.0 and rows[-1]["qualified"] is False
     # 2026-07-31 fix: t0 is the real creation time (Launch.t0), distinct
