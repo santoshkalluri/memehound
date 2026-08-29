@@ -245,6 +245,21 @@ class Tracker:
             )
         return accepted
 
+    def gap_retry_pending(self, wallets) -> int:
+        """Deferred transaction fetches still owed for these wallets — the
+        bounded retry lane plus its per-wallet overflow. A wallet's poll
+        can complete while its in-gap signatures sit here, so a wallet gap
+        is not RECOVERED evidence until this drains to zero."""
+        wanted = {wallet for wallet in wallets or ()}
+        if not wanted:
+            return 0
+        count = sum(1 for wallet, _sig in self._fetch_retry
+                    if wallet in wanted)
+        for wallet, rows in self._fetch_retry_overflow.items():
+            if wallet in wanted:
+                count += len(rows)
+        return count
+
     # ------------------------------------------------------------ pipeline
 
     def _mark_seen(self, wallet: str, sig: str) -> bool:

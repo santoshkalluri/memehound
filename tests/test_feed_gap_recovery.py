@@ -902,6 +902,49 @@ def test_budget_exhaustion_logs_one_line_per_gap(tmp_path):
     assert not any("budget" in line for line in quiet)
 
 
+def test_wallet_gap_recovered_requires_drained_retry_set(cfg, tmp_path):
+    """Validator suggestion: ``wallets_behind() == []`` proves every
+    behind wallet was POLLED, but a poll can defer its in-gap transaction
+    fetches into the bounded retry lane — marking RECOVERED while those
+    signatures are still owed overstates the evidence. The mark now also
+    requires the gap's wallets to have nothing pending in the retry set;
+    unrelated wallets' retries never block it."""
+    import time as time_mod
+
+    from memehound.app import App
+
+    cfg._d["data_dir"] = str(tmp_path / "data")
+    app = App(cfg)
+    app.audit = _AuditSpy()
+    app.gapstore = store_at(tmp_path)
+    now_mono = time_mod.monotonic()
+
+    app.tracker.wallets["W"] = "manual"
+    app.tracker._wallet_polled_at["W"] = now_mono           # swept past gap
+    gap = app.gapstore.open_gap("wallet-ws", "primary", at=1000.0)
+    app.gapstore.close_transport(gap.id, at=1060.0)
+    app._wallet_gap_watch[gap.id] = {
+        "since_mono": now_mono - 10, "behind": 1, "wallets": ("W",)}
+
+    app.tracker._fetch_retry[("W", "SIG1")] = None          # still owed
+    app._sweep_wallet_gap_watch(0.0)
+    assert app.gapstore.get(gap.id).state is GapState.RECOVERY_PENDING
+    assert gap.id in app._wallet_gap_watch                  # kept watching
+
+    app.tracker._fetch_retry.clear()
+    app.tracker._fetch_retry_overflow["W"] = {"SIG2": None}  # overflow owed
+    app._sweep_wallet_gap_watch(0.0)
+    assert app.gapstore.get(gap.id).state is GapState.RECOVERY_PENDING
+
+    app.tracker._fetch_retry_overflow.clear()
+    app.tracker._fetch_retry[("OTHER", "SIG9")] = None      # unrelated
+    app._sweep_wallet_gap_watch(0.0)
+    row = app.gapstore.get(gap.id)
+    assert row.state is GapState.RECOVERED
+    assert row.boundary.get("sweep") == "cursor-walker"
+    assert gap.id not in app._wallet_gap_watch
+
+
 def test_acceptance_shard_failure_isolation(tmp_path):
     """Owner acceptance: shard failure isolation.
 

@@ -2083,6 +2083,34 @@ class App:
             )
         return refreshed
 
+    def _sweep_wallet_gap_watch(self, wallet_max_age: float) -> None:
+        """Resolve wallet gaps under watch. RECOVERED demands BOTH proofs:
+        every behind wallet's exact cursor walker has swept past the
+        boundary AND none of the gap's wallets still owes a deferred
+        transaction fetch to the bounded retry lane — a polled wallet with
+        in-gap signatures parked in retry is not recovered evidence yet.
+        The timeout marks the honest partial either way."""
+        for gap_id, info in list(self._wallet_gap_watch.items()):
+            gap = self.gapstore.get(gap_id)
+            if gap is None or gap.terminal:
+                self._wallet_gap_watch.pop(gap_id, None)
+                continue
+            still = len(self.tracker.wallets_behind(info["since_mono"]))
+            retrying = self.tracker.gap_retry_pending(
+                info.get("wallets") or ())
+            if still == 0 and retrying == 0:
+                self.gapstore.mark_recovered(
+                    gap_id, rows=info["behind"],
+                    evidence={"wallets": info["behind"],
+                              "sweep": "cursor-walker"})
+                self._wallet_gap_watch.pop(gap_id, None)
+            elif (wallet_max_age
+                  and time.time() - gap.started_at > wallet_max_age):
+                self.gapstore.mark_partial(
+                    gap_id, reason="catchup-timeout",
+                    rows=max(0, info["behind"] - still))
+                self._wallet_gap_watch.pop(gap_id, None)
+
     def _tape_critical_mints(self) -> list[str]:
         """Snapshot of the mints whose MISSED tape actually matters
         (category 1D task 4): open positions, subscribed fast bags, top
@@ -4134,9 +4162,11 @@ class App:
                     self.tracker.enqueue_gap_catchup(behind, gap.boundary)
                 # recovery is proven by the sweep, not by the reconnect:
                 # the watch below marks recovered only once every behind
-                # wallet's exact cursor walker has caught up
+                # wallet's exact cursor walker has caught up AND their
+                # deferred tx-fetch retries have drained
                 self._wallet_gap_watch[gap.id] = {
-                    "since_mono": float(since), "behind": len(behind)}
+                    "since_mono": float(since), "behind": len(behind),
+                    "wallets": tuple(behind)}
             elif feed_name == "tape":
                 if self.tapereconciler is not None:
                     snapshot = self._gap_snapshots.pop(
@@ -4254,26 +4284,9 @@ class App:
                             self.log(f"⚠ gap recovery {type(exc).__name__}:"
                                      f" {exc}")
                 # wallet gaps resolve when the exact cursor walkers have
-                # swept every wallet that was behind the boundary
-                for gap_id, info in list(self._wallet_gap_watch.items()):
-                    gap = self.gapstore.get(gap_id)
-                    if gap is None or gap.terminal:
-                        self._wallet_gap_watch.pop(gap_id, None)
-                        continue
-                    still = len(self.tracker.wallets_behind(
-                        info["since_mono"]))
-                    if still == 0:
-                        self.gapstore.mark_recovered(
-                            gap_id, rows=info["behind"],
-                            evidence={"wallets": info["behind"],
-                                      "sweep": "cursor-walker"})
-                        self._wallet_gap_watch.pop(gap_id, None)
-                    elif (wallet_max_age
-                          and time.time() - gap.started_at > wallet_max_age):
-                        self.gapstore.mark_partial(
-                            gap_id, reason="catchup-timeout",
-                            rows=max(0, info["behind"] - still))
-                        self._wallet_gap_watch.pop(gap_id, None)
+                # swept every wallet that was behind the boundary and the
+                # bounded retry lane owes those wallets nothing
+                self._sweep_wallet_gap_watch(wallet_max_age)
                 try:
                     await asyncio.wait_for(stop.wait(), timeout=2.0)
                     return
