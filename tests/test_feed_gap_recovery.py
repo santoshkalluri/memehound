@@ -692,6 +692,30 @@ def test_acceptance_recovery_budget_enforced(tmp_path):
     assert result.reason == "budget-exhausted"
 
 
+def test_every_spend_is_checkpointed_so_restarts_never_refund(tmp_path):
+    """Audit FIX-4, reproduced: the 30s checkpoint throttle meant two
+    rapid spends wrote 1 to disk — a restart refunded the second call,
+    while the class docstring promised "restarts never refund the day".
+    Every spend now lands on disk before spend() returns."""
+    import calendar
+    import time as time_mod
+
+    from memehound.feedgap import RecoveryBudget
+
+    path = str(tmp_path / "recovery-tape-spent.json")
+    noon = calendar.timegm(time_mod.strptime(
+        "2026-08-29 12:00:00", "%Y-%m-%d %H:%M:%S"))
+    budget = RecoveryBudget(path, per_day=48)
+    assert budget.spend(now=noon)
+    assert budget.spend(now=noon)                  # inside the old window
+
+    restarted = RecoveryBudget(path, per_day=48)
+    assert restarted.stats(now=noon)["day_calls"] == 2   # nothing refunded
+    for _ in range(24):                            # 26 allowed at noon
+        assert restarted.spend(now=noon)
+    assert not restarted.spend(now=noon)           # the ration still binds
+
+
 def test_ancient_tape_gap_is_marked_irrecoverable_not_replayed(tmp_path):
     import asyncio
 

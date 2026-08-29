@@ -419,8 +419,12 @@ class RecoveryBudget:
         if self._count + n > self.allowance(now):
             return False
         self._count += n
-        if now - self._persisted >= 30:
-            self.flush(now)
+        # audit FIX-4: checkpoint EVERY spend. The old 30s throttle let
+        # two rapid spends write 1 to disk and a restart refunded the
+        # rest — the docstring's promise was only as strong as the
+        # window. Recovery spends are rare; per-spend write+fsync is
+        # nothing.
+        self.flush(now)
         return True
 
     def flush(self, now: float | None = None) -> None:
@@ -430,6 +434,8 @@ class RecoveryBudget:
             tmp = self.path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump({"day": self._day, "calls": self._count}, fh)
+                fh.flush()
+                os.fsync(fh.fileno())
             os.replace(tmp, self.path)
         except OSError:
             pass
