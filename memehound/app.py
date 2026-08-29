@@ -1614,6 +1614,13 @@ class App:
         # launch lane's own HotFeed instance stays silent — one reporter
         # per file, or every stale hot.json costs two lines an hour
         self.scanner.v2hot.log = self.log
+        # category 1E: the held-or-wallet lane derives from ACTUAL Trader
+        # state, never from a source's say-so (evaluated lazily — the
+        # trader is constructed after the scanner)
+        self.scanner.held_check = lambda mint: bool(
+            mint in getattr(getattr(self, "trader", None), "positions", {})
+            or mint in (getattr(getattr(self, "trader", None),
+                                "micro_bags", None) or {}))
         self.tracker = Tracker(cfg, self.rpc, audit=self.audit)
         # category 1D (recovery.wallet_cursor_persist): the durable cursor
         # store must exist BEFORE any wallet is tracked — track() is where

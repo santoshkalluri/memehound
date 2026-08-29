@@ -721,3 +721,186 @@ def test_pair_resolution_timeout_preserves_claim_and_scan_budget(
                  if row.get("action") == "pair-resolution"
                  and row.get("reason") == "timeout"]
     assert timed_out and timed_out[-1]["evidence"]["timeout_s"] == 0.01
+
+
+# --------------- category 1E: bounded admission above the durable inbox
+
+
+def fair(cfg, **over):
+    d = {"fairness_enabled": True, "pair_batch": 400, "retry_after_s": 90,
+         "source_claim_max": 500, "durable_reserve": 0,
+         "reconstructible_reserve": 0}
+    d.update(over)
+    cfg._d["discovery"] = d
+    return cfg
+
+
+async def _no_pairs(_mints):
+    return {}
+
+
+def _nominator(scanner, rows):
+    """Feed (mint, source) nominations through the real claim path."""
+    queue = list(rows)
+
+    def drain():
+        out, queue[:] = list(queue), []
+        return out
+
+    scanner.recovered_nominations = drain
+
+
+def test_full_registry_sheds_oldest_reconstructible_for_a_durable(
+        cfg, monkeypatch):
+    """Admission under a full registry: a durable obligation displaces the
+    OLDEST reconstructible row — and the shed is audited, never silent."""
+    fair(cfg)
+    monkeypatch.setattr(scanner_module, "DISCOVERY_CLAIM_MAX", 3,
+                        raising=False)
+    audit = AuditSpy()
+    scanner = scanner_with_offline_sources(cfg, monkeypatch, _no_pairs,
+                                           audit)
+    now = time.time()
+    for i, age in enumerate((500.0, 900.0, 100.0)):
+        scanner._discovery_claims[f"LIST{i}"] = {
+            "sources": {"fomo:trending"}, "claimed_at": now - age}
+        scanner._claims_by_source["fomo:trending"] = \
+            scanner._claims_by_source.get("fomo:trending", 0) + 1
+
+    _nominator(scanner, [("CALLED", "x-wave")])
+    run(scanner.scan())
+
+    assert "CALLED" in scanner._discovery_claims          # durable admitted
+    assert "LIST1" not in scanner._discovery_claims       # oldest shed
+    assert "LIST0" in scanner._discovery_claims
+    assert "LIST2" in scanner._discovery_claims
+    shed = [r for r in audit.rows if r.get("decision") == "shed"]
+    assert len(shed) == 1
+    assert shed[0]["mint"] == "LIST1"
+    assert shed[0]["reason"] == "durable-displacement"
+    assert shed[0]["evidence"]["displaced_by"] == "CALLED"
+
+
+def test_durable_rows_are_never_evicted_and_refusal_is_audited(
+        cfg, monkeypatch):
+    """No legal victim: a full registry of durable obligations refuses the
+    new durable nomination with an audit receipt — it never evicts another
+    obligation, and the scan itself stays healthy."""
+    fair(cfg)
+    monkeypatch.setattr(scanner_module, "DISCOVERY_CLAIM_MAX", 2,
+                        raising=False)
+    audit = AuditSpy()
+    scanner = scanner_with_offline_sources(cfg, monkeypatch, _no_pairs,
+                                           audit)
+    now = time.time()
+    for i in range(2):
+        scanner._discovery_claims[f"OBLIG{i}"] = {
+            "sources": {"birth:bonk"}, "claimed_at": now - 100.0}
+        scanner._claims_by_source["birth:bonk"] = \
+            scanner._claims_by_source.get("birth:bonk", 0) + 1
+
+    _nominator(scanner, [("CALLED", "x-wave")])
+    run(scanner.scan())
+
+    assert set(scanner._discovery_claims) == {"OBLIG0", "OBLIG1"}
+    refused = [r for r in audit.rows if r.get("decision") == "refuse"]
+    assert len(refused) == 1
+    assert refused[0]["mint"] == "CALLED"
+    assert refused[0]["reason"] == "no-reconstructible-victim"
+
+
+def test_reconstructible_reserve_floors_the_shedding(cfg, monkeypatch):
+    """Shedding stops at the reconstructible floor: list sources keep a
+    minimum presence, and further durables are refused with the receipt."""
+    fair(cfg, reconstructible_reserve=1)
+    monkeypatch.setattr(scanner_module, "DISCOVERY_CLAIM_MAX", 2,
+                        raising=False)
+    audit = AuditSpy()
+    scanner = scanner_with_offline_sources(cfg, monkeypatch, _no_pairs,
+                                           audit)
+    now = time.time()
+    scanner._discovery_claims["LISTED"] = {
+        "sources": {"fomo:trending"}, "claimed_at": now - 100.0}
+    scanner._claims_by_source["fomo:trending"] = 1
+    scanner._discovery_claims["OBLIG"] = {
+        "sources": {"birth:bonk"}, "claimed_at": now - 100.0}
+    scanner._claims_by_source["birth:bonk"] = 1
+
+    _nominator(scanner, [("CALLED", "x-wave")])
+    run(scanner.scan())
+
+    assert set(scanner._discovery_claims) == {"LISTED", "OBLIG"}
+    refused = [r for r in audit.rows if r.get("decision") == "refuse"]
+    assert refused and refused[0]["reason"] == "no-reconstructible-victim"
+
+
+def test_durable_reserve_keeps_room_for_obligations(cfg, monkeypatch):
+    """Reconstructible rows may not fill the registry: admission stops at
+    cap minus the durable reserve, so obligations always have a door."""
+    fair(cfg, durable_reserve=2)
+    monkeypatch.setattr(scanner_module, "DISCOVERY_CLAIM_MAX", 4,
+                        raising=False)
+    audit = AuditSpy()
+    scanner = scanner_with_offline_sources(cfg, monkeypatch, _no_pairs,
+                                           audit)
+    _nominator(scanner, [(f"L{i}", "fomo:trending") for i in range(4)]
+               + [("CALLED", "x-wave")])
+    run(scanner.scan())
+
+    listed = [m for m in scanner._discovery_claims if m.startswith("L")]
+    assert len(listed) == 2                       # stopped at cap - reserve
+    assert "CALLED" in scanner._discovery_claims  # the reserve did its job
+    reasons = {r["mint"]: r["reason"] for r in audit.rows
+               if r.get("decision") == "refuse"}
+    assert set(reasons) == {"L2", "L3"}
+    assert set(reasons.values()) == {"durable-reserve"}
+
+
+def test_per_source_cap_stops_a_fomo_flood_without_hurting_others(
+        cfg, monkeypatch):
+    """Fomo compatibility contract: per-source admission caps apply before
+    lane merging, so one flooding source cannot consume every claim slot;
+    other sources admit normally and the poll stays successful."""
+    fair(cfg, source_claim_max=3)
+    audit = AuditSpy()
+    scanner = scanner_with_offline_sources(cfg, monkeypatch, _no_pairs,
+                                           audit)
+    _nominator(scanner,
+               [(f"F{i}", "fomo:trending") for i in range(8)]
+               + [("SOCIAL", "x-wave")])
+    run(scanner.scan())
+
+    flood = [m for m in scanner._discovery_claims if m.startswith("F")]
+    assert len(flood) == 3
+    assert "SOCIAL" in scanner._discovery_claims
+    refused = [r for r in audit.rows if r.get("decision") == "refuse"
+               and r["reason"] == "source-cap"]
+    assert len(refused) == 5
+    # a later scan keeps serving: the registry did not wedge
+    run(scanner.scan())
+    assert "SOCIAL" in scanner._discovery_claims
+
+
+def test_admission_policy_stays_legacy_with_enforcement_off(
+        cfg, monkeypatch):
+    """Default-off guard: without the flag, the registry keeps the exact
+    legacy bound — full drops the nomination with the legacy audit row,
+    and nothing is ever shed."""
+    monkeypatch.setattr(scanner_module, "DISCOVERY_CLAIM_MAX", 1,
+                        raising=False)
+    audit = AuditSpy()
+    scanner = scanner_with_offline_sources(cfg, monkeypatch, _no_pairs,
+                                           audit)
+    now = time.time()
+    scanner._discovery_claims["LISTED"] = {
+        "sources": {"fomo:trending"}, "claimed_at": now - 500.0}
+    scanner._claims_by_source["fomo:trending"] = 1
+
+    _nominator(scanner, [("CALLED", "x-wave")])
+    run(scanner.scan())
+
+    assert set(scanner._discovery_claims) == {"LISTED"}   # nothing shed
+    dropped = [r for r in audit.rows if r.get("decision") == "drop"]
+    assert dropped and dropped[0]["reason"] == "claim-registry-full"
+    assert not any(r.get("decision") in ("shed", "refuse")
+                   for r in audit.rows)

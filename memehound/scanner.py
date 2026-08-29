@@ -7,7 +7,7 @@ import os
 import time
 from collections import deque
 
-from . import safety, sources as S
+from . import discovery_fairness as fairness, safety, sources as S
 from .audit import NullAudit, radar_gate, score_reasons, token_snapshot
 from .discovery_contract import (
     PAIR_MARKET_FIELDS,
@@ -351,6 +351,38 @@ class Scanner:
         self.ag_nominate = None            # app wires AgNominator.mints
         self.foreign_births = None         # app wires feed.drain_foreign
         self.recovered_nominations = None  # app wires gap-recovery drain
+        self.held_check = None             # app wires: "does the Trader
+                                           # actually hold this mint?"
+        # category 1E: the fairness selector sits ABOVE this inbox and
+        # decides WHO is served next — never what gates apply after.
+        # Enforcement is one default-off flag; off = byte-for-byte legacy
+        # service order, while the selector still projects (shadow) so
+        # rollout can compare before flipping.
+        dcfg = getattr(cfg, "discovery", None)
+
+        def _plain(section):
+            if section is None:
+                return None
+            return (section.as_dict() if hasattr(section, "as_dict")
+                    else dict(section))
+
+        self.fairness_enabled = bool(getattr(dcfg, "fairness_enabled",
+                                             False))
+        self.pair_batch = max(1, int(getattr(dcfg, "pair_batch", 400)
+                                     or 400))
+        self.retry_after_s = float(getattr(dcfg, "retry_after_s", 90) or 90)
+        self.source_claim_max = max(0, int(
+            getattr(dcfg, "source_claim_max", 500) or 0))
+        self.durable_reserve = max(0, int(
+            getattr(dcfg, "durable_reserve", 500) or 0))
+        self.reconstructible_reserve = max(0, int(
+            getattr(dcfg, "reconstructible_reserve", 250) or 0))
+        self.fair_selector = fairness.FairDiscoverySelector(
+            weights=_plain(getattr(dcfg, "weights", None)),
+            promote_after_s=_plain(getattr(dcfg, "promote_after_s", None)))
+        self.fairness_ledger = fairness.FairnessLedger()
+        self._pair_served_at: dict[str, float] = {}   # in-memory rotation
+        self._claims_by_source: dict[str, int] = {}
         # Destructive discovery callbacks hand ownership to the scanner. Keep
         # the claim until Dex returns a market row; an empty/failed lookup is
         # not an examination and must not consume a one-shot nomination.
@@ -378,6 +410,10 @@ class Scanner:
                         "sources": sources, "claimed_at": claimed_at}
         except (OSError, ValueError, TypeError, AttributeError):
             pass
+        for row in self._discovery_claims.values():
+            for source in row["sources"]:
+                self._claims_by_source[source] = \
+                    self._claims_by_source.get(source, 0) + 1
         self.enricher = safety.Enricher(rpc, cfg)
         self.tokens: dict[str, Token] = {}
         self.history: dict[str, deque] = {}     # mint -> recent scores
@@ -440,6 +476,95 @@ class Scanner:
         self.scans = 0
         self.last_scan_s = 0.0
 
+    def _drop_claim(self, mint: str) -> dict | None:
+        """The ONE place a claim row leaves the registry: keeps the
+        per-source admission counters honest across expiry, ack and shed."""
+        row = self._discovery_claims.pop(mint, None)
+        if row is None:
+            return None
+        for source in row["sources"]:
+            count = self._claims_by_source.get(source, 0) - 1
+            if count > 0:
+                self._claims_by_source[source] = count
+            else:
+                self._claims_by_source.pop(source, None)
+        self._claims_dirty = True
+        return row
+
+    def _admit_new_claim(self, mint: str, src: str, now: float) -> bool:
+        """Admission for a NEW claim slot (adding a source to an existing
+        mint is a normal merge and never charged here).
+
+        Enforcement off: the legacy bound — full registry drops the
+        nomination, audited. Enforcement on (category 1E): a per-source
+        cap stops any one feed from consuming the registry; durable
+        obligations keep a reserve reconstructible rows may not enter;
+        and when the registry is genuinely full a durable nomination may
+        shed the oldest reconstructible row (logged — silent shed is the
+        house's named disease) but never another durable. Refusals are
+        audited; provider polling continues either way."""
+        if not self.fairness_enabled:
+            if len(self._discovery_claims) >= DISCOVERY_CLAIM_MAX:
+                self.audit.write(
+                    "radar", "discovery-claim", mint=mint,
+                    decision="drop", reason="claim-registry-full",
+                    evidence={"source": src,
+                              "limit": DISCOVERY_CLAIM_MAX},
+                )
+                return False
+            return True
+        lane = fairness.classify_lane({src})
+        if (self.source_claim_max
+                and self._claims_by_source.get(src, 0)
+                >= self.source_claim_max):
+            self.fairness_ledger.count(lane, "refused")
+            self.audit.write(
+                "radar", "discovery-claim", mint=mint,
+                decision="refuse", reason="source-cap",
+                evidence={"source": src, "cap": self.source_claim_max},
+            )
+            return False
+        total = len(self._discovery_claims)
+        if fairness.is_reconstructible_source(src):
+            ceiling = max(0, DISCOVERY_CLAIM_MAX - self.durable_reserve)
+            if total >= ceiling:
+                self.fairness_ledger.count(lane, "refused")
+                self.audit.write(
+                    "radar", "discovery-claim", mint=mint,
+                    decision="refuse", reason="durable-reserve",
+                    evidence={"source": src, "ceiling": ceiling},
+                )
+                return False
+            return True
+        if total < DISCOVERY_CLAIM_MAX:
+            return True
+        victims = sorted(
+            (row["claimed_at"], victim_mint)
+            for victim_mint, row in self._discovery_claims.items()
+            if fairness.is_reconstructible(row["sources"]))
+        if len(victims) <= self.reconstructible_reserve:
+            self.fairness_ledger.count(lane, "refused")
+            self.audit.write(
+                "radar", "discovery-claim", mint=mint,
+                decision="refuse", reason="no-reconstructible-victim",
+                evidence={"source": src,
+                          "reconstructible": len(victims),
+                          "reserve": self.reconstructible_reserve},
+            )
+            return False
+        victim_at, victim_mint = victims[0]       # oldest sheds first
+        victim = self._drop_claim(victim_mint)
+        self.fairness_ledger.count(
+            fairness.classify_lane(victim["sources"]), "shed")
+        self.audit.write(
+            "radar", "discovery-claim", mint=victim_mint,
+            decision="shed", reason="durable-displacement",
+            evidence={"sources": sorted(victim["sources"]),
+                      "age_s": round(now - victim_at, 1),
+                      "displaced_by": mint},
+        )
+        return True
+
     def _save_discovery_claims(self) -> None:
         if not self._claims_dirty:
             return
@@ -475,8 +600,7 @@ class Scanner:
         for mint, claim in list(self._discovery_claims.items()):
             if now - claim["claimed_at"] <= PRUNE_AFTER_S:
                 continue
-            del self._discovery_claims[mint]
-            self._claims_dirty = True
+            self._drop_claim(mint)
             self.audit.write(
                 "radar", "discovery-claim", mint=mint,
                 decision="expire", reason="nomination-aged-out",
@@ -494,13 +618,7 @@ class Scanner:
                 return
             pending = self._discovery_claims.get(mint)
             if pending is None:
-                if len(self._discovery_claims) >= DISCOVERY_CLAIM_MAX:
-                    self.audit.write(
-                        "radar", "discovery-claim", mint=mint,
-                        decision="drop", reason="claim-registry-full",
-                        evidence={"source": src,
-                                  "limit": DISCOVERY_CLAIM_MAX},
-                    )
+                if not self._admit_new_claim(mint, src, now):
                     return
                 pending = {"sources": set(), "claimed_at": now}
                 self._discovery_claims[mint] = pending
@@ -509,6 +627,8 @@ class Scanner:
             pending["sources"].add(src)
             if len(pending["sources"]) != before:
                 self._claims_dirty = True
+                self._claims_by_source[src] = \
+                    self._claims_by_source.get(src, 0) + 1
             add(mint, src)
 
         for m in profiles:
@@ -767,8 +887,12 @@ class Scanner:
                           "examined_at": examined_at},
             )
             return False
-        del self._discovery_claims[mint]
-        self._claims_dirty = True
+        self._drop_claim(mint)
+        self.fairness_ledger.count(
+            fairness.classify_lane(
+                claim["sources"],
+                claim_age_s=now - claim["claimed_at"],
+                retry_after_s=self.retry_after_s), "acknowledged")
         evidence = {"sources": sorted(claim["sources"]),
                     "age_s": round(now - claim["claimed_at"], 1),
                     "market_applied": (bool(result.market_applied)
@@ -781,6 +905,37 @@ class Scanner:
         )
         return True
 
+    def _pair_work_rows(self, found: dict, now: float) -> list:
+        """One schedulable row per found mint: lane from actual state plus
+        normalized source kinds, age from the durable claim (or first
+        sighting), rotation via least-recently-served order so a bounded
+        batch cannot pin the same lane head forever."""
+        rows = []
+        for mint, srcs in found.items():
+            held = False
+            if self.held_check is not None:
+                try:
+                    held = bool(self.held_check(mint))
+                except Exception:
+                    held = False
+            claim = self._discovery_claims.get(mint)
+            claim_age = (now - claim["claimed_at"]) if claim else None
+            if claim is not None:
+                first = float(claim["claimed_at"])
+            else:
+                tok = self.tokens.get(mint)
+                first = float(tok.first_seen) if tok is not None else now
+            rows.append(fairness.DiscoveryWorkRow(
+                mint=mint,
+                lane=fairness.classify_lane(
+                    srcs, held=held, claim_age_s=claim_age,
+                    retry_after_s=self.retry_after_s),
+                first_received_at=first,
+                reconstructible=fairness.is_reconstructible(srcs),
+                order_key=(self._pair_served_at.get(mint, 0.0), first),
+            ))
+        return rows
+
     async def scan(self) -> list[Token]:
         t0 = time.time()
         found = await self._discover()
@@ -791,10 +946,39 @@ class Scanner:
         examined_claims = {mint: claim["claimed_at"]
                            for mint, claim in self._discovery_claims.items()}
 
-        # DexScreener pair data for everything discovered this round
+        # category 1E: the fairness selector allocates the pair-resolution
+        # batch across lanes. Enforcement off = legacy (everything found is
+        # examined) while the selection is still computed as the shadow
+        # projection; enforcement on serves the selected batch and DEFERS
+        # the rest — deferral is bookkept, never a drop: list rows
+        # re-nominate next poll and durable claims stay owed.
+        sel_now = time.time()
+        resolve = list(found)
+        pair_rows = self._pair_work_rows(found, sel_now)
+        picked = self.fair_selector.select(pair_rows, self.pair_batch,
+                                           sel_now)
+        if self.fairness_enabled and len(resolve) > len(picked):
+            keep = {row.mint for row in picked}
+            for row in pair_rows:
+                if row.mint in keep:
+                    self.fairness_ledger.count(row.lane, "selected")
+                    self.fairness_ledger.note_delay(
+                        row.lane, sel_now - row.first_received_at)
+                else:
+                    self.fairness_ledger.count(row.lane, "deferred")
+            resolve = [row.mint for row in picked]
+        elif self.fairness_enabled:
+            for row in pair_rows:
+                self.fairness_ledger.count(row.lane, "selected")
+                self.fairness_ledger.note_delay(
+                    row.lane, sel_now - row.first_received_at)
+        for mint in resolve:
+            self._pair_served_at[mint] = sel_now
+
+        # DexScreener pair data for the mints served this round
         try:
             fields_by_mint = await asyncio.wait_for(
-                S.dex_token_pairs(list(found)),
+                S.dex_token_pairs(resolve),
                 timeout=PAIR_RESOLUTION_TIMEOUT_S,
             )
         except asyncio.TimeoutError:
@@ -803,7 +987,7 @@ class Scanner:
                 "radar", "pair-resolution", decision="defer",
                 reason="timeout",
                 evidence={"timeout_s": PAIR_RESOLUTION_TIMEOUT_S,
-                          "mints": len(found),
+                          "mints": len(resolve),
                           "pending_claims": len(self._discovery_claims)},
             )
         now = time.time()
@@ -972,6 +1156,9 @@ class Scanner:
         for mint in [m for m in self.price_hist if m not in alive]:
             del self.price_hist[mint]
         self._stale_audited &= alive
+        for mint in [m for m in self._pair_served_at
+                     if m not in alive and m not in self._discovery_claims]:
+            del self._pair_served_at[mint]
         for mint in [m for m in self.first_seen_price if m not in alive]:
             del self.first_seen_price[mint]    # anchors prune WITH the registry
             self._first_seen_dirty = True

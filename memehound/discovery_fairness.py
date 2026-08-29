@@ -170,6 +170,44 @@ class EnrichmentReceipt:
     budget_epoch: int
 
 
+class FairnessLedger:
+    """Per-lane service counters and delay reservoirs — the observable
+    difference between queue admission, selection and final gate
+    rejection. Counters are cumulative for the process; delays are
+    bounded reservoirs (newest 200 per lane) for p50/p95 reporting."""
+
+    KEYS = ("selected", "deferred", "refused", "shed", "acknowledged")
+
+    def __init__(self):
+        from collections import deque
+        self.counters = {lane: dict.fromkeys(self.KEYS, 0)
+                         for lane in LANE_ORDER}
+        self._delays: dict[DiscoveryLane, object] = {
+            lane: deque(maxlen=200) for lane in LANE_ORDER}
+
+    def count(self, lane: DiscoveryLane, key: str, n: int = 1) -> None:
+        if lane in self.counters and key in self.counters[lane]:
+            self.counters[lane][key] += max(0, int(n))
+
+    def note_delay(self, lane: DiscoveryLane, seconds: float) -> None:
+        if lane in self._delays:
+            self._delays[lane].append(max(0.0, float(seconds)))
+
+    @staticmethod
+    def _percentile(values, fraction: float):
+        if not values:
+            return None
+        ordered = sorted(values)
+        index = min(len(ordered) - 1,
+                    max(0, int(round(fraction * (len(ordered) - 1)))))
+        return round(ordered[index], 1)
+
+    def delay_percentiles(self, lane: DiscoveryLane):
+        values = list(self._delays.get(lane) or ())
+        return (self._percentile(values, 0.50),
+                self._percentile(values, 0.95))
+
+
 # ------------------------------------------------------------- the selector
 
 # age promotion climbs this ladder one lane per crossed threshold and

@@ -300,3 +300,162 @@ def test_property_invariants_over_random_populations():
             served = {r.lane for r in picked}
             if len(unique_due) >= budget:
                 assert due_lanes <= served            # nonempty lanes served
+
+
+# ------------------------- Task 3: fair pair resolution under saturation
+
+
+def _fair_cfg(cfg, **over):
+    d = {"fairness_enabled": True, "pair_batch": 20, "retry_after_s": 90,
+         "source_claim_max": 500, "durable_reserve": 500,
+         "reconstructible_reserve": 250}
+    d.update(over)
+    cfg._d["discovery"] = d
+    return cfg
+
+
+def _offline_scanner(cfg, monkeypatch, pairs, audit=None):
+    from memehound.scanner import Scanner
+
+    async def empty_list():
+        return []
+
+    async def empty_dict(*_args):
+        return {}
+
+    cfg._d["enrich_top_n"] = 0
+    monkeypatch.setattr("memehound.scanner.S.dex_profile_mints", empty_list)
+    monkeypatch.setattr("memehound.scanner.S.dex_boosted_mints", empty_dict)
+    monkeypatch.setattr("memehound.scanner.S.gecko_pools", empty_dict)
+    monkeypatch.setattr("memehound.scanner.S.gmgn_market_tokens", empty_dict)
+    monkeypatch.setattr("memehound.scanner.S.dex_token_pairs", pairs)
+    return Scanner(cfg, rpc=object(), audit=audit)
+
+
+def _run(coro):
+    import asyncio
+    return asyncio.run(coro)
+
+
+def test_acceptance_saturation_serves_wallet_fresh_retry_and_the_oldest(
+        cfg, monkeypatch):
+    """Owner acceptance (task 3): 2,000 background rows, 100 retries, 20
+    fresh launches and one wallet mint contend for a 20-mint pair batch.
+    The wallet mint is included, fresh/retry receive their shares, at
+    least one aged background mint progresses via promotion, and no
+    durable row is dropped."""
+    import time
+
+    from memehound.models import Token
+
+    _fair_cfg(cfg, pair_batch=20)
+    requests = []
+
+    async def pairs(mints):
+        requests.append(list(mints))
+        return {}
+
+    scanner = _offline_scanner(cfg, monkeypatch, pairs)
+    now = time.time()
+    background = [f"BG{i:04d}" for i in range(2000)] + ["HELDMINT"]
+
+    async def profiles():
+        return background
+
+    monkeypatch.setattr("memehound.scanner.S.dex_profile_mints", profiles)
+    aged = Token(mint="BG0007")
+    aged.first_seen = now - 3600.0            # starved for an hour: promoted
+    scanner.tokens["BG0007"] = aged
+    for i in range(100):                      # durable, already-tried claims
+        scanner._discovery_claims[f"RT{i:03d}"] = {
+            "sources": {"x-wave"}, "claimed_at": now - 600.0}
+    for i in range(20):                       # fresh birth events
+        scanner._discovery_claims[f"FR{i:02d}"] = {
+            "sources": {"birth:bonk"}, "claimed_at": now - 5.0}
+    scanner.held_check = lambda mint: mint == "HELDMINT"
+
+    _run(scanner.scan())
+
+    resolved = requests[0]
+    assert len(resolved) == 20                # the batch budget held
+    assert "HELDMINT" in resolved             # wallet/held never starved
+    fresh = [m for m in resolved if m.startswith("FR")]
+    retries = [m for m in resolved if m.startswith("RT")]
+    stale_bg = [m for m in resolved if m.startswith("BG")]
+    assert len(fresh) >= 5                    # fresh lane share
+    assert len(retries) >= 4                  # retry lane share
+    assert "BG0007" in resolved               # the aged background row moved
+    assert stale_bg                           # background not shut out either
+    # no durable row dropped: every unacked claim survives the scan
+    assert sum(1 for m in scanner._discovery_claims if m.startswith("RT")) \
+        == 100
+    assert sum(1 for m in scanner._discovery_claims if m.startswith("FR")) \
+        == 20
+
+
+def test_enforcement_off_resolves_every_found_mint_exactly_as_before(
+        cfg, monkeypatch):
+    """Default-off guard: without discovery.fairness_enabled the pair
+    stage examines every found mint — byte-for-byte legacy service."""
+    requests = []
+
+    async def pairs(mints):
+        requests.append(list(mints))
+        return {}
+
+    scanner = _offline_scanner(cfg, monkeypatch, pairs)
+    mints = [f"BG{i}" for i in range(60)]
+
+    async def profiles():
+        return mints
+
+    monkeypatch.setattr("memehound.scanner.S.dex_profile_mints", profiles)
+    scanner._discovery_claims["CLAIMED"] = {
+        "sources": {"x-wave"}, "claimed_at": __import__("time").time() - 5}
+
+    _run(scanner.scan())
+
+    assert set(requests[0]) == set(mints) | {"CLAIMED"}
+    assert len(requests[0]) == 61
+
+
+def test_deferred_pair_work_returns_on_the_next_scan(cfg, monkeypatch):
+    """A deferred mint is deferred, not dropped: with the flood gone it
+    is served on a later scan (list rows re-nominate; claims persist)."""
+    import time
+
+    _fair_cfg(cfg, pair_batch=3)
+    requests = []
+
+    async def pairs(mints):
+        requests.append(sorted(mints))
+        return {}
+
+    scanner = _offline_scanner(cfg, monkeypatch, pairs)
+    now = time.time()
+    for i in range(6):
+        scanner._discovery_claims[f"RT{i}"] = {
+            "sources": {"x-wave"}, "claimed_at": now - 600.0 - i}
+
+    _run(scanner.scan())
+    _run(scanner.scan())
+
+    assert len(requests[0]) == 3 and len(requests[1]) == 3
+    assert set(requests[0] + requests[1]) == {f"RT{i}" for i in range(6)}
+    assert len(scanner._discovery_claims) == 6      # all still owed
+
+
+def test_app_wires_held_check_to_actual_trader_state(cfg, tmp_path):
+    from memehound.app import App
+    from memehound.models import Position
+
+    cfg._d["data_dir"] = str(tmp_path / "data")
+    app = App(cfg)
+    app.trader.positions["POSMINT"] = Position(
+        mint="POSMINT", symbol="P", qty=1.0, entry_price=1.0,
+        opened=1.0, pair_address="PAIR", sol_in=0.1, usd_in=10.0,
+        reason="test")
+    app.trader.micro_bags["BAGMINT"] = {"mint": "BAGMINT", "qty": 1.0}
+    assert app.scanner.held_check("POSMINT") is True
+    assert app.scanner.held_check("BAGMINT") is True
+    assert app.scanner.held_check("UNRELATED") is False
