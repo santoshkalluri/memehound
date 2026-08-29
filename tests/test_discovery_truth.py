@@ -102,13 +102,67 @@ def test_malformed_pair_identity_is_dropped():
     assert observation.market_fields["price_usd"] == 1.0
 
 
-def test_pair_identity_alone_is_a_market_anchor():
+def test_pair_identity_alone_is_not_a_freshness_anchor():
+    """Audit FIX-2 — BEHAVIOR CHANGE from the old pre-1C parity pin
+    (this test previously asserted the opposite under the name
+    ``test_pair_identity_alone_is_a_market_anchor``). A bare pair
+    identity ({dex, pair_address} with no valuation) let
+    apply_market_observation stamp freshness onto a RETAINED OLD PRICE —
+    violating 1C's own purpose line, "metadata cannot make an old price
+    look fresh". Identity still merges as identity (and may satisfy
+    pair-switch logic), but only a finite positive VALUATION
+    (price/liquidity/volume/mcap) anchors freshness."""
     observation = MarketObservation.build(
         source="gecko-new", received_at=100.0,
         fields={"pair_address": "PAIR-A", "dex": "raydium"})
-    assert observation.has_market_anchor
-    assert observation.pair_address == "PAIR-A"
+    assert not observation.has_market_anchor
+    assert observation.pair_address == "PAIR-A"          # identity kept
     assert observation.authority is MarketAuthority.CANONICAL_PAIR
+    assert observation.market_fields["pair_address"] == "PAIR-A"
+
+
+def test_finite_positive_volume_is_a_valuation_anchor():
+    """FIX-2 companion: volume is a market reading — a finite positive
+    volume anchors freshness like price/liquidity/mcap do."""
+    observation = MarketObservation.build(
+        source="dex-pairs", received_at=100.0, fields={"vol_m5": 500.0})
+    assert observation.has_market_anchor
+    zero = MarketObservation.build(
+        source="dex-pairs", received_at=100.0, fields={"vol_m5": 0.0})
+    assert not zero.has_market_anchor
+
+
+def test_identity_only_row_cannot_refresh_a_retained_old_price():
+    """FIX-2 end to end: the reproduced attack — a {dex, pair_address}
+    row stamped ``_pair_market_seen_at`` to now while the token kept its
+    old price, making stale truth look current. Identity merges;
+    freshness does not move until a real valuation arrives."""
+    from memehound.models import Token
+    from memehound.scanner import apply_market_observation
+
+    tok = Token(mint="M", price_usd=1.25, liquidity_usd=40_000.0)
+    tok.seen_at = 100.0
+    tok._pair_market_seen_at = 100.0
+    tok.pair_address = "PAIR-A"
+    tok.dex = "raydium"
+
+    identity_only = MarketObservation.build(
+        source="dex-pairs", received_at=5000.0,
+        fields={"pair_address": "PAIR-A", "dex": "raydium"})
+    result = apply_market_observation(tok, identity_only, now=5000.0)
+    assert result.observed_at is None                  # no freshness
+    assert tok._pair_market_seen_at == 100.0           # stamp untouched
+    assert tok.seen_at == 100.0
+    assert tok.price_usd == 1.25                       # old price stays old
+
+    valued = MarketObservation.build(
+        source="dex-pairs", received_at=6000.0,
+        fields={"pair_address": "PAIR-A", "dex": "raydium",
+                "price_usd": 2.0})
+    result = apply_market_observation(tok, valued, now=6000.0)
+    assert result.observed_at == 6000.0                # real reading moves it
+    assert tok._pair_market_seen_at == 6000.0
+    assert tok.price_usd == 2.0
 
 
 def test_non_finite_timestamps_are_rejected():

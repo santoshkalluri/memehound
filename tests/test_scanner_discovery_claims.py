@@ -977,3 +977,31 @@ def test_source_capped_reconstructible_still_refuses_outright(
     refused = [r for r in audit.rows if r.get("decision") == "refuse"
                and r.get("mint") == "F2"]
     assert refused and refused[0]["reason"] == "source-cap"
+
+
+def test_identity_only_pair_row_does_not_ack_a_claim(cfg, monkeypatch):
+    """Audit FIX-2 downstream: a {dex, pair_address}-only row is not a
+    market examination — the durable nomination stays owed and retries
+    until a real valuation answers it."""
+    calls = []
+
+    async def pairs(mints):
+        calls.append(sorted(mints))
+        if len(calls) < 2:
+            return {m: {"pair_address": f"PAIR-{m}", "dex": "test"}
+                    for m in mints}
+        return {m: market_row(m) for m in mints}
+
+    scanner = scanner_with_offline_sources(cfg, monkeypatch, pairs)
+    queue = ["OWED"]
+
+    def drain():
+        out, queue[:] = list(queue), []
+        return out
+
+    scanner.launch_recheck = drain
+    run(scanner.scan())                            # identity-only answer
+    assert "OWED" in scanner._discovery_claims     # still owed
+    run(scanner.scan())                            # real valuation answers
+    assert "OWED" not in scanner._discovery_claims
+    assert calls == [["OWED"], ["OWED"]]

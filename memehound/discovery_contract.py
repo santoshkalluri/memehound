@@ -46,8 +46,13 @@ PAIR_MARKET_FIELDS = frozenset({
     "pair_created_ms", "pair_address", "dex",
 })
 # The subset whose finite positive value makes a row a CURRENT market
-# observation (mirrors the scanner's freshness rule, bool/NaN-proofed).
-_ANCHOR_FIELDS = ("price_usd", "liquidity_usd", "fdv", "market_cap_usd")
+# observation (bool/NaN-proofed): valuations and volumes — actual market
+# readings. Identity fields are deliberately NOT here (audit FIX-2): a
+# bare {dex, pair_address} row used to count as an anchor and stamped
+# freshness onto a RETAINED OLD PRICE — exactly the "metadata cannot
+# make an old price look fresh" violation 1C exists to prevent.
+_ANCHOR_FIELDS = ("price_usd", "liquidity_usd", "fdv", "market_cap_usd",
+                  "vol_m5", "vol_h1", "vol_h24")
 _IDENTITY_FIELDS = ("pair_address", "dex")
 # Internal Token bookkeeping a provider row may NEVER name: identity,
 # freshness stamps and lifecycle anchors. The merge authority's guarantees
@@ -161,14 +166,13 @@ def _valid_market_value(key: str, value) -> bool:
 
 
 def has_market_anchor(fields: Mapping) -> bool:
-    """True only when a row carries a CURRENT market anchor: a non-empty
-    pair identity or a finite positive valuation. Zeros, bools, NaN and
-    infinities are metadata noise, not evidence that an old price is
-    current."""
-    for key in _IDENTITY_FIELDS:
-        value = fields.get(key)
-        if isinstance(value, str) and value:
-            return True
+    """True only when a row carries a CURRENT market reading: a finite
+    positive valuation or volume. Identity fields (pair_address, dex)
+    are NOT anchors (audit FIX-2 — behavior change from the pre-1C
+    parity rule): identity may still merge as identity and satisfy the
+    pair-switch logic, but a bare identity row must never advance
+    ``_pair_market_seen_at``/``seen_at`` while the token retains an old
+    price. Zeros, bools, NaN and infinities remain metadata noise."""
     for key in _ANCHOR_FIELDS:
         value = fields.get(key)
         if _finite(value) and value > 0:
