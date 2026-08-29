@@ -713,6 +713,121 @@ def test_ancient_tape_gap_is_marked_irrecoverable_not_replayed(tmp_path):
     assert emitted == []
 
 
+class _CountingBudget:
+    """Deterministic spend governor: allows exactly `allow` spends."""
+
+    def __init__(self, allow: int):
+        self.allow = int(allow)
+        self.spent = 0
+
+    def spend(self, n: int = 1, now=None) -> bool:
+        if self.spent + n > self.allow:
+            return False
+        self.spent += n
+        return True
+
+    def refill(self, allow: int) -> None:
+        self.allow = int(allow)
+        self.spent = 0
+
+
+def test_budget_stopped_signature_stays_owed_for_later_replay(tmp_path):
+    """1D validator WARN-A pin, variant 1: dedup marked a signature seen
+    BEFORE budget.spend(), so a budget-stopped signature was skipped
+    PERMANENTLY on every later replay. The mark must land only after a
+    successful fetch — an unfetched signature stays owed."""
+    import asyncio
+
+    from memehound.feedgap import TapeGapReconciler
+
+    mint = _b58(MINT32)
+    store = store_at(tmp_path)
+    gap = store.open_gap("tape", "tape1", at=1000.0)
+    store.close_transport(gap.id, at=1060.0)
+    rpc = _TapeRpc({mint: [
+        ("IN2", 1050, _trade_log(MINT32, 2_000_000_000, USER32)),
+        ("IN1", 1010, _trade_log(MINT32, 1_000_000_000, USER32)),
+        ("BEFORE", 900, None),
+    ]})
+    emitted = []
+    budget = _CountingBudget(allow=2)   # 1 signatures page + 1 tx fetch
+    reconciler = TapeGapReconciler(rpc, store, budget, emitted.append,
+                                   say=lambda *_: None)
+
+    first = asyncio.run(reconciler.recover(store.get(gap.id), [mint],
+                                           now=1100.0))
+    assert first.state is GapState.PARTIAL
+    assert first.reason == "budget-exhausted"
+    assert rpc.fetched == ["IN1"]                  # IN2 was never fetched
+
+    budget.refill(10)                              # a later day's ration
+    second_gap = store.open_gap("tape", "tape1", at=1000.0)
+    store.close_transport(second_gap.id, at=1060.0)
+    second = asyncio.run(reconciler.recover(store.get(second_gap.id),
+                                            [mint], now=1100.0))
+
+    assert rpc.fetched == ["IN1", "IN2"]           # owed sig now fetched
+    assert [round(e["sol"], 1) for e in emitted] == [1.0, 2.0]
+    assert second.state is GapState.RECOVERED      # boundary proven
+    assert second.recovered_rows == 1              # IN1 stayed deduplicated
+
+
+def test_transiently_missed_signature_stays_owed_for_later_replay(tmp_path):
+    """1D validator WARN-A pin, variant 2: a tx fetch that returns None is
+    a transient provider miss, not an examination — the signature must be
+    retried on the next replay instead of being skipped forever."""
+    import asyncio
+
+    from memehound.feedgap import TapeGapReconciler
+
+    mint = _b58(MINT32)
+
+    class _FlakyRpc(_TapeRpc):
+        def __init__(self, rows, miss_once: str):
+            super().__init__(rows)
+            self.miss_once = miss_once
+
+        async def transaction(self, sig):
+            self.fetched.append(sig)
+            if sig == self.miss_once:
+                self.miss_once = None
+                return None
+            for chain in self.rows.values():
+                for row_sig, bt, log in chain:
+                    if row_sig == sig:
+                        return {"blockTime": bt,
+                                "meta": {"logMessages": [log] if log else []}}
+            return None
+
+    store = store_at(tmp_path)
+    gap = store.open_gap("tape", "tape1", at=1000.0)
+    store.close_transport(gap.id, at=1060.0)
+    rpc = _FlakyRpc({mint: [
+        ("IN2", 1050, _trade_log(MINT32, 2_000_000_000, USER32)),
+        ("IN1", 1010, _trade_log(MINT32, 1_000_000_000, USER32)),
+        ("BEFORE", 900, None),
+    ]}, miss_once="IN2")
+    emitted = []
+    reconciler = TapeGapReconciler(rpc, store, _CountingBudget(100),
+                                   emitted.append, say=lambda *_: None)
+
+    first = asyncio.run(reconciler.recover(store.get(gap.id), [mint],
+                                           now=1100.0))
+    assert first.state is GapState.PARTIAL
+    assert first.reason == "tx-fetch-miss"
+    assert [round(e["sol"], 1) for e in emitted] == [1.0]
+
+    second_gap = store.open_gap("tape", "tape1", at=1000.0)
+    store.close_transport(second_gap.id, at=1060.0)
+    second = asyncio.run(reconciler.recover(store.get(second_gap.id),
+                                            [mint], now=1100.0))
+
+    assert [round(e["sol"], 1) for e in emitted] == [1.0, 2.0]
+    assert second.state is GapState.RECOVERED
+    assert rpc.fetched.count("IN2") == 2           # miss retried, then done
+    assert rpc.fetched.count("IN1") == 1           # success never refetched
+
+
 def test_acceptance_shard_failure_isolation(tmp_path):
     """Owner acceptance: shard failure isolation.
 

@@ -444,12 +444,16 @@ class TapeGapReconciler:
         self._seen_sigs: dict[str, None] = {}
 
     def _sig_seen(self, sig: str) -> bool:
-        if sig in self._seen_sigs:
-            return True
+        return sig in self._seen_sigs
+
+    def _mark_sig_seen(self, sig: str) -> None:
+        """Dedup marks only AFTER a successful fetch (the pump lane's
+        post-success rule): a budget-stopped or transiently-missed
+        signature stays OWED and is fetched on the next replay instead of
+        being skipped forever (1D validator WARN-A)."""
         self._seen_sigs[sig] = None
         while len(self._seen_sigs) > 4000:
             self._seen_sigs.pop(next(iter(self._seen_sigs)))
-        return False
 
     def _decode_and_emit(self, tx) -> int:
         import base64
@@ -515,6 +519,7 @@ class TapeGapReconciler:
             if tx is None:
                 reason = reason or "tx-fetch-miss"
                 continue
+            self._mark_sig_seen(sig)
             count = self._decode_and_emit(tx)
             if count:
                 emitted += count
