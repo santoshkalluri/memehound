@@ -7,6 +7,7 @@ validated evidence. The ten owner acceptance cases live here under
 """
 import ast
 import asyncio
+import json
 import math
 import time
 
@@ -425,6 +426,147 @@ def test_deep_check_obeys_the_same_market_authority_as_scan(cfg, monkeypatch):
     assert tok.price_usd == 1.2
     assert tok.seen_at > old_seen
     assert tok._pair_market_seen_at == tok.seen_at
+
+
+# --------------------------------------- Task 4: durable acknowledgement
+
+
+def _market_row(mint):
+    return {
+        "symbol": mint, "price_usd": 1.0, "liquidity_usd": 50_000.0,
+        "vol_m5": 5_000.0, "pair_created_ms": int((time.time() - 300) * 1e3),
+        "pair_address": f"PAIR-{mint}", "dex": "test",
+    }
+
+
+def test_acceptance_cancellation_does_not_lose_nominations(cfg, monkeypatch,
+                                                           tmp_path):
+    """Owner acceptance: cancellation does not lose nominations.
+
+    A one-shot nomination survives cancellation at BOTH dangerous moments:
+    while the provider request is in flight, and after a durable response
+    but before the acknowledgement persists."""
+    import memehound.scanner as scanner_module
+
+    cfg._d["data_dir"] = str(tmp_path)
+    calls = {"n": 0}
+
+    async def pairs(mints):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise asyncio.CancelledError("cancelled mid-flight")
+        return {mint: _market_row(mint) for mint in mints}
+
+    class CancelOnAck:
+        armed = True
+
+        def write(self, _stage, action, **fields):
+            if (self.armed and action == "discovery-claim"
+                    and fields.get("decision") == "ack"):
+                self.armed = False
+                raise asyncio.CancelledError("cancelled mid-ack")
+
+    scanner = offline_scanner(cfg, monkeypatch, pairs=pairs,
+                              audit=CancelOnAck())
+    queue = ["FRAGILE"]
+
+    def drain():
+        out, queue[:] = list(queue), []
+        return out
+
+    scanner.launch_recheck = drain
+    claims_file = tmp_path / scanner_module.DISCOVERY_CLAIMS_FILE
+
+    async def scenario():
+        with pytest.raises(asyncio.CancelledError):
+            await scanner.scan()              # cancelled before response
+        assert "FRAGILE" in json.loads(claims_file.read_text())
+        with pytest.raises(asyncio.CancelledError):
+            await scanner.scan()              # cancelled before durable ack
+        assert "FRAGILE" in json.loads(claims_file.read_text())
+        await scanner.scan()                  # finally examined and acked
+        assert "FRAGILE" not in json.loads(claims_file.read_text())
+
+    run(scenario())
+
+
+def test_acceptance_restart_does_not_lose_nominations(cfg, monkeypatch,
+                                                      tmp_path):
+    """Owner acceptance: restart does not lose nominations.
+
+    A nomination claimed before a restart is replayed by a brand-new
+    scanner from the durable file and acknowledged only by its own
+    examination."""
+    cfg._d["data_dir"] = str(tmp_path)
+    requests = []
+
+    async def pairs(mints):
+        requests.append(sorted(mints))
+        if len(requests) == 1:
+            return {}
+        return {mint: _market_row(mint) for mint in mints}
+
+    first = offline_scanner(cfg, monkeypatch, pairs=pairs)
+    queue = ["SURVIVOR"]
+
+    def drain():
+        out, queue[:] = list(queue), []
+        return out
+
+    first.launch_recheck = drain
+    run(first.scan())
+    del first                                  # the process is gone
+
+    second = offline_scanner(cfg, monkeypatch, pairs=pairs)
+    assert "SURVIVOR" in second._discovery_claims
+    run(second.scan())
+    run(second.scan())
+    assert requests == [["SURVIVOR"], ["SURVIVOR"], []]
+
+
+def test_acceptance_acknowledgment_only_after_genuine_examination(
+        cfg, monkeypatch):
+    """Owner acceptance: acknowledgment only after genuine examination.
+
+    Empty maps, null rows and bool-as-number garbage are not examinations;
+    only a validated market-anchored row consumes the one-shot claim, and
+    its audit receipt names the examination."""
+    class AuditSpy:
+        def __init__(self):
+            self.rows = []
+
+        def write(self, stage, action, **fields):
+            self.rows.append({"stage": stage, "action": action, **fields})
+
+    audit = AuditSpy()
+    responses = [
+        {},                                                    # nothing
+        {"EARNED": {"price_usd": None, "pair_address": ""}},   # null row
+        {"EARNED": {"price_usd": True, "liquidity_usd": True}},  # bools
+        {"EARNED": _market_row("EARNED")},                     # the real one
+    ]
+
+    async def pairs(_mints):
+        return responses.pop(0) if responses else {}
+
+    scanner = offline_scanner(cfg, monkeypatch, pairs=pairs, audit=audit)
+    queue = ["EARNED"]
+
+    def drain():
+        out, queue[:] = list(queue), []
+        return out
+
+    scanner.launch_recheck = drain
+    for expected_claimed in (True, True, True, False):
+        run(scanner.scan())
+        assert ("EARNED" in scanner._discovery_claims) is expected_claimed
+
+    acks = [row for row in audit.rows
+            if row.get("action") == "discovery-claim"
+            and row.get("decision") == "ack"]
+    assert len(acks) == 1
+    assert acks[0]["mint"] == "EARNED"
+    assert acks[0]["evidence"]["market_applied"] is True
 
 
 # ------------------------------------------------ Task 3: parse-true health

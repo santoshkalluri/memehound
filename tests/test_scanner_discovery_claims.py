@@ -1,6 +1,7 @@
 """Retry and freshness contracts at the destructive-discovery boundary."""
 import asyncio
 import json
+import os
 import time
 
 import pytest
@@ -426,6 +427,188 @@ def test_one_corrupt_claim_row_does_not_hide_later_valid_rows(
     scanner = scanner_with_offline_sources(cfg, monkeypatch, pairs)
 
     assert set(scanner._discovery_claims) == {"GOOD-BEFORE", "GOOD-AFTER"}
+
+
+def test_ack_carries_examination_and_rejection_evidence(cfg, monkeypatch):
+    """Category 1C: an acknowledgement is a claim about an examination, so
+    the audit row must say what the examination concluded — a clean apply
+    and a definitively rejected pair downgrade are different receipts."""
+    audit = AuditSpy()
+    responses = [
+        {"DOWNGRADE": {  # examined, definitively rejected: dust switch
+            "pair_address": "DUST-PAIR", "dex": "test",
+            "price_usd": 100.0, "liquidity_usd": 100.0}},
+        {"CLEANAPPLY": market_row("CLEANAPPLY")},
+    ]
+
+    async def pairs(mints):
+        return responses.pop(0) if mints else {}
+
+    scanner = scanner_with_offline_sources(cfg, monkeypatch, pairs, audit)
+    incumbent = Token(
+        mint="DOWNGRADE", price_usd=1.0, liquidity_usd=50_000.0,
+        pair_address="REAL-PAIR", dex="test",
+    )
+    incumbent.seen_at = time.time() - 120
+    incumbent._pair_market_seen_at = incumbent.seen_at
+    scanner.tokens[incumbent.mint] = incumbent
+    queues = [["DOWNGRADE"], ["CLEANAPPLY"]]
+
+    def drain():
+        out = queues.pop(0) if queues else []
+        return out
+
+    scanner.x_wave = drain
+    run(scanner.scan())
+    run(scanner.scan())
+
+    acks = {row["mint"]: row for row in audit.rows
+            if row.get("action") == "discovery-claim"
+            and row.get("decision") == "ack"}
+    assert acks["DOWNGRADE"]["evidence"]["market_applied"] is False
+    assert acks["DOWNGRADE"]["evidence"]["rejected"] == \
+        "rejected-pair-downgrade"
+    assert acks["CLEANAPPLY"]["evidence"]["market_applied"] is True
+    assert "rejected" not in acks["CLEANAPPLY"]["evidence"]
+
+
+def test_newer_nomination_in_flight_is_retained_over_older_examination(
+        cfg, monkeypatch):
+    """Compare-before-transition: if a newer nomination lands while the
+    provider request is in flight, the newer row survives even though the
+    older examination completed — and is acknowledged only by ITS OWN
+    later examination."""
+    audit = AuditSpy()
+    scanner_box = {}
+
+    async def pairs(mints):
+        if mints and "RACE" in scanner_box.get("inflight", ()):
+            # a fresh one-shot nomination arrives mid-request (a later
+            # claimed_at than the row the examination started from)
+            scanner_box["scanner"]._discovery_claims["RACE"] = {
+                "sources": {"x-first"},
+                "claimed_at": time.time() + 5,
+            }
+            scanner_box["scanner"]._claims_dirty = True
+            scanner_box["inflight"] = ()
+        return {mint: market_row(mint) for mint in mints}
+
+    scanner = scanner_with_offline_sources(cfg, monkeypatch, pairs, audit)
+    scanner_box["scanner"] = scanner
+    scanner_box["inflight"] = ("RACE",)
+    queue = ["RACE"]
+
+    def drain():
+        out, queue[:] = list(queue), []
+        return out
+
+    scanner.launch_recheck = drain
+    run(scanner.scan())
+
+    assert "RACE" in scanner._discovery_claims
+    assert scanner._discovery_claims["RACE"]["sources"] == {"x-first"}
+    retained = [row for row in audit.rows
+                if row.get("action") == "discovery-claim"
+                and row.get("decision") == "retain"]
+    assert retained and retained[-1]["mint"] == "RACE"
+    assert retained[-1]["reason"] == "newer-nomination"
+
+    run(scanner.scan())
+    assert "RACE" not in scanner._discovery_claims
+
+
+def test_cancellation_after_market_row_before_durable_ack_replays(
+        cfg, monkeypatch, tmp_path):
+    """Cancellation after a durable response but before the acknowledgement
+    persists: the claims file still holds the nomination, and a restarted
+    scanner replays the examination safely."""
+    cfg._d["data_dir"] = str(tmp_path)
+    requests = []
+
+    class CancelOnAck(AuditSpy):
+        armed = True
+
+        def write(self, stage, action, **fields):
+            if (self.armed and action == "discovery-claim"
+                    and fields.get("decision") == "ack"):
+                self.armed = False
+                raise asyncio.CancelledError("shutdown mid-ack")
+            super().write(stage, action, **fields)
+
+    audit = CancelOnAck()
+
+    async def pairs(mints):
+        requests.append(list(mints))
+        return {mint: market_row(mint) for mint in mints}
+
+    first = scanner_with_offline_sources(cfg, monkeypatch, pairs, audit)
+    queue = ["MIDACK"]
+
+    def drain():
+        out, queue[:] = list(queue), []
+        return out
+
+    first.launch_recheck = drain
+
+    async def interrupted():
+        with pytest.raises(asyncio.CancelledError):
+            await first.scan()
+
+    run(interrupted())
+    claims_path = tmp_path / scanner_module.DISCOVERY_CLAIMS_FILE
+    assert "MIDACK" in json.loads(claims_path.read_text())
+
+    second = scanner_with_offline_sources(cfg, monkeypatch, pairs,
+                                          AuditSpy())
+    run(second.scan())
+    run(second.scan())
+    assert requests == [["MIDACK"], ["MIDACK"], []]
+    assert "MIDACK" not in json.loads(claims_path.read_text())
+
+
+def test_claim_save_failure_keeps_the_old_canonical_obligation(
+        cfg, monkeypatch, tmp_path):
+    """A work-store save failure never clobbers the durable file: the old
+    canonical obligation remains on disk, the dirty flag survives, and the
+    next healthy save persists the acknowledgement."""
+    cfg._d["data_dir"] = str(tmp_path)
+    real_replace = os.replace
+    broken = {"on": False}
+
+    def flaky_replace(src, dst):
+        if broken["on"] and str(dst).endswith(
+                scanner_module.DISCOVERY_CLAIMS_FILE):
+            raise OSError("disk full")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(scanner_module.os, "replace", flaky_replace)
+
+    responses = [{}, {"OBLIGE": market_row("OBLIGE")}, {}]
+
+    async def pairs(mints):
+        return responses.pop(0) if mints or responses else {}
+
+    scanner = scanner_with_offline_sources(cfg, monkeypatch, pairs)
+    queue = ["OBLIGE"]
+
+    def drain():
+        out, queue[:] = list(queue), []
+        return out
+
+    scanner.launch_recheck = drain
+    run(scanner.scan())                       # claim created and persisted
+    claims_path = tmp_path / scanner_module.DISCOVERY_CLAIMS_FILE
+    assert "OBLIGE" in json.loads(claims_path.read_text())
+
+    broken["on"] = True
+    run(scanner.scan())                       # acked in memory, save fails
+    assert "OBLIGE" not in scanner._discovery_claims
+    assert "OBLIGE" in json.loads(claims_path.read_text())   # old truth kept
+    assert scanner._claims_dirty is True
+
+    broken["on"] = False
+    run(scanner.scan())                       # healthy save persists the ack
+    assert "OBLIGE" not in json.loads(claims_path.read_text())
 
 
 def test_transaction_bucket_merge_policy_is_deliberate():

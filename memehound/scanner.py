@@ -728,9 +728,53 @@ class Scanner:
         except OSError:
             pass                # anchor persistence never blocks a scan
 
+    def _ack_discovery_claim(self, mint: str, *, examined_at: float | None,
+                             now: float, result: MergeResult | None = None
+                             ) -> bool:
+        """Acknowledge one durable nomination after a genuine examination.
+
+        Compare-before-transition (category 1C): the caller passes the
+        claim generation (its ``claimed_at``) captured when the examination
+        BEGAN. If a newer nomination replaced the row while the provider
+        request was in flight, the newer row is retained — this examination
+        answered only the older claim. The audit receipt carries what the
+        examination concluded, a rejected pair downgrade included.
+        """
+        claim = self._discovery_claims.get(mint)
+        if claim is None:
+            return False
+        if examined_at is None or claim["claimed_at"] > examined_at:
+            self.audit.write(
+                "radar", "discovery-claim", mint=mint,
+                decision="retain", reason="newer-nomination",
+                evidence={"sources": sorted(claim["sources"]),
+                          "claimed_at": claim["claimed_at"],
+                          "examined_at": examined_at},
+            )
+            return False
+        del self._discovery_claims[mint]
+        self._claims_dirty = True
+        evidence = {"sources": sorted(claim["sources"]),
+                    "age_s": round(now - claim["claimed_at"], 1),
+                    "market_applied": (bool(result.market_applied)
+                                       if result is not None else True)}
+        if result is not None and result.rejected_reason:
+            evidence["rejected"] = result.rejected_reason
+        self.audit.write(
+            "radar", "discovery-claim", mint=mint,
+            decision="ack", reason="market-row", evidence=evidence,
+        )
+        return True
+
     async def scan(self) -> list[Token]:
         t0 = time.time()
         found = await self._discover()
+
+        # the claim generations this scan is about to examine: an ack later
+        # must only consume the row it actually looked at (a nomination that
+        # lands while the pair request is in flight stays owed)
+        examined_claims = {mint: claim["claimed_at"]
+                           for mint, claim in self._discovery_claims.items()}
 
         # DexScreener pair data for everything discovered this round
         try:
@@ -754,19 +798,12 @@ class Scanner:
             fields = fields_by_mint.get(mint) or {}
             observation = MarketObservation.build(
                 source="dex-pairs", received_at=now, fields=fields)
-            apply_market_observation(tok, observation, now=now)
+            result = apply_market_observation(tok, observation, now=now)
             _sync_seen_from_pair_market(tok, self.price_hist)
             if observation.has_market_anchor:
-                claim = self._discovery_claims.pop(mint, None)
-                if claim is not None:
-                    self._claims_dirty = True
-                    self.audit.write(
-                        "radar", "discovery-claim", mint=mint,
-                        decision="ack", reason="market-row",
-                        evidence={"sources": sorted(claim["sources"]),
-                                  "age_s": round(
-                                      now - claim["claimed_at"], 1)},
-                    )
+                self._ack_discovery_claim(
+                    mint, examined_at=examined_claims.get(mint), now=now,
+                    result=result)
             self.note_first_seen(tok)
             self.note_graduation(tok)
             self.tokens[mint] = tok
