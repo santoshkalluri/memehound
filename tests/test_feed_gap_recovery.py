@@ -854,6 +854,54 @@ def test_backfilled_trades_carry_block_time_and_backfill_tag(tmp_path):
     assert all(e["kind"] == "trade" for e in emitted)
 
 
+def test_budget_exhaustion_logs_one_line_per_gap(tmp_path):
+    """Validator suggestion: a replay stopped by the day ration should say
+    so in the operator log — one line naming the gap — instead of only a
+    silent PARTIAL row in the ledger."""
+    import asyncio
+
+    from memehound.feedgap import PumpGapReconciler, TapeGapReconciler
+
+    mint = _b58(MINT32)
+    store = store_at(tmp_path)
+    gap = store.open_gap("tape", "tape1", at=1000.0)
+    store.close_transport(gap.id, at=1060.0)
+    rpc = _TapeRpc({mint: [
+        ("IN1", 1010, _trade_log(MINT32, 1_000_000_000, USER32)),
+        ("BEFORE", 900, None),
+    ]})
+    said = []
+    reconciler = TapeGapReconciler(rpc, store, _CountingBudget(1),
+                                   [].append, say=said.append)
+    result = asyncio.run(reconciler.recover(store.get(gap.id), [mint],
+                                            now=1100.0))
+    assert result.reason == "budget-exhausted"
+    assert sum(1 for line in said
+               if gap.id in line and "budget" in line) == 1
+
+    pump_gap = store.open_gap("pumpportal", "primary", at=1000.0)
+    store.close_transport(pump_gap.id, at=1060.0)
+    pump_said = []
+    pump = PumpGapReconciler(_PumpRpc([]), store, _CountingBudget(0),
+                             lambda *_: None, say=pump_said.append)
+    pump_result = asyncio.run(pump.recover(store.get(pump_gap.id),
+                                           now=1100.0))
+    assert pump_result.reason == "budget-exhausted"
+    assert sum(1 for line in pump_said
+               if pump_gap.id in line and "budget" in line) == 1
+
+    # a replay that never hits the ration says nothing extra
+    quiet_gap = store.open_gap("tape", "tape1", at=1000.0)
+    store.close_transport(quiet_gap.id, at=1060.0)
+    quiet = []
+    ok = TapeGapReconciler(_TapeRpc({mint: [
+        ("IN1", 1010, _trade_log(MINT32, 1_000_000_000, USER32)),
+        ("BEFORE", 900, None),
+    ]}), store, _CountingBudget(100), [].append, say=quiet.append)
+    asyncio.run(ok.recover(store.get(quiet_gap.id), [mint], now=1100.0))
+    assert not any("budget" in line for line in quiet)
+
+
 def test_acceptance_shard_failure_isolation(tmp_path):
     """Owner acceptance: shard failure isolation.
 

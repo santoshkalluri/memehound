@@ -567,6 +567,11 @@ class TapeGapReconciler:
                 pages_reason = reason
             if reason == "budget-exhausted":
                 break
+        if pages_reason == "budget-exhausted":
+            # one operator-visible line per gap: the ration stopped the
+            # replay — never only a silent PARTIAL row in the ledger
+            self.say(f"🩹 tape gap {gap.id}: recovery budget exhausted "
+                     f"after {total} event(s) — marked partial")
         if self.audit is not None:
             self.audit.write(
                 "ingest", "tape-gap-recovery",
@@ -723,6 +728,11 @@ class PumpGapReconciler:
                 if isinstance(block_time, (int, float)):
                     oldest = (block_time if oldest is None
                               else min(oldest, block_time))
+        if reason == "budget-exhausted":
+            # one operator-visible line per gap: the ration stopped the
+            # replay — never only a silent PARTIAL row in the ledger
+            self.say(f"🩹 pump gap {gap.id}: recovery budget exhausted "
+                     f"after {events} nomination(s) — marked partial")
         if self.audit is not None:
             self.audit.write(
                 "ingest", "pump-gap-recovery",
