@@ -1139,3 +1139,36 @@ def test_scanner_reads_the_strategy_dedupe_flag(cfg, monkeypatch):
     armed = _offline_scanner(cfg, monkeypatch, pairs)
     assert armed.strategy_dedupe is True
     assert armed.fairness_enabled is False         # still independent
+
+
+def test_service_bound_matches_the_measured_worst_gap():
+    """Validator W1: the true worst-case service gap under smooth WRR is
+    ceil(W/w)+1 picks (weight-4 lanes measure 5 in a full six-lane
+    rotation, not 4). The reported bound must cover the measured gap for
+    every lane."""
+    import math
+
+    from memehound.discovery_fairness import FairDiscoverySelector
+
+    sel = FairDiscoverySelector(promote_after_s={})
+    rows = []
+    for lane in DiscoveryLane:
+        rows += [_row(f"{lane.value}-{i}", lane, 100.0 + i)
+                 for i in range(200)]
+    picked = sel.select(rows, budget=600, now=1000.0)
+    last: dict = {}
+    worst: dict = {}
+    for index, row in enumerate(picked):
+        gap = (index - last[row.lane]) if row.lane in last else index + 1
+        worst[row.lane] = max(worst.get(row.lane, 0), gap)
+        last[row.lane] = index
+    total = sum(DEFAULT_WEIGHTS.values())
+    bound = FairDiscoverySelector(promote_after_s={})
+    for lane in DiscoveryLane:
+        reported = bound.service_bound_picks(lane)
+        assert worst[lane] <= reported, (lane, worst[lane], reported)
+        # and the bound is the measured formula, not a loose guess
+        assert reported == math.ceil(total / DEFAULT_WEIGHTS[lane]) + 1
+    # the weight-4 case that broke the old ceil(W/w) claim
+    assert worst[DiscoveryLane.HELD_OR_WALLET] == 5
+    assert bound.service_bound_picks(DiscoveryLane.HELD_OR_WALLET) == 5

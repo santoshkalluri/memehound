@@ -236,8 +236,10 @@ class FairDiscoverySelector:
     weight as credit; the richest lane is served (ties break toward the
     stronger lane in LANE_ORDER) and pays the active total back. The
     result is proportional interleave with a hard bound: a lane of weight
-    ``w`` among active total ``W`` is served within ``ceil(W / w)`` picks
-    — no nonempty lane can starve. Credits live in memory only and reset
+    ``w`` among active total ``W`` is served within ``ceil(W / w) + 1``
+    picks (validator W1: the measured worst gap for the weight-4 lanes
+    in a full six-lane rotation is 5, not ceil(16/4)=4) — no nonempty
+    lane can starve. Credits live in memory only and reset
     for lanes with nothing due, so a restart with identical persisted
     rows selects identically (fairness carries through row age, not a
     second fragile state file).
@@ -287,21 +289,25 @@ class FairDiscoverySelector:
     def service_bound_picks(self, lane: DiscoveryLane,
                             active=None) -> int:
         """Deterministic worst-case picks before ``lane`` is served among
-        ``active`` lanes (default: all)."""
+        ``active`` lanes (default: all): ``ceil(W / w) + 1`` — the
+        MEASURED smooth-WRR bound (validator W1: a weight-4 lane's worst
+        gap in the full six-lane rotation is 5, one past ceil(16/4);
+        weight-3 and weight-1 lanes sit exactly at ceil(W/w), which the
+        +1 still covers)."""
         import math
         lanes = list(active) if active is not None else list(LANE_ORDER)
         weight = max(1, int(self.weights.get(lane, 1)))
         total = sum(max(0, int(self.weights.get(l, 0))) for l in lanes)
-        return max(1, math.ceil(total / weight))
+        return max(1, math.ceil(total / weight) + 1)
 
     def service_bound_s(self, lane: DiscoveryLane, scan_interval_s: float,
                         slack_scans: int = 10) -> float:
         """Deterministic ALERTING bound (telemetry, never a gate): the
         time for age promotion to lift a row as high as its thresholds
         allow, plus ``slack_scans`` service rounds at the reached lane's
-        worst-case pick interval. A nonempty lane whose oldest wait
-        exceeds this is starving and the pulse says so."""
-        import math
+        worst-case pick interval (the measured ``ceil(W/w)+1`` bound,
+        validator W1). A nonempty lane whose oldest wait exceeds this is
+        starving and the pulse says so."""
         reached = lane
         promote = 0.0
         if lane in PROMOTION_LADDER:
@@ -315,9 +321,7 @@ class FairDiscoverySelector:
                 promote += threshold
                 index += 1
             reached = PROMOTION_LADDER[index]
-        total = sum(max(0, int(w)) for w in self.weights.values())
-        weight = max(1, int(self.weights.get(reached, 1)))
-        return promote + (math.ceil(total / weight)
+        return promote + (self.service_bound_picks(reached)
                           * max(1.0, float(scan_interval_s))
                           * max(1, int(slack_scans)))
 
