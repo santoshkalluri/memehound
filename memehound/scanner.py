@@ -24,6 +24,7 @@ from .discovery_work import (
     DiscoveryWorkLoadError,
     DiscoveryWorkStore,
     NominationResult,
+    is_policy_nomination,
     is_solana_mint,
 )
 from .models import Token, is_curve_dex
@@ -350,6 +351,18 @@ DEFAULT_SOURCE_INTERVALS = {
 
 
 @dataclass(frozen=True, slots=True)
+class IncrementalResult:
+    """One bounded inbox pass, separated by observable outcome."""
+
+    attempted: tuple[str, ...] = ()
+    attempted_generations: tuple[tuple[str, int], ...] = ()
+    examined: tuple[str, ...] = ()
+    changed: tuple[str, ...] = ()
+    acknowledged: tuple[str, ...] = ()
+    deferred: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class PairObservation:
     """Normalized provider fields waiting for scanner-owned mutation.
 
@@ -511,6 +524,8 @@ class Scanner:
                 for source in work.candidate_sources:
                     self._claims_by_source[source] = \
                         self._claims_by_source.get(source, 0) + 1
+            self._incremental_batch_mints = max(1, int(getattr(
+                dcfg, "incremental_batch_mints", 20) or 20))
         else:
             self.discovery_work = None
             try:
@@ -1006,6 +1021,273 @@ class Scanner:
             self._claims_dirty = False
         except OSError:
             pass
+
+    # ---- category 1B port: the wake owner's scanner surface (stage 3).
+
+    def nominate_discovery(self, nominations) -> tuple[NominationResult, ...]:
+        """Source-neutral ingress (the App wrapper / Category 2 Fomo).
+
+        Policy nominations pass the SAME admission verdicts as the
+        callback drain (source-cap park, reserves, displacement);
+        evidence-only nominations are durable provenance under the
+        store's own candidate reserve. One durable batch; a persistence
+        error propagates — ownership is retained in memory either way."""
+        nominations = tuple(nominations)
+        if not self.inbox_enabled or self.discovery_work is None:
+            return (NominationResult.REJECTED,) * len(nominations)
+        now = time.time()
+        staged: dict[str, dict] = {}
+        self._staged_claims = staged
+        try:
+            batch: list[DiscoveryNomination] = []
+            slots: list[int | None] = []
+            counted: list[tuple[int, str, str]] = []   # slot, mint, source
+            for nomination in nominations:
+                if type(nomination) is not DiscoveryNomination \
+                        or not is_solana_mint(nomination.mint):
+                    slots.append(None)
+                    continue
+                if is_policy_nomination(nomination):
+                    mint, src = nomination.mint, nomination.source
+                    row = staged.get(mint)
+                    work = self.discovery_work.get(mint)
+                    if row is None and work is None:
+                        verdict = self._admit_new_claim(mint, src, now)
+                        if verdict == "refuse":
+                            slots.append(None)
+                            continue
+                        parked = verdict == "defer"
+                        staged[mint] = {"sources": {src}, "parked": parked}
+                        if not parked:
+                            self._claims_by_source[src] = \
+                                self._claims_by_source.get(src, 0) + 1
+                            counted.append((len(batch), mint, src))
+                    else:
+                        parked = (row["parked"] if row is not None
+                                  else work.parked)
+                        entry = staged.setdefault(
+                            mint, {"sources": set(), "parked": parked})
+                        known = set(entry["sources"])
+                        if work is not None:
+                            known |= work.sources
+                        if src not in known and not parked:
+                            self._claims_by_source[src] = \
+                                self._claims_by_source.get(src, 0) + 1
+                            counted.append((len(batch), mint, src))
+                        entry["sources"].add(src)
+                slots.append(len(batch))
+                batch.append(nomination)
+            parked_mints = {mint for mint, row in staged.items()
+                            if row["parked"]}
+        finally:
+            self._staged_claims = None
+        outcomes = self.discovery_work.nominate_many(
+            batch, parked_mints=parked_mints)
+        for slot, _mint, src in counted:
+            if outcomes[slot] is NominationResult.REJECTED:
+                count = self._claims_by_source.get(src, 0) - 1
+                if count > 0:
+                    self._claims_by_source[src] = count
+                else:
+                    self._claims_by_source.pop(src, None)
+        return tuple(
+            NominationResult.REJECTED if slot is None else outcomes[slot]
+            for slot in slots)
+
+    def source_work_due(self, now: float | None = None) -> bool:
+        """Whether any source clock has reached its monotonic deadline."""
+        if self._source_schedule is None \
+                or self.discovery_work.mutation_locked:
+            return False
+        return bool(self._source_schedule.due(
+            self._discovery_now() if now is None else now))
+
+    def next_source_due_at(self) -> float | None:
+        """Expose the earliest source deadline to the serialized owner."""
+        if self._source_schedule is None \
+                or self.discovery_work.mutation_locked:
+            return None
+        return self._source_schedule.next_due_at()
+
+    def due_source_requested_at(
+            self, now: float | None = None) -> float | None:
+        """The earliest non-startup deadline awaiting owner service."""
+        if self._source_schedule is None \
+                or self.discovery_work.mutation_locked:
+            return None
+        now = self._discovery_now() if now is None else now
+        due = self._source_schedule.due(now)
+        return min((self._source_schedule.clocks[name].next_due
+                    for name in due
+                    if self._source_schedule.clocks[name].last_attempt > 0),
+                   default=None)
+
+    async def collect_due_sources(self) -> dict[str, set[str]]:
+        """Collect due sources under the owner's serialization."""
+        return await self._discover_source_aware()
+
+    def _defer_snapshot(self, snapshot, *, now: float,
+                        reason: str) -> tuple[str, ...]:
+        current = tuple(
+            row for work in snapshot
+            if (row := self.discovery_work.current_generation(work))
+            is not None)
+        try:
+            _acknowledged, deferred = self.discovery_work.settle(
+                current, now=now,
+                defer_errors={work.mint: reason for work in current})
+        except (OSError, DiscoveryWorkLoadError):
+            return ()           # rows stay owed; the store retries
+        return deferred
+
+    async def resolve_pending(self, now: float,
+                              limit: int) -> IncrementalResult:
+        """Resolve one immutable, generation-checked inbox batch through
+        the merge authority.
+
+        Ack-after-examination, exactly the full scan's rule: an anchored
+        market observation acknowledges the generation it examined; an
+        empty or identity-only answer, a provider failure, a timeout and
+        a cancellation all defer with backoff and never consume. Market
+        truth from a genuine answer is applied even when a newer
+        nomination generation arrived mid-flight — the ROW is retained
+        for the newer generation (main's semantics; the branch withheld
+        the market apply as well)."""
+        if not self.inbox_enabled or self.discovery_work is None:
+            return IncrementalResult()
+        self._sync_discovery_work()
+        if self.discovery_work.mutation_locked:
+            return IncrementalResult()
+        batch_limit = max(1, min(int(limit), getattr(
+            self, "_incremental_batch_mints", 20)))
+        snapshot = tuple(self.discovery_work.due(now=now, limit=batch_limit))
+        if not snapshot:
+            return IncrementalResult()
+        mints = [work.mint for work in snapshot]
+        attempted_generations = tuple(
+            (work.mint, work._generation) for work in snapshot)
+        try:
+            fields_by_mint = await asyncio.wait_for(
+                S.dex_token_pairs(mints), timeout=PAIR_RESOLUTION_TIMEOUT_S)
+            if type(fields_by_mint) is not dict:
+                raise ValueError("pair provider returned a non-map response")
+        except asyncio.CancelledError:
+            self._defer_snapshot(snapshot, now=time.time(),
+                                 reason="cancelled")
+            raise
+        except asyncio.TimeoutError:
+            received_at = time.time()
+            deferred = self._defer_snapshot(
+                snapshot, now=received_at, reason="timeout")
+            self.audit.write(
+                "radar", "pair-resolution", decision="defer",
+                reason="timeout",
+                evidence={"timeout_s": PAIR_RESOLUTION_TIMEOUT_S,
+                          "mints": len(snapshot)},
+            )
+            return IncrementalResult(
+                attempted=tuple(mints),
+                attempted_generations=attempted_generations,
+                deferred=deferred)
+        except Exception as error:
+            received_at = time.time()
+            reason = f"{type(error).__name__}: {error}"
+            deferred = self._defer_snapshot(
+                snapshot, now=received_at, reason=reason)
+            self.audit.write(
+                "radar", "pair-resolution", decision="defer",
+                reason="provider-failure",
+                evidence={"mints": len(snapshot), "error": reason[:160]},
+            )
+            return IncrementalResult(
+                attempted=tuple(mints),
+                attempted_generations=attempted_generations,
+                deferred=deferred)
+
+        received_at = time.time()
+        examined: list[str] = []
+        changed: list[str] = []
+        settle_rows: list[DiscoveryWork] = []
+        ack_rows: dict[str, tuple] = {}
+        defer_errors: dict[str, str] = {}
+        for work in snapshot:
+            current = self.discovery_work.current_generation(work)
+            fields = fields_by_mint.get(work.mint)
+            if type(fields) is not dict:
+                fields = {}
+            observation = MarketObservation.build(
+                source="dex-pairs", received_at=received_at, fields=fields)
+            if not observation.has_market_anchor:
+                # not an examination: the obligation stays owed
+                if current is not None:
+                    settle_rows.append(current)
+                    defer_errors[work.mint] = "empty-market-row"
+                continue
+            tok = self.tokens.get(work.mint) or Token(mint=work.mint)
+            tok.sources |= set(work.candidate_sources)
+            result = apply_market_observation(
+                tok, observation, now=received_at)
+            _sync_seen_from_pair_market(tok, self.price_hist)
+            self.note_first_seen(tok)
+            self.note_graduation(tok)
+            self.tokens[work.mint] = tok
+            self._pair_served_at[work.mint] = received_at
+            examined.append(work.mint)
+            fingerprint = self._market_fingerprint(tok)
+            if self._obs_fp.get(work.mint) != fingerprint:
+                self._obs_fp[work.mint] = fingerprint
+                self._obs_gen[work.mint] = \
+                    self._obs_gen.get(work.mint, 0) + 1
+                changed.append(work.mint)
+            if current is None:
+                row = self.discovery_work.get(work.mint)
+                if row is not None:
+                    self.audit.write(
+                        "radar", "discovery-claim", mint=work.mint,
+                        decision="retain", reason="newer-nomination",
+                        evidence={"sources": sorted(row.sources),
+                                  "claimed_at": row.first_received_at,
+                                  "examined_at": work.first_received_at},
+                    )
+                continue
+            settle_rows.append(current)
+            ack_rows[work.mint] = (current, result)
+        acknowledged: tuple[str, ...] = ()
+        deferred: tuple[str, ...] = ()
+        if settle_rows:
+            try:
+                acknowledged, deferred = self.discovery_work.settle(
+                    settle_rows, now=received_at,
+                    acknowledgements=list(ack_rows),
+                    defer_errors=defer_errors)
+            except (OSError, DiscoveryWorkLoadError):
+                acknowledged, deferred = (), ()
+        for mint in acknowledged:
+            work, result = ack_rows[mint]
+            self._work_counters_drop(work)
+            self.fairness_ledger.count(
+                fairness.classify_lane(
+                    work.candidate_sources,
+                    claim_age_s=received_at - work.first_received_at,
+                    retry_after_s=self.retry_after_s), "acknowledged")
+            evidence = {"sources": sorted(work.sources),
+                        "age_s": round(
+                            received_at - work.first_received_at, 1),
+                        "market_applied": bool(result.market_applied)}
+            if result.rejected_reason:
+                evidence["rejected"] = result.rejected_reason
+            self.audit.write(
+                "radar", "discovery-claim", mint=mint,
+                decision="ack", reason="market-row", evidence=evidence,
+            )
+        return IncrementalResult(
+            attempted=tuple(mints),
+            attempted_generations=attempted_generations,
+            examined=tuple(examined),
+            changed=tuple(changed),
+            acknowledged=acknowledged,
+            deferred=deferred,
+        )
 
     # ---- category 1B port: source-aware collection (stage 2). Each
     # collector returns normalized rows and RAISES on a parse-failed poll

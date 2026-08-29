@@ -10,6 +10,37 @@ from typing import Awaitable, Callable, Mapping
 from .models import Token
 
 
+async def wait_for_event_or_stop(
+        event: asyncio.Event, stop: asyncio.Event, timeout_s: float) -> str:
+    """Consume one coalesced wake, stop request, or bounded timeout.
+
+    Category 1B port: the serialized discovery owner sleeps on this so a
+    submitted nomination can wake it immediately while repeated wakeups
+    coalesce into one epoch."""
+    if stop.is_set():
+        return "stop"
+    if event.is_set():
+        event.clear()
+        return "wake"
+
+    event_wait = asyncio.create_task(event.wait())
+    stop_wait = asyncio.create_task(stop.wait())
+    try:
+        done, _pending = await asyncio.wait(
+            (event_wait, stop_wait), timeout=max(0.0, float(timeout_s)),
+            return_when=asyncio.FIRST_COMPLETED)
+        if stop_wait in done and stop.is_set():
+            return "stop"
+        if event_wait in done and event.is_set():
+            event.clear()
+            return "wake"
+        return "timeout"
+    finally:
+        event_wait.cancel()
+        stop_wait.cancel()
+        await asyncio.gather(event_wait, stop_wait, return_exceptions=True)
+
+
 @dataclass(frozen=True, slots=True)
 class PriceObservation:
     value: float

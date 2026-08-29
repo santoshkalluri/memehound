@@ -20,10 +20,12 @@ from rich.text import Text
 from . import (__version__, bench as bench_mod, brief, cohort, config,
                confluence,
                diagnostics as diag_mod, gradegovernor, minerdrip, revalpool,
-               scout as scout_mod, selfreload, sources as S, ui,
+               safety, scout as scout_mod, selfreload, sources as S, ui,
                wallet_control, walletcache)
 from .audit import AuditTrail, token_snapshot
 from .clusters import Clusters
+from .discovery_work import (DiscoveryNomination, NominationResult,
+                             is_policy_nomination)
 from .eventbus import set_default_bus
 from .http import HTTP
 from .jupiter_priority import (
@@ -39,6 +41,7 @@ from .maintenance import (
     LatestMaintenanceWorker,
     MaintenanceSnapshot,
     PriceObservation,
+    wait_for_event_or_stop,
 )
 from .models import Token, WalletEvent
 from .shadow_outcomes import PENDING, outcome_status
@@ -76,6 +79,7 @@ UI_REPLIES_FILE = "ui_replies.jsonl"    # daemon → viewer answers (search
 # pool, so the position tier is both the money and essentially the whole
 # byte bill; it is never the thing that gives way.
 POOL_POSITION_SUBS = 12
+INCREMENTAL_DISCOVERY_WAKE_S = 5.0
 
 
 def _launch_involved(trader, prices) -> dict:
@@ -3648,6 +3652,384 @@ class App:
         except asyncio.TimeoutError:
             pass
 
+    # ---- category 1B port: the serialized discovery owner (stage 3,
+    # behind discovery.wake_enabled). One task owns full scans and
+    # incremental epochs; pending durable work wakes it within
+    # incremental_wake_s; repeated wakeups coalesce.
+
+    def submit_discovery_nomination(
+            self, nomination: DiscoveryNomination) -> NominationResult:
+        """Persist source-neutral optional work and wake its sole owner."""
+        return self.submit_discovery_nominations((nomination,))[0]
+
+    def submit_discovery_nominations(
+            self, nominations) -> tuple[NominationResult, ...]:
+        """Persist one producer batch and register policy-generation wakes.
+
+        The scanner applies the same admission verdicts as the callback
+        drain; evidence-only nominations (fomo:*) are durable provenance
+        and never wake the owner."""
+        nominations = tuple(nominations)
+        nominate = getattr(self.scanner, "nominate_discovery", None)
+        if nominate is None:
+            work = getattr(self.scanner, "discovery_work", None)
+            if work is None:
+                return (NominationResult.REJECTED,) * len(nominations)
+            nominate = work.nominate_many
+        results = tuple(nominate(nominations))
+        discovery_cfg = getattr(self.cfg, "discovery", None)
+        wake_armed = getattr(discovery_cfg, "wake_enabled", False) is True
+        work = getattr(self.scanner, "discovery_work", None)
+        policy = [(nomination, result)
+                  for nomination, result in zip(nominations, results)
+                  if result is not NominationResult.REJECTED
+                  and is_policy_nomination(nomination)]
+        if wake_armed and policy and work is not None:
+            requested_at = self._discovery_now()
+            requests = self.__dict__.setdefault(
+                "_discovery_wake_requests", {})
+            for nomination, _result in policy:
+                current = work.get(nomination.mint)
+                generation = getattr(current, "_generation", 0)
+                key = (nomination.mint, generation)
+                inherited = [
+                    at for prior, at in requests.items()
+                    if prior[0] == nomination.mint]
+                for prior in tuple(requests):
+                    if prior[0] == nomination.mint and prior != key:
+                        requests.pop(prior, None)
+                requests.setdefault(key, min((requested_at, *inherited)))
+            self._discovery_wake_requested_at = min(requests.values())
+            wake = self.__dict__.get("_discovery_wake")
+            if wake is None:
+                wake = self._discovery_wake = asyncio.Event()
+            wake.set()
+        if any(result is not NominationResult.REJECTED
+               for result in results):
+            self._publish_discovery_health()
+        return results
+
+    def _capture_discovery_wakes(self):
+        requests = self.__dict__.get("_discovery_wake_requests")
+        if requests:
+            return frozenset(requests)
+        requested_at = self.__dict__.get("_discovery_wake_requested_at")
+        if requested_at is None:
+            return frozenset()
+        return frozenset({("__legacy__", requested_at)})
+
+    def _consume_discovery_wakes(self, captured) -> None:
+        requests = self.__dict__.get("_discovery_wake_requests")
+        if requests is not None:
+            for key in captured:
+                requests.pop(key, None)
+            if requests:
+                self._discovery_wake_requested_at = min(requests.values())
+                return
+            self.__dict__.pop("_discovery_wake_requests", None)
+        legacy = next((key[1] for key in captured
+                       if key and key[0] == "__legacy__"), None)
+        if (legacy is None or self.__dict__.get(
+                "_discovery_wake_requested_at") == legacy):
+            self.__dict__.pop("_discovery_wake_requested_at", None)
+        if "_discovery_wake_requested_at" not in self.__dict__:
+            wake = self.__dict__.get("_discovery_wake")
+            if wake is not None:
+                wake.clear()
+
+    def _publish_discovery_health(self) -> None:
+        """Let passive viewers read clocks owned by this daemon process."""
+        work = getattr(self.scanner, "discovery_work", None)
+        sync = getattr(work, "sync", None)
+        if sync is not None:
+            try:
+                sync()
+            except Exception:
+                pass
+        writer = getattr(diag_mod, "write_discovery_health_snapshot", None)
+        if writer is not None:
+            try:
+                writer(self.cfg, self.scanner)
+            except Exception:
+                pass
+
+    async def _wait_for_wake_or_stop(
+            self, stop: asyncio.Event, delay_s: float) -> None:
+        wake = self.__dict__.get("_discovery_wake")
+        if wake is None:
+            wake = self._discovery_wake = asyncio.Event()
+        await wait_for_event_or_stop(wake, stop, delay_s)
+
+    def _incremental_discovery_due(self) -> bool:
+        store = getattr(self.scanner, "discovery_work", None)
+        if store is None:
+            return False
+        if getattr(store, "mutation_locked", False):
+            return False
+        if store.due(now=time.time(), limit=1):
+            return True
+        source_due = getattr(self.scanner, "source_work_due", None)
+        return bool(source_due is not None
+                    and source_due(self._discovery_now()))
+
+    def _next_discovery_owner_delay(
+            self, now: float, next_full_at: float) -> float:
+        discovery_cfg = getattr(self.cfg, "discovery", None)
+        delays = [
+            max(0.1, float(getattr(
+                discovery_cfg, "incremental_wake_s",
+                INCREMENTAL_DISCOVERY_WAKE_S))),
+            max(0.0, next_full_at - now),
+        ]
+        next_source = getattr(self.scanner, "next_source_due_at", None)
+        if next_source is not None:
+            deadline = next_source()
+            if deadline is not None:
+                delays.append(max(0.0, deadline - now))
+        store = getattr(self.scanner, "discovery_work", None)
+        health = getattr(store, "health", None)
+        if (health is not None
+                and not getattr(store, "mutation_locked", False)):
+            try:
+                retry_at = health(now=time.time()).get("next_attempt_at")
+                if retry_at is not None:
+                    delays.append(max(0.0, retry_at - time.time()))
+            except (AttributeError, TypeError, ValueError):
+                pass
+        return min(delays)
+
+    async def _run_full_discovery_epoch(self) -> None:
+        await self.scan_cycle()
+
+    async def _run_incremental_discovery_epoch(self):
+        """One bounded due-work pass: collect due sources, resolve due
+        inbox work through the merge authority (acks on genuine
+        examination, exactly like the full scan), re-rank what changed
+        and run the ranked strategies once for it."""
+        captured_wakes = self._capture_discovery_wakes()
+        discovery_cfg = getattr(self.cfg, "discovery", None)
+        batch_limit = max(1, int(getattr(
+            discovery_cfg, "incremental_batch_mints", 20) or 20))
+        source_due = getattr(self.scanner, "source_work_due", None)
+        collect = getattr(self.scanner, "collect_due_sources", None)
+        if (collect is not None and source_due is not None
+                and source_due(self._discovery_now())):
+            await collect()
+        result = await self.scanner.resolve_pending(
+            now=time.time(), limit=batch_limit)
+        attempted_generations = dict(result.attempted_generations)
+        serviced_wakes = frozenset(
+            key for key in captured_wakes
+            if result.attempted and (
+                key[0] == "__legacy__"
+                or (key[0] in attempted_generations
+                    and key[1] <= attempted_generations[key[0]])))
+        self._consume_discovery_wakes(serviced_wakes)
+        if not result.changed:
+            return result
+        now = time.time()
+        eligible = []
+        for mint in result.changed:
+            token = self.scanner.tokens.get(mint)
+            if token is None or not self.scanner._radar_ok(token, now):
+                continue
+            safety.score(token, self.cfg)
+            eligible.append(token)
+        changed = set(result.changed)
+        ranked_by_mint = {token.mint: token for token in self.ranked
+                         if token.mint not in changed}
+        ranked_by_mint.update((token.mint, token) for token in eligible)
+        self.ranked = sorted(ranked_by_mint.values(),
+                             key=lambda token: token.score, reverse=True)
+        self._publish_radar()
+        if not eligible:
+            return result
+        solp = float(getattr(self, "sol", 0.0) or 0.0)
+        if getattr(self.scanner, "strategy_dedupe", False):
+            evaluated = self._evaluated_obs_gen
+            targets = [token for token in eligible
+                       if evaluated.get(token.mint)
+                       != self.scanner.observation_generation(token.mint)]
+        else:
+            targets = eligible
+        failed = await self._run_ranked_strategies(
+            targets, solp, second_look=False)
+        self._mark_strategies_evaluated(targets, failed)
+        snapshot = self._build_maintenance_snapshot(solp)
+        await self._offer_maintenance(snapshot)
+        self._publish_radar()
+        return result
+
+    async def _discovery_owner_loop(self, stop: asyncio.Event) -> None:
+        """Serialize full scans and due-only incremental work in one task."""
+        wake = self.__dict__.get("_discovery_wake")
+        if wake is None:
+            wake = self._discovery_wake = asyncio.Event()
+        next_full_at = self._discovery_now()
+        previous_full_started = None
+        full_attempt = 0
+        incremental_attempt = 0
+
+        while not stop.is_set():
+            now = self._discovery_now()
+            target_interval = float(self.cfg.scan_interval_s)
+            if now < next_full_at and self._incremental_discovery_due():
+                incremental_attempt += 1
+                started = now
+                wake_requested_at = self.__dict__.get(
+                    "_discovery_wake_requested_at")
+                due_source = getattr(
+                    self.scanner, "due_source_requested_at", None)
+                source_requested_at = (
+                    due_source(started) if due_source is not None else None)
+                if (source_requested_at is not None
+                        and source_requested_at <= started):
+                    wake_requested_at = min(
+                        request for request in (
+                            wake_requested_at, source_requested_at)
+                        if request is not None)
+                wake_delay = (None if wake_requested_at is None else
+                              max(0.0, started - wake_requested_at))
+                outcome = "complete"
+                timeout = max(10.0, float(getattr(
+                    self.cfg, "scan_timeout_s",
+                    max(120.0, target_interval * 3))))
+                try:
+                    await asyncio.wait_for(
+                        self._run_incremental_discovery_epoch(),
+                        timeout=timeout)
+                except asyncio.TimeoutError:
+                    outcome = "timeout"
+                    self.log(f"incremental scan timeout after "
+                             f"{timeout:.0f}s")
+                except Exception as exc:
+                    outcome = "error"
+                    self.log(f"incremental scan error: {exc!r}")
+                self._publish_discovery_health()
+                duration = max(0.0, self._discovery_now() - started)
+                self._write_runtime_audit(
+                    "discovery-incremental-epoch", outcome,
+                    "pending-discovery-work",
+                    {"attempt": incremental_attempt,
+                     "wake_epoch_kind": "incremental",
+                     "wake_delay_s": wake_delay,
+                     "duration_s": duration,
+                     "batch_limit": max(1, int(getattr(
+                         getattr(self.cfg, "discovery", None),
+                         "incremental_batch_mints", 20) or 20))})
+                continue
+
+            if now >= next_full_at:
+                started = now
+                full_wake_requested_at = self.__dict__.get(
+                    "_discovery_wake_requested_at")
+                due_source = getattr(
+                    self.scanner, "due_source_requested_at", None)
+                source_requested_at = (
+                    due_source(started) if due_source is not None else None)
+                if source_requested_at is not None:
+                    full_wake_requested_at = min(
+                        request for request in (
+                            full_wake_requested_at, source_requested_at)
+                        if request is not None)
+                start_gap = (None if previous_full_started is None else
+                             max(0.0, started - previous_full_started))
+                previous_full_started = started
+                full_attempt += 1
+                outcome = "complete"
+                timeout = max(10.0, float(getattr(
+                    self.cfg, "scan_timeout_s",
+                    max(120.0, target_interval * 3))))
+                try:
+                    await asyncio.wait_for(
+                        self._run_full_discovery_epoch(), timeout=timeout)
+                    if self.headless:
+                        green = sum(
+                            1 for token in self.ranked
+                            if token.verdict == "🟢")
+                        self.log(f"📡 scan #{self.scanner.scans}: "
+                                 f"{len(self.ranked)} on radar, "
+                                 f"{green} green, "
+                                 f"{self.scanner.last_scan_s:.0f}s")
+                except asyncio.TimeoutError:
+                    outcome = "timeout"
+                    self.log(f"⏱ scan timeout after {timeout:.0f}s")
+                    self._write_runtime_audit(
+                        "scan-timeout", "timeout", "scan-cycle",
+                        {"timeout_s": timeout})
+                except Exception as exc:
+                    outcome = "error"
+                    import traceback
+                    self.log(f"scan error: {exc!r}")
+                    try:
+                        with open(os.path.join(
+                                self.cfg.data_dir, "errors.log"),
+                                "a", encoding="utf-8") as f:
+                            f.write(f"--- {time.strftime('%F %T')}\n")
+                            f.write(traceback.format_exc())
+                    except OSError:
+                        pass
+
+                self._publish_discovery_health()
+                finished = self._discovery_now()
+                pending_after_full = self._incremental_discovery_due()
+                if pending_after_full:
+                    full_wake_delay = (
+                        None if full_wake_requested_at is None else
+                        max(0.0, started - full_wake_requested_at))
+                else:
+                    during_full_request = self.__dict__.get(
+                        "_discovery_wake_requested_at")
+                    serviced_requests = [request for request in (
+                        full_wake_requested_at, during_full_request)
+                        if request is not None]
+                    serviced_at = (min(serviced_requests)
+                                   if serviced_requests else None)
+                    full_wake_delay = (None if serviced_at is None else
+                                       max(0.0, started - serviced_at))
+                    self._consume_discovery_wakes(
+                        self._capture_discovery_wakes())
+                duration = max(0.0, finished - started)
+                deadline_miss = (0.0 if start_gap is None else
+                                 max(0.0, start_gap - target_interval))
+                processing_overrun = max(
+                    0.0, duration - target_interval)
+                evidence = {
+                    "attempt": full_attempt,
+                    "wake_epoch_kind": (
+                        "full" if full_wake_delay is not None else None),
+                    "wake_delay_s": full_wake_delay,
+                    "target_interval_s": target_interval,
+                    "start_gap_s": start_gap,
+                    "duration_s": duration,
+                    "deadline_miss_s": deadline_miss,
+                    "processing_overrun_s": processing_overrun,
+                    **self._maintenance_evidence(
+                        self.__dict__.get("_discovery_epoch")),
+                }
+                self._write_runtime_audit(
+                    "discovery-epoch", outcome, "discovery-cadence",
+                    evidence)
+                if deadline_miss > 0:
+                    self._write_runtime_audit(
+                        "discovery-deadline-miss", "missed",
+                        "discovery-start-late", evidence)
+
+                next_full_at += target_interval
+                while next_full_at <= finished:
+                    next_full_at += target_interval
+                continue
+
+            delay = self._next_discovery_owner_delay(now, next_full_at)
+            await self._wait_for_wake_or_stop(stop, delay)
+
+    async def _configured_discovery_loop(self, stop: asyncio.Event) -> None:
+        discovery_cfg = getattr(self.cfg, "discovery", None)
+        if getattr(discovery_cfg, "wake_enabled", False) is True:
+            await self._discovery_owner_loop(stop)
+            return
+        await self._discovery_loop(stop)
+
     def _maintenance_evidence(self, epoch: int | None) -> dict:
         worker = getattr(self, "_maintenance_worker", None)
         return {
@@ -3766,24 +4148,45 @@ class App:
         self._publish_radar()
         stage_t = self._scan_stage_start("strategy")
         targets = self._strategy_targets()
+        failed_strategies = await self._run_ranked_strategies(
+            targets, solp, second_look=True)
+        # W3: generations are consumed only now — after the whole pass
+        # ran; an exception above never reaches this line, so nothing
+        # advances past an unevaluated observation
+        self._mark_strategies_evaluated(targets, failed_strategies)
+        self._scan_stage_done("strategy", stage_t)
+        snapshot = self._build_maintenance_snapshot(solp)
+        await self._offer_maintenance(snapshot)
+        self._publish_radar()
+
+    async def _run_ranked_strategies(self, targets, solp, *,
+                                     second_look: bool) -> set[str]:
+        """The ranked strategy pass, extracted verbatim from scan_cycle
+        so the incremental discovery epoch (1B wake owner) can run it for
+        a changed subset. ``second_look`` keeps the once-per-full-scan
+        work (KOL book, confluence stamping, the trader's second look)
+        out of incremental epochs. Returns the failed-strategy mints for
+        `_mark_strategies_evaluated` (validator W3)."""
         failed_strategies: set[str] = set()
-        try:
-            # KOL call-book: fresh X-feed calls -> outcome-scored marks
-            self.kolbook.poll(self.scanner.tokens, self.trader.shadow,
-                              self.audit)
-        except Exception:
-            pass                        # the book must never break the scan
-        try:
-            # "sure-shot moment" reading (confluence.py): stamped BEFORE the
-            # phase/entry marks below so every mark this cycle carries it
-            n = confluence.annotate(self.scanner.tokens,
-                                    self.trader.shadow.marks,
-                                    self.scanner.v2hot.mints())
-            if n:
-                self.log(f"🔥 confluence: {n} token(s) with 2+ signal "
-                         f"families active")
-        except Exception:
-            pass                        # recorded feature, never breaks a scan
+        if second_look:
+            try:
+                # KOL call-book: fresh X-feed calls -> outcome-scored marks
+                self.kolbook.poll(self.scanner.tokens, self.trader.shadow,
+                                  self.audit)
+            except Exception:
+                pass                    # the book must never break the scan
+            try:
+                # "sure-shot moment" reading (confluence.py): stamped BEFORE
+                # the phase/entry marks below so every mark this cycle
+                # carries it
+                n = confluence.annotate(self.scanner.tokens,
+                                        self.trader.shadow.marks,
+                                        self.scanner.v2hot.mints())
+                if n:
+                    self.log(f"🔥 confluence: {n} token(s) with 2+ signal "
+                             f"families active")
+            except Exception:
+                pass                    # recorded feature, never breaks a scan
         for tok in targets:
             # market-structure phase 1: RECORD accumulation/ignition sightings
             # (spec 2026-07-08) — the shadow ledger scores whether entering on
@@ -3853,15 +4256,9 @@ class App:
                         "whale-fomo", tok,
                         self.trader.maybe_whale_fomo(tok, solp)):
                     failed_strategies.add(tok.mint)
-        await self.trader.run_second_look(solp)
-        # W3: generations are consumed only now — after the whole pass
-        # ran; an exception above never reaches this line, so nothing
-        # advances past an unevaluated observation
-        self._mark_strategies_evaluated(targets, failed_strategies)
-        self._scan_stage_done("strategy", stage_t)
-        snapshot = self._build_maintenance_snapshot(solp)
-        await self._offer_maintenance(snapshot)
-        self._publish_radar()
+        if second_look:
+            await self.trader.run_second_look(solp)
+        return failed_strategies
 
     # ---- dashboard
 
@@ -4641,7 +5038,7 @@ class App:
         )
 
         async def scan_loop():
-            await self._discovery_loop(stop)
+            await self._configured_discovery_loop(stop)
 
         async def key1_meter():
             """Hourly streamed-volume report for the key-1 WSS feeds (wallet +
