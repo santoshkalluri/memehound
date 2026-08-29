@@ -777,7 +777,10 @@ pumpportal:                # extra subscriptions on the ONE allowed socket
 #                                   # arm it separately, after the scheduler
 #   pair_batch: 400                 # mints served pair resolution per scan
 #   retry_after_s: 90               # a claim unacked this long is a retry
-#   weights:                        # deficit round-robin shares; 0 = lane off
+#   weights:                        # deficit round-robin shares; 0 = lane off.
+#                                   # CAUTION: held-or-wallet sits ABOVE the
+#                                   # promotion ladder — zeroing it starves held
+#                                   # pair rows with NO ladder rescue (W6)
 #     held-or-wallet: 4
 #     fresh-event: 4
 #     social-curated: 3

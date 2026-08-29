@@ -911,7 +911,12 @@ DEFAULTS = {
                                 # set; a flood defers, never drops)
         "retry_after_s": 90,        # a claim unacked this long is a retry
         "weights": {                # deficit round-robin shares (plan
-                                # 4/4/3/3/1/1); 0 disables a lane
+                                # 4/4/3/3/1/1); 0 disables a lane.
+                                # CAUTION: held-or-wallet sits ABOVE the
+                                # promotion ladder — zero it and held
+                                # pair rows starve with NO ladder
+                                # rescue; leave it weighted (validator
+                                # W6)
             "held-or-wallet": 4,
             "fresh-event": 4,
             "social-curated": 3,
