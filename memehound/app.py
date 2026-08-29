@@ -1700,6 +1700,9 @@ class App:
         self._gap_snapshots: dict[str, list[str]] = {}
         self._wallet_gap_watch: dict[str, dict] = {}
         self._recovered_nominations: deque = deque(maxlen=200)
+        # 1E task 5: last strategy-evaluated observation generation per
+        # mint (pruned against the scanner registry; fairness-gated)
+        self._evaluated_obs_gen: dict[str, int] = {}
         self.pair_to_mint: dict[str, str] = {}
         self.poolq: asyncio.Queue = asyncio.Queue(maxsize=200)
         self._pool_last: dict[str, float] = {}
@@ -2811,6 +2814,30 @@ class App:
                            stage, _launch_involved(self.trader, self.prices),
                            limit=limit)
 
+    def _strategy_targets(self) -> list:
+        """Category 1E task 5 (under discovery.fairness_enabled): each
+        CHANGED market observation runs the ranked strategies once —
+        however many sources nominated the mint and however many wakeups
+        re-serve the same unchanged observation. Dedupe, not a cooldown: a
+        newer generation (real market move, verdict/phase flip, flow
+        trigger) evaluates again. Flag off: every ranked token, exactly as
+        before."""
+        if not getattr(self.scanner, "fairness_enabled", False):
+            return self.ranked
+        targets = []
+        evaluated = self._evaluated_obs_gen
+        for tok in self.ranked:
+            generation = self.scanner.observation_generation(tok.mint)
+            if evaluated.get(tok.mint) == generation:
+                continue
+            evaluated[tok.mint] = generation
+            targets.append(tok)
+        alive = set(getattr(self.scanner, "tokens", None) or ())
+        if alive:
+            for mint in [m for m in evaluated if m not in alive]:
+                del evaluated[mint]
+        return targets
+
     async def _strategy_call(self, label: str, tok: Token, coro):
         timeout = max(0.1, float(getattr(self.cfg.copy,
                                          "strategy_timeout_s", 20.0)))
@@ -3722,6 +3749,7 @@ class App:
         self._scan_stage_done("sol-price", stage_t)
         self._publish_radar()
         stage_t = self._scan_stage_start("strategy")
+        targets = self._strategy_targets()
         try:
             # KOL call-book: fresh X-feed calls -> outcome-scored marks
             self.kolbook.poll(self.scanner.tokens, self.trader.shadow,
@@ -3739,7 +3767,7 @@ class App:
                          f"families active")
         except Exception:
             pass                        # recorded feature, never breaks a scan
-        for tok in self.ranked:
+        for tok in targets:
             # market-structure phase 1: RECORD accumulation/ignition sightings
             # (spec 2026-07-08) — the shadow ledger scores whether entering on
             # whale accumulation beats the green baseline; nothing trades here
@@ -3757,7 +3785,7 @@ class App:
                 self.moonerflag.note_scan(tok)
                 await self._strategy_call(
                     "accum", tok, self.trader.maybe_accum(tok, solp))
-        for tok in self.ranked:
+        for tok in targets:
             if tok.verdict == "🟢":
                 self.trader.shadow.mark("green", tok)
                 lane = getattr(self, "launchlane", None)
@@ -3784,7 +3812,7 @@ class App:
                 await self._strategy_call(
                     "re-look", tok,
                     self.trader.maybe_re_look(tok, solp))
-        for tok in self.ranked:
+        for tok in targets:
             if len(tok.inflow_proven) >= self.cfg.copy.min_inflow_proven:
                 if tok.mint not in self._inflow_alerted:
                     self._inflow_alerted.add(tok.mint)
@@ -3795,7 +3823,7 @@ class App:
                 await self._strategy_call(
                     "smart-inflow", tok,
                     self.trader.maybe_smart_inflow(tok, solp))
-        for tok in self.ranked:
+        for tok in targets:
             # whale-FOMO paper lane: big independent money with no smart
             # wallets in sight — pre-filter on the cheap flow fields so the
             # audit trail only carries tokens the lane could plausibly take

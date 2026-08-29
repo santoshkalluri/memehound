@@ -389,6 +389,13 @@ class Scanner:
         self.last_enrich_seats: dict[str, int] = {}
         self._pair_served_at: dict[str, float] = {}   # in-memory rotation
         self._claims_by_source: dict[str, int] = {}
+        # observation generations (1E task 5): a generation advances when
+        # the truth the ranked strategies READ changes — market fields,
+        # verdict/phase, flow triggers — never on a timestamp refresh or a
+        # duplicate nomination. changed_mints is the last scan's delta.
+        self._obs_gen: dict[str, int] = {}
+        self._obs_fp: dict[str, tuple] = {}
+        self.changed_mints: frozenset = frozenset()
         # Destructive discovery callbacks hand ownership to the scanner. Keep
         # the claim until Dex returns a market row; an empty/failed lookup is
         # not an examination and must not consume a one-shot nomination.
@@ -753,6 +760,22 @@ class Scanner:
     def _radar_ok(self, tok: Token, now: float | None = None) -> bool:
         passed, _reasons = radar_gate(tok, self.cfg, now)
         return passed
+
+    @staticmethod
+    def _market_fingerprint(tok: Token) -> tuple:
+        """What the ranked strategies actually read, timestamps excluded:
+        an identical provider re-serve fingerprints identically, a real
+        market move / verdict flip / flow trigger does not."""
+        return (
+            tok.pair_address, tok.dex, tok.price_usd, tok.liquidity_usd,
+            tok.market_cap_usd, tok.fdv, tok.vol_m5, tok.vol_h1,
+            tok.buys_m5, tok.sells_m5, tok.chg_m5, tok.chg_h1, tok.chg_h24,
+            tok.verdict, tok.phase, len(tok.inflow_proven),
+            tok.large_buyers, tok.whale_net_sol, tok.whale_buy,
+        )
+
+    def observation_generation(self, mint: str) -> int:
+        return self._obs_gen.get(mint, 0)
 
     def _reexamine_candidates(self, now: float) -> list:
         """Rejected mints that now show a big day-move earn one forced full
@@ -1162,6 +1185,18 @@ class Scanner:
         candidates.sort(key=lambda t: t.score, reverse=True)
         ranks = {t.mint: i + 1 for i, t in enumerate(candidates)}
 
+        # observation generations (1E task 5), fingerprinted on the FINAL
+        # per-scan state so enrichment/verdict/flow changes all count once
+        changed: set[str] = set()
+        for tok in candidates:
+            fingerprint = self._market_fingerprint(tok)
+            if self._obs_fp.get(tok.mint) != fingerprint:
+                self._obs_fp[tok.mint] = fingerprint
+                self._obs_gen[tok.mint] = \
+                    self._obs_gen.get(tok.mint, 0) + 1
+                changed.add(tok.mint)
+        self.changed_mints = frozenset(changed)
+
         audited = set()
         for tok in candidates:
             if tok.verdict == "🟢":
@@ -1246,6 +1281,9 @@ class Scanner:
         for mint in [m for m in self._pair_served_at
                      if m not in alive and m not in self._discovery_claims]:
             del self._pair_served_at[mint]
+        for cache in (self._obs_gen, self._obs_fp):
+            for mint in [m for m in cache if m not in alive]:
+                del cache[mint]
         for mint in [m for m in self.first_seen_price if m not in alive]:
             del self.first_seen_price[mint]    # anchors prune WITH the registry
             self._first_seen_dirty = True

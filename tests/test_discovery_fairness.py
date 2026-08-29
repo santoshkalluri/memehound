@@ -668,3 +668,208 @@ def test_seat_selection_changes_who_not_what_gates_apply(cfg, monkeypatch):
 
     assert bad.verdict != "🟢"                     # served, then judged
     assert any(t.mint == "BADSOCIAL" for t in ranked)
+
+
+# ---------------- Task 5: one evaluation per changed observation
+
+
+def test_observation_generations_advance_only_on_changed_market_truth(
+        cfg, monkeypatch):
+    """Scanner side: the generation is a fingerprint of what the ranked
+    strategies actually read. Five duplicate nominations are one change;
+    an identical provider re-serve is NO change; a real market move (or a
+    verdict flip) is a new generation."""
+    responses = []
+
+    async def pairs(mints):
+        return {m: dict(responses[-1]) for m in mints
+                if m == "MINT" and responses[-1]}
+
+    scanner = _offline_scanner(cfg, monkeypatch, pairs)
+
+    async def profiles():                         # the list re-serves it
+        return ["MINT"]
+
+    monkeypatch.setattr("memehound.scanner.S.dex_profile_mints", profiles)
+    # five duplicate nominations of one mint, fomo noise included
+    queue = [("MINT", "fomo:trending"), ("MINT", "fomo:social"),
+             ("MINT", "x-wave"), ("MINT", "ag-alert"),
+             ("MINT", "birth:bonk")]
+
+    def drain():
+        out, queue[:] = list(queue), []
+        return out
+
+    scanner.recovered_nominations = drain
+
+    responses.append(_radar_fields("MINT"))
+    _run(scanner.scan())
+    assert scanner.changed_mints == frozenset({"MINT"})
+    assert scanner.observation_generation("MINT") == 1
+
+    _run(scanner.scan())                          # identical re-serve
+    assert "MINT" not in scanner.changed_mints
+    assert scanner.observation_generation("MINT") == 1
+
+    moved = dict(_radar_fields("MINT"))
+    moved["price_usd"] = 2.0                      # a genuinely newer market
+    responses.append(moved)
+    _run(scanner.scan())
+    assert "MINT" in scanner.changed_mints
+    assert scanner.observation_generation("MINT") == 2
+    # fomo noise altered no weights for anyone
+    from memehound.discovery_fairness import DEFAULT_WEIGHTS
+    assert scanner.fair_selector.weights == DEFAULT_WEIGHTS
+
+
+def _cycle_app(cfg, tokens, gens, *, fairness):
+    """Minimal App wired for scan_cycle strategy accounting."""
+    import asyncio
+    from collections import deque
+
+    from memehound.app import App
+    from memehound.audit import NullAudit
+
+    class Shadow:
+        marks = []
+
+        def mark(self, *_a, **_k):
+            pass
+
+        def pending_mints(self):
+            return set()
+
+    class Trader:
+        persist = False
+        positions = {}
+        micro_bags = {}
+        shadow = Shadow()
+
+        def __init__(self, calls):
+            self.calls = calls
+
+        async def run_second_look(self, _solp):
+            pass
+
+        async def refresh(self, *_a, **_k):
+            pass
+
+        def save(self):
+            pass
+
+        async def maybe_fresh_green(self, tok, _solp):
+            self.calls.append(("fresh-green", tok.mint))
+
+        async def maybe_re_look(self, tok, _solp):
+            self.calls.append(("re-look", tok.mint))
+
+        async def maybe_accum(self, tok, _solp):
+            self.calls.append(("accum", tok.mint))
+
+        async def maybe_smart_inflow(self, tok, _solp):
+            self.calls.append(("smart-inflow", tok.mint))
+
+        async def maybe_whale_fomo(self, tok, _solp):
+            self.calls.append(("whale-fomo", tok.mint))
+
+    class Scanner:
+        scans = 1
+        last_scan_s = 0.1
+        price_hist = {}
+        fairness_enabled = fairness
+
+        def __init__(self):
+            self.tokens = {t.mint: t for t in tokens}
+
+        def observation_generation(self, mint):
+            return gens.get(mint, 0)
+
+        async def scan(self):
+            return list(tokens)
+
+    calls = []
+    app = App.__new__(App)
+    app.cfg = cfg
+    app.headless = False
+    app.loglines = deque(maxlen=30)
+    app.audit = NullAudit()
+    app.scanner = Scanner()
+    app.trader = Trader(calls)
+    app.ws = None
+    app.poolfeed = None
+    app._alerted = set()
+    app._inflow_alerted = set()
+    app.ranked = []
+    app.prices = {}
+    app._price_observed_at = {}
+    app.price_candles = None
+    app.sol = 0.0
+    app._evaluated_obs_gen = {}
+    app.events = []
+
+    async def fetch_fill_prices(_mints):
+        return {}
+
+    app._fetch_existing_fill_prices = fetch_fill_prices
+
+    async def offer(_snapshot):
+        app.events.append("maintenance-offered")
+
+    app._offer_maintenance = offer
+    app.calls = calls
+    return app
+
+
+def test_acceptance_strategies_run_once_per_changed_generation(
+        cfg, monkeypatch):
+    """App side: the same green coin across three wakeups runs each
+    applicable ranked strategy once per changed observation generation —
+    not once per wakeup — and a newer generation evaluates again. Blocked
+    or slow maintenance sits AFTER the strategies; it cannot delay them."""
+    import asyncio
+
+    from memehound import app as app_mod
+    from memehound.models import Token
+
+    async def sol_price():
+        return 100.0
+
+    monkeypatch.setattr(app_mod.S, "sol_price", sol_price)
+    tok = Token(mint="GREEN", symbol="G", score=50.0)
+    tok.verdict = "🟢"
+    gens = {"GREEN": 1}
+    app = _cycle_app(cfg, [tok], gens, fairness=True)
+
+    asyncio.run(app.scan_cycle())                 # generation 1: evaluated
+    first = list(app.calls)
+    assert ("fresh-green", "GREEN") in first
+    assert ("re-look", "GREEN") in first
+    assert app.events == ["maintenance-offered"]  # strategies came first
+
+    asyncio.run(app.scan_cycle())                 # same generation: deduped
+    assert list(app.calls) == first
+
+    gens["GREEN"] = 2                             # genuinely newer truth
+    asyncio.run(app.scan_cycle())
+    assert app.calls.count(("fresh-green", "GREEN")) == 2
+
+
+def test_strategies_run_every_wakeup_with_enforcement_off(cfg, monkeypatch):
+    """Default-off guard: without the flag every wakeup evaluates every
+    ranked token, exactly as today."""
+    import asyncio
+
+    from memehound import app as app_mod
+    from memehound.models import Token
+
+    async def sol_price():
+        return 100.0
+
+    monkeypatch.setattr(app_mod.S, "sol_price", sol_price)
+    tok = Token(mint="GREEN", symbol="G", score=50.0)
+    tok.verdict = "🟢"
+    app = _cycle_app(cfg, [tok], {"GREEN": 1}, fairness=False)
+
+    asyncio.run(app.scan_cycle())
+    asyncio.run(app.scan_cycle())
+    assert app.calls.count(("fresh-green", "GREEN")) == 2
