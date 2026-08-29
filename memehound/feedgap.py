@@ -88,11 +88,26 @@ def _clean_boundary(raw: Mapping | None) -> dict:
 
 
 class FeedGapStore:
-    """The durable ledger. One instance per process per file."""
+    """The durable ledger. One instance per process per file.
 
-    def __init__(self, path: str, max_rows: int = 200):
+    Checkpoint honesty (audit FIX-3): a failed save used to be swallowed
+    — the gap lived only in RAM and a restart forgot the outage. Now a
+    failed save marks the store dirty, counts, says ONE rate-limited
+    operator line, and the app's recovery loop re-flushes via
+    ``flush_if_dirty`` on its next tick, so the truth lands without
+    waiting for a transition that may never come. The residual window is
+    stated plainly: a crash between the failed write and the successful
+    retry still loses the row — unfixable by fsync (every successful
+    save already fsyncs file and directory; the failure IS the write
+    path), only minimized by the immediate retry cadence."""
+
+    def __init__(self, path: str, max_rows: int = 200, say=None):
         self.path = str(path)
         self.max_rows = max(1, int(max_rows))
+        self.say = say                     # optional operator log
+        self.failed_saves = 0
+        self._dirty = False
+        self._save_warned_at = 0.0
         self._rows: dict[str, FeedGap] = {}
         self._irrecoverable_total = 0
         self._seq = 0
@@ -173,6 +188,7 @@ class FeedGapStore:
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp, self.path)
+            self._dirty = False
             try:
                 dir_fd = os.open(directory, os.O_RDONLY)
             except OSError:
@@ -182,10 +198,25 @@ class FeedGapStore:
             finally:
                 os.close(dir_fd)
             return True
-        except OSError:
-            # a failed checkpoint never takes the in-memory ledger down;
-            # the next transition retries the save
+        except OSError as exc:
+            # a failed checkpoint never takes the in-memory ledger down —
+            # but it can no longer hide either (FIX-3): dirty flag for the
+            # loop-tick retry, a counter, and one line per rate window
+            self._dirty = True
+            self.failed_saves += 1
+            if self.say is not None \
+                    and time.time() - self._save_warned_at > 3600:
+                self._save_warned_at = time.time()
+                self.say(f"⚠ gap ledger checkpoint failed (will retry): "
+                         f"{exc}")
             return False
+
+    def flush_if_dirty(self) -> bool:
+        """Loop-tick retry: land a failed checkpoint without waiting for
+        the next transition. True when the disk matches memory."""
+        if not self._dirty:
+            return True
+        return self._save()
 
     def _prune(self) -> None:
         if len(self._rows) <= self.max_rows:
@@ -337,6 +368,8 @@ class FeedGapStore:
             "irrecoverable_total": self._irrecoverable_total,
             "oldest_open_age_s": oldest_open,
             "oldest_pending_age_s": oldest_pending,
+            "dirty": self._dirty,
+            "failed_saves": self.failed_saves,
         }
 
 

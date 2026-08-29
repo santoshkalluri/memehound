@@ -1337,6 +1337,57 @@ def test_persist_failure_keeps_serving_in_memory(tmp_path, monkeypatch):
 
 
 
+def test_failed_gap_checkpoint_retries_dirty_and_says_so(
+        tmp_path, monkeypatch):
+    """Audit FIX-3: a swallowed save failure left a gap alive only in
+    RAM — restart loaded ZERO gaps and the outage was silently
+    forgotten, with no further transition ever retrying. The ledger is
+    the honesty organ: a failed checkpoint must mark itself dirty,
+    count, say one rate-limited line, and be re-flushed by the loop
+    tick — not wait for a transition that may never come."""
+    import os as os_module
+
+    said = []
+    store = FeedGapStore(str(tmp_path / "feed-gaps.json"), say=said.append)
+    real_replace = os_module.replace
+    fail = {"on": True}
+
+    def flaky_replace(src_path, dst):
+        if fail["on"] and dst.endswith("feed-gaps.json"):
+            raise OSError("disk full")
+        return real_replace(src_path, dst)
+
+    monkeypatch.setattr("memehound.feedgap.os.replace", flaky_replace)
+    gap = store.open_gap("wallet-ws", "primary", at=100.0)
+
+    # the reproduced disease, pinned as the intermediate truth: RAM has
+    # the gap, disk has nothing — a crash HERE forgets the outage (that
+    # residual window is documented; the retry below minimizes it)
+    assert store.get(gap.id) is not None
+    assert store_at(tmp_path).rows() == []
+    assert store.failed_saves >= 1
+    assert store.health()["dirty"] is True
+    assert store.health()["failed_saves"] >= 1
+    assert sum(1 for line in said if "checkpoint" in line) == 1
+
+    # more failures inside the rate window stay quiet in the log but
+    # keep counting
+    store.open_gap("pool", "primary", at=101.0)
+    assert sum(1 for line in said if "checkpoint" in line) == 1
+    assert store.failed_saves >= 2
+
+    # the loop tick's retry lands the truth without any new transition
+    fail["on"] = False
+    assert store.flush_if_dirty() is True
+    assert store.health()["dirty"] is False
+    reloaded = store_at(tmp_path)
+    assert reloaded.get(gap.id) is not None
+    assert len(reloaded.rows()) == 2
+
+    # clean stores no-op the tick retry
+    assert store.flush_if_dirty() is True
+
+
 def test_cursor_store_stats_expose_oldest_age(tmp_path):
     from memehound.wallet_cursor_store import WalletCursorStore
 

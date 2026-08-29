@@ -4123,7 +4123,8 @@ class App:
         from .feedgap import FeedGapStore, RecoveryBudget, TapeGapReconciler
         rcfg = getattr(self.cfg, "recovery", None)
         self.gapstore = FeedGapStore(
-            os.path.join(self.cfg.data_dir, "feed-gaps.json"))
+            os.path.join(self.cfg.data_dir, "feed-gaps.json"),
+            say=self.log)
         boot_at = time.time()
 
         def _gap_event(kind):
@@ -4348,6 +4349,9 @@ class App:
                 # swept every wallet that was behind the boundary and the
                 # bounded retry lane owes those wallets nothing
                 self._sweep_wallet_gap_watch(wallet_max_age)
+                # a failed ledger checkpoint retries here (FIX-3): the
+                # truth lands on the next tick, not on the next outage
+                self.gapstore.flush_if_dirty()
                 try:
                     await asyncio.wait_for(stop.wait(), timeout=2.0)
                     return
