@@ -888,6 +888,81 @@ def test_every_unknown_provider_defaults_to_evidence_only():
             MarketAuthority.EVIDENCE_ONLY, source
 
 
+# --------------------------- supporting-field whitelist (1C validator WARN-2)
+
+
+def test_supporting_whitelist_blocks_vetting_fields_from_every_source_class():
+    """A provider row must not be able to name enrichment/vetting verdicts:
+    roundtrip_pct, authorities, holder concentration, scores and verdicts are
+    EARNED by enrichment, never delivered by a feed. Before the whitelist an
+    evidence-only row could set every one of them through the supporting
+    merge."""
+    now = time.time()
+    evil = {
+        "roundtrip_pct": 100.0, "mint_renounced": True,
+        "freeze_renounced": True, "top10_pct": 1.0, "smart_buyers": {"x"},
+        "score": 99.0, "verdict": "🟢", "safety": 99.0, "momentum": 99.0,
+        "rug_score": 0.0, "gmgn_rank": 7, "symbol": "OK",
+    }
+    for source in ("fomo:trending", "gmgn-trending-1h", "dex-pairs"):
+        tok = trusted_token(f"VET-{source}")
+        observation = MarketObservation.build(
+            source=source, received_at=now, fields=dict(evil))
+        for key in ("roundtrip_pct", "mint_renounced", "freeze_renounced",
+                    "top10_pct", "smart_buyers", "score", "verdict",
+                    "safety", "momentum", "rug_score"):
+            assert key not in observation.supporting_fields, (source, key)
+            assert key not in observation.market_fields, (source, key)
+        apply_market_observation(tok, observation, now=now)
+        assert tok.roundtrip_pct is None, source
+        assert tok.mint_renounced is None, source
+        assert tok.freeze_renounced is None, source
+        assert tok.top10_pct is None, source
+        assert tok.smart_buyers == set(), source
+        assert tok.score == 0.0 and tok.verdict == "🔴", source
+        assert tok.rug_score is None, source
+        # honest metadata still flows
+        assert observation.supporting_fields.get("symbol") == "OK", source
+
+
+def test_supporting_whitelist_scopes_provider_keys_to_their_own_namespace():
+    """Each source class may carry the universal metadata set plus its OWN
+    namespaced keys. A fomo row keeps fomo_*, a gmgn row keeps gmgn_*, and
+    neither can reach across into the other's namespace."""
+    now = time.time()
+    fomo = MarketObservation.build(
+        source="fomo:trending", received_at=now,
+        fields={"fomo_trending_rank": 2, "gmgn_rank": 9, "symbol": "F",
+                "name": "Fomo", "socials": 2, "websites": 1, "boosts": 3})
+    assert fomo.supporting_fields.get("fomo_trending_rank") == 2
+    assert "gmgn_rank" not in fomo.supporting_fields
+    for key in ("symbol", "name", "socials", "websites", "boosts"):
+        assert key in fomo.supporting_fields, key
+
+    gmgn = MarketObservation.build(
+        source="gmgn-hot-1h", received_at=now,
+        fields={"gmgn_rank": 4, "fomo_trending_rank": 8, "symbol": "G"})
+    assert gmgn.supporting_fields.get("gmgn_rank") == 4
+    assert "fomo_trending_rank" not in gmgn.supporting_fields
+
+
+def test_supporting_whitelist_drops_are_recorded_and_counted():
+    from memehound import discovery_contract as dc
+
+    before = dict(dc.supporting_drop_counts())
+    observation = MarketObservation.build(
+        source="fomo:trending", received_at=time.time(),
+        fields={"roundtrip_pct": 100.0, "verdict": "🟢",
+                "fomo_rank": 1, "symbol": "OK"})
+    assert set(observation.dropped_fields) == {"roundtrip_pct", "verdict"}
+    after = dc.supporting_drop_counts()
+    assert after.get("fomo", 0) - before.get("fomo", 0) == 2
+    clean = MarketObservation.build(
+        source="dex-pairs", received_at=time.time(),
+        fields={"price_usd": 1.0, "symbol": "OK"})
+    assert clean.dropped_fields == ()
+
+
 def test_freshness_writes_live_only_in_the_merge_authority():
     """AST tripwire: every ``seen_at``/``_pair_market_seen_at`` attribute
     write in scanner.py and sources.py must live inside one of the named

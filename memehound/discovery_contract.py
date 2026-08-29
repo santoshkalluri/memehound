@@ -59,6 +59,37 @@ _RESERVED_TOKEN_FIELDS = frozenset({
     "mint", "sources", "seen_at", "first_seen", "graduated_at",
     "first_seen_price",
 })
+# Supporting-field whitelist (1C validator WARN-2). The reserved set above
+# quarantines identity/freshness, but every OTHER Token attribute was still
+# reachable through the supporting merge — an evidence-only row could hand
+# itself roundtrip_pct, renounced authorities, top10_pct, a score and a
+# verdict. Vetting fields are EARNED by enrichment, never delivered by a
+# feed, so the supporting bucket is now allowlisted: the universal metadata
+# keys below, plus keys namespaced to the observing source's own root
+# ("gmgn-hot-1h" may carry gmgn_*, "fomo:trending" may carry fomo_*).
+# Everything else is dropped at the contract boundary and counted.
+_SUPPORTING_COMMON = frozenset({
+    "symbol", "name", "socials", "websites", "boosts",
+})
+_SUPPORTING_DROPS: dict[str, int] = {}
+_SUPPORTING_DROPS_MAX_ROOTS = 64
+_DROPPED_FIELDS_MAX = 8
+
+
+def supporting_drop_counts() -> dict[str, int]:
+    """source root -> supporting keys dropped by the whitelist (in-process
+    diagnostics counter, same lifetime as SOURCE_LEDGER)."""
+    return dict(_SUPPORTING_DROPS)
+
+
+def _note_supporting_drops(root: str, count: int) -> None:
+    if count <= 0:
+        return
+    key = root or "?"
+    if key not in _SUPPORTING_DROPS \
+            and len(_SUPPORTING_DROPS) >= _SUPPORTING_DROPS_MAX_ROOTS:
+        key = "?"
+    _SUPPORTING_DROPS[key] = _SUPPORTING_DROPS.get(key, 0) + count
 
 
 class MarketAuthority(Enum):
@@ -86,12 +117,18 @@ _CANONICAL_SOURCE_ROOTS = frozenset({"dex", "gecko", "manual"})
 _MARKET_EVIDENCE_SOURCE_ROOTS = frozenset({"gmgn"})
 
 
-def source_authority_ceiling(source: str) -> MarketAuthority:
-    """The maximum authority a source name has earned. Unknown providers —
-    Fomo and every future adapter — default to evidence-only."""
+def source_root(source: str) -> str:
+    """A source name's namespace root: "gmgn-hot-1h" -> "gmgn"."""
     root = str(source or "").lower()
     for separator in (":", "-", "."):
         root = root.split(separator, 1)[0]
+    return root
+
+
+def source_authority_ceiling(source: str) -> MarketAuthority:
+    """The maximum authority a source name has earned. Unknown providers —
+    Fomo and every future adapter — default to evidence-only."""
+    root = source_root(source)
     if root in _CANONICAL_SOURCE_ROOTS:
         return MarketAuthority.CANONICAL_PAIR
     if root in _MARKET_EVIDENCE_SOURCE_ROOTS:
@@ -158,6 +195,7 @@ class MarketObservation:
     received_at: float
     authority: MarketAuthority
     has_market_anchor: bool
+    dropped_fields: tuple = ()
 
     @classmethod
     def build(cls, *, source: str, received_at: float, fields: Mapping,
@@ -169,8 +207,11 @@ class MarketObservation:
         if not isinstance(fields, Mapping):
             fields = {}              # a non-mapping row is malformed, not
                                      # a reason to abort the caller's scan
+        root = source_root(source)
+        namespace = f"{root}_" if root else None
         market: dict = {}
         supporting: dict = {}
+        dropped: list[str] = []
         for key, value in dict(fields).items():
             key = str(key)
             if key.startswith("_") or key in _RESERVED_TOKEN_FIELDS:
@@ -180,7 +221,12 @@ class MarketObservation:
                 if _valid_market_value(key, value):
                     market[key] = value
                 continue             # malformed canonical values are dropped
-            supporting[key] = value
+            if key in _SUPPORTING_COMMON or (
+                    namespace is not None and key.startswith(namespace)):
+                supporting[key] = value
+            else:                    # outside the whitelist: a provider row
+                dropped.append(key)  # may not name vetting/internal fields
+        _note_supporting_drops(root, len(dropped))
         anchor = has_market_anchor(market)
         ceiling = source_authority_ceiling(source)
         authority = ceiling if market else MarketAuthority.EVIDENCE_ONLY
@@ -193,6 +239,7 @@ class MarketObservation:
             received_at=received,
             authority=authority,
             has_market_anchor=anchor,
+            dropped_fields=tuple(sorted(dropped)[:_DROPPED_FIELDS_MAX]),
         )
 
 
