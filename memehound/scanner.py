@@ -7,6 +7,8 @@ import os
 import time
 from collections import deque
 
+from dataclasses import dataclass
+
 from . import discovery_fairness as fairness, safety, sources as S
 from .audit import NullAudit, radar_gate, score_reasons, token_snapshot
 from .discovery_contract import (
@@ -15,6 +17,7 @@ from .discovery_contract import (
     MarketObservation,
     MergeResult,
 )
+from .discovery_schedule import SourceSchedule
 from .discovery_work import (
     DiscoveryNomination,
     DiscoveryWork,
@@ -336,6 +339,32 @@ def apply_market_observation(tok: Token, obs: MarketObservation, *,
     )
 
 
+DEFAULT_SOURCE_INTERVALS = {
+    "event-drains": 5.0,
+    "gecko-lists": 30.0,
+    "dex-lists": 60.0,
+    "gmgn-flow": 60.0,
+    "gmgn-market": 300.0,
+    "full-reexamine": 45.0,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class PairObservation:
+    """Normalized provider fields waiting for scanner-owned mutation.
+
+    Lanes: ``tag`` (found-entry only: profiles, v2 re-promotions),
+    ``boost`` (boost-units merge), ``gecko`` (canonical pair rows),
+    ``gmgn`` (market-evidence rows). Every market write still goes
+    through the merge authority at evaluation time — this is transport,
+    never a classifier."""
+
+    mint: str
+    sources: frozenset
+    fields: dict
+    lane: str
+
+
 def _nomination_kind(source: str) -> str:
     """Normalized nomination kind for one destructive-callback source."""
     if source == "launch-recheck":
@@ -438,6 +467,25 @@ class Scanner:
         # migration including FIX-5 parks); flag off keeps the legacy dict
         # and the v1 file format exactly.
         self.inbox_enabled = getattr(dcfg, "inbox_enabled", False) is True
+        # stage 2 (requires the inbox, enforced at config load): collection
+        # runs on the per-source monotonic clocks instead of polling every
+        # provider on every scan
+        self.source_aware = (self.inbox_enabled and getattr(
+            dcfg, "source_aware_enabled", False) is True)
+        self._discovery_now = time.monotonic
+        if self.source_aware:
+            schedule_cfg = getattr(dcfg, "source_intervals_s", None)
+            if hasattr(schedule_cfg, "as_dict"):
+                schedule_cfg = schedule_cfg.as_dict()
+            self._source_schedule = SourceSchedule(
+                schedule_cfg or DEFAULT_SOURCE_INTERVALS,
+                retry_base_s=float(
+                    getattr(dcfg, "retry_base_s", 5.0) or 5.0),
+                retry_cap_s=float(
+                    getattr(dcfg, "retry_cap_s", 300.0) or 300.0),
+            )
+        else:
+            self._source_schedule = None
         self._discovery_claims: dict[str, dict] = {}
         self._claims_path = os.path.join(
             getattr(cfg, "data_dir", "data"), DISCOVERY_CLAIMS_FILE)
@@ -959,8 +1007,326 @@ class Scanner:
         except OSError:
             pass
 
+    # ---- category 1B port: source-aware collection (stage 2). Each
+    # collector returns normalized rows and RAISES on a parse-failed poll
+    # so its clock backs off instead of painting success; token mutation
+    # stays with _evaluate_discovery under the merge authority.
+
+    async def _poll_dex_lists(self) -> tuple[PairObservation, ...]:
+        """Collect the reconstructible Dex lists without touching tokens."""
+        profiles, boosts = await asyncio.gather(
+            S.dex_profile_result(), S.dex_boosted_result())
+        if not profiles.ok or not boosts.ok:
+            raise ValueError("Dex discovery response was not parsed")
+        out: list[PairObservation] = [
+            PairObservation(mint=mint, sources=frozenset({"profile"}),
+                            fields={}, lane="tag")
+            for mint in profiles.value or []]
+        out.extend(PairObservation(
+            mint=mint, sources=frozenset({"boost"}),
+            fields={"boosts": amount}, lane="boost")
+            for mint, amount in (boosts.value or {}).items())
+        return tuple(out)
+
+    async def _poll_gecko_lists(self) -> tuple[PairObservation, ...]:
+        """Collect Gecko pair observations without touching tokens."""
+        new_pools, trending = await asyncio.gather(
+            S.gecko_pools_result("new_pools"),
+            S.gecko_pools_result("trending_pools"))
+        if not new_pools.ok or not trending.ok:
+            raise ValueError("Gecko discovery response was not parsed")
+        newp = new_pools.value or {}
+        # a mint on BOTH gecko pages resolves by one documented rule: the
+        # trending row is merged last and wins; the earlier new-pools
+        # sighting keeps the source label (pinned in the claims tests)
+        combined = {**newp, **(trending.value or {})}
+        return tuple(PairObservation(
+            mint=mint,
+            sources=frozenset({
+                "gecko-new" if mint in newp else "gecko-trend"}),
+            fields=dict(fields), lane="gecko")
+            for mint, fields in combined.items())
+
+    async def _poll_gmgn_lists(self, *, flow: bool,
+                               market: bool) -> tuple[PairObservation, ...]:
+        """Collect independently due GMGN lanes as normalized rows."""
+        gcfg = getattr(self.cfg, "gmgn", None)
+        calls = []
+        if market:
+            calls.append(S.gmgn_market_result(gcfg))
+        if flow:
+            calls.append(S.gmgn_flow_result(gcfg))
+        results = await asyncio.gather(*calls) if calls else ()
+        if not all(result.ok for result in results):
+            raise ValueError("GMGN discovery response was not parsed")
+        merged = S.merge_gmgn_parts(
+            [result.value or {} for result in results])
+        return tuple(PairObservation(
+            mint=mint,
+            sources=frozenset(fields.get("_sources") or {"gmgn"}),
+            fields={key: value for key, value in fields.items()
+                    if key != "_sources"},
+            lane="gmgn",
+        ) for mint, fields in merged.items())
+
+    @staticmethod
+    def _merge_gmgn_observations(
+            observations) -> tuple[PairObservation, ...]:
+        """Re-merge separately collected GMGN lanes so one freshness
+        mutation sees the union, exactly like the combined legacy poll."""
+        parts = [{observation.mint: {
+            "_sources": set(observation.sources), **observation.fields,
+        }} for observation in observations]
+        merged = S.merge_gmgn_parts(parts)
+        return tuple(PairObservation(
+            mint=mint,
+            sources=frozenset(fields.get("_sources") or {"gmgn"}),
+            fields={key: value for key, value in fields.items()
+                    if key != "_sources"},
+            lane="gmgn",
+        ) for mint, fields in merged.items())
+
+    def _evaluate_discovery(
+            self, collected,
+            found: dict[str, set[str]] | None = None) -> dict[str, set[str]]:
+        """Apply collected rows under the scanner's sole mutation
+        ownership — every market/freshness write goes through the merge
+        authority (1C), exactly as the legacy collection path does."""
+        found = found if found is not None else {}
+        for item in collected:
+            if type(item) is not PairObservation:
+                raise TypeError("unknown discovery collection value")
+            mint = item.mint
+            found.setdefault(mint, set()).update(item.sources)
+            if item.lane == "tag":
+                continue
+            if item.lane == "boost":
+                if mint in self.tokens:
+                    self.tokens[mint].boosts = max(
+                        self.tokens[mint].boosts, item.fields["boosts"])
+                continue
+            if item.lane == "gecko":
+                tok = self.tokens.get(mint) or Token(mint=mint)
+                apply_market_observation(tok, MarketObservation.build(
+                    source=min(item.sources), received_at=time.time(),
+                    fields=item.fields))
+                self.tokens[mint] = tok
+                continue
+            if item.lane != "gmgn":
+                raise ValueError(
+                    f"unknown pair-observation lane: {item.lane}")
+            fields = item.fields if isinstance(item.fields, dict) else {}
+            tok = self.tokens.get(mint) or Token(mint=mint)
+            tok.sources |= set(item.sources)
+            sigs = fields.get("gmgn_signal_types") or set()
+            if sigs:
+                tok.gmgn_signal_types |= set(sigs)
+            all_fields = {
+                k: v for k, v in fields.items()
+                if k != "gmgn_signal_types"
+            }
+            # GMGN is a fresh market observation, but not canonical pair
+            # authority (same authority split as the legacy path)
+            apply_market_observation(
+                tok,
+                MarketObservation.build(
+                    source=min(item.sources), received_at=time.time(),
+                    fields=all_fields),
+                price_hist=self.price_hist)
+            self.tokens[mint] = tok
+            self.audit.write(
+                "gmgn", "nomination", mint=mint, decision="nominate",
+                reason=",".join(sorted(item.sources)),
+                evidence=token_snapshot(tok),
+            )
+        return found
+
+    def _drain_event_sources(self, found: dict, now: float) -> bool:
+        """Drain the one-shot callbacks into the durable inbox BEFORE any
+        network await. Returns whether every callback drained cleanly AND
+        the batch is durably persisted — a partial drain keeps what it
+        got (ownership already transferred) but never paints success."""
+        staged: dict[str, dict] = {}
+        self._staged_claims = staged
+        ok = True
+
+        def add(mint, src):
+            found.setdefault(mint, set()).add(src)
+
+        def claim(mint, src):
+            if not isinstance(mint, str) or not mint:
+                return
+            self._claim_into_work(mint, src, now, staged, add)
+
+        callbacks = (
+            (self.launch_recheck, "launch-recheck"),
+            (self.x_wave, "x-wave"),
+            (self.x_first, "x-first"),
+            (self.ag_nominate, "ag-alert"),
+        )
+        for callback, source in callbacks:
+            if callback is None:
+                continue
+            try:
+                for mint in callback():
+                    claim(mint, source)
+            except Exception:
+                ok = False
+        if self.foreign_births is not None:
+            try:
+                for mint, venue in self.foreign_births():
+                    claim(mint, f"birth:{venue}")
+            except Exception:
+                ok = False
+        # gap-recovery nominations (category 1D) ride the same drain: the
+        # SAME durable inbox, their own pumpportal-backfill:* provenance
+        if self.recovered_nominations is not None:
+            try:
+                for mint, src in self.recovered_nominations():
+                    claim(mint, src)
+            except Exception:
+                ok = False
+        self._flush_staged_claims(staged, now)
+        if self.discovery_work.mutation_locked:
+            ok = False          # ownership not durable yet: not a success
+        return ok
+
+    async def _discover_source_aware(self) -> dict[str, set[str]]:
+        """Collect only DUE sources on the monotonic clocks, evaluate them
+        under one mutation owner, and offer the active inbox alongside."""
+        monotonic_now = self._discovery_now()
+        due = set(self._source_schedule.due(monotonic_now))
+        wall_now = time.time()
+        found: dict[str, set[str]] = {}
+        self._sync_discovery_work()
+        locked = self.discovery_work.mutation_locked
+        if not locked:
+            self._expire_discovery_work(wall_now)
+            self._readmit_parked_work(wall_now)
+        for mint, work in self.discovery_work.snapshot().items():
+            if work.parked or not work.candidate_sources:
+                continue          # parked: owed, not offered; pure
+                                  # evidence: provenance, never work
+            found.setdefault(mint, set()).update(work.candidate_sources)
+
+        if "event-drains" in due:
+            self._source_schedule.note_attempt("event-drains", monotonic_now)
+            drained_ok = False
+            if not locked:
+                available = (self.discovery_work.max_items
+                             - self.discovery_work.pending_count)
+                if available >= min(EVENT_DRAIN_RESERVATION,
+                                    self.discovery_work.candidate_reserve):
+                    # Ownership transfers are durable before any provider
+                    # coroutine reaches its first await; a full inbox
+                    # leaves the callbacks unconsumed for a later drain.
+                    drained_ok = self._drain_event_sources(found, wall_now)
+            if drained_ok:
+                self._source_schedule.note_success(
+                    "event-drains", self._discovery_now())
+            else:
+                self._source_schedule.note_failure(
+                    "event-drains", self._discovery_now())
+
+        if "full-reexamine" in due:
+            self._source_schedule.note_attempt("full-reexamine",
+                                               monotonic_now)
+            try:
+                full = tuple(PairObservation(
+                    mint=mint, sources=frozenset({f"v2:{reason}"}),
+                    fields={}, lane="tag")
+                    for mint, reason in self.v2hot.mints().items())
+                self._evaluate_discovery(full, found)
+            except Exception:
+                self._source_schedule.note_failure(
+                    "full-reexamine", self._discovery_now())
+            else:
+                self._source_schedule.note_success(
+                    "full-reexamine", self._discovery_now())
+
+        jobs: list[tuple[tuple[str, ...], object]] = []
+        if "dex-lists" in due:
+            self._source_schedule.note_attempt("dex-lists", monotonic_now)
+            jobs.append((("dex-lists",), self._poll_dex_lists()))
+        if "gecko-lists" in due:
+            self._source_schedule.note_attempt("gecko-lists", monotonic_now)
+            jobs.append((("gecko-lists",), self._poll_gecko_lists()))
+        if "gmgn-market" in due:
+            self._source_schedule.note_attempt("gmgn-market", monotonic_now)
+            jobs.append((("gmgn-market",), self._poll_gmgn_lists(
+                flow=False, market=True)))
+        if "gmgn-flow" in due:
+            self._source_schedule.note_attempt("gmgn-flow", monotonic_now)
+            jobs.append((("gmgn-flow",), self._poll_gmgn_lists(
+                flow=True, market=False)))
+
+        if not jobs:
+            return found
+
+        async def timed(job):
+            try:
+                result = await job
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                return False, error, self._discovery_now()
+            return True, result, self._discovery_now()
+
+        try:
+            results = await asyncio.gather(
+                *(timed(job) for _names, job in jobs))
+        except asyncio.CancelledError:
+            failed_at = self._discovery_now()
+            for names, _job in jobs:
+                for name in names:
+                    self._source_schedule.note_failure(name, failed_at)
+            raise
+        gmgn_observations: list[PairObservation] = []
+        gmgn_successes: list[tuple[str, float]] = []
+        for (names, _job), outcome in zip(jobs, results):
+            succeeded, result, completed_at = outcome
+            if not succeeded:
+                for name in names:
+                    self._source_schedule.note_failure(name, completed_at)
+                continue
+            if names[0].startswith("gmgn-"):
+                if not all(type(item) is PairObservation
+                           and item.lane == "gmgn" for item in result):
+                    for name in names:
+                        self._source_schedule.note_failure(name,
+                                                           completed_at)
+                    continue
+                gmgn_observations.extend(result)
+                gmgn_successes.extend(
+                    (name, completed_at) for name in names)
+                continue
+            try:
+                self._evaluate_discovery(result, found)
+            except (TypeError, ValueError, AttributeError):
+                for name in names:
+                    self._source_schedule.note_failure(name, completed_at)
+                continue
+            for name in names:
+                self._source_schedule.note_success(name, completed_at)
+        if gmgn_successes:
+            # both GMGN lanes merge before ONE freshness mutation, exactly
+            # like the combined legacy poll
+            try:
+                merged = self._merge_gmgn_observations(gmgn_observations)
+                self._evaluate_discovery(merged, found)
+            except (TypeError, ValueError, AttributeError):
+                failed_at = self._discovery_now()
+                for name, _completed_at in gmgn_successes:
+                    self._source_schedule.note_failure(name, failed_at)
+            else:
+                for name, completed_at in gmgn_successes:
+                    self._source_schedule.note_success(name, completed_at)
+        return found
+
     async def _discover(self) -> dict[str, set[str]]:
         """mint -> which feeds surfaced it (source overlap is itself a signal)."""
+        if self.source_aware:
+            return await self._discover_source_aware()
         # pump.fun's HTTP list is Cloudflare-dead (1,909 errors/day, 0 mints
         # measured 07-21) — creates arrive via the PumpPortal WS instead
         profiles, boosts, newp, trend, gmgn = await asyncio.gather(

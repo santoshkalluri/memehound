@@ -7,6 +7,7 @@ as a bonus source.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import math
 import os
@@ -366,35 +367,43 @@ def _first(*values):
 SOURCE_LEDGER = SourceLedger()
 
 
-def _http_rows(source: str, res, key: str | None = None) -> list:
-    """Rows from one discovery HTTP list response, health-classified.
+def _http_result(source: str, res, key: str | None = None) -> SourceResult:
+    """One discovery HTTP list response as a typed, ledger-noted result.
 
-    ``key`` names the container ("pairs", "data"); ``None`` means the
-    response itself must be the list. No response is TRANSIENT (the provider
-    never decided); an HTTP-200 body of the wrong shape is INVALID, never a
-    quiet empty; an explicit null container is the provider's documented
-    "nothing found" and counts as a valid EMPTY. Callers always receive a
-    list — the degrade-to-empty contract is unchanged.
+    THE one classifier's HTTP-shape rules (payload_outcome covers provider
+    envelopes): ``key`` names the container ("pairs", "data"); ``None``
+    means the response itself must be the list. No response is TRANSIENT
+    (the provider never decided); an HTTP-200 body of the wrong shape is
+    INVALID, never a quiet empty; an explicit null container is the
+    provider's documented "nothing found" and counts as a valid EMPTY.
+    ``value`` always carries a list (empty on any failure).
     """
     at = time.time()
     if res is None:
-        SOURCE_LEDGER.note(source, SourceOutcome.TRANSIENT, at=at,
-                           error_code="no-response")
-        return []
-    rows = res if key is None else (
-        res.get(key) if isinstance(res, dict) else None)
-    if rows is None and key is not None and isinstance(res, dict) \
-            and key in res:
-        SOURCE_LEDGER.note(source, SourceOutcome.EMPTY, at=at)
-        return []
-    if not isinstance(rows, list):
-        SOURCE_LEDGER.note(source, SourceOutcome.INVALID, at=at,
-                           error_code="malformed-body")
-        return []
-    SOURCE_LEDGER.note(
-        source,
-        SourceOutcome.SUCCESS if rows else SourceOutcome.EMPTY, at=at)
-    return rows
+        result = SourceResult(SourceOutcome.TRANSIENT, [], at, at,
+                              "no-response")
+    else:
+        rows = res if key is None else (
+            res.get(key) if isinstance(res, dict) else None)
+        if rows is None and key is not None and isinstance(res, dict) \
+                and key in res:
+            result = SourceResult(SourceOutcome.EMPTY, [], at, at)
+        elif not isinstance(rows, list):
+            result = SourceResult(SourceOutcome.INVALID, [], at, at,
+                                  "malformed-body")
+        else:
+            result = SourceResult(
+                SourceOutcome.SUCCESS if rows else SourceOutcome.EMPTY,
+                rows, at, at)
+    SOURCE_LEDGER.note(source, result)
+    return result
+
+
+def _http_rows(source: str, res, key: str | None = None) -> list:
+    """Rows from one discovery HTTP list response, health-classified.
+    Callers always receive a list — the degrade-to-empty contract is
+    unchanged."""
+    return _http_result(source, res, key).value or []
 
 
 def _json_from_stdout(text: str):
@@ -416,22 +425,38 @@ def _json_from_stdout(text: str):
 
 # ---------------------------------------------------------------- DexScreener
 
+async def dex_profile_result() -> SourceResult:
+    """dex_profile_mints as a typed result: ``value`` holds the parsed
+    mints; the outcome drives the armed source clock."""
+    result = _http_result(
+        "dex-profiles",
+        await HTTP.get_json(f"{DEX}/token-profiles/latest/v1"))
+    mints = [r["tokenAddress"] for r in result.value or []
+             if isinstance(r, dict) and r.get("chainId") == "solana"
+             and r.get("tokenAddress")]
+    return dataclasses.replace(result, value=mints)
+
+
 async def dex_profile_mints() -> list[str]:
     """Latest paid token profiles — teams spending on visibility."""
-    rows = _http_rows("dex-profiles",
-                      await HTTP.get_json(f"{DEX}/token-profiles/latest/v1"))
-    return [r["tokenAddress"] for r in rows
-            if isinstance(r, dict) and r.get("chainId") == "solana"
-            and r.get("tokenAddress")]
+    return (await dex_profile_result()).value or []
+
+
+async def dex_boosted_result() -> SourceResult:
+    """dex_boosted_mints as a typed result (mint -> boost units)."""
+    result = _http_result(
+        "dex-boosts",
+        await HTTP.get_json(f"{DEX}/token-boosts/latest/v1"))
+    boosts = {r["tokenAddress"]: int(_f(r.get("totalAmount"), 0))
+              for r in result.value or []
+              if isinstance(r, dict) and r.get("chainId") == "solana"
+              and r.get("tokenAddress")}
+    return dataclasses.replace(result, value=boosts)
 
 
 async def dex_boosted_mints() -> dict[str, int]:
     """Actively boosted tokens -> boost units bought."""
-    rows = _http_rows("dex-boosts",
-                      await HTTP.get_json(f"{DEX}/token-boosts/latest/v1"))
-    return {r["tokenAddress"]: int(_f(r.get("totalAmount"), 0)) for r in rows
-            if isinstance(r, dict) and r.get("chainId") == "solana"
-            and r.get("tokenAddress")}
+    return (await dex_boosted_result()).value or {}
 
 
 def _pair_depth_key(p: dict) -> tuple[float, float]:
@@ -527,11 +552,13 @@ def _iso_ms(s) -> int:
         return 0
 
 
-async def gecko_pools(kind: str = "new_pools") -> dict[str, dict]:
-    """kind: new_pools | trending_pools. Returns mint -> partial Token fields."""
+async def gecko_pools_result(kind: str = "new_pools") -> SourceResult:
+    """gecko_pools as a typed result: ``value`` holds the parsed pool map;
+    the outcome drives the armed source clock."""
     res = await HTTP.get_json(f"{GECKO}/networks/solana/{kind}?page=1")
+    result = _http_result(f"gecko-{kind}", res, "data")
     out: dict[str, dict] = {}
-    for row in _http_rows(f"gecko-{kind}", res, "data"):
+    for row in result.value or []:
         if not isinstance(row, dict):
             continue
         a = row.get("attributes") or {}
@@ -568,7 +595,12 @@ async def gecko_pools(kind: str = "new_pools") -> dict[str, dict]:
         if (cur is None or (row["liquidity_usd"], row["vol_h24"])
                 > (cur["liquidity_usd"], cur["vol_h24"])):
             out[mint] = row
-    return out
+    return dataclasses.replace(result, value=out)
+
+
+async def gecko_pools(kind: str = "new_pools") -> dict[str, dict]:
+    """kind: new_pools | trending_pools. Returns mint -> partial Token fields."""
+    return (await gecko_pools_result(kind)).value or {}
 
 
 async def gecko_trades(pool: str) -> list[dict]:
@@ -703,12 +735,38 @@ async def _gmgn_call(args: list[str], timeout: float = 25.0) -> SourceResult:
                         code or "invalid")
 
 
-async def _gmgn_json(args: list[str], timeout: float = 25.0):
+async def _gmgn_json(args: list[str], timeout: float = 25.0,
+                     outcomes: list | None = None):
     result = await _gmgn_call(args, timeout)
+    if outcomes is not None:
+        # armed source clocks read the typed outcome; the value-or-None
+        # contract below is untouched (one classifier, one collapse)
+        outcomes.append(result)
     if result.error_code != "unavailable":
         # an unconfigured/absent CLI is a disabled feed, not an attempt
         SOURCE_LEDGER.note("gmgn", result)
     return result.value if result.ok else None
+
+
+def _combined_outcome(outcomes) -> tuple[SourceOutcome, str]:
+    """Worst-of combination for one scheduled multi-call poll: INVALID >
+    TRANSIENT > REJECTED > SUCCESS/EMPTY. No calls at all (a cache hit)
+    is SUCCESS — the cached value IS a valid answer for the poll."""
+    severity = {SourceOutcome.INVALID: 3, SourceOutcome.TRANSIENT: 2,
+                SourceOutcome.REJECTED: 1}
+    worst = None
+    code = ""
+    for result in outcomes:
+        if worst is None or severity.get(result.outcome, 0) \
+                > severity.get(worst, 0):
+            worst, code = result.outcome, result.error_code
+    if worst is None:
+        return SourceOutcome.SUCCESS, ""
+    if severity.get(worst, 0) == 0:
+        return (SourceOutcome.EMPTY if all(
+            result.outcome is SourceOutcome.EMPTY for result in outcomes)
+            else SourceOutcome.SUCCESS), ""
+    return worst, code
 
 
 def _gmgn_on(gcfg) -> bool:
@@ -880,7 +938,8 @@ def _rank_fields(row: dict, source: str, interval: str = "") -> dict:
     return fields
 
 
-async def _gmgn_trending(gcfg) -> dict[str, dict]:
+async def _gmgn_trending(gcfg, outcomes: list | None = None
+                         ) -> dict[str, dict]:
     out: dict[str, dict] = {}
     intervals = list(_cfg(gcfg, "trending_intervals",
                           ["1m", "5m", "1h", "6h", "24h"]) or [])
@@ -892,7 +951,7 @@ async def _gmgn_trending(gcfg) -> dict[str, dict]:
                 "--order-by", "volume", "--limit", str(limit)]
         for f in filters:
             args += ["--filter", str(f)]
-        res = await _gmgn_json(args)
+        res = await _gmgn_json(args, outcomes=outcomes)
         for row in _data_list(res):
             if isinstance(row, dict):
                 _merge_gmgn(out, row.get("address"), _rank_fields(
@@ -900,7 +959,8 @@ async def _gmgn_trending(gcfg) -> dict[str, dict]:
     return out
 
 
-async def _gmgn_hot_searches(gcfg) -> dict[str, dict]:
+async def _gmgn_hot_searches(gcfg, outcomes: list | None = None
+                             ) -> dict[str, dict]:
     out: dict[str, dict] = {}
     intervals = list(_cfg(gcfg, "hot_intervals", ["1h", "24h"]) or [])
     filters = list(_cfg(gcfg, "hot_filters",
@@ -913,7 +973,7 @@ async def _gmgn_hot_searches(gcfg) -> dict[str, dict]:
               for interval in intervals]
     args = ["market", "hot-searches", "--params",
             json.dumps(params, separators=(",", ":"))]
-    res = await _gmgn_json(args)
+    res = await _gmgn_json(args, outcomes=outcomes)
     blocks = res.get("data") if isinstance(res, dict) else res
     if isinstance(blocks, dict):
         blocks = [blocks]
@@ -928,7 +988,8 @@ async def _gmgn_hot_searches(gcfg) -> dict[str, dict]:
     return out
 
 
-async def _gmgn_trenches(gcfg) -> dict[str, dict]:
+async def _gmgn_trenches(gcfg, outcomes: list | None = None
+                         ) -> dict[str, dict]:
     out: dict[str, dict] = {}
     types = list(_cfg(gcfg, "trenches_types",
                       ["new_creation", "near_completion", "completed"]) or [])
@@ -938,7 +999,7 @@ async def _gmgn_trenches(gcfg) -> dict[str, dict]:
             "--limit", str(int(_cfg(gcfg, "trenches_limit", 50)))]
     for typ in types:
         args += ["--type", typ]
-    res = await _gmgn_json(args, timeout=35.0)
+    res = await _gmgn_json(args, timeout=35.0, outcomes=outcomes)
     data = res.get("data") if isinstance(res, dict) else {}
     for key, src in (("new_creation", "gmgn-trenches-new"),
                      ("pump", "gmgn-trenches-near"),
@@ -951,7 +1012,8 @@ async def _gmgn_trenches(gcfg) -> dict[str, dict]:
     return out
 
 
-async def _gmgn_signals(gcfg) -> dict[str, dict]:
+async def _gmgn_signals(gcfg, outcomes: list | None = None
+                        ) -> dict[str, dict]:
     groups = _cfg(gcfg, "signal_groups", [
         {"signal_type": [12]},
         {"signal_type": [6, 7]},
@@ -959,7 +1021,7 @@ async def _gmgn_signals(gcfg) -> dict[str, dict]:
     ])
     args = ["market", "signal", "--chain", "sol",
             "--groups", json.dumps(groups, separators=(",", ":"))]
-    res = await _gmgn_json(args, timeout=35.0)
+    res = await _gmgn_json(args, timeout=35.0, outcomes=outcomes)
     out: dict[str, dict] = {}
     for row in _data_list(res):
         if not isinstance(row, dict):
@@ -983,7 +1045,8 @@ async def _gmgn_signals(gcfg) -> dict[str, dict]:
     return out
 
 
-async def gmgn_track_trades(gcfg) -> list[dict]:
+async def gmgn_track_trades(gcfg, outcomes: list | None = None
+                            ) -> list[dict]:
     global _gmgn_track_cache
     if not _gmgn_on(gcfg) or not _cfg(gcfg, "track_enabled", True):
         return []
@@ -996,7 +1059,8 @@ async def gmgn_track_trades(gcfg) -> list[dict]:
     for cmd, src in (("smartmoney", "gmgn-smartmoney"),
                      ("kol", "gmgn-kol")):
         res = await _gmgn_json(["track", cmd, "--chain", "sol", "--side",
-                                "buy", "--limit", str(limit)], timeout=25.0)
+                                "buy", "--limit", str(limit)], timeout=25.0,
+                               outcomes=outcomes)
         for row in _data_list(res):
             if isinstance(row, dict):
                 rows.append({**row, "_source": src})
@@ -1024,10 +1088,11 @@ async def gmgn_track_wallets(gcfg) -> list[tuple[str, str]]:
     return out
 
 
-async def _gmgn_track_tokens(gcfg) -> dict[str, dict]:
+async def _gmgn_track_tokens(gcfg, outcomes: list | None = None
+                             ) -> dict[str, dict]:
     out: dict[str, dict] = {}
     grouped: dict[str, dict] = {}
-    for row in await gmgn_track_trades(gcfg):
+    for row in await gmgn_track_trades(gcfg, outcomes=outcomes):
         mint = row.get("base_address") or row.get("token_address") or ""
         if not mint or mint in QUOTE_MINTS:
             continue
@@ -1104,6 +1169,18 @@ async def _gmgn_track_tokens(gcfg) -> dict[str, dict]:
     return out
 
 
+def merge_gmgn_parts(parts) -> dict[str, dict]:
+    """Merge already-normalized GMGN part maps in their collection order."""
+    out: dict[str, dict] = {}
+    for part in parts:
+        for mint, fields in part.items():
+            srcs = fields.get("_sources") or set()
+            for src in srcs:
+                _merge_gmgn(out, mint, {k: v for k, v in fields.items()
+                                        if k != "_sources"}, src)
+    return out
+
+
 async def gmgn_market_tokens(gcfg) -> dict[str, dict]:
     """GMGN discovery feed: trending, signals, hot searches, trenches and
     platform smart/KOL buys. Returns mint -> normalized Token fields."""
@@ -1114,7 +1191,6 @@ async def gmgn_market_tokens(gcfg) -> dict[str, dict]:
     ttl = float(_cfg(gcfg, "market_ttl_s", 120))
     if time.time() - at < ttl:
         return cached
-    out: dict[str, dict] = {}
     parts = await asyncio.gather(
         _gmgn_trending(gcfg),
         _gmgn_signals(gcfg),
@@ -1122,14 +1198,44 @@ async def gmgn_market_tokens(gcfg) -> dict[str, dict]:
         _gmgn_trenches(gcfg),
         _gmgn_track_tokens(gcfg),
     )
-    for part in parts:
-        for mint, fields in part.items():
-            srcs = fields.get("_sources") or set()
-            for src in srcs:
-                _merge_gmgn(out, mint, {k: v for k, v in fields.items()
-                                        if k != "_sources"}, src)
+    out = merge_gmgn_parts(parts)
     _gmgn_market_cache = (time.time(), out)
     return out
+
+
+async def gmgn_market_result(gcfg) -> SourceResult:
+    """The GMGN market LISTS (trending, signals, hot searches, trenches)
+    as one typed result for the armed ``gmgn-market`` clock. The flow
+    lane schedules separately; the legacy combined cache is untouched —
+    the source clock owns this cadence."""
+    attempted = time.time()
+    if not _gmgn_on(gcfg):
+        return SourceResult(SourceOutcome.REJECTED, {}, attempted,
+                            time.time(), "disabled")
+    outcomes: list[SourceResult] = []
+    parts = await asyncio.gather(
+        _gmgn_trending(gcfg, outcomes=outcomes),
+        _gmgn_signals(gcfg, outcomes=outcomes),
+        _gmgn_hot_searches(gcfg, outcomes=outcomes),
+        _gmgn_trenches(gcfg, outcomes=outcomes),
+    )
+    outcome, code = _combined_outcome(outcomes)
+    return SourceResult(outcome, merge_gmgn_parts(parts), attempted,
+                        time.time(), code)
+
+
+async def gmgn_flow_result(gcfg) -> SourceResult:
+    """GMGN smart/KOL buy flow as one typed result for the armed
+    ``gmgn-flow`` clock, independently schedulable from the market
+    lists. The track cache and its TTL are untouched."""
+    attempted = time.time()
+    if not _gmgn_on(gcfg) or not _cfg(gcfg, "track_enabled", True):
+        return SourceResult(SourceOutcome.REJECTED, {}, attempted,
+                            time.time(), "disabled")
+    outcomes: list[SourceResult] = []
+    flow = await _gmgn_track_tokens(gcfg, outcomes=outcomes)
+    outcome, code = _combined_outcome(outcomes)
+    return SourceResult(outcome, flow, attempted, time.time(), code)
 
 
 def _apply_info_fields(row: dict) -> dict:

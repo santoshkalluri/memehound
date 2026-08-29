@@ -172,7 +172,7 @@ def test_gmgn_security_fallbacks_preserve_risk_fields():
 
 
 def test_gmgn_signal_keeps_embedded_risk_data(monkeypatch, cfg):
-    async def fake_json(_args, timeout=25.0):
+    async def fake_json(_args, timeout=25.0, outcomes=None):
         return {"data": [{
             "token_address": "M",
             "signal_type": 12,
@@ -202,7 +202,7 @@ def test_gmgn_hot_searches_batch_intervals_with_params(monkeypatch, cfg):
     cfg.gmgn._d["hot_intervals"] = ["1h", "24h"]
     cfg.gmgn._d["hot_limit"] = 25
 
-    async def fake_json(args, timeout=25.0):
+    async def fake_json(args, timeout=25.0, outcomes=None):
         calls.append(args)
         return {"data": [
             {"interval": "1h", "tokens": [
@@ -226,7 +226,7 @@ def test_gmgn_hot_searches_batch_intervals_with_params(monkeypatch, cfg):
 
 
 def test_gmgn_track_tokens_aggregates_actual_buy_flow(monkeypatch, cfg):
-    async def fake_trades(_gcfg):
+    async def fake_trades(_gcfg, outcomes=None):
         return [
             {"maker": "SMART1", "base_address": "MEME", "amount_usd": 1000,
              "timestamp": 100, "_source": "gmgn-smartmoney",
