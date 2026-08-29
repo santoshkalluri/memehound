@@ -129,7 +129,10 @@ class TapeWindow:
         usable ts cannot be placed honestly and is dropped."""
         if ev.get("backfill"):
             ts = ev.get("ts")
-            if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+            # ts<=0 is unusable, not merely odd: note()'s `now or
+            # time.time()` would arrival-stamp a zero (validator W4)
+            if isinstance(ts, bool) or not isinstance(ts, (int, float)) \
+                    or ts <= 0:
                 return
             now = float(ts)
         self.note(ev["mint"], ev.get("user") or "",

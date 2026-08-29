@@ -173,3 +173,18 @@ def test_backfilled_trade_lands_at_its_block_time_not_arrival_time():
     w.note_event({"kind": "trade", "mint": "M", "user": "live",
                   "sol": 0.2, "is_buy": True}, now=now)
     assert w.mints["M"][-1]["ts"] == now
+
+
+def test_backfill_ts_zero_is_unplaceable_not_arrival_stamped():
+    """Validator W4: ts=0 passed the usable-ts check and then note()'s
+    `now or time.time()` arrival-stamped it — exactly the masquerade the
+    tag exists to prevent. Nonpositive ts is unusable in the tagged
+    path."""
+    from memehound.tape import TapeWindow
+
+    w = TapeWindow()
+    for ts in (0, 0.0, -5.0):
+        w.note_event({"kind": "trade", "mint": "M", "user": "ghost",
+                      "sol": 1.0, "is_buy": True, "backfill": True,
+                      "ts": ts})
+    assert "M" not in w.mints                   # nothing was stamped

@@ -466,8 +466,9 @@ class TapeGapReconciler:
         emitted = 0
         block_time = (tx or {}).get("blockTime")
         if isinstance(block_time, bool) \
-                or not isinstance(block_time, (int, float)):
-            block_time = None
+                or not isinstance(block_time, (int, float)) \
+                or block_time <= 0:
+            block_time = None    # nonpositive = unplaceable (validator W4)
         logs = ((tx or {}).get("meta") or {}).get("logMessages") or []
         for line in logs:
             if not isinstance(line, str) \

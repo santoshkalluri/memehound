@@ -677,7 +677,10 @@ class LaunchLane:
             return
         if tr.get("backfill"):
             at = tr.get("ts")
-            if isinstance(at, bool) or not isinstance(at, (int, float)):
+            # nonpositive ts is unplaceable, same refusal as missing
+            # (validator W4: ts=0 slipped the type check into age math)
+            if isinstance(at, bool) or not isinstance(at, (int, float)) \
+                    or at <= 0:
                 return
             at = float(at)
         else:

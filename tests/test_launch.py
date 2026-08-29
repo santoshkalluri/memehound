@@ -212,3 +212,22 @@ def test_backfilled_trade_uses_block_time_for_age_math(cfg):
     lane.on_event({"kind": "trade", "mint": "M", "user": "live", "sol": 0.3,
                    "tok": 200.0, "is_buy": True})
     assert launch.buyers["live"]["t"] >= 599.0
+
+
+def test_backfill_ts_zero_is_refused_by_the_launch_lane(cfg):
+    """Validator W4: a tagged trade with ts<=0 cannot be placed in time
+    and must be refused — never age-mathed against t0."""
+    from memehound.launch import LaunchLane
+
+    class T:
+        executor = None
+        positions = {}
+    lane = LaunchLane(cfg, rpc=None, trader=T(), log=lambda *_: None)
+    lane.launches["M"] = make_launch(mint="M", t0=time.time() - 600)
+    for ts in (0, 0.0, -5.0):
+        lane.on_event({"kind": "trade", "mint": "M", "user": "C",
+                       "sol": 0.5, "tok": 1000.0, "is_buy": False,
+                       "backfill": True, "ts": ts})
+    launch = lane.launches["M"]
+    assert launch.trades_seen == 0
+    assert launch.dev_sold is False
