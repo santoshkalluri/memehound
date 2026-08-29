@@ -742,6 +742,159 @@ def _flaky_replace(monkeypatch, fail, suffix="spent.json"):
     monkeypatch.setattr("memehound.feedgap.os.replace", replace)
 
 
+# ---- fault-injection matrix: FeedGapStore WAL + snapshot write paths
+# (acceptance standard 2026-08-29)
+
+
+def test_matrix_snapshot_fail_then_crash_gap_survives_via_wal(
+        tmp_path, monkeypatch):
+    """BLOCKER-2 snapshot fail-then-crash-before-retry: the WAL line is
+    fsynced BEFORE memory mutates, so a snapshot failure followed by an
+    immediate crash (no tick retry ever runs) still boots the gap."""
+    store = store_at(tmp_path)
+    fail = {"on": True}
+    _flaky_replace(monkeypatch, fail, suffix="feed-gaps.json")
+    gap = store.open_gap("wallet-ws", "primary", at=100.0)
+    # crash NOW: fresh process, no retry ran
+    rebooted = store_at(tmp_path)
+    assert rebooted.get(gap.id) is not None
+    assert rebooted.get(gap.id).state is GapState.OPEN
+
+
+def test_matrix_snapshot_fail_forever_wal_holds_every_transition(
+        tmp_path, monkeypatch):
+    """BLOCKER-2 snapshot fail-forever: with the snapshot permanently
+    failing, every transition is still durable through the WAL —
+    including the terminal state and the irrecoverable counter — and the
+    store is dirty-but-not-degraded (one durable path still works)."""
+    store = store_at(tmp_path)
+    fail = {"on": True}
+    _flaky_replace(monkeypatch, fail, suffix="feed-gaps.json")
+    gap = store.open_gap("tape", "tape1", at=100.0)
+    store.close_transport(gap.id, at=110.0)
+    store.mark_irrecoverable(gap.id, reason="beyond-replay")
+    second = store.open_gap("pool", "primary", at=120.0)
+
+    rebooted = store_at(tmp_path)
+    assert rebooted.get(gap.id).state is GapState.IRRECOVERABLE
+    assert rebooted.get(second.id).state is GapState.OPEN
+    assert rebooted.health()["irrecoverable_total"] == 1
+    health = store.health()
+    assert health["dirty"] is True and health["failed_saves"] >= 1
+    assert health["persist_degraded"] is False     # the WAL held
+
+
+def test_matrix_wal_fail_once_snapshot_still_lands_truth(
+        tmp_path, monkeypatch):
+    """BLOCKER-2 WAL fail-once: the snapshot is the primary — a failed
+    WAL line alone is counted, and the successful snapshot still lands
+    the truth (no degradation)."""
+    store = store_at(tmp_path)
+
+    def broken_wal(_line):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store, "_wal_write", broken_wal)
+    gap = store.open_gap("wallet-ws", "primary", at=100.0)
+    assert store.health()["wal_failures"] == 1
+    assert store.health()["persist_degraded"] is False
+    assert store_at(tmp_path).get(gap.id) is not None    # snapshot held
+
+
+def test_matrix_wal_torn_tail_is_tolerated(tmp_path, monkeypatch):
+    """BLOCKER-2 partial/torn write: a crash mid-append leaves a torn
+    last WAL line — replay skips it and keeps every whole line."""
+    store = store_at(tmp_path)
+    fail = {"on": True}
+    _flaky_replace(monkeypatch, fail, suffix="feed-gaps.json")
+    gap = store.open_gap("tape", "tape1", at=100.0)
+    with open(str(tmp_path / "feed-gaps.json.wal"), "a",
+              encoding="utf-8") as fh:
+        fh.write('{"row": {"id": "torn')          # torn mid-append
+
+    rebooted = store_at(tmp_path)
+    assert rebooted.get(gap.id) is not None       # whole lines kept
+    assert len(rebooted.rows()) == 1              # torn line skipped
+
+
+def test_matrix_wal_replay_is_idempotent_over_consolidated_snapshot(
+        tmp_path, monkeypatch):
+    """BLOCKER-2 idempotence: replaying WAL lines that the snapshot
+    already consolidated (a failed truncate) changes nothing — same
+    rows, same states, same counters, on every boot."""
+    store = store_at(tmp_path)
+    gap = store.open_gap("tape", "tape1", at=100.0)
+    store.close_transport(gap.id, at=110.0)
+    store.mark_partial(gap.id, reason="honest", rows=2)
+    # simulate a failed truncate: re-append the full history AFTER the
+    # snapshot already consolidated it
+    import json as json_module
+    with open(str(tmp_path / "feed-gaps.json")) as fh:
+        snapshot = json_module.load(fh)
+    with open(str(tmp_path / "feed-gaps.json.wal"), "a",
+              encoding="utf-8") as fh:
+        for row in snapshot["gaps"]:
+            fh.write(json_module.dumps(
+                {"row": row, "irrecoverable_total": 0}) + "\n")
+
+    first = store_at(tmp_path)
+    second = store_at(tmp_path)
+    for rebooted in (first, second):
+        assert len(rebooted.rows()) == 1
+        assert rebooted.get(gap.id).state is GapState.PARTIAL
+        assert rebooted.get(gap.id).recovered_rows == 2
+        assert rebooted.health()["irrecoverable_total"] == 0
+
+
+def test_matrix_snapshot_torn_file_recovers_from_wal(
+        tmp_path, monkeypatch):
+    """BLOCKER-2 torn snapshot: a corrupted snapshot file alone cannot
+    forget obligations — boot replays the WAL and the rows return."""
+    store = store_at(tmp_path)
+    fail = {"on": True}
+    _flaky_replace(monkeypatch, fail, suffix="feed-gaps.json")
+    gap = store.open_gap("wallet-ws", "primary", at=100.0)
+    (tmp_path / "feed-gaps.json").write_text('{"v": 1, "gaps": [{"to')
+
+    rebooted = store_at(tmp_path)
+    assert rebooted.get(gap.id) is not None
+
+
+def test_matrix_both_files_fail_is_loud_degradation(
+        tmp_path, monkeypatch):
+    """BLOCKER-2 fail-forever on BOTH paths — the one honest absolute
+    bound: when every write to the filesystem fails, nothing can
+    persist. The store must keep serving from memory, count and say so
+    loudly, read degraded in health, and land everything on the first
+    heal."""
+    said = []
+    store = FeedGapStore(str(tmp_path / "feed-gaps.json"),
+                         say=said.append)
+    fail = {"on": True}
+    _flaky_replace(monkeypatch, fail, suffix="feed-gaps.json")
+
+    def broken_wal(_line):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store, "_wal_write", broken_wal)
+    gap = store.open_gap("wallet-ws", "primary", at=100.0)
+    store.open_gap("pool", "primary", at=101.0)
+
+    assert store.get(gap.id) is not None           # memory keeps serving
+    health = store.health()
+    assert health["persist_degraded"] is True
+    assert health["wal_failures"] >= 2
+    assert sum(1 for line in said if "degraded" in line) == 1
+    assert store_at(tmp_path).rows() == []         # the absolute bound
+
+    # first heal lands everything and clears the degradation
+    fail["on"] = False
+    monkeypatch.undo()
+    assert store.flush_if_dirty() is True
+    assert store.health()["persist_degraded"] is False
+    assert len(store_at(tmp_path).rows()) == 2
+
+
 def test_matrix_budget_fail_once_refuses_without_counting(
         tmp_path, monkeypatch):
     """BLOCKER-1 fail-once: a spend whose receipt cannot land is REFUSED
@@ -1527,11 +1680,11 @@ def test_failed_gap_checkpoint_retries_dirty_and_says_so(
     monkeypatch.setattr("memehound.feedgap.os.replace", flaky_replace)
     gap = store.open_gap("wallet-ws", "primary", at=100.0)
 
-    # the reproduced disease, pinned as the intermediate truth: RAM has
-    # the gap, disk has nothing — a crash HERE forgets the outage (that
-    # residual window is documented; the retry below minimizes it)
+    # BLOCKER-2 upgraded this pin: the WAL line lands BEFORE memory, so
+    # even with the snapshot failing a crash right here no longer
+    # forgets the outage — a fresh store replays the WAL tail
     assert store.get(gap.id) is not None
-    assert store_at(tmp_path).rows() == []
+    assert store_at(tmp_path).get(gap.id) is not None
     assert store.failed_saves >= 1
     assert store.health()["dirty"] is True
     assert store.health()["failed_saves"] >= 1

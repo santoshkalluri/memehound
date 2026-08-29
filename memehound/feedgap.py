@@ -90,28 +90,40 @@ def _clean_boundary(raw: Mapping | None) -> dict:
 class FeedGapStore:
     """The durable ledger. One instance per process per file.
 
-    Checkpoint honesty (audit FIX-3): a failed save used to be swallowed
-    — the gap lived only in RAM and a restart forgot the outage. Now a
-    failed save marks the store dirty, counts, says ONE rate-limited
-    operator line, and the app's recovery loop re-flushes via
-    ``flush_if_dirty`` on its next tick, so the truth lands without
-    waiting for a transition that may never come. The residual window is
-    stated plainly: a crash between the failed write and the successful
-    retry still loses the row — unfixable by fsync (every successful
-    save already fsyncs file and directory; the failure IS the write
-    path), only minimized by the immediate retry cadence."""
+    Checkpoint honesty (audit FIX-3): a failed save marks the store
+    dirty, counts, says ONE rate-limited operator line, and the app's
+    recovery loop re-flushes via ``flush_if_dirty`` on its next tick.
+
+    Durability (audit BLOCKER-2): every transition appends one small
+    fsynced line to a write-ahead file (``<path>.wal``) BEFORE memory
+    mutates; the snapshot save consolidates state and truncates the
+    WAL; boot loads the snapshot then replays the WAL tail (idempotent,
+    last-writer-wins by gap id, torn tails skipped). A failed snapshot
+    rename therefore no longer risks the row — the WAL line already
+    holds the truth, and a crash before any retry still boots it. The
+    ONE honest absolute bound: if EVERY write to the filesystem fails
+    (total disk outage), nothing can persist — the store keeps serving
+    from memory, counts both failure kinds, says so loudly, reads
+    ``persist_degraded`` in health, and lands everything on the first
+    successful write. Everything short of that bound is strictly
+    durable."""
 
     def __init__(self, path: str, max_rows: int = 200, say=None):
         self.path = str(path)
+        self._wal_path = str(path) + ".wal"
         self.max_rows = max(1, int(max_rows))
         self.say = say                     # optional operator log
         self.failed_saves = 0
+        self.wal_failures = 0
+        self.persist_degraded = False
         self._dirty = False
         self._save_warned_at = 0.0
+        self._degraded_warned_at = 0.0
         self._rows: dict[str, FeedGap] = {}
         self._irrecoverable_total = 0
         self._seq = 0
         self._load()
+        self._replay_wal()
 
     # ------------------------------------------------------------- loading
 
@@ -163,21 +175,101 @@ class FeedGapStore:
 
     # ------------------------------------------------------------- saving
 
+    @staticmethod
+    def _row_payload(gap: FeedGap) -> dict:
+        return {
+            "id": gap.id, "feed": gap.feed, "shard": gap.shard,
+            "started_at": gap.started_at,
+            "reconnected_at": gap.reconnected_at,
+            "boundary": dict(gap.boundary),
+            "state": gap.state.value,
+            "recovered_rows": gap.recovered_rows,
+            "oldest_recovered_at": gap.oldest_recovered_at,
+            "reason": gap.reason,
+        }
+
+    # ------------------------------------------- write-ahead log (BLOCKER-2)
+
+    def _wal_write(self, line: str) -> None:
+        """The raw fsynced append — the fault-injection seam."""
+        os.makedirs(os.path.dirname(self._wal_path) or ".", exist_ok=True)
+        with open(self._wal_path, "a", encoding="utf-8") as fh:
+            fh.write(line)
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:                       # best-effort directory entry durability
+            dir_fd = os.open(os.path.dirname(self._wal_path) or ".",
+                             os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+
+    def _wal_append(self, gap: FeedGap) -> bool:
+        """One durable intent line BEFORE memory mutates. Carries the
+        whole row plus the irrecoverable counter so a boot can
+        reconstruct from the WAL alone."""
+        try:
+            self._wal_write(json.dumps(
+                {"row": self._row_payload(gap),
+                 "irrecoverable_total": self._irrecoverable_total},
+                separators=(",", ":")) + "\n")
+            return True
+        except OSError:
+            self.wal_failures += 1
+            return False
+
+    def _replay_wal(self) -> None:
+        """Boot replay: apply whole WAL lines over the snapshot,
+        last-writer-wins by gap id. Torn tails and garbage lines are
+        skipped; replaying already-consolidated lines is a no-op by
+        construction."""
+        try:
+            with open(self._wal_path, encoding="utf-8") as fh:
+                lines = fh.readlines()
+        except OSError:
+            return
+        for line in lines:
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue           # torn tail / partial append: skipped
+            if not isinstance(record, dict):
+                continue
+            gap = self._row_from(record.get("row"))
+            if gap is not None:
+                self._rows[gap.id] = gap
+            try:
+                total = int(record.get("irrecoverable_total") or 0)
+            except (TypeError, ValueError):
+                total = 0
+            self._irrecoverable_total = max(self._irrecoverable_total,
+                                            total)
+
+    def _note_persist(self, wal_ok: bool, save_ok: bool) -> None:
+        """The one honest absolute bound, loudly: when NEITHER the WAL
+        nor the snapshot could land a transition, its state is
+        memory-only until a write succeeds — counted, degraded in
+        health, one operator line per rate window. Degradation clears
+        only when a full snapshot persists everything."""
+        if save_ok or wal_ok:
+            return
+        self.persist_degraded = True
+        if self.say is not None \
+                and time.time() - self._degraded_warned_at > 3600:
+            self._degraded_warned_at = time.time()
+            self.say("⚠ gap ledger degraded: WAL and snapshot both "
+                     "failing — truth is memory-only until a write lands")
+
     def _save(self) -> bool:
         self._prune()
         payload = {
             "v": 1,
             "irrecoverable_total": self._irrecoverable_total,
-            "gaps": [{
-                "id": gap.id, "feed": gap.feed, "shard": gap.shard,
-                "started_at": gap.started_at,
-                "reconnected_at": gap.reconnected_at,
-                "boundary": dict(gap.boundary),
-                "state": gap.state.value,
-                "recovered_rows": gap.recovered_rows,
-                "oldest_recovered_at": gap.oldest_recovered_at,
-                "reason": gap.reason,
-            } for gap in self._rows.values()],
+            "gaps": [self._row_payload(gap)
+                     for gap in self._rows.values()],
         }
         tmp = self.path + ".tmp"
         try:
@@ -189,6 +281,13 @@ class FeedGapStore:
                 os.fsync(fh.fileno())
             os.replace(tmp, self.path)
             self._dirty = False
+            self.persist_degraded = False   # everything just persisted
+            try:                            # consolidated: truncate the WAL
+                with open(self._wal_path, "w", encoding="utf-8") as fh:
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            except OSError:
+                pass    # stale lines are harmless: replay is idempotent
             try:
                 dir_fd = os.open(directory, os.O_RDONLY)
             except OSError:
@@ -251,8 +350,9 @@ class FeedGapStore:
             state=GapState.OPEN, recovered_rows=0,
             oldest_recovered_at=None, reason="",
         )
+        wal_ok = self._wal_append(gap)     # durable intent FIRST
         self._rows[gap.id] = gap
-        self._save()
+        self._note_persist(wal_ok, self._save())
         return gap
 
     def _transition(self, gap_id: str, **changes) -> FeedGap | None:
@@ -260,8 +360,9 @@ class FeedGapStore:
         if gap is None:
             return None
         gap = replace(gap, **changes)
+        wal_ok = self._wal_append(gap)     # durable intent FIRST
         self._rows[gap.id] = gap
-        self._save()
+        self._note_persist(wal_ok, self._save())
         return gap
 
     def close_transport(self, gap_id: str,
@@ -370,6 +471,8 @@ class FeedGapStore:
             "oldest_pending_age_s": oldest_pending,
             "dirty": self._dirty,
             "failed_saves": self.failed_saves,
+            "wal_failures": self.wal_failures,
+            "persist_degraded": self.persist_degraded,
         }
 
 
