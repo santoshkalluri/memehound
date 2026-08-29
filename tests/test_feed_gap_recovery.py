@@ -765,6 +765,206 @@ def test_acceptance_shard_failure_isolation(tmp_path):
     assert rows["alive"]["assigned"] > 0                    # isolation held
 
 
+# ------------------ Task 5: pump birth/migration reconciliation
+
+
+def _create_log(name: str = "DOG") -> str:
+    import base64
+    import struct
+
+    from memehound.launch import CREATE_EVENT_DISC
+
+    out = CREATE_EVENT_DISC
+    for text in (name, name, "u"):
+        out += struct.pack("<I", len(text)) + text.encode()
+    out += MINT32 + bytes(range(1, 33)) + USER32 + b"\x00" * 40
+    return "Program data: " + base64.b64encode(out).decode()
+
+
+class _PumpRpc:
+    """PUMP program history: newest-first rows carrying whole tx shapes."""
+
+    def __init__(self, chain):
+        # chain: newest-first [(sig, block_time, logs, token_balances)]
+        self.chain = chain
+        self.fetched = []
+
+    async def signatures(self, program, limit=200, before=None):
+        from memehound.launch import PUMP_PROGRAM
+        assert program == PUMP_PROGRAM         # the configured Pump program
+        sigs = [sig for sig, _bt, _logs, _bal in self.chain]
+        start = sigs.index(before) + 1 if before else 0
+        return [{"signature": sig, "err": None, "blockTime": bt}
+                for sig, bt, _logs, _bal in self.chain[start:start + limit]]
+
+    async def transaction(self, sig):
+        self.fetched.append(sig)
+        for row_sig, bt, logs, balances in self.chain:
+            if row_sig == sig:
+                return {"blockTime": bt,
+                        "meta": {"logMessages": logs,
+                                 "postTokenBalances": balances}}
+        return None
+
+
+def _pump_reconciler(tmp_path, rpc, store, nominations, per_day=1000,
+                     **kwargs):
+    from memehound.feedgap import PumpGapReconciler
+    return PumpGapReconciler(
+        rpc, store, _budget(tmp_path, per_day, "recovery-pump-spent.json"),
+        lambda mint, src: nominations.append((mint, src)),
+        say=lambda *_: None, **kwargs)
+
+
+def test_acceptance_birth_gap_reconciliation(tmp_path):
+    """Owner acceptance: birth gap reconciliation.
+
+    A create landed inside a pumpportal outage is replayed from bounded
+    Pump program history, decoded with the existing launch decoder, and
+    nominated exactly once as pumpportal-backfill:create — while the
+    verdict stays honestly PARTIAL because the socket's foreign-launchpad
+    births have no replayable program."""
+    import asyncio
+
+    mint = _b58(MINT32)
+    store = store_at(tmp_path)
+    gap = store.open_gap("pumpportal", "primary", at=1000.0)
+    store.close_transport(gap.id, at=1060.0)
+
+    rpc = _PumpRpc([
+        ("AFTER", 1100, ["Program log: Instruction: Buy"], []),
+        ("BIRTH", 1030, ["Program log: Instruction: Create",
+                         _create_log(), _trade_log(MINT32, 1_500_000_000,
+                                                   USER32)], []),
+        ("NOISE", 1020, ["Program log: Instruction: Sell"], []),
+        ("BEFORE", 900, ["Program log: Instruction: Buy"], []),
+    ])
+    nominations = []
+    reconciler = _pump_reconciler(tmp_path, rpc, store, nominations)
+
+    result = asyncio.run(reconciler.recover(store.get(gap.id), now=1100.0))
+
+    assert nominations == [(mint, "pumpportal-backfill:create")]
+    assert result.state is GapState.PARTIAL
+    assert result.reason == "foreign-launchpads-unreplayable"
+    assert result.recovered_rows == 1
+    assert result.oldest_recovered_at == 1030
+    assert "BEFORE" not in rpc.fetched             # window-bounded fetches
+    assert "AFTER" not in rpc.fetched
+
+    # replaying an overlapping span nominates NOTHING twice
+    second = store.open_gap("pumpportal", "primary", at=1000.0)
+    store.close_transport(second.id, at=1060.0)
+    asyncio.run(reconciler.recover(store.get(second.id), now=1100.0))
+    assert len(nominations) == 1
+
+
+def test_acceptance_migration_gap_reconciliation(tmp_path):
+    """Owner acceptance: migration gap reconciliation.
+
+    A graduation landed inside the outage is recovered from the Migrate
+    log marker plus the transaction's token balances and nominated once as
+    pumpportal-backfill:migration — into the same durable inbox, every
+    normal gate still judging it."""
+    import asyncio
+
+    from memehound.launch import WSOL_MINT
+
+    mint = _b58(MINT32)
+    store = store_at(tmp_path)
+    gap = store.open_gap("pumpportal", "primary", at=1000.0)
+    store.close_transport(gap.id, at=1060.0)
+
+    rpc = _PumpRpc([
+        ("GRAD", 1040,
+         ["Program log: Instruction: Migrate"],
+         [{"mint": WSOL_MINT}, {"mint": mint}]),
+        ("BEFORE", 900, ["Program log: Instruction: Buy"], []),
+    ])
+    nominations = []
+    reconciler = _pump_reconciler(tmp_path, rpc, store, nominations)
+
+    result = asyncio.run(reconciler.recover(store.get(gap.id), now=1100.0))
+
+    assert nominations == [(mint, "pumpportal-backfill:migration")]
+    assert result.state is GapState.PARTIAL
+    assert result.reason == "foreign-launchpads-unreplayable"
+    assert result.recovered_rows == 1
+
+
+def test_pump_reconciliation_is_bounded_and_ages_out(tmp_path):
+    """Outage-only and bounded: page/event caps and the budget stop the
+    walk with their own reasons, and an ancient gap costs nothing."""
+    import asyncio
+
+    store = store_at(tmp_path)
+    gap = store.open_gap("pumpportal", "primary", at=1000.0)
+    store.close_transport(gap.id, at=1060.0)
+    rows = [(f"S{i}", 1055 - i, ["Program log: Instruction: Buy"], [])
+            for i in range(50)]                    # never reaches pre-gap
+    rpc = _PumpRpc(rows)
+    reconciler = _pump_reconciler(tmp_path, rpc, store, [],
+                                  max_pages=2, page_limit=10)
+    result = asyncio.run(reconciler.recover(store.get(gap.id), now=1100.0))
+    assert result.state is GapState.PARTIAL
+    assert result.reason == "pages-capped"
+
+    ancient = store.open_gap("pumpportal", "primary", at=time.time() - 7200)
+    store.close_transport(ancient.id, at=time.time() - 7100)
+    fresh_rpc = _PumpRpc([])
+    reconciler = _pump_reconciler(tmp_path, fresh_rpc, store, [],
+                                  max_gap_age_s=900)
+    result = asyncio.run(reconciler.recover(store.get(ancient.id)))
+    assert result.state is GapState.IRRECOVERABLE
+    assert result.reason == "gap-older-than-max-age"
+    assert fresh_rpc.fetched == []
+
+
+def test_recovered_nominations_enter_the_durable_inbox_with_provenance(
+        cfg, monkeypatch, tmp_path):
+    """The scanner drains gap-recovery nominations into the SAME durable
+    claim store the other one-shot sources use — provenance preserved,
+    acknowledged only after a genuine market examination."""
+    import asyncio
+    import json as json_mod
+
+    from memehound.scanner import DISCOVERY_CLAIMS_FILE, Scanner
+
+    async def empty_list():
+        return []
+
+    async def empty_dict(*_args):
+        return {}
+
+    cfg._d["data_dir"] = str(tmp_path)
+    cfg._d["enrich_top_n"] = 0
+    monkeypatch.setattr("memehound.scanner.S.dex_profile_mints", empty_list)
+    monkeypatch.setattr("memehound.scanner.S.dex_boosted_mints", empty_dict)
+    monkeypatch.setattr("memehound.scanner.S.gecko_pools", empty_dict)
+    monkeypatch.setattr("memehound.scanner.S.gmgn_market_tokens", empty_dict)
+    monkeypatch.setattr("memehound.scanner.S.dex_token_pairs", empty_dict)
+    scanner = Scanner(cfg, rpc=object())
+
+    queue = [("RECOVERED-MINT", "pumpportal-backfill:create"),
+             ("GRAD-MINT", "pumpportal-backfill:migration")]
+
+    def drain():
+        out, queue[:] = list(queue), []
+        return out
+
+    scanner.recovered_nominations = drain
+    asyncio.run(scanner.scan())
+
+    claims = json_mod.loads(
+        (tmp_path / DISCOVERY_CLAIMS_FILE).read_text())
+    assert claims["RECOVERED-MINT"]["sources"] == [
+        "pumpportal-backfill:create"]
+    assert claims["GRAD-MINT"]["sources"] == [
+        "pumpportal-backfill:migration"]
+    # unexamined: the empty dex response consumed nothing
+    assert "RECOVERED-MINT" in scanner._discovery_claims
+
+
 def test_persist_failure_keeps_serving_in_memory(tmp_path, monkeypatch):
     """A failed checkpoint must not take the ledger down with it: rows stay
     correct in memory, and the next successful save writes them."""

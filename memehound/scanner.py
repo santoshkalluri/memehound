@@ -350,6 +350,7 @@ class Scanner:
         self.x_first = None                # app wires KolBook.x_first_mints
         self.ag_nominate = None            # app wires AgNominator.mints
         self.foreign_births = None         # app wires feed.drain_foreign
+        self.recovered_nominations = None  # app wires gap-recovery drain
         # Destructive discovery callbacks hand ownership to the scanner. Keep
         # the claim until Dex returns a market row; an empty/failed lookup is
         # not an examination and must not consume a one-shot nomination.
@@ -570,6 +571,16 @@ class Scanner:
             try:
                 for m, venue in self.foreign_births():
                     claim(m, f"birth:{venue}")
+            except Exception:
+                pass
+        # gap-recovery nominations (category 1D): births/migrations replayed
+        # from bounded program history after a feed outage enter the SAME
+        # durable inbox with their own provenance (pumpportal-backfill:*) —
+        # nomination is not permission, every gate still judges them.
+        if self.recovered_nominations is not None:
+            try:
+                for m, src in self.recovered_nominations():
+                    claim(m, src)
             except Exception:
                 pass
         # Claims are durable before any later provider parsing or pair fetch

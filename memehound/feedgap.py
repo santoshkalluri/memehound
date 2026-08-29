@@ -568,3 +568,153 @@ class TapeGapReconciler:
                       "span_s": round(max(0.0, end - start), 1),
                       "window_end": end})
 
+
+class PumpGapReconciler:
+    """Outage-only birth/migration reconciliation over bounded PUMP program
+    signature history (category 1D task 5).
+
+    Runs ONLY after an observed pumpportal gap — never as a permanent
+    firehose poll. Pages the Pump program's signatures bounded by the gap's
+    block-time window, the page cap and the lane's budget; fetches only
+    in-window transactions and decodes them with the existing launch
+    decoders (``decode_create_logs``; migrations via the Migrate log marker
+    + token balances). Each decoded event becomes ONE normalized nomination
+    — ``(mint, "pumpportal-backfill:create")`` or ``:migration`` — into the
+    durable discovery inbox, where every normal market/safety gate still
+    judges it. Nominations are deduplicated so a replayed span never
+    submits twice.
+
+    The verdict is honest by construction: the same socket also carries
+    foreign-launchpad births with no replayable program/decoder, so even a
+    boundary-proven pump replay terminates PARTIAL with reason
+    ``foreign-launchpads-unreplayable`` — those births are left to ordinary
+    radar rediscovery. Caps and budget stops carry their own reasons; a gap
+    older than the lane's max age is IRRECOVERABLE and costs nothing."""
+
+    FOREIGN_REASON = "foreign-launchpads-unreplayable"
+
+    def __init__(self, rpc, store: FeedGapStore, budget: RecoveryBudget,
+                 nominate, say, *, program: str | None = None,
+                 max_pages: int = 3, page_limit: int = 200,
+                 max_events: int = 40, max_gap_age_s: float = 900.0,
+                 audit=None):
+        from .launch import (PUMP_PROGRAM, decode_create_logs,
+                             decode_migration_mint)
+        self._decode_create = decode_create_logs
+        self._decode_migration = decode_migration_mint
+        self.rpc = rpc
+        self.store = store
+        self.budget = budget
+        self.nominate = nominate       # (mint, source) -> None
+        self.say = say
+        self.program = program or PUMP_PROGRAM
+        self.max_pages = max(1, int(max_pages))
+        self.page_limit = max(1, int(page_limit))
+        self.max_events = max(1, int(max_events))
+        self.max_gap_age_s = float(max_gap_age_s)
+        self.audit = audit
+        self._nominated: dict[tuple[str, str], None] = {}
+
+    def _nominate_once(self, mint: str, kind: str) -> bool:
+        key = (mint, kind)
+        if key in self._nominated:
+            return False
+        self._nominated[key] = None
+        while len(self._nominated) > 4000:
+            self._nominated.pop(next(iter(self._nominated)))
+        self.nominate(mint, f"pumpportal-backfill:{kind}")
+        return True
+
+    def _decode_tx(self, tx) -> tuple[str, str] | None:
+        """(mint, kind) for a create/migration transaction, else None."""
+        logs = ((tx or {}).get("meta") or {}).get("logMessages") or []
+        if any(isinstance(line, str) and "Instruction: Create" in line
+               for line in logs):
+            ev = self._decode_create(logs)
+            if ev and ev.get("mint"):
+                return ev["mint"], "create"
+            return None
+        mint = self._decode_migration(tx)
+        if mint:
+            return mint, "migration"
+        return None
+
+    async def recover(self, gap: FeedGap,
+                      now: float | None = None) -> FeedGap:
+        now = time.time() if now is None else float(now)
+        if now - gap.started_at > self.max_gap_age_s:
+            return self.store.mark_irrecoverable(
+                gap.id, reason="gap-older-than-max-age")
+        start = gap.started_at
+        end = gap.reconnected_at or now
+        todo: list[str] = []
+        before = None
+        proven = False
+        reason = ""
+        for _page in range(self.max_pages):
+            if not self.budget.spend():
+                reason = "budget-exhausted"
+                break
+            try:
+                sigs = await self.rpc.signatures(
+                    self.program, limit=self.page_limit,
+                    **({"before": before} if before else {}))
+            except Exception:
+                reason = "signatures-error"
+                break
+            if not sigs:
+                proven = True
+                break
+            for row in sigs:
+                block_time = row.get("blockTime")
+                if block_time is None:
+                    continue
+                if block_time < start:
+                    proven = True
+                    break
+                if block_time <= end and row.get("err") is None:
+                    todo.append(row["signature"])
+            if proven:
+                break
+            before = sigs[-1]["signature"]
+        if not reason and not proven:
+            reason = "pages-capped"
+        events = 0
+        oldest: float | None = None
+        for sig in reversed(todo):     # oldest-first, like every replay lane
+            if events >= self.max_events:
+                reason = reason or "events-capped"
+                break
+            if not self.budget.spend():
+                reason = "budget-exhausted"
+                break
+            try:
+                tx = await self.rpc.transaction(sig)
+            except Exception:
+                tx = None
+            if tx is None:
+                reason = reason or "tx-fetch-miss"
+                continue
+            decoded = self._decode_tx(tx)
+            if decoded is None:
+                continue
+            mint, kind = decoded
+            if self._nominate_once(mint, kind):
+                events += 1
+                block_time = tx.get("blockTime")
+                if isinstance(block_time, (int, float)):
+                    oldest = (block_time if oldest is None
+                              else min(oldest, block_time))
+        if self.audit is not None:
+            self.audit.write(
+                "ingest", "pump-gap-recovery",
+                decision="partial",
+                reason=reason or self.FOREIGN_REASON,
+                evidence={"gap": gap.id, "events": events,
+                          "span_s": round(max(0.0, end - start), 1)},
+            )
+        # even a full pump replay leaves the socket's foreign-launchpad
+        # births unreplayable: the honest terminal state is PARTIAL
+        return self.store.mark_partial(
+            gap.id, reason=reason or self.FOREIGN_REASON, rows=events,
+            oldest_recovered_at=oldest)

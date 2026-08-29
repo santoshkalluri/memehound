@@ -119,6 +119,32 @@ def curve_address(mint: str) -> str:
     return str(pda)
 
 
+WSOL_MINT = "So11111111111111111111111111111111111111112"
+
+
+def decode_migration_mint(tx: dict | None) -> str | None:
+    """The mint a pump Migrate transaction graduates, or None.
+
+    Category 1D gap replay: the live migration ear is PumpPortal's
+    pre-parsed frame; replayed history only has the raw transaction. The
+    Migrate instruction names itself in the log stream and the migrating
+    mint is the non-SOL side of the transaction's token balances — no
+    layout decode needed, and a non-migration transaction returns None."""
+    if not isinstance(tx, dict):
+        return None
+    meta = tx.get("meta") or {}
+    logs = meta.get("logMessages") or []
+    if not any(isinstance(line, str) and "Instruction: Migrate" in line
+               for line in logs):
+        return None
+    for row in (meta.get("postTokenBalances")
+                or meta.get("preTokenBalances") or []):
+        mint = (row or {}).get("mint")
+        if isinstance(mint, str) and mint and mint != WSOL_MINT:
+            return mint
+    return None
+
+
 def parse_curve(b64_data: str) -> dict | None:
     """Decode a bonding-curve account: reserves -> price + progress."""
     try:

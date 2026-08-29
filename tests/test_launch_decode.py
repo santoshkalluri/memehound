@@ -52,6 +52,44 @@ def test_other_buyers_and_sells_dont_count_as_dev_buy():
     assert ev and ev["dev_buy_sol"] == 0.0
 
 
+def test_migration_mint_decodes_from_marker_and_token_balances():
+    """Category 1D gap replay: a Migrate transaction names the graduating
+    mint via the instruction marker plus the non-SOL token balance."""
+    from memehound.launch import WSOL_MINT, decode_migration_mint
+
+    mint = b58(MINT)
+    tx = {"meta": {
+        "logMessages": ["Program log: Instruction: Migrate",
+                        "Program log: something else"],
+        "postTokenBalances": [{"mint": WSOL_MINT}, {"mint": mint}],
+    }}
+    assert decode_migration_mint(tx) == mint
+    # pre balances serve when post are missing
+    pre_only = {"meta": {
+        "logMessages": ["Program log: Instruction: Migrate"],
+        "preTokenBalances": [{"mint": mint}],
+    }}
+    assert decode_migration_mint(pre_only) == mint
+
+
+def test_non_migration_transactions_decode_to_none():
+    from memehound.launch import WSOL_MINT, decode_migration_mint
+
+    mint = b58(MINT)
+    trade = {"meta": {
+        "logMessages": ["Program log: Instruction: Buy"],
+        "postTokenBalances": [{"mint": mint}],
+    }}
+    assert decode_migration_mint(trade) is None
+    only_sol = {"meta": {
+        "logMessages": ["Program log: Instruction: Migrate"],
+        "postTokenBalances": [{"mint": WSOL_MINT}],
+    }}
+    assert decode_migration_mint(only_sol) is None
+    assert decode_migration_mint(None) is None
+    assert decode_migration_mint({"meta": {}}) is None
+
+
 def test_garbage_logs_fall_through():
     assert decode_create_logs(["Program log: hi", "Program data: !!!"]) is None
     assert decode_create_logs([]) is None

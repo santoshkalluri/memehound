@@ -1676,9 +1676,11 @@ class App:
         # category 1D: durable gap ledger + reconcilers, built in watch()
         self.gapstore = None
         self.tapereconciler = None
+        self.pumpreconciler = None
         self._gap_events: deque = deque(maxlen=200)
         self._gap_snapshots: dict[str, list[str]] = {}
         self._wallet_gap_watch: dict[str, dict] = {}
+        self._recovered_nominations: deque = deque(maxlen=200)
         self.pair_to_mint: dict[str, str] = {}
         self.poolq: asyncio.Queue = asyncio.Queue(maxsize=200)
         self._pool_last: dict[str, float] = {}
@@ -4037,6 +4039,34 @@ class App:
                     audit=self.audit)
                 self.log("🩹 tape gap backfill armed (critical mints, "
                          f"{self.tapereconciler.budget.per_day}/day budget)")
+            # recovered births/migrations enter the SAME durable discovery
+            # inbox with pumpportal-backfill:* provenance; every gate judges
+            def _drain_recovered_nominations():
+                out = []
+                while self._recovered_nominations:
+                    out.append(self._recovered_nominations.popleft())
+                return out
+            self.scanner.recovered_nominations = _drain_recovered_nominations
+            if bool(getattr(rcfg, "pump_reconcile", False)):
+                from .feedgap import PumpGapReconciler
+                self.pumpreconciler = PumpGapReconciler(
+                    self.rpc, self.gapstore,
+                    RecoveryBudget(
+                        os.path.join(self.cfg.data_dir,
+                                     "recovery-pump-spent.json"),
+                        int(getattr(rcfg, "pump_rpc_per_day", 0) or 0)),
+                    lambda mint, src: self._recovered_nominations.append(
+                        (mint, src)),
+                    self.log,
+                    max_pages=int(getattr(rcfg, "max_pages_per_gap", 3) or 3),
+                    max_events=int(getattr(rcfg, "pump_max_events", 40)
+                                   or 40),
+                    max_gap_age_s=float(
+                        getattr(rcfg, "pump_max_gap_age_s", 900) or 900),
+                    audit=self.audit)
+                self.log("🩹 pump stream reconciliation armed (outage-only, "
+                         f"{self.pumpreconciler.budget.per_day}/day budget)")
+
         async def _dispatch_gap_recovery(gap_id: str, feed_name: str,
                                          wallet_catchup: bool):
             """Route one reconnected gap to its lane. Terminal states are
@@ -4067,6 +4097,12 @@ class App:
                 else:
                     self.gapstore.mark_partial(
                         gap.id, reason="tape-backfill-off")
+            elif feed_name == "pumpportal":
+                if self.pumpreconciler is not None:
+                    await self.pumpreconciler.recover(gap)
+                else:
+                    self.gapstore.mark_partial(
+                        gap.id, reason="pump-reconcile-off")
             else:
                 self.gapstore.mark_partial(gap.id, reason="no-reconciler")
 
@@ -4095,6 +4131,9 @@ class App:
                             and self.tapereconciler is not None):
                         await self.tapereconciler.recover(
                             gap, self._tape_critical_mints())
+                    elif (gap.feed == "pumpportal"
+                            and self.pumpreconciler is not None):
+                        await self.pumpreconciler.recover(gap)
                     else:
                         self.gapstore.mark_partial(
                             gap.id, reason="no-reconciler")
