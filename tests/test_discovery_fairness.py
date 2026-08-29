@@ -1172,3 +1172,76 @@ def test_service_bound_matches_the_measured_worst_gap():
     # the weight-4 case that broke the old ceil(W/w) claim
     assert worst[DiscoveryLane.HELD_OR_WALLET] == 5
     assert bound.service_bound_picks(DiscoveryLane.HELD_OR_WALLET) == 5
+
+
+def test_failed_strategy_pass_does_not_consume_the_generation(
+        cfg, monkeypatch):
+    """Validator W3: the generation is consumed AFTER the strategies ran.
+    An exception mid-pass must leave the token unmarked (legacy retried
+    every scan), and the next healthy cycle evaluates it."""
+    import asyncio
+
+    import pytest as _pytest
+
+    from memehound import app as app_mod
+    from memehound.models import Token
+
+    async def sol_price():
+        return 100.0
+
+    monkeypatch.setattr(app_mod.S, "sol_price", sol_price)
+    tok = Token(mint="GREEN", symbol="G", score=50.0)
+    tok.verdict = "🟢"
+    app = _cycle_app(cfg, [tok], {"GREEN": 1}, fairness=True, dedupe=True)
+    healthy = app.trader.maybe_fresh_green
+
+    async def blows_up(_tok, _solp):
+        raise RuntimeError("strategy exploded")
+
+    app.trader.maybe_fresh_green = blows_up
+    with _pytest.raises(RuntimeError):
+        asyncio.run(app.scan_cycle())
+    assert app._evaluated_obs_gen == {}           # nothing advanced
+
+    app.trader.maybe_fresh_green = healthy
+    asyncio.run(app.scan_cycle())                 # retried, now healthy
+    assert app.calls.count(("fresh-green", "GREEN")) == 1
+    assert app._evaluated_obs_gen.get("GREEN") == 1
+    asyncio.run(app.scan_cycle())                 # then deduped as usual
+    assert app.calls.count(("fresh-green", "GREEN")) == 1
+
+
+def test_timed_out_strategy_is_retried_next_wakeup(cfg, monkeypatch):
+    """Validator W3, timeout variant: _strategy_call swallows the
+    timeout, so the pass completes — but the timed-out token must stay
+    unmarked and retry next wakeup, exactly the legacy rhythm."""
+    import asyncio
+
+    from memehound import app as app_mod
+    from memehound.models import Token
+
+    async def sol_price():
+        return 100.0
+
+    monkeypatch.setattr(app_mod.S, "sol_price", sol_price)
+    cfg.copy._d["strategy_timeout_s"] = 0.1
+    tok = Token(mint="GREEN", symbol="G", score=50.0)
+    tok.verdict = "🟢"
+    app = _cycle_app(cfg, [tok], {"GREEN": 1}, fairness=True, dedupe=True)
+    healthy = app.trader.maybe_fresh_green
+    state = {"hang": True}
+
+    async def maybe_hang(t, solp):
+        if state["hang"]:
+            await asyncio.sleep(0.5)              # past the 0.1s timeout
+            return
+        await healthy(t, solp)
+
+    app.trader.maybe_fresh_green = maybe_hang
+    asyncio.run(app.scan_cycle())                 # times out, swallowed
+    assert "GREEN" not in app._evaluated_obs_gen  # not consumed
+
+    state["hang"] = False
+    asyncio.run(app.scan_cycle())                 # retried and completes
+    assert app.calls.count(("fresh-green", "GREEN")) == 1
+    assert app._evaluated_obs_gen.get("GREEN") == 1

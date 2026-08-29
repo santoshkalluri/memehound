@@ -2825,25 +2825,39 @@ class App:
         token, exactly as before."""
         if not getattr(self.scanner, "strategy_dedupe", False):
             return self.ranked
-        targets = []
         evaluated = self._evaluated_obs_gen
-        for tok in self.ranked:
-            generation = self.scanner.observation_generation(tok.mint)
-            if evaluated.get(tok.mint) == generation:
+        return [tok for tok in self.ranked
+                if evaluated.get(tok.mint)
+                != self.scanner.observation_generation(tok.mint)]
+
+    def _mark_strategies_evaluated(self, targets, failed) -> None:
+        """Validator W3: a generation is consumed only AFTER the strategy
+        pass actually ran for the token. A timed-out lane leaves its
+        token unmarked (retried next wakeup — the legacy rhythm), and an
+        exception anywhere in the pass skips this marking entirely, so
+        nothing silently advances past an unevaluated observation."""
+        if not getattr(self.scanner, "strategy_dedupe", False):
+            return
+        evaluated = self._evaluated_obs_gen
+        for tok in targets:
+            if tok.mint in failed:
                 continue
-            evaluated[tok.mint] = generation
-            targets.append(tok)
+            evaluated[tok.mint] = \
+                self.scanner.observation_generation(tok.mint)
         alive = set(getattr(self.scanner, "tokens", None) or ())
         if alive:
             for mint in [m for m in evaluated if m not in alive]:
                 del evaluated[mint]
-        return targets
 
-    async def _strategy_call(self, label: str, tok: Token, coro):
+    async def _strategy_call(self, label: str, tok: Token,
+                             coro) -> bool:
+        """True when the lane ran to completion; False on the swallowed
+        timeout (the caller keeps the token retryable — validator W3)."""
         timeout = max(0.1, float(getattr(self.cfg.copy,
                                          "strategy_timeout_s", 20.0)))
         try:
             await asyncio.wait_for(coro, timeout=timeout)
+            return True
         except asyncio.TimeoutError:
             self.log(f"⏱ {label} timed out for {tok.symbol} after "
                      f"{timeout:.0f}s")
@@ -2854,6 +2868,7 @@ class App:
                 reason="entry-timeout",
                 evidence={"timeout_s": timeout, "token": token_snapshot(tok)},
             )
+            return False
 
     def _scan_stage_start(self, name: str) -> float:
         self.audit.write(
@@ -3751,6 +3766,7 @@ class App:
         self._publish_radar()
         stage_t = self._scan_stage_start("strategy")
         targets = self._strategy_targets()
+        failed_strategies: set[str] = set()
         try:
             # KOL call-book: fresh X-feed calls -> outcome-scored marks
             self.kolbook.poll(self.scanner.tokens, self.trader.shadow,
@@ -3784,8 +3800,9 @@ class App:
                 # accum-confluence (audit 2026-07-24: 39% went 10x): the
                 # mooner flag pings, the paper lane measures with money
                 self.moonerflag.note_scan(tok)
-                await self._strategy_call(
-                    "accum", tok, self.trader.maybe_accum(tok, solp))
+                if not await self._strategy_call(
+                        "accum", tok, self.trader.maybe_accum(tok, solp)):
+                    failed_strategies.add(tok.mint)
         for tok in targets:
             if tok.verdict == "🟢":
                 self.trader.shadow.mark("green", tok)
@@ -3803,16 +3820,18 @@ class App:
                                f"(trend {tok.trend:+.0f}) "
                                f"liq ${tok.liquidity_usd:,.0f} "
                                f"age {age}  {tok.mint}")
-                await self._strategy_call(
-                    "fresh-green", tok,
-                    self.trader.maybe_fresh_green(tok, solp))
+                if not await self._strategy_call(
+                        "fresh-green", tok,
+                        self.trader.maybe_fresh_green(tok, solp)):
+                    failed_strategies.add(tok.mint)
                 # 4th trigger: re-enter a green coin the memory book already
                 # knows (refused-then-cleaned / insider-survivor / confluence
                 # stack) — the brain/HBULL/TrumpCoin "saw it early, never
                 # re-looked" gap. NO regime gate; safety gates all apply.
-                await self._strategy_call(
-                    "re-look", tok,
-                    self.trader.maybe_re_look(tok, solp))
+                if not await self._strategy_call(
+                        "re-look", tok,
+                        self.trader.maybe_re_look(tok, solp)):
+                    failed_strategies.add(tok.mint)
         for tok in targets:
             if len(tok.inflow_proven) >= self.cfg.copy.min_inflow_proven:
                 if tok.mint not in self._inflow_alerted:
@@ -3821,18 +3840,24 @@ class App:
                                f"proven trader(s) bought {tok.symbol} "
                                f"(${sum(tok.inflow_proven.values()):,.0f})  "
                                f"{tok.mint}")
-                await self._strategy_call(
-                    "smart-inflow", tok,
-                    self.trader.maybe_smart_inflow(tok, solp))
+                if not await self._strategy_call(
+                        "smart-inflow", tok,
+                        self.trader.maybe_smart_inflow(tok, solp)):
+                    failed_strategies.add(tok.mint)
         for tok in targets:
             # whale-FOMO paper lane: big independent money with no smart
             # wallets in sight — pre-filter on the cheap flow fields so the
             # audit trail only carries tokens the lane could plausibly take
             if tok.large_buyers >= 2 and tok.whale_net_sol > 0:
-                await self._strategy_call(
-                    "whale-fomo", tok,
-                    self.trader.maybe_whale_fomo(tok, solp))
+                if not await self._strategy_call(
+                        "whale-fomo", tok,
+                        self.trader.maybe_whale_fomo(tok, solp)):
+                    failed_strategies.add(tok.mint)
         await self.trader.run_second_look(solp)
+        # W3: generations are consumed only now — after the whole pass
+        # ran; an exception above never reaches this line, so nothing
+        # advances past an unevaluated observation
+        self._mark_strategies_evaluated(targets, failed_strategies)
         self._scan_stage_done("strategy", stage_t)
         snapshot = self._build_maintenance_snapshot(solp)
         await self._offer_maintenance(snapshot)
