@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import math
 import os
 import sqlite3
+import tempfile
 import time
 from dataclasses import dataclass
 from time import perf_counter
@@ -14,6 +17,11 @@ from .logdb import db_file_size
 from .rpc import Rpc
 
 STATUS_ORDER = {"OK": 0, "UNKNOWN": 1, "WARN": 2, "FAIL": 3}
+DISCOVERY_HEALTH_FILE = "discovery-health.json"
+DISCOVERY_HEALTH_MAX_BYTES = 128 * 1024
+_DISCOVERY_HEALTH_MAX_SOURCES = 64
+_DISCOVERY_HEALTH_FUTURE_TOLERANCE_S = 5.0
+_DISCOVERY_HEALTH_MAX_COUNT = (1 << 63) - 1
 
 
 @dataclass(frozen=True)
@@ -145,6 +153,289 @@ def _memory_row() -> DiagnosticRow:
         f"mem {_fmt_bytes(avail)} available"
         + (f", swap {swap_pct:.0f}% used" if swap_total else ", no swap"),
     )
+
+
+def _due_age(now: float, due_at: float) -> str:
+    if due_at <= now:
+        return f"due {max(0.0, now - due_at):.0f}s ago"
+    return f"due in {due_at - now:.0f}s"
+
+
+def _snapshot_wall_time(
+        wall_now: float, monotonic_now: float,
+        timestamp: float) -> float | None:
+    if timestamp <= 0:
+        return None
+    return wall_now - max(0.0, monotonic_now - timestamp)
+
+
+def write_discovery_health_snapshot(
+        cfg, scanner, *, now: float | None = None,
+        monotonic_now: float | None = None) -> None:
+    """Publish a bounded, secret-free daemon view for passive readers."""
+    discovery_cfg = getattr(cfg, "discovery", None)
+    if getattr(discovery_cfg, "inbox_enabled", False) is not True:
+        return
+    work = getattr(scanner, "discovery_work", None)
+    if work is None:
+        return
+    wall_now = time.time() if now is None else float(now)
+    if monotonic_now is None:
+        clock = getattr(scanner, "_discovery_now", time.monotonic)
+        monotonic_now = float(clock())
+    else:
+        monotonic_now = float(monotonic_now)
+    schedule = getattr(scanner, "_source_schedule", None)
+    health = work.health(now=wall_now)
+    sources = {}
+    if schedule is not None:
+        for name, source in list(schedule.clocks.items())[
+                :_DISCOVERY_HEALTH_MAX_SOURCES]:
+            sources[name] = {
+                "next_due_at": (wall_now if source.last_attempt <= 0 else
+                                wall_now + source.next_due - monotonic_now),
+                "last_attempt_at": _snapshot_wall_time(
+                    wall_now, monotonic_now, source.last_attempt),
+                "last_success_at": _snapshot_wall_time(
+                    wall_now, monotonic_now, source.last_success),
+                "last_failure_at": _snapshot_wall_time(
+                    wall_now, monotonic_now, source.last_failure),
+                "failures": source.failures,
+            }
+    persistence_error = (
+        "persistence failed" if health["persistence_error"] else "")
+    load_error = "load failed" if health.get("load_error") else ""
+    inbox = {
+        "max_items": work.max_items,
+        "pending": health["pending"],
+        "due": health["due"],
+        "evaluation_pending": health["evaluation_pending"],
+        "retrying": health["retrying"],
+        "parked": health.get("parked", 0),
+        "oldest_age_s": health["oldest_age_s"],
+        "acked_total": health["acked_total"],
+        "expired_total": health["expired_total"],
+        "capacity_refused_total": health["capacity_refused_total"],
+        "accepted_total": health.get("accepted_total", 0),
+        "resolved_total": health.get("resolved_total", 0),
+        "refused_total": health.get("refused_total", 0),
+        "lost_total": health.get("lost_total", 0),
+        "shed_total": health.get("shed_total", 0),
+        "load_error_total": health.get("load_error_total", 0),
+        "policy_pending": health.get("policy_pending", health["pending"]),
+        "saturated": health.get("saturated", False),
+        "optional_saturated": health.get("optional_saturated", False),
+        "persistence_dirty": health["persistence_dirty"],
+        "persistence_error": persistence_error,
+        "load_error": load_error,
+    }
+    payload = (json.dumps({
+        "version": 1,
+        "generated_at": wall_now,
+        "sources": sources,
+        "inbox": inbox,
+    }, separators=(",", ":"), sort_keys=True, allow_nan=False) + "\n").encode(
+        "utf-8")
+    if len(payload) > DISCOVERY_HEALTH_MAX_BYTES:
+        raise ValueError("discovery health snapshot exceeds size limit")
+
+    path = os.path.join(cfg.data_dir, DISCOVERY_HEALTH_FILE)
+    directory_path = os.path.dirname(path) or "."
+    os.makedirs(directory_path, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(
+        prefix=f".{DISCOVERY_HEALTH_FILE}.", suffix=".tmp",
+        dir=directory_path)
+    try:
+        with os.fdopen(descriptor, "wb") as file:
+            file.write(payload)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, path)
+        directory = os.open(directory_path, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+
+
+def _snapshot_number(value: object, *, nullable: bool = False) -> bool:
+    if nullable and value is None:
+        return True
+    return (type(value) in (int, float)
+            and math.isfinite(float(value)) and float(value) >= 0.0)
+
+
+def _valid_discovery_snapshot(payload: object, *, now: float) -> bool:
+    if type(payload) is not dict or payload.get("version") != 1:
+        return False
+    if not _snapshot_number(payload.get("generated_at")):
+        return False
+    generated_at = float(payload["generated_at"])
+    if generated_at > now + _DISCOVERY_HEALTH_FUTURE_TOLERANCE_S:
+        return False
+    sources = payload.get("sources")
+    inbox = payload.get("inbox")
+    if (type(sources) is not dict
+            or len(sources) > _DISCOVERY_HEALTH_MAX_SOURCES
+            or type(inbox) is not dict):
+        return False
+    for name, source in sources.items():
+        if (type(name) is not str or not name or len(name) > 128
+                or type(source) is not dict
+                or not _snapshot_number(source.get("next_due_at"))
+                or not _snapshot_number(
+                    source.get("last_attempt_at"), nullable=True)
+                or not _snapshot_number(
+                    source.get("last_success_at"), nullable=True)
+                or not _snapshot_number(
+                    source.get("last_failure_at"), nullable=True)
+                or type(source.get("failures")) is not int
+                or not 0 <= source["failures"]
+                <= _DISCOVERY_HEALTH_MAX_COUNT):
+            return False
+        attempt = source["last_attempt_at"]
+        success = source["last_success_at"]
+        failure = source["last_failure_at"]
+        # A healthy source's next due time is normally in the future.
+        # Only completed clock observations must not lead the daemon.
+        timestamps = (attempt, success, failure)
+        if any(timestamp is not None and float(timestamp) > (
+                generated_at + _DISCOVERY_HEALTH_FUTURE_TOLERANCE_S)
+                for timestamp in timestamps):
+            return False
+        if ((success is not None or failure is not None)
+                and attempt is None):
+            return False
+        if (attempt is not None
+                and float(source["next_due_at"])
+                + _DISCOVERY_HEALTH_FUTURE_TOLERANCE_S < float(attempt)):
+            return False
+    for name in ("max_items", "pending", "due", "evaluation_pending",
+                 "retrying", "parked", "acked_total", "expired_total",
+                 "capacity_refused_total", "accepted_total",
+                 "resolved_total", "refused_total", "lost_total",
+                 "shed_total", "load_error_total", "policy_pending"):
+        if (type(inbox.get(name)) is not int
+                or not 0 <= inbox[name] <= _DISCOVERY_HEALTH_MAX_COUNT):
+            return False
+    pending = inbox["pending"]
+    return (inbox["max_items"] > 0
+            and pending <= inbox["max_items"]
+            and inbox["due"] <= pending
+            and inbox["evaluation_pending"] <= pending
+            and inbox["retrying"] <= pending
+            and inbox["parked"] <= pending
+            and inbox["policy_pending"] <= pending
+            and _snapshot_number(inbox.get("oldest_age_s"))
+            and (pending > 0 or float(inbox["oldest_age_s"]) == 0.0)
+            and float(inbox["oldest_age_s"])
+            <= generated_at + _DISCOVERY_HEALTH_FUTURE_TOLERANCE_S
+            and type(inbox.get("persistence_dirty")) is bool
+            and type(inbox.get("saturated")) is bool
+            and type(inbox.get("optional_saturated")) is bool
+            and type(inbox.get("persistence_error")) is str
+            and len(inbox["persistence_error"]) <= 512
+            and type(inbox.get("load_error")) is str
+            and len(inbox["load_error"]) <= 512)
+
+
+def _read_discovery_health_snapshot(
+        cfg, *, now: float) -> tuple[str, dict | None]:
+    path = os.path.join(cfg.data_dir, DISCOVERY_HEALTH_FILE)
+    try:
+        with open(path, "rb") as file:
+            raw = file.read(DISCOVERY_HEALTH_MAX_BYTES + 1)
+    except FileNotFoundError:
+        return "missing", None
+    except OSError:
+        return "unreadable", None
+    if len(raw) > DISCOVERY_HEALTH_MAX_BYTES:
+        return "oversized", None
+    try:
+        payload = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return "corrupt", None
+    if not _valid_discovery_snapshot(payload, now=now):
+        return "corrupt", None
+    return "ok", payload
+
+
+def _snapshot_age(now: float, timestamp: object) -> str:
+    if timestamp is None:
+        return "never"
+    return f"{max(0.0, now - float(timestamp)):.0f}s ago"
+
+
+def discovery_health_rows(cfg, *,
+                          now: float | None = None) -> list[DiagnosticRow]:
+    """Read only health last authored by the running discovery daemon."""
+    discovery_cfg = getattr(cfg, "discovery", None)
+    if getattr(discovery_cfg, "inbox_enabled", False) is not True:
+        return []
+    wall_now = time.time() if now is None else float(now)
+    state, payload = _read_discovery_health_snapshot(cfg, now=wall_now)
+    if payload is None:
+        status = "UNKNOWN" if state == "missing" else "FAIL"
+        return [DiagnosticRow(
+            "discovery", "discovery snapshot", status,
+            f"snapshot {state}")]
+
+    generated_at = float(payload["generated_at"])
+    age = max(0.0, wall_now - generated_at)
+    stale_after = 3 * float(getattr(cfg, "scan_interval_s", 45)) + 60
+    stale = age > stale_after
+    rows = [DiagnosticRow(
+        "discovery", "discovery snapshot", "WARN" if stale else "OK",
+        f"stale {age:.0f}s" if stale else f"age {age:.0f}s")]
+    for name, source in payload["sources"].items():
+        failures = source["failures"]
+        status = ("WARN" if failures else "OK"
+                  if source["last_success_at"] is not None else "UNKNOWN")
+        if stale:
+            status = "WARN"
+        due = ("due now" if source["last_attempt_at"] is None else
+               _due_age(wall_now, float(source["next_due_at"])))
+        rows.append(DiagnosticRow(
+            "discovery", f"discovery {name}", status,
+            f"{due}; attempt "
+            f"{_snapshot_age(wall_now, source['last_attempt_at'])}; "
+            f"success {_snapshot_age(wall_now, source['last_success_at'])}; "
+            f"failure {_snapshot_age(wall_now, source['last_failure_at'])} "
+            f"({failures})",
+        ))
+
+    inbox = payload["inbox"]
+    refused = inbox["capacity_refused_total"]
+    dirty = inbox["persistence_dirty"]
+    persistence_failed = bool(
+        dirty or inbox["persistence_error"] or inbox["load_error"])
+    saturated = inbox["saturated"] or inbox["optional_saturated"]
+    status = "FAIL" if persistence_failed else "WARN" if saturated else "OK"
+    if stale and status != "FAIL":
+        status = "WARN"
+    detail = (
+        f"pending {inbox['pending']}/{inbox['max_items']}, "
+        f"due {inbox['due']}, parked {inbox['parked']}, "
+        f"retrying {inbox['retrying']}, oldest {inbox['oldest_age_s']:.0f}s; "
+        f"acked {inbox['acked_total']}, expired {inbox['expired_total']}, "
+        f"shed {inbox['shed_total']}, capacity-refused {refused}; "
+        f"accepted {inbox['accepted_total']}, "
+        f"resolved {inbox['resolved_total']}, "
+        f"refused {inbox['refused_total']}, lost {inbox['lost_total']}, "
+        f"load-errors {inbox['load_error_total']}"
+    )
+    if persistence_failed:
+        detail += (f"; persistence {inbox['persistence_error'] or 'dirty'}"
+                   + (f"; load {inbox['load_error']}"
+                      if inbox["load_error"] else ""))
+    rows.append(DiagnosticRow(
+        "discovery", "discovery inbox", status, detail))
+    return rows
 
 
 def _event_bus_rows(app) -> list[DiagnosticRow]:
@@ -391,6 +682,7 @@ def passive_snapshot(cfg, app, radar_meta: dict | None, *,
     else:
         rows.append(DiagnosticRow("data", "data dir", "WARN", "missing"))
     rows.append(_logdb_row(cfg))
+    rows.extend(discovery_health_rows(cfg, now=now))
     rows.extend(_event_bus_rows(app))
     rows.append(_disk_row(data_dir))
     rows.append(_memory_row())

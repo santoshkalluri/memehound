@@ -554,7 +554,8 @@ def _fairness_line(data_dir: str) -> tuple[str, str]:
             f"{deferred} deferred · {shed} shed", "dim")
 
 
-def _sources(data_dir: str, cfg, max_rows: int = 12) -> Panel:
+def _sources(data_dir: str, cfg, max_rows: int = 12,
+             discovery_rows=None) -> Panel:
     from .feedhealth import age_fmt, source_rows, worst_state
     gcfg = getattr(cfg, "gmgn", None)
     rows = source_rows(data_dir, gmgn_enabled=bool(
@@ -586,9 +587,22 @@ def _sources(data_dir: str, cfg, max_rows: int = 12) -> Panel:
     if fair_text:
         body.append(Text(fair_text, style=fair_style))
     body.append(Text(gate_text, style=gate_style))
+    # category 1B port: the daemon-authored discovery health rows (inbox
+    # + source clocks), rendered only while the inbox is armed
+    discovery_cfg = getattr(cfg, "discovery", None)
+    if getattr(discovery_cfg, "inbox_enabled", False) is not True:
+        discovery_rows = ()
+    row_style = {"OK": "green", "WARN": "yellow", "FAIL": "red",
+                 "UNKNOWN": "dim"}
+    for row in list(discovery_rows or [])[:max(0, int(max_rows))]:
+        body.append(Text(
+            f"{row.name}: {row.detail}",
+            style=row_style.get(row.status, "white"),
+            overflow="fold"))
     return Panel(Group(*body),
                  box=box.ROUNDED,
-                 title="[bold]SOURCES[/] [bright_black]file heartbeats[/]",
+                 title="[bold]SOURCES[/] [bright_black]heartbeats"
+                       " · discovery[/]",
                  title_align="left", border_style=style)
 
 
@@ -661,7 +675,8 @@ def service_health_panel(snapshot, scroll: int = 0,
 
 # ------------------------------------------------------------------ frame
 def build_pulse(data_dir: str, cfg, height: int | None = None,
-                health=None, service_scroll: int = 0) -> Layout:
+                health=None, service_scroll: int = 0,
+                discovery_rows=None) -> Layout:
     """height = console rows; the low panels stretch to fill them so the
     page doesn't render as two islands in a sea of blank space."""
     height = int(height or 42)
@@ -685,7 +700,9 @@ def build_pulse(data_dir: str, cfg, height: int | None = None,
     )
     root["low"].split_row(
         Layout(_experiments(data_dir, top_n=low - 6), name="exp", ratio=2),
-        Layout(_sources(data_dir, cfg, max_rows=low - 5), name="src", ratio=2),
+        Layout(_sources(
+            data_dir, cfg, max_rows=low - 5,
+            discovery_rows=discovery_rows), name="src", ratio=2),
         Layout(_activity(data_dir, keep=low - 4), name="act", ratio=3),
     )
     return root

@@ -326,3 +326,181 @@ def test_passive_snapshot_reports_discovery_fairness_truth(cfg):
     row = by_name(snapshot)["discovery fairness"]
     assert row.status == "WARN"                   # a lane past its bound
     assert "retry" in row.detail
+
+
+# --------------------------------------------------------------------------
+# Category 1B port: the daemon-authored discovery health snapshot. Written
+# only while discovery.inbox_enabled; the passive reader trusts nothing it
+# cannot validate.
+# --------------------------------------------------------------------------
+
+def _inbox_cfg(cfg):
+    cfg._d["discovery"]["inbox_enabled"] = True
+    return cfg
+
+
+def _work_health(**overrides):
+    health = {
+        "pending": 3, "due": 2, "evaluation_pending": 1,
+        "retrying": 2, "parked": 1, "oldest_age_s": 40.0,
+        "acked_total": 7, "expired_total": 4,
+        "capacity_refused_total": 5, "accepted_total": 9,
+        "resolved_total": 6, "refused_total": 5, "lost_total": 1,
+        "shed_total": 1, "load_error_total": 0, "policy_pending": 2,
+        "saturated": False, "optional_saturated": False,
+        "persistence_dirty": False, "persistence_error": "",
+        "load_error": "",
+    }
+    health.update(overrides)
+    return health
+
+
+def test_discovery_health_distinguishes_attempt_success_and_failure_ages(
+        cfg):
+    from memehound.diagnostics import (
+        discovery_health_rows,
+        write_discovery_health_snapshot,
+    )
+    from memehound.discovery_schedule import SourceSchedule
+
+    _inbox_cfg(cfg)
+    schedule = SourceSchedule({"gmgn-market": 300.0})
+    schedule.note_attempt("gmgn-market", 60.0)
+    schedule.note_success("gmgn-market", 60.0)
+    schedule.note_failure("gmgn-market", 90.0)
+    schedule.note_attempt("gmgn-market", 98.0)
+
+    class Work:
+        max_items = 5000
+
+        def health(self, *, now):
+            assert now == 1_000.0
+            return _work_health()
+
+    scanner = SimpleNamespace(
+        _source_schedule=schedule,
+        _discovery_now=lambda: 100.0,
+        discovery_work=Work(),
+        provider_secret="DO-NOT-PUBLISH",
+    )
+    write_discovery_health_snapshot(
+        cfg, scanner, now=1_000.0, monotonic_now=100.0)
+
+    rows = {row.name: row for row in discovery_health_rows(
+        cfg, now=1_000.0)}
+
+    source = rows["discovery gmgn-market"]
+    assert source.status == "WARN"
+    assert "due in 298s" in source.detail
+    assert "attempt 2s ago" in source.detail
+    assert "success 40s ago" in source.detail
+    assert "failure 10s ago (1)" in source.detail
+
+    inbox = rows["discovery inbox"]
+    assert inbox.status == "OK"
+    assert inbox.detail == (
+        "pending 3/5000, due 2, parked 1, retrying 2, oldest 40s; "
+        "acked 7, expired 4, shed 1, capacity-refused 5; accepted 9, "
+        "resolved 6, refused 5, lost 1, load-errors 0")
+    with open(os.path.join(cfg.data_dir, "discovery-health.json"),
+              encoding="utf-8") as fh:
+        assert "DO-NOT-PUBLISH" not in fh.read()
+
+
+def test_discovery_health_snapshot_missing_corrupt_and_stale(cfg):
+    from memehound.diagnostics import (
+        DISCOVERY_HEALTH_FILE,
+        discovery_health_rows,
+        write_discovery_health_snapshot,
+    )
+    from memehound.discovery_schedule import SourceSchedule
+
+    _inbox_cfg(cfg)
+    missing = discovery_health_rows(cfg, now=1_000.0)
+    assert [row.status for row in missing] == ["UNKNOWN"]
+    assert "missing" in missing[0].detail
+
+    os.makedirs(cfg.data_dir, exist_ok=True)
+    path = os.path.join(cfg.data_dir, DISCOVERY_HEALTH_FILE)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("{corrupt")
+    corrupt = discovery_health_rows(cfg, now=1_000.0)
+    assert [row.status for row in corrupt] == ["FAIL"]
+    assert "corrupt" in corrupt[0].detail
+
+    class Work:
+        max_items = 5000
+
+        def health(self, *, now):
+            return _work_health()
+
+    scanner = SimpleNamespace(
+        _source_schedule=SourceSchedule({"gecko-lists": 30.0}),
+        _discovery_now=lambda: 100.0,
+        discovery_work=Work(),
+    )
+    write_discovery_health_snapshot(
+        cfg, scanner, now=1_000.0, monotonic_now=100.0)
+    fresh = discovery_health_rows(cfg, now=1_010.0)
+    assert fresh[0].status == "OK"
+    stale = discovery_health_rows(cfg, now=1_000.0 + 3 * 45 + 61)
+    assert all(row.status in ("WARN", "FAIL") for row in stale)
+
+
+def test_discovery_health_snapshot_rejects_future_and_impossible_state(
+        cfg):
+    from memehound.diagnostics import (
+        DISCOVERY_HEALTH_FILE,
+        discovery_health_rows,
+    )
+
+    _inbox_cfg(cfg)
+    os.makedirs(cfg.data_dir, exist_ok=True)
+    path = os.path.join(cfg.data_dir, DISCOVERY_HEALTH_FILE)
+
+    def write(payload):
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+
+    base_inbox = _work_health()
+    base_inbox["max_items"] = 5000
+
+    # a snapshot from the future is a lie
+    write({"version": 1, "generated_at": 99_999.0, "sources": {},
+           "inbox": base_inbox})
+    assert discovery_health_rows(cfg, now=1_000.0)[0].status == "FAIL"
+
+    # more due work than pending work is impossible
+    impossible = dict(base_inbox)
+    impossible["due"] = impossible["pending"] + 1
+    write({"version": 1, "generated_at": 900.0, "sources": {},
+           "inbox": impossible})
+    assert discovery_health_rows(cfg, now=1_000.0)[0].status == "FAIL"
+
+    # parked beyond pending is impossible too (port addition)
+    impossible = dict(base_inbox)
+    impossible["parked"] = impossible["pending"] + 1
+    write({"version": 1, "generated_at": 900.0, "sources": {},
+           "inbox": impossible})
+    assert discovery_health_rows(cfg, now=1_000.0)[0].status == "FAIL"
+
+
+def test_disabled_inbox_health_ignores_dormant_snapshot(cfg):
+    from memehound.diagnostics import (
+        DISCOVERY_HEALTH_FILE,
+        discovery_health_rows,
+        write_discovery_health_snapshot,
+    )
+
+    os.makedirs(cfg.data_dir, exist_ok=True)
+    with open(os.path.join(cfg.data_dir, DISCOVERY_HEALTH_FILE), "w",
+              encoding="utf-8") as fh:
+        fh.write("{}")
+
+    # flag off: no rows read, and the writer refuses to write
+    assert discovery_health_rows(cfg, now=1_000.0) == []
+    write_discovery_health_snapshot(
+        cfg, SimpleNamespace(), now=1_000.0, monotonic_now=1.0)
+    with open(os.path.join(cfg.data_dir, DISCOVERY_HEALTH_FILE),
+              encoding="utf-8") as fh:
+        assert fh.read() == "{}"

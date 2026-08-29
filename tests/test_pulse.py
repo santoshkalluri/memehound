@@ -200,3 +200,64 @@ def test_experiments_show_only_active_evidence_era(tmp_path):
     _layout, out = render(tmp_path)
     assert "ACTIVE" in out
     assert "LEGACY" not in out
+
+
+# ---- category 1B port: daemon-authored discovery rows on the pulse page
+
+def _discovery_cfg(data_dir):
+    section = cfg(data_dir)
+    section._d["discovery"] = {"inbox_enabled": True}
+    return section
+
+
+def _diag_row(name, status, detail):
+    from memehound.diagnostics import DiagnosticRow
+    return DiagnosticRow("discovery", name, status, detail)
+
+
+def test_pulse_renders_discovery_health_without_owning_the_scanner(tmp_path):
+    rows = [
+        _diag_row("discovery gmgn-market", "WARN",
+                  "due 5s ago; attempt 10s ago; success 40s ago; "
+                  "failure 10s ago (1)"),
+        _diag_row("discovery inbox", "OK",
+                  "pending 3/5000, due 2, parked 1, retrying 2, oldest 40s; "
+                  "acked 7, expired 4, shed 0, capacity-refused 0"),
+    ]
+    console = Console(record=True, width=180, height=60)
+
+    console.print(build_pulse(
+        str(tmp_path), _discovery_cfg(tmp_path), height=60,
+        discovery_rows=rows))
+    out = console.export_text()
+
+    assert "discovery gmgn-market" in out
+    assert "success 40s ago" in out
+    assert "pending 3/5000" in out
+
+
+def test_pulse_bounds_discovery_rows_to_requested_limit(tmp_path):
+    from memehound.pulse import _sources
+    rows = [_diag_row(f"discovery source-{index}", "OK", "due now")
+            for index in range(8)]
+    console = Console(record=True, width=180, height=60)
+
+    console.print(_sources(
+        str(tmp_path), _discovery_cfg(tmp_path), max_rows=3,
+        discovery_rows=rows))
+    out = console.export_text()
+
+    assert "source-0" in out
+    assert "source-2" in out
+    assert "source-3" not in out
+
+
+def test_pulse_omits_discovery_rows_when_the_inbox_is_off(tmp_path):
+    rows = [_diag_row("discovery inbox", "OK", "pending 3/5000")]
+    console = Console(record=True, width=180, height=60)
+
+    console.print(build_pulse(
+        str(tmp_path), cfg(tmp_path), height=60, discovery_rows=rows))
+    out = console.export_text()
+
+    assert "pending 3/5000" not in out

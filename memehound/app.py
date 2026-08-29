@@ -5877,7 +5877,9 @@ async def cmd_top(app: App):
         if ui.page_key(app.page) == "pulse":
             from .pulse import build_pulse     # passive page: files only
             return build_pulse(data, app.cfg, height=console.height,
-                               health=health, service_scroll=service_scroll)
+                               health=health, service_scroll=service_scroll,
+                               discovery_rows=diag_mod
+                               .discovery_health_rows(app.cfg))
         t = trader_cache.get()                 # reparsed only when files change
         selected_mint = selected_mint_for(t)
         # The book page owns one cursor across positions and bags.
