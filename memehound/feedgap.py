@@ -563,10 +563,15 @@ class TapeGapReconciler:
             if mint_oldest is not None:
                 oldest = (mint_oldest if oldest is None
                           else min(oldest, mint_oldest))
+            if reason == "budget-exhausted":
+                # the ration aborts every REMAINING mint too — exhaustion
+                # wins the verdict over an earlier per-mint miss, or the
+                # PARTIAL is mislabeled and the operator line is skipped
+                # (validator W2, the A-then-B scenario)
+                pages_reason = reason
+                break
             if reason and not pages_reason:
                 pages_reason = reason
-            if reason == "budget-exhausted":
-                break
         if pages_reason == "budget-exhausted":
             # one operator-visible line per gap: the ration stopped the
             # replay — never only a silent PARTIAL row in the ledger

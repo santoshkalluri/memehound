@@ -902,6 +902,52 @@ def test_budget_exhaustion_logs_one_line_per_gap(tmp_path):
     assert not any("budget" in line for line in quiet)
 
 
+def test_budget_exhaustion_wins_the_verdict_over_an_earlier_miss(
+        tmp_path):
+    """Validator W2, the A-then-B scenario: mint A stops on a transient
+    tx-fetch-miss, then the ration dies on mint B. First-reason-wins
+    used to label the PARTIAL "tx-fetch-miss" and skip the operator
+    line — but the ration is what aborted every remaining mint, so
+    budget exhaustion must win the verdict AND the log gate."""
+    import asyncio
+
+    from memehound.feedgap import TapeGapReconciler
+
+    mint_a = _b58(MINT32)
+    mint_b = _b58(bytes(range(1, 33)))
+    store = store_at(tmp_path)
+    gap = store.open_gap("tape", "tape1", at=1000.0)
+    store.close_transport(gap.id, at=1060.0)
+
+    class _MissOnceRpc(_TapeRpc):
+        async def transaction(self, sig):
+            if sig == "A-IN":
+                self.fetched.append(sig)
+                return None                    # transient miss on mint A
+            return await super().transaction(sig)
+
+    rpc = _MissOnceRpc({
+        mint_a: [("A-IN", 1010, _trade_log(MINT32, 1_000_000_000, USER32)),
+                 ("A-BEFORE", 900, None)],
+        mint_b: [("B-IN", 1020, _trade_log(bytes(range(1, 33)),
+                                           2_000_000_000, USER32)),
+                 ("B-BEFORE", 900, None)],
+    })
+    said = []
+    # 3 spends: page A + tx A + page B; the ration dies before tx B
+    budget = _CountingBudget(allow=3)
+    reconciler = TapeGapReconciler(rpc, store, budget, [].append,
+                                   say=said.append)
+
+    result = asyncio.run(reconciler.recover(store.get(gap.id),
+                                            [mint_a, mint_b], now=1100.0))
+
+    assert result.state is GapState.PARTIAL
+    assert result.reason == "budget-exhausted"     # the ration ended it
+    assert sum(1 for line in said
+               if gap.id in line and "budget" in line) == 1
+
+
 def test_wallet_gap_recovered_requires_drained_retry_set(cfg, tmp_path):
     """Validator suggestion: ``wallets_behind() == []`` proves every
     behind wallet was POLLED, but a poll can defer its in-gap transaction
