@@ -11,6 +11,7 @@ import os
 import time
 
 from . import gmgn_cache, marketstructure, sources as S, tape
+from .discovery_contract import PAIR_MARKET_FIELDS, MarketObservation
 from .jupiter_priority import FREE_CANDIDATES
 from .models import Token
 from .rpc import Rpc
@@ -59,13 +60,10 @@ HOLDER_TTL = 600
 TAPE_TTL = 240
 W_SAFETY, W_MOMENTUM = 0.55, 0.45
 PAIR_MARKET_FRESH_TTL = 180
-GMGN_MARKET_FIELDS = frozenset({
-    "price_usd", "liquidity_usd", "fdv", "market_cap_usd",
-    "vol_m5", "vol_h1", "vol_h24",
-    "buys_m5", "sells_m5", "buys_h1", "sells_h1",
-    "chg_m5", "chg_m30", "chg_h1", "chg_h24",
-    "pair_created_ms", "pair_address", "dex",
-})
+# The canonical market vocabulary is the contract's, not a private copy —
+# a drifting duplicate here is how the enricher's merge quietly forked from
+# the scanner's (1C validator WARN-1).
+GMGN_MARKET_FIELDS = PAIR_MARKET_FIELDS
 
 
 def combine(tok: Token):
@@ -141,20 +139,24 @@ class Enricher:
                 tok.rug_risks = rug["risks"]
 
             ttl = float(getattr(self.cfg.gmgn, "deep_ttl_s", 600))
-            at, gmgn = self._gmgn.get(tok.mint, (0.0, {}))
+            fetched_at, gmgn = self._gmgn.get(tok.mint, (0.0, {}))
             allowed = self.gmgn_deep_allowed
             may_fetch_gmgn = allowed is None or tok.mint in allowed
-            if may_fetch_gmgn and now - at > ttl:
+            if may_fetch_gmgn and now - fetched_at > ttl:
                 gmgn = await S.gmgn_token_deep(tok.mint, self.cfg.gmgn)
-                self._gmgn[tok.mint] = (now, gmgn or {})
+                fetched_at = time.time()
+                self._gmgn[tok.mint] = (fetched_at, gmgn or {})
             pair_market_at = float(getattr(tok, "_pair_market_seen_at", 0.0)
                                    or 0.0)
             pair_market_fresh = now - pair_market_at <= PAIR_MARKET_FRESH_TTL
+            market_bearing: dict = {}
             for key, value in (gmgn or {}).items():
                 if value is None:
                     continue
-                if pair_market_fresh and key in GMGN_MARKET_FIELDS:
-                    continue
+                if key in GMGN_MARKET_FIELDS:
+                    if not pair_market_fresh:
+                        market_bearing[key] = value
+                    continue         # a fresh pair market is never rewound
                 if key in ("mint_renounced", "freeze_renounced"):
                     # authorities are CHAIN-ONLY: gmgn "renounced" during an
                     # RPC outage must never satisfy the fail-closed gates —
@@ -165,6 +167,24 @@ class Enricher:
                 elif (value or isinstance(value, bool)
                       or key in ("chg_m5", "chg_h1", "chg_h24")):
                     setattr(tok, key, value)
+            if market_bearing:
+                # Market-bearing deep fields go through the ONE merge
+                # authority (1C validator WARN-1): a deep row naming a
+                # different pool than the trusted pair merged via raw
+                # setattr here, and one poisoned enrich made the authority
+                # reject the REAL Dex pool as a downgrade. GMGN authority
+                # rules now apply — same pool (or no trusted pair) only,
+                # never pair trust — and the merge is stamped with the
+                # provider FETCH time, so a cached row re-applied later
+                # can never invent market freshness. Supporting and
+                # security fields keep the legacy path above.
+                from .scanner import apply_market_observation
+                apply_market_observation(
+                    tok,
+                    MarketObservation.build(
+                        source="gmgn-deep", received_at=fetched_at,
+                        fields=market_bearing),
+                    now=fetched_at)
             if (gmgn or {}).get("gmgn_rug_ratio") is not None:
                 # a live number arrived (possibly over an earlier cache fill):
                 # live always wins and clears the cache stamp

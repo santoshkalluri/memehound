@@ -421,6 +421,163 @@ def test_gmgn_deep_does_not_rewind_fresh_pair_market_fields(cfg, monkeypatch):
     assert tok.gmgn_signal_types == {7}
 
 
+class _EnrichRpc:
+    async def mint_info(self, _mint):
+        return None
+
+    def unavailable(self, _method):
+        return True
+
+
+def _offline_enricher(cfg, monkeypatch, gmgn_deep):
+    async def none(*_args, **_kwargs):
+        return None
+
+    async def no_trades(*_args):
+        return []
+
+    monkeypatch.setattr("memehound.safety.S.rug_summary", none)
+    monkeypatch.setattr("memehound.safety.S.gmgn_token_deep", gmgn_deep)
+    monkeypatch.setattr("memehound.safety.S.roundtrip_pct", none)
+    monkeypatch.setattr("memehound.safety.S.gecko_trades", no_trades)
+    return safety.Enricher(_EnrichRpc(), cfg)
+
+
+def _poisoned_deep():
+    async def gmgn_deep(_mint, _gcfg):
+        return {
+            "price_usd": 4.82,
+            "fdv": 4_268_907_720.0,
+            "market_cap_usd": 4_000_000_000.0,
+            "liquidity_usd": 175_856.55,
+            "pair_address": "GMGN-OTHER-POOL",
+            "dex": "raydium",
+            "gmgn_holder_count": 1234,
+        }
+    return gmgn_deep
+
+
+def test_gmgn_deep_cannot_poison_a_stale_trusted_pair(cfg, monkeypatch):
+    """1C validator WARN-1: with the pair market >180s stale, the enricher
+    merged GMGN deep market fields (pair_address and dex included) via raw
+    setattr — one poisoned enrich made the merge authority reject the REAL
+    Dex pool as a downgrade. A deep row naming a DIFFERENT pool must not
+    touch canonical market fields, and the real pool must stay mergeable."""
+    from memehound.discovery_contract import MarketObservation
+    from memehound.scanner import apply_market_observation
+
+    enricher = _offline_enricher(cfg, monkeypatch, _poisoned_deep())
+    old_seen = time.time() - 300                   # stale beyond the 180s TTL
+    tok = Token(mint="M", symbol="LIVE", price_usd=0.001, fdv=90_000.0,
+                liquidity_usd=40_000.0, pair_address="DEX-REAL",
+                dex="pumpswap", seen_at=old_seen)
+    tok._pair_market_seen_at = old_seen
+
+    asyncio.run(enricher.enrich(tok))
+
+    assert tok.pair_address == "DEX-REAL"
+    assert tok.dex == "pumpswap"
+    assert tok.price_usd == 0.001
+    assert tok.fdv == 90_000.0
+    assert tok.market_cap_usd == 0.0
+    assert tok.liquidity_usd == 40_000.0
+    assert tok.gmgn_holder_count == 1234           # supporting still flows
+    # and the REAL Dex pool still merges afterwards — no poisoned incumbent
+    result = apply_market_observation(tok, MarketObservation.build(
+        source="dex-pairs", received_at=time.time(), fields={
+            "pair_address": "DEX-REAL", "dex": "pumpswap",
+            "price_usd": 0.0011, "liquidity_usd": 41_000.0}))
+    assert result.market_applied
+    assert tok.price_usd == 0.0011
+
+
+def test_gmgn_deep_same_pool_refresh_applies_when_stale(cfg, monkeypatch):
+    """Pinned safe case: a deep row naming the SAME pool as the trusted pair
+    may refresh market fields once the pair market has gone stale."""
+    async def gmgn_deep(_mint, _gcfg):
+        return {
+            "price_usd": 0.002, "liquidity_usd": 44_000.0,
+            "pair_address": "DEX-REAL", "dex": "pumpswap",
+            "gmgn_holder_count": 55,
+        }
+
+    enricher = _offline_enricher(cfg, monkeypatch, gmgn_deep)
+    old_seen = time.time() - 300
+    tok = Token(mint="M", price_usd=0.001, liquidity_usd=40_000.0,
+                pair_address="DEX-REAL", dex="pumpswap", seen_at=old_seen)
+    tok._pair_market_seen_at = old_seen
+
+    asyncio.run(enricher.enrich(tok))
+
+    assert tok.price_usd == 0.002
+    assert tok.liquidity_usd == 44_000.0
+    assert tok.pair_address == "DEX-REAL"
+    assert tok.seen_at > old_seen                  # genuine same-pool market
+    assert tok._pair_market_seen_at == old_seen    # but never pair trust
+
+
+def test_gmgn_deep_may_establish_market_without_a_trusted_pair(
+        cfg, monkeypatch):
+    """Pinned safe case: a coin with no trusted pair market (no Dex row yet)
+    still takes GMGN deep market fields — outage insurance unchanged."""
+    enricher = _offline_enricher(cfg, monkeypatch, _poisoned_deep())
+    tok = Token(mint="M")
+
+    asyncio.run(enricher.enrich(tok))
+
+    assert tok.pair_address == "GMGN-OTHER-POOL"
+    assert tok.price_usd == 4.82
+    assert tok.gmgn_holder_count == 1234
+    assert tok.seen_at > 0                         # anchored market evidence
+    assert float(getattr(tok, "_pair_market_seen_at", 0.0) or 0.0) == 0.0
+
+
+def test_gmgn_deep_cached_row_cannot_invent_freshness(cfg, monkeypatch):
+    """A cached deep row re-applied on a later enrich carries its FETCH
+    time: it may re-assert field values but never advance market freshness
+    past the moment the provider actually answered."""
+    async def never_called(_mint, _gcfg):
+        raise AssertionError("cache must serve this enrich")
+
+    enricher = _offline_enricher(cfg, monkeypatch, never_called)
+    now = time.time()
+    fetched_at = now - 500
+    enricher._gmgn["M"] = (fetched_at, {
+        "price_usd": 0.002, "liquidity_usd": 44_000.0,
+        "pair_address": "DEX-REAL", "dex": "pumpswap",
+    })
+    seen = now - 400                               # newer than the fetch
+    tok = Token(mint="M", price_usd=0.001, liquidity_usd=40_000.0,
+                pair_address="DEX-REAL", dex="pumpswap", seen_at=seen)
+    tok._pair_market_seen_at = seen
+
+    asyncio.run(enricher.enrich(tok))
+
+    assert tok.price_usd == 0.002                  # values still re-apply
+    assert tok.seen_at == seen                     # freshness did not move
+
+
+def test_no_market_attribute_writes_hide_in_safety_module():
+    """AST tripwire (WARN-1 extension): safety.py may not assign canonical
+    pair-market attributes directly — market-bearing fields reach a token
+    only through the merge authority."""
+    import ast as ast_mod
+
+    import memehound.safety as safety_module
+    from memehound.discovery_contract import PAIR_MARKET_FIELDS
+
+    with open(safety_module.__file__, encoding="utf-8") as fh:
+        tree = ast_mod.parse(fh.read())
+    offenders = [
+        f"{node.attr}:{node.lineno}"
+        for node in ast_mod.walk(tree)
+        if isinstance(node, ast_mod.Attribute)
+        and isinstance(node.ctx, ast_mod.Store)
+        and node.attr in PAIR_MARKET_FIELDS
+    ]
+    assert not offenders, offenders
+
+
 def test_scanner_keeps_dex_market_cap_after_gmgn_deep(cfg, monkeypatch):
     class Rpc:
         async def mint_info(self, _mint):

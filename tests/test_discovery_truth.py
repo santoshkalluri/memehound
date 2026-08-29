@@ -965,15 +965,18 @@ def test_supporting_whitelist_drops_are_recorded_and_counted():
 
 def test_freshness_writes_live_only_in_the_merge_authority():
     """AST tripwire: every ``seen_at``/``_pair_market_seen_at`` attribute
-    write in scanner.py and sources.py must live inside one of the named
-    authority functions. A new direct write anywhere else is exactly how a
-    consolidation quietly regresses."""
+    write in scanner.py, sources.py and safety.py must live inside one of
+    the named authority functions. A new direct write anywhere else is
+    exactly how a consolidation quietly regresses. safety.py joined the
+    watch after the 1C validator's WARN-1: the enricher merged GMGN deep
+    market fields outside the authority."""
+    import memehound.safety as safety_module
     import memehound.scanner as scanner_module
     import memehound.sources as sources_module
 
     allowed = {"apply_market_observation", "_sync_seen_from_pair_market"}
     offenders = []
-    for module in (scanner_module, sources_module):
+    for module in (scanner_module, sources_module, safety_module):
         with open(module.__file__, encoding="utf-8") as fh:
             tree = ast.parse(fh.read())
         stack: list[str] = []
