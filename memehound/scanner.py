@@ -423,11 +423,16 @@ class Scanner:
                     continue
                 if (isinstance(mint, str) and mint and sources
                         and 0 <= now - claimed_at <= PRUNE_AFTER_S):
-                    self._discovery_claims[mint] = {
-                        "sources": sources, "claimed_at": claimed_at}
+                    restored = {"sources": sources,
+                                "claimed_at": claimed_at}
+                    if row.get("deferred"):
+                        restored["deferred"] = True   # parked (FIX-5)
+                    self._discovery_claims[mint] = restored
         except (OSError, ValueError, TypeError, AttributeError):
             pass
         for row in self._discovery_claims.values():
+            if row.get("deferred"):
+                continue                    # parked rows never counted
             for source in row["sources"]:
                 self._claims_by_source[source] = \
                     self._claims_by_source.get(source, 0) + 1
@@ -499,61 +504,21 @@ class Scanner:
         row = self._discovery_claims.pop(mint, None)
         if row is None:
             return None
-        for source in row["sources"]:
-            count = self._claims_by_source.get(source, 0) - 1
-            if count > 0:
-                self._claims_by_source[source] = count
-            else:
-                self._claims_by_source.pop(source, None)
+        if not row.get("deferred"):        # parked rows never counted
+            for source in row["sources"]:
+                count = self._claims_by_source.get(source, 0) - 1
+                if count > 0:
+                    self._claims_by_source[source] = count
+                else:
+                    self._claims_by_source.pop(source, None)
         self._claims_dirty = True
         return row
 
-    def _admit_new_claim(self, mint: str, src: str, now: float) -> bool:
-        """Admission for a NEW claim slot (adding a source to an existing
-        mint is a normal merge and never charged here).
-
-        Enforcement off: the legacy bound — full registry drops the
-        nomination, audited. Enforcement on (category 1E): a per-source
-        cap stops any one feed from consuming the registry; durable
-        obligations keep a reserve reconstructible rows may not enter;
-        and when the registry is genuinely full a durable nomination may
-        shed the oldest reconstructible row (logged — silent shed is the
-        house's named disease) but never another durable. Refusals are
-        audited; provider polling continues either way."""
-        if not self.fairness_enabled:
-            if len(self._discovery_claims) >= DISCOVERY_CLAIM_MAX:
-                self.audit.write(
-                    "radar", "discovery-claim", mint=mint,
-                    decision="drop", reason="claim-registry-full",
-                    evidence={"source": src,
-                              "limit": DISCOVERY_CLAIM_MAX},
-                )
-                return False
-            return True
-        lane = fairness.classify_lane({src})
-        if (self.source_claim_max
-                and self._claims_by_source.get(src, 0)
-                >= self.source_claim_max):
-            self.fairness_ledger.count(lane, "refused")
-            self.audit.write(
-                "radar", "discovery-claim", mint=mint,
-                decision="refuse", reason="source-cap",
-                evidence={"source": src, "cap": self.source_claim_max},
-            )
-            return False
-        total = len(self._discovery_claims)
-        if fairness.is_reconstructible_source(src):
-            ceiling = max(0, DISCOVERY_CLAIM_MAX - self.durable_reserve)
-            if total >= ceiling:
-                self.fairness_ledger.count(lane, "refused")
-                self.audit.write(
-                    "radar", "discovery-claim", mint=mint,
-                    decision="refuse", reason="durable-reserve",
-                    evidence={"source": src, "ceiling": ceiling},
-                )
-                return False
-            return True
-        if total < DISCOVERY_CLAIM_MAX:
+    def _durable_capacity_admit(self, mint: str, src: str, lane,
+                                now: float) -> bool:
+        """Registry-capacity half of durable admission: room, or shed the
+        oldest reconstructible above the floor — never another durable."""
+        if len(self._discovery_claims) < DISCOVERY_CLAIM_MAX:
             return True
         victims = sorted(
             (row["claimed_at"], victim_mint)
@@ -582,13 +547,79 @@ class Scanner:
         )
         return True
 
+    def _admit_new_claim(self, mint: str, src: str, now: float) -> str:
+        """Admission verdict for a NEW claim slot: ``admit`` | ``defer``
+        | ``refuse`` (adding a source to an existing mint is a normal
+        merge and never charged here).
+
+        Enforcement off: the legacy bound — full registry drops the
+        nomination, audited. Enforcement on (category 1E): a per-source
+        cap applies SCHEDULING PRESSURE, never destruction (audit
+        FIX-5): a capped RECONSTRUCTIBLE row refuses outright — its
+        source re-emits it next poll — but a capped DURABLE one-shot
+        (drain-once callbacks, 6h emit dedupe upstream) parks as a
+        deferred claim: durable on disk, exempt from examination, and
+        re-admitted as the source's active count drains. Durable
+        obligations keep a reserve reconstructible rows may not enter;
+        at a genuinely full registry a durable may shed the oldest
+        reconstructible (logged) but never another durable. Refusals
+        are audited; provider polling continues either way."""
+        if not self.fairness_enabled:
+            if len(self._discovery_claims) >= DISCOVERY_CLAIM_MAX:
+                self.audit.write(
+                    "radar", "discovery-claim", mint=mint,
+                    decision="drop", reason="claim-registry-full",
+                    evidence={"source": src,
+                              "limit": DISCOVERY_CLAIM_MAX},
+                )
+                return "refuse"
+            return "admit"
+        lane = fairness.classify_lane({src})
+        reconstructible = fairness.is_reconstructible_source(src)
+        capped = bool(self.source_claim_max
+                      and self._claims_by_source.get(src, 0)
+                      >= self.source_claim_max)
+        if capped and reconstructible:
+            self.fairness_ledger.count(lane, "refused")
+            self.audit.write(
+                "radar", "discovery-claim", mint=mint,
+                decision="refuse", reason="source-cap",
+                evidence={"source": src, "cap": self.source_claim_max},
+            )
+            return "refuse"
+        if reconstructible:
+            ceiling = max(0, DISCOVERY_CLAIM_MAX - self.durable_reserve)
+            if len(self._discovery_claims) >= ceiling:
+                self.fairness_ledger.count(lane, "refused")
+                self.audit.write(
+                    "radar", "discovery-claim", mint=mint,
+                    decision="refuse", reason="durable-reserve",
+                    evidence={"source": src, "ceiling": ceiling},
+                )
+                return "refuse"
+            return "admit"
+        if not self._durable_capacity_admit(mint, src, lane, now):
+            return "refuse"
+        if capped:
+            self.fairness_ledger.count(lane, "deferred")
+            self.audit.write(
+                "radar", "discovery-claim", mint=mint,
+                decision="defer", reason="source-cap-park",
+                evidence={"source": src, "cap": self.source_claim_max},
+            )
+            return "defer"
+        return "admit"
+
     def _save_discovery_claims(self) -> None:
         if not self._claims_dirty:
             return
         try:
             payload = {
-                mint: {"sources": sorted(row["sources"]),
-                       "claimed_at": row["claimed_at"]}
+                mint: ({"sources": sorted(row["sources"]),
+                        "claimed_at": row["claimed_at"],
+                        "deferred": True} if row.get("deferred")
+                       else {"sources": sorted(row["sources"]),
+                             "claimed_at": row["claimed_at"]})
                 for mint, row in self._discovery_claims.items()
             }
             temporary = self._claims_path + ".tmp"
@@ -625,7 +656,35 @@ class Scanner:
                           "age_s": round(now - claim["claimed_at"], 1)},
             )
 
+        # parked one-shots re-admit as their source's active count drains
+        # (FIX-5): oldest first, each scan, before the merge below — and
+        # with enforcement off there is no cap, so everything activates
+        for at_mint in sorted(
+                (claim["claimed_at"], mint) for mint, claim
+                in self._discovery_claims.items() if claim.get("deferred")):
+            mint = at_mint[1]
+            claim = self._discovery_claims[mint]
+            if (self.fairness_enabled and self.source_claim_max
+                    and not any(
+                        self._claims_by_source.get(source, 0)
+                        < self.source_claim_max
+                        for source in claim["sources"])):
+                continue                      # still parked under pressure
+            claim.pop("deferred", None)
+            for source in claim["sources"]:
+                self._claims_by_source[source] = \
+                    self._claims_by_source.get(source, 0) + 1
+            self._claims_dirty = True
+            self.audit.write(
+                "radar", "discovery-claim", mint=mint,
+                decision="admit", reason="source-cap-drained",
+                evidence={"sources": sorted(claim["sources"]),
+                          "parked_s": round(now - claim["claimed_at"], 1)},
+            )
+
         for mint, claim in self._discovery_claims.items():
+            if claim.get("deferred"):
+                continue                      # parked: owed, not offered
             found.setdefault(mint, set()).update(claim["sources"])
 
         def claim(mint, src):
@@ -635,17 +694,23 @@ class Scanner:
                 return
             pending = self._discovery_claims.get(mint)
             if pending is None:
-                if not self._admit_new_claim(mint, src, now):
+                verdict = self._admit_new_claim(mint, src, now)
+                if verdict == "refuse":
                     return
                 pending = {"sources": set(), "claimed_at": now}
+                if verdict == "defer":
+                    pending["deferred"] = True
                 self._discovery_claims[mint] = pending
                 self._claims_dirty = True
             before = len(pending["sources"])
             pending["sources"].add(src)
             if len(pending["sources"]) != before:
                 self._claims_dirty = True
-                self._claims_by_source[src] = \
-                    self._claims_by_source.get(src, 0) + 1
+                if not pending.get("deferred"):
+                    self._claims_by_source[src] = \
+                        self._claims_by_source.get(src, 0) + 1
+            if pending.get("deferred"):
+                return             # parked (FIX-5): owed, not offered yet
             add(mint, src)
 
         for m in profiles:

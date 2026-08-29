@@ -904,3 +904,76 @@ def test_admission_policy_stays_legacy_with_enforcement_off(
     assert dropped and dropped[0]["reason"] == "claim-registry-full"
     assert not any(r.get("decision") in ("shed", "refuse")
                    for r in audit.rows)
+
+
+def test_source_capped_one_shot_is_parked_not_destroyed(
+        cfg, monkeypatch, tmp_path):
+    """Audit FIX-5 (worst): the nominating callback is drain-once with a
+    6h emit dedupe upstream — a source-cap REFUSAL therefore destroyed
+    the one-shot (gone from queue, memory and disk), the exact
+    drain-then-lose disease the 1C claims ledger fixed. A capped durable
+    must park (deferred, exempt from examination), survive restart, and
+    activate once the source's active count drains."""
+    cfg._d["data_dir"] = str(tmp_path / "data")
+    fair(cfg, source_claim_max=2)
+    requests = []
+    serve = {"market": False}
+
+    async def pairs(mints):
+        requests.append(sorted(mints))
+        if serve["market"]:
+            return {m: market_row(m) for m in mints}
+        return {}
+
+    audit = AuditSpy()
+    scanner = scanner_with_offline_sources(cfg, monkeypatch, pairs, audit)
+    _nominator(scanner, [("M1", "x-wave"), ("M2", "x-wave")])
+    run(scanner.scan())                            # two ACTIVE x-wave claims
+    assert scanner._claims_by_source.get("x-wave") == 2
+
+    _nominator(scanner, [("M3", "x-wave")])        # the drained one-shot
+    run(scanner.scan())
+
+    claim = scanner._discovery_claims.get("M3")
+    assert claim is not None                       # SURVIVED, durably
+    assert claim.get("deferred") is True
+    assert "M3" not in requests[-1]                # parked: not examined
+    assert scanner._claims_by_source.get("x-wave") == 2   # cap intact
+    parked = [r for r in audit.rows if r.get("decision") == "defer"
+              and r.get("mint") == "M3"]
+    assert parked and parked[0]["reason"] == "source-cap-park"
+
+    # restart: the parked obligation is on disk, not in a process's RAM
+    restarted = scanner_with_offline_sources(cfg, monkeypatch, pairs, audit)
+    again = restarted._discovery_claims.get("M3")
+    assert again is not None and again.get("deferred") is True
+    assert restarted._claims_by_source.get("x-wave") == 2  # actives only
+
+    # the active claims examine and ack; the drained cap re-admits M3
+    serve["market"] = True
+    run(restarted.scan())                          # M1/M2 examined + acked
+    assert "M3" not in requests[-1]                # activation is next scan
+    run(restarted.scan())
+    assert "M3" in requests[-1]                    # examined at last
+    assert not restarted._discovery_claims.get("M3", {}).get("deferred")
+    admitted = [r for r in audit.rows if r.get("decision") == "admit"
+                and r.get("mint") == "M3"]
+    assert admitted and admitted[0]["reason"] == "source-cap-drained"
+
+
+def test_source_capped_reconstructible_still_refuses_outright(
+        cfg, monkeypatch):
+    """FIX-5 boundary: parking is for one-shot obligations only — a
+    ranked-list row at the cap still refuses (its source re-emits it on
+    the very next poll; nothing is lost)."""
+    fair(cfg, source_claim_max=1)
+    audit = AuditSpy()
+    scanner = scanner_with_offline_sources(cfg, monkeypatch, _no_pairs,
+                                           audit)
+    _nominator(scanner, [("F1", "fomo:trending"), ("F2", "fomo:trending")])
+    run(scanner.scan())
+    assert "F1" in scanner._discovery_claims
+    assert "F2" not in scanner._discovery_claims   # refused, not parked
+    refused = [r for r in audit.rows if r.get("decision") == "refuse"
+               and r.get("mint") == "F2"]
+    assert refused and refused[0]["reason"] == "source-cap"
