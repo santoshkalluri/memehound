@@ -517,6 +517,43 @@ def _gap_line(data_dir: str) -> tuple[str, str]:
             f" (total {total_irrecoverable})", "dim")
 
 
+def _fairness_line(data_dir: str) -> tuple[str, str]:
+    """One line of discovery-fairness truth (category 1E) from the
+    scanner's snapshot file. Yellow names every nonempty lane whose
+    oldest wait exceeds its calculated service bound — a starving lane
+    is never a quiet lane. Shadow mode is labelled: projections are not
+    enforcement. No file, no claims ("" hides the line)."""
+    payload = _json(os.path.join(data_dir, "discovery-fairness.json"), None)
+    if not isinstance(payload, dict):
+        return "", "dim"
+    lanes = payload.get("lanes")
+    if not isinstance(lanes, dict):
+        return "", "dim"
+    mode = "enforced" if payload.get("enforced") else "shadow"
+    starving = []
+    queued = selected = deferred = shed = 0
+    for name, row in lanes.items():
+        if not isinstance(row, dict):
+            continue
+        try:
+            queued += int(row.get("queued") or 0)
+            selected += int(row.get("selected") or 0)
+            deferred += int(row.get("deferred") or 0)
+            shed += int(row.get("shed") or 0)
+            wait = row.get("oldest_wait_s")
+            bound = row.get("service_bound_s")
+            if (row.get("queued") and wait is not None and bound
+                    and float(wait) > float(bound)):
+                starving.append(str(name))
+        except (TypeError, ValueError):
+            continue
+    if starving:
+        return (f"fairness({mode}): {', '.join(sorted(starving))} past "
+                f"service bound", "yellow")
+    return (f"fairness({mode}): {queued} queued · {selected} served · "
+            f"{deferred} deferred · {shed} shed", "dim")
+
+
 def _sources(data_dir: str, cfg, max_rows: int = 12) -> Panel:
     from .feedhealth import age_fmt, source_rows, worst_state
     gcfg = getattr(cfg, "gmgn", None)
@@ -545,6 +582,9 @@ def _sources(data_dir: str, cfg, max_rows: int = 12) -> Panel:
     gap_text, gap_style = _gap_line(data_dir)
     if gap_text:
         body.append(Text(gap_text, style=gap_style))
+    fair_text, fair_style = _fairness_line(data_dir)
+    if fair_text:
+        body.append(Text(fair_text, style=fair_style))
     body.append(Text(gate_text, style=gate_style))
     return Panel(Group(*body),
                  box=box.ROUNDED,

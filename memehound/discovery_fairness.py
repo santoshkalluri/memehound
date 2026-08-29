@@ -294,6 +294,33 @@ class FairDiscoverySelector:
         total = sum(max(0, int(self.weights.get(l, 0))) for l in lanes)
         return max(1, math.ceil(total / weight))
 
+    def service_bound_s(self, lane: DiscoveryLane, scan_interval_s: float,
+                        slack_scans: int = 10) -> float:
+        """Deterministic ALERTING bound (telemetry, never a gate): the
+        time for age promotion to lift a row as high as its thresholds
+        allow, plus ``slack_scans`` service rounds at the reached lane's
+        worst-case pick interval. A nonempty lane whose oldest wait
+        exceeds this is starving and the pulse says so."""
+        import math
+        reached = lane
+        promote = 0.0
+        if lane in PROMOTION_LADDER:
+            index = PROMOTION_LADDER.index(lane)
+            while index < len(PROMOTION_LADDER) - 1:
+                threshold = float(
+                    self.promote_after_s.get(PROMOTION_LADDER[index])
+                    or 0.0)
+                if threshold <= 0:
+                    break
+                promote += threshold
+                index += 1
+            reached = PROMOTION_LADDER[index]
+        total = sum(max(0, int(w)) for w in self.weights.values())
+        weight = max(1, int(self.weights.get(reached, 1)))
+        return promote + (math.ceil(total / weight)
+                          * max(1.0, float(scan_interval_s))
+                          * max(1, int(slack_scans)))
+
     def select(self, rows, budget: int, now: float
                ) -> tuple[DiscoveryWorkRow, ...]:
         budget = max(0, int(budget))

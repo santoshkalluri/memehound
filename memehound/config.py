@@ -886,6 +886,49 @@ DEFAULTS = {
         "held_pool_refresh": False,      # held positions + subscribed fast
                                 # bags re-mark right after a pool gap
     },
+    "discovery": {              # category 1E discovery capacity & fairness.
+                                # The selector sits ABOVE the durable inbox
+                                # and decides WHO is served next — never
+                                # what gates apply after. Lane truth lands
+                                # in data/discovery-fairness.json every
+                                # scan (shadow projections included), so
+                                # 24h of comparison exists BEFORE anyone
+                                # flips the one flag below. No setting
+                                # here can increase provider calls: the
+                                # first deployment only redistributes the
+                                # existing pair batch and the existing
+                                # enrich_top_n seats.
+        "fairness_enabled": False,  # THE enforcement flag; rollback is
+                                # this one flag back to false
+        "pair_batch": 400,          # mints served pair resolution per scan
+                                # under enforcement (>= any normal found
+                                # set; a flood defers, never drops)
+        "retry_after_s": 90,        # a claim unacked this long is a retry
+        "weights": {                # deficit round-robin shares (plan
+                                # 4/4/3/3/1/1); 0 disables a lane
+            "held-or-wallet": 4,
+            "fresh-event": 4,
+            "social-curated": 3,
+            "retry": 3,
+            "reexamine": 1,
+            "background": 1,
+        },
+        "promote_after_s": {        # age promotion: one lane up per
+                                # crossed threshold, capped below
+                                # held/wallet authority; 0 stops a rung
+            "background": 600,
+            "reexamine": 480,
+            "retry": 360,
+            "social-curated": 300,
+        },
+        "source_claim_max": 500,    # per-source claim slots (fomo-flood
+                                # door: one feed can never fill the inbox)
+        "durable_reserve": 500,     # claim slots list rows may not enter
+        "reconstructible_reserve": 250,  # shed floor: durables stop
+                                # displacing list rows at this count
+        "pulse_slack_scans": 10,    # service-bound slack for the pulse's
+                                # starvation warning (telemetry only)
+    },
     "fees": {
         "priority_estimate": False, # record Helius getPriorityFeeEstimate
                                     # (recommended) on each paper fill —

@@ -873,3 +873,130 @@ def test_strategies_run_every_wakeup_with_enforcement_off(cfg, monkeypatch):
     asyncio.run(app.scan_cycle())
     asyncio.run(app.scan_cycle())
     assert app.calls.count(("fresh-green", "GREEN")) == 2
+
+
+# ------------------ Task 6: telemetry, scale gates, adversarial cases
+
+
+def test_scan_writes_the_fairness_snapshot_for_the_passive_pulse(
+        cfg, monkeypatch):
+    """Every scan lands the lane truth in a file the passive pulse can
+    read — shadow mode included, so the owner can compare projections for
+    24h before flipping the one enforcement flag."""
+    import json
+    import os
+    import time
+
+    async def pairs(_mints):
+        return {}
+
+    # shadow first: no discovery config at all
+    scanner = _offline_scanner(cfg, monkeypatch, pairs)
+    now = time.time()
+    scanner._discovery_claims["RT0"] = {
+        "sources": {"x-wave"}, "claimed_at": now - 600.0}
+    _run(scanner.scan())
+    path = os.path.join(cfg.data_dir, "discovery-fairness.json")
+    with open(path, encoding="utf-8") as fh:
+        payload = json.load(fh)
+    assert payload["enforced"] is False
+    assert payload["lanes"]["retry"]["queued"] == 1
+    assert payload["lanes"]["retry"]["service_bound_s"] > 0
+    for lane_row in payload["lanes"].values():
+        for key in ("queued", "due", "selected", "deferred", "refused",
+                    "shed", "acknowledged", "oldest_wait_s",
+                    "delay_p50_s", "delay_p95_s", "service_bound_s"):
+            assert key in lane_row
+
+    # enforced: the same file says so and carries the seat split
+    _fair_cfg(cfg, pair_batch=5)
+    enforced = _offline_scanner(cfg, monkeypatch, pairs)
+    enforced._discovery_claims["RT0"] = {
+        "sources": {"x-wave"}, "claimed_at": now - 600.0}
+    _run(enforced.scan())
+    with open(path, encoding="utf-8") as fh:
+        payload = json.load(fh)
+    assert payload["enforced"] is True
+    assert "seat_lanes" in payload and "changed" in payload
+
+
+def test_disabled_lane_is_refused_service_without_wedging():
+    """Adversarial: a lane weighted to zero is OFF — its rows are never
+    selected, other lanes are unaffected, selection terminates."""
+    from memehound.discovery_fairness import FairDiscoverySelector
+
+    sel = FairDiscoverySelector(
+        weights={DiscoveryLane.BACKGROUND: 0}, promote_after_s={})
+    rows = [_row(f"B{i}", DiscoveryLane.BACKGROUND, 100.0 + i)
+            for i in range(5)]
+    rows += [_row(f"R{i}", DiscoveryLane.RETRY, 100.0 + i)
+             for i in range(3)]
+    picked = sel.select(rows, budget=10, now=1000.0)
+    assert [r.mint for r in picked] == ["R0", "R1", "R2"]
+    # every lane disabled: nothing selected, no hang
+    dark = FairDiscoverySelector(
+        weights={lane: 0 for lane in DiscoveryLane}, promote_after_s={})
+    assert dark.select(rows, budget=10, now=1000.0) == ()
+
+
+def test_retry_storm_cannot_shut_out_other_lanes():
+    """Adversarial: five thousand due retries still leave fresh/social
+    their weighted shares inside one batch."""
+    sel = _selector(promote_after_s={})
+    rows = [_row(f"R{i}", DiscoveryLane.RETRY, 100.0 + i)
+            for i in range(5000)]
+    rows += [_row(f"F{i}", DiscoveryLane.FRESH_EVENT, 200.0 + i)
+             for i in range(10)]
+    rows += [_row(f"S{i}", DiscoveryLane.SOCIAL_CURATED, 200.0 + i)
+             for i in range(10)]
+    picked = sel.select(rows, budget=20, now=1000.0)
+    lanes = [r.lane for r in picked]
+    assert lanes.count(DiscoveryLane.FRESH_EVENT) >= 6
+    assert lanes.count(DiscoveryLane.SOCIAL_CURATED) >= 5
+    assert lanes.count(DiscoveryLane.RETRY) >= 5
+
+
+def test_fomo_flood_takes_no_more_than_its_lane_share_across_rounds():
+    """Owner acceptance (per-lane flood): a noisy ranked-list source —
+    fomo:* included — classifies background and cannot take more than the
+    background share of any round, while age promotion still rescues its
+    oldest row eventually."""
+    sel = _selector()
+    flood_share = []
+    for round_index in range(5):
+        rows = [_row(f"FOMO-{round_index}-{i}", DiscoveryLane.BACKGROUND,
+                     990.0, key=(i,)) for i in range(300)]
+        rows += [_row(f"H{round_index}", DiscoveryLane.HELD_OR_WALLET,
+                      900.0)]
+        rows += [_row(f"F{round_index}-{i}", DiscoveryLane.FRESH_EVENT,
+                      900.0 + i) for i in range(6)]
+        rows += [_row(f"R{round_index}-{i}", DiscoveryLane.RETRY,
+                      900.0 + i) for i in range(6)]
+        picked = sel.select(rows, budget=12, now=1000.0)
+        fomo = sum(1 for r in picked if r.mint.startswith("FOMO"))
+        flood_share.append(fomo)
+        assert fomo <= 2                          # weight 1 of 12 active
+    assert sum(flood_share) >= 1                  # served, just bounded
+    # age promotion rescues the flood's OLDEST row ahead of the rest
+    sel2 = _selector()
+    rows = [_row(f"NEW{i}", DiscoveryLane.BACKGROUND, 995.0, key=(i,))
+            for i in range(100)]
+    rows.append(_row("OLDEST", DiscoveryLane.BACKGROUND, 1.0))
+    picked = sel2.select(rows, budget=3, now=1000.0)
+    assert "OLDEST" in {r.mint for r in picked}
+
+
+def test_endless_held_arrivals_cannot_starve_the_rest_across_rounds():
+    """Adversarial: brand-new held work arriving every round still cannot
+    monopolize — carried credits keep the other lanes on schedule."""
+    sel = _selector(promote_after_s={})
+    served_other = 0
+    for round_index in range(10):
+        rows = [_row(f"H{round_index}-{i}", DiscoveryLane.HELD_OR_WALLET,
+                     100.0 + i) for i in range(50)]
+        rows += [_row(f"B{round_index}", DiscoveryLane.BACKGROUND, 50.0)]
+        rows += [_row(f"F{round_index}", DiscoveryLane.FRESH_EVENT, 60.0)]
+        picked = sel.select(rows, budget=4, now=1000.0)
+        served_other += sum(1 for r in picked
+                            if r.lane is not DiscoveryLane.HELD_OR_WALLET)
+    assert served_other >= 15                     # ~half the slots over time

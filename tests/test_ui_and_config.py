@@ -3738,3 +3738,62 @@ def test_pulse_gap_line_reads_the_ledger_file(tmp_path):
     store.mark_irrecoverable(second.id, reason="x")
     text, _style = _gap_line(str(tmp_path))
     assert "irrecoverable 1" in text
+
+
+def test_discovery_fairness_defaults_off_with_bounded_shares():
+    """Category 1E: ONE default-off enforcement flag (rollback = this
+    flag), plan weights, promotion ages and reserves — and no setting
+    that can silently increase provider calls."""
+    cfg = config.load("nonexistent.yaml")
+    d = cfg.discovery
+    assert d.fairness_enabled is False
+    assert d.pair_batch > 0
+    assert d.retry_after_s > 0
+    assert d.source_claim_max > 0
+    assert d.durable_reserve > 0
+    assert d.reconstructible_reserve > 0
+    assert d.pulse_slack_scans > 0
+    weights = d.weights.as_dict()
+    assert weights == {"held-or-wallet": 4, "fresh-event": 4,
+                       "social-curated": 3, "retry": 3,
+                       "reexamine": 1, "background": 1}
+    promote = d.promote_after_s.as_dict()
+    assert set(promote) == {"background", "reexamine", "retry",
+                            "social-curated"}
+    assert all(v > 0 for v in promote.values())
+
+
+def test_pulse_fairness_line_reads_the_snapshot_file(tmp_path):
+    import json
+
+    from memehound.pulse import _fairness_line
+
+    # no snapshot yet: no claims
+    text, _style = _fairness_line(str(tmp_path))
+    assert text == ""
+
+    healthy = {
+        "v": 1, "enforced": False,
+        "lanes": {"background": {
+            "queued": 40, "oldest_wait_s": 90.0,
+            "service_bound_s": 2000.0, "selected": 400, "deferred": 30,
+            "shed": 0}},
+    }
+    (tmp_path / "discovery-fairness.json").write_text(json.dumps(healthy))
+    text, style = _fairness_line(str(tmp_path))
+    assert "shadow" in text and style == "dim"
+
+    starving = {
+        "v": 1, "enforced": True,
+        "lanes": {"retry": {
+            "queued": 12, "oldest_wait_s": 5000.0,
+            "service_bound_s": 2000.0, "selected": 4, "deferred": 90,
+            "shed": 0}},
+    }
+    (tmp_path / "discovery-fairness.json").write_text(json.dumps(starving))
+    text, style = _fairness_line(str(tmp_path))
+    assert "retry" in text and style == "yellow"
+
+    (tmp_path / "discovery-fairness.json").write_text("{corrupt")
+    text, _style = _fairness_line(str(tmp_path))
+    assert text == ""                             # corrupt state: no claims

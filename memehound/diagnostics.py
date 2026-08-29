@@ -304,6 +304,51 @@ def _feed_gap_rows(cfg, app, now: float) -> list[DiagnosticRow]:
     return rows
 
 
+def _fairness_row(cfg, now: float) -> DiagnosticRow | None:
+    """Discovery-fairness truth (category 1E) from the scanner's snapshot
+    file. WARN whenever a nonempty lane's oldest wait exceeds its
+    calculated service bound; shadow projections are labelled as such. No
+    file, no claims — this row never invents health."""
+    payload = _feed_gap_payload(
+        os.path.join(cfg.data_dir, "discovery-fairness.json"))
+    if not isinstance(payload, dict):
+        return None
+    lanes = payload.get("lanes")
+    if not isinstance(lanes, dict):
+        return None
+    mode = "enforced" if payload.get("enforced") else "shadow"
+    queued = deferred = refused = shed = 0
+    starving: list[str] = []
+    slowest = None
+    for name, row in lanes.items():
+        if not isinstance(row, dict):
+            continue
+        try:
+            queued += int(row.get("queued") or 0)
+            deferred += int(row.get("deferred") or 0)
+            refused += int(row.get("refused") or 0)
+            shed += int(row.get("shed") or 0)
+            wait = row.get("oldest_wait_s")
+            bound = row.get("service_bound_s")
+            if row.get("queued") and wait is not None:
+                if slowest is None or float(wait) > slowest[1]:
+                    slowest = (str(name), float(wait),
+                               float(bound) if bound else None)
+                if bound and float(wait) > float(bound):
+                    starving.append(str(name))
+        except (TypeError, ValueError):
+            continue
+    detail = (f"{mode} · queued {queued} · deferred {deferred} · "
+              f"refused {refused} · shed {shed}")
+    if slowest is not None:
+        bound_text = (f"/{slowest[2]:.0f}s bound"
+                      if slowest[2] is not None else "")
+        detail += (f" · slowest {slowest[0]} {slowest[1]:.0f}s"
+                   f"{bound_text}")
+    status = "WARN" if starving else "OK"
+    return DiagnosticRow("runtime", "discovery fairness", status, detail)
+
+
 def passive_snapshot(cfg, app, radar_meta: dict | None, *,
                      now: float | None = None,
                      active_rows: list[DiagnosticRow] | None = None,
@@ -403,6 +448,12 @@ def passive_snapshot(cfg, app, radar_meta: dict | None, *,
 
     # live-feed gap truth (category 1D): the durable ledger + shard health
     rows.extend(_feed_gap_rows(cfg, app, now))
+
+    # discovery-fairness truth (category 1E): lane backlog/service from
+    # the scanner's snapshot file, shadow projections included
+    fairness_row = _fairness_row(cfg, now)
+    if fairness_row is not None:
+        rows.append(fairness_row)
 
     if active_rows:
         rows.extend(active_rows)

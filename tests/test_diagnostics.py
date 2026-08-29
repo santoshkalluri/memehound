@@ -284,3 +284,45 @@ def test_passive_snapshot_shard_row_shows_dead_shard_and_cursor_age(cfg):
     assert "helius-tape ✓" in row.detail
     assert "cursors 5" in row.detail
     assert "failed 1" in row.detail
+
+
+def test_passive_snapshot_reports_discovery_fairness_truth(cfg):
+    import json
+
+    from memehound.diagnostics import passive_snapshot
+
+    os.makedirs(cfg.data_dir, exist_ok=True)
+    app = SimpleNamespace(tracker=SimpleNamespace(wallets={}))
+    meta = {"t": 400.0, "scans": 1, "scan_s": 1.0}
+
+    # no snapshot file: the row never invents health
+    snapshot = passive_snapshot(cfg, app, meta, now=400.0)
+    assert "discovery fairness" not in by_name(snapshot)
+
+    path = os.path.join(cfg.data_dir, "discovery-fairness.json")
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump({
+            "v": 1, "enforced": False,
+            "lanes": {
+                "background": {"queued": 40, "oldest_wait_s": 90.0,
+                               "service_bound_s": 2000.0, "selected": 10,
+                               "deferred": 30, "refused": 0, "shed": 0},
+            }}, fh)
+    snapshot = passive_snapshot(cfg, app, meta, now=400.0)
+    row = by_name(snapshot)["discovery fairness"]
+    assert row.status == "OK"
+    assert "shadow" in row.detail
+    assert "queued 40" in row.detail
+
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump({
+            "v": 1, "enforced": True,
+            "lanes": {
+                "retry": {"queued": 12, "oldest_wait_s": 5000.0,
+                          "service_bound_s": 2000.0, "selected": 4,
+                          "deferred": 90, "refused": 2, "shed": 1},
+            }}, fh)
+    snapshot = passive_snapshot(cfg, app, meta, now=400.0)
+    row = by_name(snapshot)["discovery fairness"]
+    assert row.status == "WARN"                   # a lane past its bound
+    assert "retry" in row.detail

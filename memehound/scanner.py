@@ -1031,6 +1031,73 @@ class Scanner:
             )
         return top
 
+    def _lane_backlog_stats(self, pair_rows: list, now: float) -> dict:
+        """Per-lane queued/due/oldest-wait truth for this scan's work."""
+        stats = {lane: {"queued": 0, "due": 0, "oldest_wait_s": None}
+                 for lane in fairness.LANE_ORDER}
+        for row in pair_rows:
+            entry = stats[row.lane]
+            entry["queued"] += 1
+            if row.next_attempt_at <= now:
+                entry["due"] += 1
+            wait = max(0.0, now - max(row.first_received_at,
+                                      self._pair_served_at.get(row.mint,
+                                                               0.0)))
+            if entry["oldest_wait_s"] is None \
+                    or wait > entry["oldest_wait_s"]:
+                entry["oldest_wait_s"] = round(wait, 1)
+        return stats
+
+    def _save_fairness_snapshot(self, now: float) -> None:
+        """Land the lane truth in a file the passive pulse can read —
+        shadow mode included, so 24h of projections exist BEFORE anyone
+        flips the one enforcement flag. Atomic tmp+rename; a failed write
+        never blocks a scan."""
+        interval = float(getattr(self.cfg, "scan_interval_s", 45) or 45)
+        slack = max(1, int(getattr(getattr(self.cfg, "discovery", None),
+                                   "pulse_slack_scans", 10) or 10))
+        lanes = {}
+        backlog = getattr(self, "_pair_lane_stats", None) or {}
+        for lane in fairness.LANE_ORDER:
+            counters = self.fairness_ledger.counters[lane]
+            p50, p95 = self.fairness_ledger.delay_percentiles(lane)
+            entry = dict(backlog.get(lane) or {
+                "queued": 0, "due": 0, "oldest_wait_s": None})
+            entry.update({
+                "selected": counters["selected"],
+                "acknowledged": counters["acknowledged"],
+                "deferred": counters["deferred"],
+                "refused": counters["refused"],
+                "shed": counters["shed"],
+                "delay_p50_s": p50,
+                "delay_p95_s": p95,
+                "service_bound_s": round(
+                    self.fair_selector.service_bound_s(
+                        lane, interval, slack), 1),
+            })
+            lanes[lane.value] = entry
+        payload = {
+            "v": 1,
+            "generated_at": now,
+            "enforced": self.fairness_enabled,
+            "scan_interval_s": interval,
+            "pair_batch": self.pair_batch,
+            "seats": int(getattr(self.cfg, "enrich_top_n", 0) or 0),
+            "seat_lanes": dict(self.last_enrich_seats),
+            "changed": len(self.changed_mints),
+            "lanes": lanes,
+        }
+        path = os.path.join(getattr(self.cfg, "data_dir", "data"),
+                            "discovery-fairness.json")
+        try:
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f, separators=(",", ":"))
+            os.replace(tmp, path)
+        except OSError:
+            pass                # telemetry never blocks a scan
+
     async def scan(self) -> list[Token]:
         t0 = time.time()
         found = await self._discover()
@@ -1050,6 +1117,15 @@ class Scanner:
         sel_now = time.time()
         resolve = list(found)
         pair_rows = self._pair_work_rows(found, sel_now)
+        self._pair_lane_stats = self._lane_backlog_stats(pair_rows, sel_now)
+
+        def _wait(row):
+            # service latency truth: time since last actually served (or
+            # since first sighting, never negative)
+            return max(0.0, sel_now - max(row.first_received_at,
+                                          self._pair_served_at.get(
+                                              row.mint, 0.0)))
+
         picked = self.fair_selector.select(pair_rows, self.pair_batch,
                                            sel_now)
         if self.fairness_enabled and len(resolve) > len(picked):
@@ -1057,16 +1133,14 @@ class Scanner:
             for row in pair_rows:
                 if row.mint in keep:
                     self.fairness_ledger.count(row.lane, "selected")
-                    self.fairness_ledger.note_delay(
-                        row.lane, sel_now - row.first_received_at)
+                    self.fairness_ledger.note_delay(row.lane, _wait(row))
                 else:
                     self.fairness_ledger.count(row.lane, "deferred")
             resolve = [row.mint for row in picked]
         elif self.fairness_enabled:
             for row in pair_rows:
                 self.fairness_ledger.count(row.lane, "selected")
-                self.fairness_ledger.note_delay(
-                    row.lane, sel_now - row.first_received_at)
+                self.fairness_ledger.note_delay(row.lane, _wait(row))
         for mint in resolve:
             self._pair_served_at[mint] = sel_now
 
@@ -1294,6 +1368,7 @@ class Scanner:
         self._save_graduations()
         self._save_reexamine()
         self.enricher.prune(alive)
+        self._save_fairness_snapshot(now)
 
         self.scans += 1
         self.last_scan_s = time.time() - t0
