@@ -1045,8 +1045,14 @@ def test_freshness_writes_live_only_in_the_merge_authority():
     the named authority functions. A new direct write anywhere else is
     exactly how a consolidation quietly regresses. safety.py joined the
     watch after the 1C validator's WARN-1: the enricher merged GMGN deep
-    market fields outside the authority."""
+    market fields outside the authority. The 1B port modules
+    (discovery_work, discovery_schedule) joined on integration
+    (2026-08-29): the branch's own code carried direct
+    ``_mark_pair_market_fresh``/``seen_at`` writes, so every ported
+    module stays under the same watch."""
     import memehound.discovery_fairness as fairness_module
+    import memehound.discovery_schedule as schedule_module
+    import memehound.discovery_work as work_module
     import memehound.safety as safety_module
     import memehound.scanner as scanner_module
     import memehound.sources as sources_module
@@ -1054,7 +1060,7 @@ def test_freshness_writes_live_only_in_the_merge_authority():
     allowed = {"apply_market_observation", "_sync_seen_from_pair_market"}
     offenders = []
     for module in (scanner_module, sources_module, safety_module,
-                   fairness_module):
+                   fairness_module, work_module, schedule_module):
         with open(module.__file__, encoding="utf-8") as fh:
             tree = ast.parse(fh.read())
         stack: list[str] = []
