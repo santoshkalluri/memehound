@@ -380,14 +380,28 @@ class RecoveryBudget:
     a persisted spent file so restarts never refund the day (the 2026-07-07
     lesson: 8 same-day restarts each granted a fresh budget), and a refused
     spend consumes nothing. ``per_day`` 0 means the lane may not spend at
-    all — recovery is a convenience lane and fails closed."""
+    all — recovery is a convenience lane and fails closed.
 
-    def __init__(self, path: str, per_day: int):
+    Fail-closed receipts (audit BLOCKER-1): a spend is granted ONLY when
+    its receipt is durably on disk. The NEW count is written
+    (fsync+rename) BEFORE memory commits; a failed write refuses the
+    spend — nothing counted, nothing granted, one rate-limited operator
+    line, and the lane reads degraded in ``stats()`` until a receipt
+    lands again. A budget that cannot persist receipts must not spend:
+    disk therefore always shows EXACTLY the granted count — a restart
+    can never refund a grant and a refusal can never charge. The one
+    honest bound: if every write to the filesystem fails, the lane
+    simply stops spending — it degrades loudly instead of lying."""
+
+    def __init__(self, path: str, per_day: int, say=None):
         self.path = str(path)
         self.per_day = max(0, int(per_day))
+        self.say = say                     # optional operator log
+        self.receipt_failures = 0
+        self.degraded = False
+        self._receipt_warned_at = 0.0
         self._day: int | None = None
         self._count = 0
-        self._persisted = 0.0
 
     def allowance(self, now: float | None = None) -> float:
         now = time.time() if now is None else float(now)
@@ -411,40 +425,56 @@ class RecoveryBudget:
 
     def spend(self, n: int = 1, now: float | None = None) -> bool:
         """Charge n calls to the lane's ration; False = refused (and
-        nothing is consumed)."""
+        nothing is consumed). BLOCKER-1 order: roll day -> check
+        allowance -> land the NEW count durably -> only then commit
+        memory. A spend without a durable receipt is refused."""
         if self.per_day <= 0:
             return False
         now = time.time() if now is None else float(now)
         self._roll_day(now)
         if self._count + n > self.allowance(now):
             return False
+        if not self._write_receipt(self._count + n):
+            self.degraded = True
+            self.receipt_failures += 1
+            if self.say is not None \
+                    and now - self._receipt_warned_at > 3600:
+                self._receipt_warned_at = now
+                self.say("⚠ recovery budget receipt failed — spend "
+                         "refused, lane degraded until receipts land")
+            return False
         self._count += n
-        # audit FIX-4: checkpoint EVERY spend. The old 30s throttle let
-        # two rapid spends write 1 to disk and a restart refunded the
-        # rest — the docstring's promise was only as strong as the
-        # window. Recovery spends are rare; per-spend write+fsync is
-        # nothing.
-        self.flush(now)
+        self.degraded = False
         return True
 
-    def flush(self, now: float | None = None) -> None:
-        now = time.time() if now is None else float(now)
-        self._persisted = now
+    def _write_receipt(self, calls: int) -> bool:
+        """Durably land one receipt: tmp + fsync + atomic rename. A torn
+        write can only ever hit the tmp file — the receipt itself always
+        holds the last GRANTED count."""
         try:
             tmp = self.path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump({"day": self._day, "calls": self._count}, fh)
+                json.dump({"day": self._day, "calls": calls}, fh)
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp, self.path)
+            return True
         except OSError:
-            pass
+            return False
+
+    def flush(self, now: float | None = None) -> None:
+        """Best-effort re-land of the current count (receipts already
+        land per spend; this remains for explicit checkpoint callers)."""
+        if self._write_receipt(self._count):
+            self.degraded = False
 
     def stats(self, now: float | None = None) -> dict:
         now = time.time() if now is None else float(now)
         self._roll_day(now)
         return {"per_day": self.per_day, "day_calls": self._count,
-                "allowance": round(self.allowance(now), 1)}
+                "allowance": round(self.allowance(now), 1),
+                "degraded": self.degraded,
+                "receipt_failures": self.receipt_failures}
 
 
 class TapeGapReconciler:

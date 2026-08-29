@@ -716,6 +716,149 @@ def test_every_spend_is_checkpointed_so_restarts_never_refund(tmp_path):
     assert not restarted.spend(now=noon)           # the ration still binds
 
 
+# ---- fault-injection matrix: RecoveryBudget receipt write path
+# (acceptance standard 2026-08-29: every durability claim ships its
+# matrix — fail-once, fail-then-crash-before-retry, fail-forever,
+# partial/torn write — as named tests)
+
+
+def _noon():
+    import calendar
+    import time as time_mod
+    return calendar.timegm(time_mod.strptime(
+        "2026-08-29 12:00:00", "%Y-%m-%d %H:%M:%S"))
+
+
+def _flaky_replace(monkeypatch, fail, suffix="spent.json"):
+    import os as os_module
+    real = os_module.replace
+
+    def replace(src_path, dst):
+        if fail["on"] and str(dst).endswith(suffix):
+            fail["hits"] = fail.get("hits", 0) + 1
+            raise OSError("disk full")
+        return real(src_path, dst)
+
+    monkeypatch.setattr("memehound.feedgap.os.replace", replace)
+
+
+def test_matrix_budget_fail_once_refuses_without_counting(
+        tmp_path, monkeypatch):
+    """BLOCKER-1 fail-once: a spend whose receipt cannot land is REFUSED
+    — memory unchanged, disk unchanged, one operator line, lane marked
+    degraded. A budget that cannot persist receipts must not spend."""
+    from memehound.feedgap import RecoveryBudget
+
+    said = []
+    path = str(tmp_path / "recovery-tape-spent.json")
+    budget = RecoveryBudget(path, per_day=48, say=said.append)
+    noon = _noon()
+    assert budget.spend(now=noon)                  # healthy baseline: 1
+    fail = {"on": True}
+    _flaky_replace(monkeypatch, fail)
+
+    assert budget.spend(now=noon) is False         # refused, fail closed
+    assert budget.stats(now=noon)["day_calls"] == 1    # memory unchanged
+    assert budget.stats(now=noon)["degraded"] is True
+    assert budget.stats(now=noon)["receipt_failures"] == 1
+    assert sum(1 for line in said if "receipt" in line) == 1
+    fail["on"] = False
+    fresh = RecoveryBudget(path, per_day=48)
+    assert fresh.stats(now=noon)["day_calls"] == 1     # disk unchanged
+
+
+def test_matrix_budget_fail_then_recover_grants_exact_count(
+        tmp_path, monkeypatch):
+    """BLOCKER-1 fail-then-recover: after the disk heals the next spend
+    is granted, the receipt shows exactly the granted count, and the
+    degraded mark clears."""
+    from memehound.feedgap import RecoveryBudget
+
+    path = str(tmp_path / "recovery-tape-spent.json")
+    budget = RecoveryBudget(path, per_day=48, say=lambda *_: None)
+    noon = _noon()
+    assert budget.spend(now=noon)
+    fail = {"on": True}
+    _flaky_replace(monkeypatch, fail)
+    assert budget.spend(now=noon) is False
+    fail["on"] = False
+
+    assert budget.spend(now=noon) is True          # healed: granted
+    assert budget.stats(now=noon)["day_calls"] == 2
+    assert budget.stats(now=noon)["degraded"] is False
+    assert RecoveryBudget(path, per_day=48).stats(
+        now=noon)["day_calls"] == 2                # disk == grants, exactly
+
+
+def test_matrix_budget_fail_then_crash_disk_matches_grants(
+        tmp_path, monkeypatch):
+    """BLOCKER-1 fail-then-crash-before-retry: a crash right after the
+    refused spend restarts to EXACTLY the granted count — never less,
+    so a restart can never refund a grant (and never more, so a refusal
+    never charges)."""
+    from memehound.feedgap import RecoveryBudget
+
+    path = str(tmp_path / "recovery-tape-spent.json")
+    budget = RecoveryBudget(path, per_day=48, say=lambda *_: None)
+    noon = _noon()
+    assert budget.spend(now=noon)
+    assert budget.spend(now=noon)                  # granted: 2, on disk
+    fail = {"on": True}
+    _flaky_replace(monkeypatch, fail)
+    assert budget.spend(now=noon) is False         # refused: still 2
+    # crash NOW (no retry ever runs): a fresh process must see 2
+    fail["on"] = False
+    crashed = RecoveryBudget(path, per_day=48)
+    assert crashed.stats(now=noon)["day_calls"] == 2
+    assert crashed.spend(now=noon)                 # and keeps governing
+    assert RecoveryBudget(path, per_day=48).stats(
+        now=noon)["day_calls"] == 3
+
+
+def test_matrix_budget_fail_forever_lane_fails_closed(
+        tmp_path, monkeypatch):
+    """BLOCKER-1 fail-forever: with the disk permanently broken every
+    spend is refused, nothing is ever consumed, the lane stays degraded,
+    and the operator line stays rate-limited to one per window."""
+    from memehound.feedgap import RecoveryBudget
+
+    said = []
+    path = str(tmp_path / "recovery-tape-spent.json")
+    budget = RecoveryBudget(path, per_day=48, say=said.append)
+    noon = _noon()
+    fail = {"on": True}
+    _flaky_replace(monkeypatch, fail)
+    for _ in range(10):
+        assert budget.spend(now=noon) is False
+    assert budget.stats(now=noon)["day_calls"] == 0
+    assert budget.stats(now=noon)["degraded"] is True
+    assert budget.stats(now=noon)["receipt_failures"] == 10
+    assert sum(1 for line in said if "receipt" in line) == 1
+    fail["on"] = False
+    assert RecoveryBudget(path, per_day=48).stats(
+        now=noon)["day_calls"] == 0                # nothing ever granted
+
+
+def test_matrix_budget_torn_tmp_never_corrupts_the_receipt(tmp_path):
+    """BLOCKER-1 partial/torn write: the receipt protocol is tmp+fsync+
+    rename, so a torn write lands only in the .tmp file — the durable
+    receipt keeps the last granted count and the loader never reads the
+    tmp. (A corrupted MAIN file can only come from outside the protocol;
+    the day then restarts at zero — the pre-existing documented load
+    posture.)"""
+    from memehound.feedgap import RecoveryBudget
+
+    path = str(tmp_path / "recovery-tape-spent.json")
+    budget = RecoveryBudget(path, per_day=48, say=lambda *_: None)
+    noon = _noon()
+    assert budget.spend(now=noon)
+    assert budget.spend(now=noon)
+    with open(path + ".tmp", "w", encoding="utf-8") as fh:
+        fh.write('{"day": 241, "cal')             # torn mid-write
+    fresh = RecoveryBudget(path, per_day=48)
+    assert fresh.stats(now=noon)["day_calls"] == 2  # receipt intact
+
+
 def test_ancient_tape_gap_is_marked_irrecoverable_not_replayed(tmp_path):
     import asyncio
 

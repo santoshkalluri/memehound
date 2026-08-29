@@ -4565,7 +4565,8 @@ class App:
                     RecoveryBudget(
                         os.path.join(self.cfg.data_dir,
                                      "recovery-tape-spent.json"),
-                        int(getattr(rcfg, "tape_rpc_per_day", 0) or 0)),
+                        int(getattr(rcfg, "tape_rpc_per_day", 0) or 0),
+                        say=self.log),
                     tape_sink_teed, self.log,
                     max_pages=int(getattr(rcfg, "max_pages_per_gap", 3) or 3),
                     max_mints=int(getattr(rcfg, "tape_max_mints", 12) or 12),
@@ -4589,7 +4590,8 @@ class App:
                     RecoveryBudget(
                         os.path.join(self.cfg.data_dir,
                                      "recovery-pump-spent.json"),
-                        int(getattr(rcfg, "pump_rpc_per_day", 0) or 0)),
+                        int(getattr(rcfg, "pump_rpc_per_day", 0) or 0),
+                        say=self.log),
                     lambda mint, src: self._recovered_nominations.append(
                         (mint, src)),
                     self.log,
