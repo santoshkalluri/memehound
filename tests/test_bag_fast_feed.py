@@ -497,3 +497,36 @@ def test_bad_knob_values_fall_back_to_off(cfg, bad):
     app.cfg._d["exits"]["bag_fast_feed_min_usd"] = bad
     add_bag(app, BAG, qty=1000.0, px=0.05, pair="BPOOL1")
     assert app.bag_fast_tier() == []
+
+
+# ------------------------------------------- pool gap refresh (1D task 6)
+
+def test_pool_gap_refresh_targets_only_subscribed_fast_bags(cfg):
+    """The gap refresh reaches exactly the held size on the fast feed:
+    positions and SUBSCRIBED fast bags. Unsubscribed paper bags keep their
+    ordinary cadence — 340 legacy bags must never become a gap storm."""
+    from types import SimpleNamespace
+
+    class AuditSpy:
+        def __init__(self):
+            self.rows = []
+
+        def write(self, *args, **fields):
+            self.rows.append(fields)
+
+    app = app_with(arm(cfg))
+    app.audit = AuditSpy()
+    add_position(app, "P1", "PAIR-1")
+    add_bag(app, BAG, pair="POOL-X")
+    app.pair_to_mint = {"PAIR-1": "P1"}
+    app._bag_subs = {}                          # bag not subscribed
+    gap = SimpleNamespace(started_at=100.0, reconnected_at=160.0)
+
+    assert app._refresh_held_after_pool_gap(gap) == 1     # position only
+    app._bag_subs = {"POOL-X": BAG}
+    assert app._refresh_held_after_pool_gap(gap) == 2     # bag joins
+    queued = []
+    while not app.poolq.empty():
+        queued.append(app.poolq.get_nowait())
+    assert queued.count(BAG) == 1
+    assert queued.count("P1") == 2

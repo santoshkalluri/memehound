@@ -2035,6 +2035,42 @@ class App:
         ranked.sort(reverse=True)
         return [(pair, mint) for _, pair, mint in ranked[:cap]]
 
+    def _refresh_held_after_pool_gap(self, gap) -> int:
+        """Held-pool current-state recovery (category 1D task 6): after a
+        pool feed gap, every SUBSCRIBED held mint — open positions and
+        already-subscribed fast bags, never the 340-strong paper bag
+        inventory — is queued for an immediate fresh Jupiter mark and exit
+        judgment through the ordinary position tick lane
+        (urgent_position priority; bags take the amount-aware router
+        quote). History is never invented: no intragap peak, trail
+        crossing or transaction count exists anywhere — the audit records
+        the gap span with path_complete=False and the exit ladder judges
+        the CURRENT mark once."""
+        held: list[str] = []
+        for mint in self.pair_to_mint.values():
+            if mint in self.trader.positions and mint not in held:
+                held.append(mint)
+        bags = getattr(self.trader, "micro_bags", None) or {}
+        for mint in self._bag_subs.values():
+            if mint in bags and mint not in held:
+                held.append(mint)
+        refreshed = 0
+        for mint in held:
+            self._pool_last.pop(mint, None)   # bypass the tick throttle
+            try:
+                self.poolq.put_nowait(mint)
+            except asyncio.QueueFull:
+                break
+            refreshed += 1
+            self.audit.write(
+                "ingest", "pool-gap", mint=mint,
+                decision="refresh", reason="current-state-only",
+                evidence={"pool_gap_started_at": gap.started_at,
+                          "pool_gap_ended_at": gap.reconnected_at,
+                          "path_complete": False},
+            )
+        return refreshed
+
     def _tape_critical_mints(self) -> list[str]:
         """Snapshot of the mints whose MISSED tape actually matters
         (category 1D task 4): open positions, subscribed fast bags, top
@@ -4103,6 +4139,18 @@ class App:
                 else:
                     self.gapstore.mark_partial(
                         gap.id, reason="pump-reconcile-off")
+            elif feed_name == "pool":
+                # the pool lane never replays history — held mints get a
+                # fresh CURRENT mark and quote; the intragap path stays
+                # honestly unknown, so this gap is partial by design
+                if bool(getattr(rcfg, "held_pool_refresh", False)):
+                    refreshed = self._refresh_held_after_pool_gap(gap)
+                    self.gapstore.mark_partial(
+                        gap.id, reason="current-state-only",
+                        rows=refreshed)
+                else:
+                    self.gapstore.mark_partial(
+                        gap.id, reason="held-refresh-off")
             else:
                 self.gapstore.mark_partial(gap.id, reason="no-reconciler")
 
@@ -4134,6 +4182,16 @@ class App:
                     elif (gap.feed == "pumpportal"
                             and self.pumpreconciler is not None):
                         await self.pumpreconciler.recover(gap)
+                    elif gap.feed == "pool":
+                        # the restart itself reprices the whole book; the
+                        # intragap path is honestly unknown either way
+                        if bool(getattr(rcfg, "held_pool_refresh", False)):
+                            self.gapstore.mark_partial(
+                                gap.id, reason="current-state-only",
+                                rows=self._refresh_held_after_pool_gap(gap))
+                        else:
+                            self.gapstore.mark_partial(
+                                gap.id, reason="held-refresh-off")
                     else:
                         self.gapstore.mark_partial(
                             gap.id, reason="no-reconciler")

@@ -396,3 +396,23 @@ def test_feed_fallback_entry_leaves_mark_feed_based(cfg):
     m = t.shadow.mark("convergence", tok)
     run(t.open(tok, 0.1, "convergence", "LDR", 80.0))
     assert m["p0"] == 1.0 and "p0_src" not in m["f"]
+
+
+def test_pool_gap_refresh_judges_only_the_current_mark(cfg):
+    """1D task 6 pin: after a pool feed gap the exit path judges the
+    CURRENT observed mark. No intragap peak, trail crossing or transaction
+    count is ever synthesized — the peak moves only when a real print
+    exceeds it, and stays put when the real print sits below it."""
+    t = Trader(cfg, cfg.data_dir)
+    tok = make_tok(price=1.0)
+    run(t.open(tok, 0.1, "copy:TEST", "", 80.0))
+    pos = t.positions[tok.mint]
+    pos.opened = time.time() - 10 * 60
+    pos.peak_price = 1.3                       # last REAL pre-gap print
+
+    run(t.tick(tok.mint, 1.05, tok, 80.0))     # current mark below the peak
+    assert pos.peak_price == 1.3               # nothing invented
+    assert tok.mint in t.positions             # judged, not spooked
+
+    run(t.tick(tok.mint, 1.35, tok, 80.0))     # a real new high
+    assert pos.peak_price == 1.35              # observed, so it advances

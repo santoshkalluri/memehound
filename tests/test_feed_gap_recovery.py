@@ -965,6 +965,72 @@ def test_recovered_nominations_enter_the_durable_inbox_with_provenance(
     assert "RECOVERED-MINT" in scanner._discovery_claims
 
 
+# --------------------- Task 6: held-pool current-state recovery
+
+
+class _AuditSpy:
+    def __init__(self):
+        self.rows = []
+
+    def write(self, stage, action, **fields):
+        self.rows.append({"stage": stage, "action": action, **fields})
+
+
+def test_acceptance_held_position_price_refresh_after_pool_gap(cfg,
+                                                               tmp_path):
+    """Owner acceptance: held-position price refresh after pool gap.
+
+    A pool feed gap queues every SUBSCRIBED held mint — open positions and
+    subscribed fast bags, never unsubscribed paper bags — for an immediate
+    current-mark tick, bypassing the per-mint throttle so the exit ladder
+    judges the fresh print once. The audit records the gap span with
+    path_complete=False; nothing invents the intragap path."""
+    import time as time_mod
+
+    from memehound.app import App
+    from memehound.models import Position
+
+    cfg._d["data_dir"] = str(tmp_path / "data")
+    app = App(cfg)
+    app.audit = _AuditSpy()
+    now = time_mod.time()
+    app.trader.positions["POS-MINT"] = Position(
+        mint="POS-MINT", symbol="POS", qty=10.0, entry_price=1.0,
+        opened=now, pair_address="PAIR-POS", sol_in=0.1, usd_in=10.0,
+        reason="test")
+    app.trader.micro_bags["BAG-MINT"] = {
+        "mint": "BAG-MINT", "qty": 5.0, "route": "alive",
+        "pair_address": "PAIR-BAG"}
+    app.trader.micro_bags["COLD-BAG"] = {
+        "mint": "COLD-BAG", "qty": 5.0, "route": "alive",
+        "pair_address": "PAIR-COLD"}
+    app.pair_to_mint = {"PAIR-POS": "POS-MINT", "PAIR-BAG": "BAG-MINT"}
+    app._bag_subs = {"PAIR-BAG": "BAG-MINT"}      # COLD-BAG not subscribed
+    app._pool_last = {"POS-MINT": 999.0, "BAG-MINT": 999.0}
+
+    store = store_at(tmp_path)
+    gap = store.open_gap("pool", "pool feed", at=now - 60)
+    store.close_transport(gap.id, at=now - 5)
+
+    refreshed = app._refresh_held_after_pool_gap(store.get(gap.id))
+
+    assert refreshed == 2
+    queued = []
+    while not app.poolq.empty():
+        queued.append(app.poolq.get_nowait())
+    assert set(queued) == {"POS-MINT", "BAG-MINT"}
+    assert "COLD-BAG" not in queued               # ordinary cadence kept
+    assert "POS-MINT" not in app._pool_last       # throttle bypassed
+    rows = [row for row in app.audit.rows if row["action"] == "pool-gap"]
+    assert {row["mint"] for row in rows} == {"POS-MINT", "BAG-MINT"}
+    for row in rows:
+        assert row["decision"] == "refresh"
+        assert row["reason"] == "current-state-only"
+        assert row["evidence"]["pool_gap_started_at"] == now - 60
+        assert row["evidence"]["pool_gap_ended_at"] == now - 5
+        assert row["evidence"]["path_complete"] is False
+
+
 def test_persist_failure_keeps_serving_in_memory(tmp_path, monkeypatch):
     """A failed checkpoint must not take the ledger down with it: rows stay
     correct in memory, and the next successful save writes them."""
