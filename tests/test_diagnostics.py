@@ -504,3 +504,34 @@ def test_disabled_inbox_health_ignores_dormant_snapshot(cfg):
     with open(os.path.join(cfg.data_dir, DISCOVERY_HEALTH_FILE),
               encoding="utf-8") as fh:
         assert fh.read() == "{}"
+
+
+def test_passive_snapshot_shows_the_live_maintenance_phase(cfg):
+    """Hang-hunt breadcrumb (2026-08-30): the health surface mirrors the
+    CURRENT maintenance phase between lifecycle rows — visible live while
+    an await hangs. No worker, no row: health is never invented."""
+    from memehound.diagnostics import passive_snapshot
+    from memehound.maintenance import MaintenancePhase
+
+    os.makedirs(cfg.data_dir, exist_ok=True)
+    meta = {"t": 400.0, "scans": 1, "scan_s": 1.0}
+    bare = SimpleNamespace(tracker=SimpleNamespace(wallets={}))
+    assert "maintenance" not in by_name(
+        passive_snapshot(cfg, bare, meta, now=400.0))
+
+    phase = MaintenancePhase()
+    phase.enter("price-fill", "jup-price-batch")
+    app = SimpleNamespace(
+        tracker=SimpleNamespace(wallets={}),
+        _maintenance_worker=SimpleNamespace(
+            completed=0, timeouts=5, offered=6, errors=0),
+        _maintenance_phase=phase)
+    row = by_name(passive_snapshot(cfg, app, meta, now=400.0))["maintenance"]
+    assert row.status == "WARN"                    # timeouts, zero dones
+    assert "phase price-fill" in row.detail
+    assert "jup-price-batch" in row.detail
+    assert "timeouts 5" in row.detail
+
+    app._maintenance_worker.completed = 4
+    row = by_name(passive_snapshot(cfg, app, meta, now=400.0))["maintenance"]
+    assert row.status == "OK"

@@ -1661,6 +1661,12 @@ class App:
         # curve heartbeat's helper) instead of one paced mint_info call
         # per bag; 163 missing decimals = 2 calls, not 163
         self.trader.batch_accounts = self.rpc.get_accounts_b64
+        # hang-hunt breadcrumb (2026-08-30): one shared phase recorder —
+        # the cycle and the trader both stamp it; timeout rows and the
+        # health surface read it
+        from .maintenance import MaintenancePhase
+        self._maintenance_phase = MaintenancePhase()
+        self.trader.maintenance_phase = self._maintenance_phase
         from .moonerflag import MoonerFlag
         self.moonerflag = MoonerFlag(cfg, self.log, self.audit,
                                      shadow=self.trader.shadow)
@@ -3495,6 +3501,20 @@ class App:
             self, snapshot: MaintenanceSnapshot) -> None:
         stage_t = self._scan_stage_start("price-fill")
         now = time.time()
+        breadcrumb = self.__dict__.get("_maintenance_phase")
+
+        def note(phase: str = "", label: str = "") -> None:
+            if breadcrumb is None:
+                return
+            try:
+                if phase:
+                    breadcrumb.enter(phase, label)
+                elif label:
+                    breadcrumb.label(label)
+            except Exception:
+                pass
+
+        note("price-fill")
 
         def held_mints() -> list[str]:
             held = list(self.trader.positions)
@@ -3572,6 +3592,7 @@ class App:
             return accepted
 
         if need:
+            note(label=f"jup-price-batch:{len(need)}")
             fetched = await self._fetch_existing_fill_prices(need)
             accepted = accept_fetched(fetched, time.time())
             trusted_holdings.update(accepted & set(held_mints()))
@@ -3593,6 +3614,7 @@ class App:
                 if mint not in attempted:
                     late_need.append(mint)
         if late_need:
+            note(label=f"jup-price-batch:late:{len(late_need)}")
             fetched = await self._fetch_existing_fill_prices(late_need)
             accepted = accept_fetched(fetched, time.time())
             trusted_holdings.update(accepted & set(held_mints()))
@@ -3642,11 +3664,14 @@ class App:
         self._maintenance_remainder = dict(
             getattr(self.trader, "last_maintenance_remainder", None) or {})
         self._scan_stage_done("position-refresh", stage_t)
+        note("save")
         self.trader.save()
         self._publish_radar()
+        note("bag-pairs", "dex-pair-lookup")
         await self._resolve_bag_pairs()
         self._sync_pool_subs()
         self._prune_prices()
+        note("idle")
 
     async def _offer_maintenance(
             self, snapshot: MaintenanceSnapshot) -> None:
@@ -4060,6 +4085,12 @@ class App:
             # budget carried over, so telemetry can watch it reach zero
             "remaining": dict(
                 self.__dict__.get("_maintenance_remainder", None) or {}),
+            # hang-hunt breadcrumb: which phase was running when this
+            # row was written, since when, and the last awaited label
+            **(self.__dict__["_maintenance_phase"].snapshot()
+               if self.__dict__.get("_maintenance_phase") is not None
+               else {"phase": None, "phase_age_s": None,
+                     "last_label": ""}),
         }
 
     def _write_runtime_audit(

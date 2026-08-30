@@ -666,6 +666,27 @@ def passive_snapshot(cfg, app, radar_meta: dict | None, *,
         f"subscribed {len(tracker)}",
     ))
 
+    # maintenance truth + hang-hunt breadcrumb (2026-08-30): the CURRENT
+    # phase is visible live between lifecycle rows — a worker dying at
+    # the hard timeout names what it was doing. No worker, no row.
+    worker = getattr(app, "_maintenance_worker", None)
+    if worker is not None:
+        phase = getattr(app, "_maintenance_phase", None)
+        try:
+            snap = phase.snapshot() if phase is not None else {}
+        except Exception:
+            snap = {}
+        completed = int(getattr(worker, "completed", 0) or 0)
+        timeouts = int(getattr(worker, "timeouts", 0) or 0)
+        detail = (f"done {completed} · timeouts {timeouts} · phase "
+                  f"{snap.get('phase') or '?'} "
+                  f"{snap.get('phase_age_s') or 0:.0f}s")
+        if snap.get("last_label"):
+            detail += f" · at {snap['last_label']}"
+        rows.append(DiagnosticRow(
+            "runtime", "maintenance",
+            "WARN" if (timeouts and not completed) else "OK", detail))
+
     data_dir = cfg.data_dir
     tracked_s, tracked = _read_json_count(os.path.join(data_dir, "tracked.json"))
     sensors_s, sensors = _read_json_count(os.path.join(data_dir, "sensors.json"))

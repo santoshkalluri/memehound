@@ -1209,6 +1209,9 @@ def test_maintenance_lifecycle_audit_is_deferred_nonraising_and_bounded(cfg):
                 "timeout_count": 2,
                 "remaining": {},      # 1A graceful epochs: done rows
                                       # carry the soft-budget carryover
+                "phase": None,        # hang-hunt breadcrumb defaults on
+                "phase_age_s": None,  # fakes without the recorder
+                "last_label": "",
             }
             assert "SECRET_MINT" not in repr(fields)
 
@@ -2029,3 +2032,96 @@ def test_maintenance_evidence_carries_the_remainder(cfg):
     app._maintenance_remainder = {"probe_due": 7, "decimals_missing": 0}
     evidence = app._maintenance_evidence(3)
     assert evidence["remaining"] == {"probe_due": 7, "decimals_missing": 0}
+
+
+# ---- live hang hunt (2026-08-30): phase breadcrumb, RED-first.
+# 5 starts / 5 timeouts at exactly 120.0s with remaining {} — the
+# timeout row must NAME the phase that was running when the axe fell.
+
+
+def test_timeout_row_names_the_hanging_phase(cfg):
+    """A hang in a stubbed phase: the worker's timeout row carries
+    {phase, phase_age_s, last_label} from the breadcrumb."""
+    from memehound.maintenance import MaintenancePhase
+
+    async def scenario():
+        app = App.__new__(App)
+        app.cfg = cfg
+        audit = _AuditSpy()
+        app.audit = audit
+        app._maintenance_phase = MaintenancePhase()
+
+        async def hangs(_snapshot):
+            app._maintenance_phase.enter("price-fill", "jup-price-batch")
+            await asyncio.sleep(30)
+
+        worker = LatestMaintenanceWorker(
+            run_one=hangs, timeout_s=0.2,
+            on_event=app._maintenance_lifecycle_event)
+        app._maintenance_worker = worker
+        stop = asyncio.Event()
+        task = asyncio.create_task(worker.run(stop))
+        worker.offer(MaintenanceSnapshot.build(
+            epoch=1, created_at=time.time(), sol_price=100.0,
+            prices={}, tokens={}))
+        for _ in range(100):
+            if worker.timeouts:
+                break
+            await asyncio.sleep(0.05)
+        await asyncio.sleep(0.05)          # call_soon audit flush
+        stop.set()
+        await task
+        return audit
+
+    audit = asyncio.run(scenario())
+    rows = [r for r in audit.rows if r.get("action") == "maintenance-timeout"]
+    assert rows, [r.get("action") for r in audit.rows]
+    evidence = rows[0]["evidence"]
+    assert evidence["phase"] == "price-fill"
+    assert evidence["phase_age_s"] >= 0.2
+    assert evidence["last_label"] == "jup-price-batch"
+
+
+def test_refresh_marks_its_phases_in_order(cfg):
+    """The trader half of the breadcrumb: refresh walks
+    decimals-batch -> bag-probes -> mark-sweep -> position-exits, and
+    the probe loop stamps a cheap per-await label."""
+    from memehound.maintenance import MaintenancePhase
+
+    batch = _BatchAccounts(decimals=9)
+    trader = _bag_trader(cfg, 3, 1, batch=batch)
+    recorder = MaintenancePhase()
+    seen = []
+    labels = []
+    real_enter = recorder.enter
+    real_label = recorder.label
+
+    def spy_enter(phase, label=""):
+        seen.append(phase)
+        real_enter(phase, label)
+
+    def spy_label(label):
+        labels.append(label)
+        real_label(label)
+
+    recorder.enter = spy_enter
+    recorder.label = spy_label
+    trader.maintenance_phase = recorder
+
+    asyncio.run(trader.refresh({}, {}, 100.0))
+
+    assert seen == ["decimals-batch", "bag-probes", "mark-sweep",
+                    "position-exits"]
+    # each probe await stamped a cheap label while it ran (a later
+    # enter() rightly clears it so a stale label can't smear a new phase)
+    assert labels and all(lb.startswith("jup-quote:") for lb in labels)
+
+
+def test_phase_snapshot_defaults_when_absent(cfg):
+    """Fakes without the breadcrumb still produce lifecycle evidence."""
+    app = App.__new__(App)
+    app._maintenance_remainder = {}
+    evidence = app._maintenance_evidence(1)
+    assert evidence["phase"] is None
+    assert evidence["phase_age_s"] is None
+    assert evidence["last_label"] == ""

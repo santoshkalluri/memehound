@@ -783,6 +783,10 @@ class Trader:
         # refresh signature); consumed at refresh start
         self.maintenance_deadline_s = None
         self.last_maintenance_remainder: dict = {}
+        # hang-hunt breadcrumb (2026-08-30): app wires MaintenancePhase;
+        # refresh marks each phase and labels each cheap await so a
+        # timeout row can name what was running
+        self.maintenance_phase = None
         self.price_observer = None       # daemon-only passive candle sink
         self.log = log or (lambda *_: None)
         self.clusters = clusters            # Clusters or None
@@ -6484,6 +6488,7 @@ class Trader:
             b = bags.get(mint)
             if b is None:                 # closed mid-loop by another lane
                 continue
+            self._note_phase(label=f"jup-quote:{mint[:8]}")
             try:
                 verdict, px = await self._bag_route_price(b, sol_price)
             except Exception:
@@ -6682,6 +6687,19 @@ class Trader:
                                sol_price: float) -> bool:
         return await self.close_micro_bag_fraction(
             mint, px, why, 1.0, sol_price=sol_price)
+
+    def _note_phase(self, phase: str = "", label: str = "") -> None:
+        """Hang-hunt breadcrumb: best-effort, never breaks maintenance."""
+        recorder = self.maintenance_phase
+        if recorder is None:
+            return
+        try:
+            if phase:
+                recorder.enter(phase, label)
+            elif label:
+                recorder.label(label)
+        except Exception:
+            pass
 
     @staticmethod
     def _mint_decimals_from_account(account) -> int | None:
@@ -7007,20 +7025,25 @@ class Trader:
         self.maintenance_deadline_s = None          # one-shot
         # the legacy-decimals BACKLOG resolves in one batched read FIRST,
         # so the probes below never meet a bag they cannot quote
+        self._note_phase("decimals-batch", "getMultipleAccounts")
         decimals_missing = await self._resolve_bag_decimals_backlog()
         # bags the feeds missed get a ROUTE price before the sweep judges
         # them — the sweep must never read our own blindness as a dead coin
-        await self._sweep_micro_bags(
-            await self._fill_bag_prices(prices, sol_price,
-                                        deadline_s=deadline_s), sol_price)
+        self._note_phase("bag-probes")
+        bag_prices = await self._fill_bag_prices(prices, sol_price,
+                                                 deadline_s=deadline_s)
+        self._note_phase("mark-sweep")
+        await self._sweep_micro_bags(bag_prices, sol_price)
         self.last_maintenance_remainder = {
             "probe_due": int(getattr(self, "_probe_due_remaining", 0)),
             "decimals_missing": int(decimals_missing),
         }
+        self._note_phase("position-exits")
         for mint in list(self.positions):
             pos = self.positions.get(mint)
             if pos is None:     # closed mid-sweep by tick/warden/manual —
                 continue        # a KeyError here would abort the whole sweep
+            self._note_phase(label=f"exit:{mint[:8]}")
             tok = tokens.get(mint)
             price = prices.get(mint) or 0.0
             if not price:

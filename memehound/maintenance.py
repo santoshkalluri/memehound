@@ -3,11 +3,42 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import time
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Awaitable, Callable, Mapping
 
 from .models import Token
+
+
+class MaintenancePhase:
+    """Breadcrumb for the live hang hunt (2026-08-30: 5 starts, 5
+    timeouts at exactly 120.0s, zero done rows, `remaining: {}` — the
+    dying phase was invisible). Plain attributes, updated as each phase
+    begins plus a cheap label before each awaited call, so the timeout
+    row and the health surface can NAME what was running when the axe
+    fell — readable even while the await itself hangs."""
+
+    def __init__(self):
+        self.phase = "idle"
+        self.since_mono = time.monotonic()
+        self.last_label = ""
+
+    def enter(self, phase: str, label: str = "") -> None:
+        self.phase = str(phase)
+        self.since_mono = time.monotonic()
+        self.last_label = str(label)
+
+    def label(self, label: str) -> None:
+        self.last_label = str(label)
+
+    def snapshot(self) -> dict:
+        return {
+            "phase": self.phase,
+            "phase_age_s": round(
+                max(0.0, time.monotonic() - self.since_mono), 1),
+            "last_label": self.last_label,
+        }
 
 
 async def wait_for_event_or_stop(
