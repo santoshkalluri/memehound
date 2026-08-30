@@ -1656,6 +1656,11 @@ class App:
                              clusters=self.clusters, audit=self.audit,
                              persist=persist)
         self.trader.mint_info = self.rpc.mint_info
+        # 1A breach fix (2026-08-30): the legacy-decimals BACKLOG rides
+        # the batched account read (getMultipleAccounts, 100/call — the
+        # curve heartbeat's helper) instead of one paced mint_info call
+        # per bag; 163 missing decimals = 2 calls, not 163
+        self.trader.batch_accounts = self.rpc.get_accounts_b64
         from .moonerflag import MoonerFlag
         self.moonerflag = MoonerFlag(cfg, self.log, self.audit,
                                      shadow=self.trader.shadow)
@@ -3624,8 +3629,18 @@ class App:
         for mint, observation in fetched_observations.items():
             self._merge_price(
                 mint, observation.value, observation.observed_at)
+        # budgeted graceful epoch (1A breach fix): arm the soft work
+        # budget — 0.6 of the hard timeout, checked between probe items —
+        # so the epoch always ENDS as a completed one with a remainder
+        # instead of being timeout-cancelled at maintenance_timeout_s
+        timeout_s = float(getattr(getattr(self, "cfg", None),
+                                  "maintenance_timeout_s", 120) or 120)
+        self.trader.maintenance_deadline_s = \
+            time.time() + 0.6 * timeout_s
         await self.trader.refresh(
             prices, snapshot.tokens, snapshot.sol_price)
+        self._maintenance_remainder = dict(
+            getattr(self.trader, "last_maintenance_remainder", None) or {})
         self._scan_stage_done("position-refresh", stage_t)
         self.trader.save()
         self._publish_radar()
@@ -4041,6 +4056,10 @@ class App:
             "coalesced_count": (
                 worker.coalesced if worker is not None else 0),
             "timeout_count": worker.timeouts if worker is not None else 0,
+            # 1A graceful epochs: the done row reports what the soft
+            # budget carried over, so telemetry can watch it reach zero
+            "remaining": dict(
+                self.__dict__.get("_maintenance_remainder", None) or {}),
         }
 
     def _write_runtime_audit(

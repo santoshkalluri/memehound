@@ -1207,6 +1207,8 @@ def test_maintenance_lifecycle_audit_is_deferred_nonraising_and_bounded(cfg):
                 "worker_pending_epoch": 8,
                 "coalesced_count": 3,
                 "timeout_count": 2,
+                "remaining": {},      # 1A graceful epochs: done rows
+                                      # carry the soft-budget carryover
             }
             assert "SECRET_MINT" not in repr(fields)
 
@@ -1796,3 +1798,234 @@ def test_worker_timeout_at_app_maintenance_boundaries_runs_newest_epoch(
         await worker_task
 
     asyncio.run(scenario())
+
+
+# ---- 1A live-breach remediation (2026-08-30): load matrix, RED-first.
+# 6 starts / 5 timeouts / 0 completions live — 340 bags, 163 missing
+# decimals AND qty_raw, 308 probe-due; the per-bag paced mint_info calls
+# could never fit an epoch.
+
+
+class _AuditSpy:
+    def __init__(self):
+        self.rows = []
+
+    def write(self, stage, action, **fields):
+        self.rows.append({"stage": stage, "action": action, **fields})
+
+
+def _mint_account_b64(decimals: int) -> dict:
+    import base64
+    raw = bytes(44) + bytes([decimals]) + bytes(37)   # SPL mint layout
+    return {"data": [base64.b64encode(raw).decode(), "base64"]}
+
+
+class _BatchAccounts:
+    """Counts protocol-level calls the way the real helper spends them:
+    getMultipleAccounts is chunked at 100 (rpc.get_accounts_b64)."""
+
+    def __init__(self, decimals: int = 9, fail: bool = False):
+        self.decimals = decimals
+        self.fail = fail
+        self.calls: list[int] = []
+
+    async def __call__(self, pubkeys):
+        for i in range(0, len(pubkeys), 100):
+            self.calls.append(len(pubkeys[i:i + 100]))
+        if self.fail:
+            raise OSError("rpc down")
+        return [_mint_account_b64(self.decimals) for _ in pubkeys]
+
+
+def _legacy_bag(mint: str, *, decimals=None, probe_t: float = 0.0) -> dict:
+    now = time.time()
+    bag = {"mint": mint, "symbol": mint[:4], "qty": 1234.0,
+           "entry_price": 1.0, "keep_px": 1.0, "peak": 1.0,
+           "last_px": 1.0, "last_px_t": now, "t": now,
+           "from": "test", "kind": "micro", "pair_address": "",
+           "probe_t": probe_t}
+    if decimals is not None:
+        bag["decimals"] = decimals
+    return bag
+
+
+def _bag_trader(cfg, n_bags: int, n_missing: int, *, batch,
+                probe_sleep: float = 0.0):
+    trader = Trader(cfg, cfg.data_dir)
+    for i in range(n_bags):
+        mint = f"BAG{i:05d}"
+        trader.micro_bags[mint] = _legacy_bag(
+            mint, decimals=(None if i < n_missing else 6))
+    trader.batch_accounts = batch
+    trader.mint_info_calls = []
+
+    async def serial_mint_info(mint):
+        trader.mint_info_calls.append(mint)
+        return {"decimals": 9}
+
+    trader.mint_info = serial_mint_info
+
+    async def fast_probe(_mint, _qty, _decimals, _solp):
+        if probe_sleep:
+            await asyncio.sleep(probe_sleep)
+        return "alive", 1.0               # at peak: the trail never fires
+
+    trader._probe_exit_route = fast_probe
+    return trader
+
+
+def test_load_cold_start_resolves_decimals_via_batched_reads(cfg):
+    """The live workload, cold: 340 bags / 163 missing decimals+qty_raw
+    / all probe-due. The whole decimals backlog resolves through the
+    batched account read in at most 3 protocol calls (163 -> 2), lands
+    durably, and the maintenance path never pays a per-bag serial
+    mint_info call. The probe journal keeps oscillating and the probe
+    remainder drains to zero within a bounded number of epochs."""
+    import os
+
+    batch = _BatchAccounts(decimals=9)
+    trader = _bag_trader(cfg, 340, 163, batch=batch)
+
+    asyncio.run(trader.refresh({}, {}, 100.0))
+
+    assert len(batch.calls) <= 3                    # 163 -> 2 chunk calls
+    assert sum(batch.calls) == 163
+    for i in range(163):
+        bag = trader.micro_bags[f"BAG{i:05d}"]
+        assert bag.get("decimals") == 9
+        raw = bag.get("qty_raw")
+        assert isinstance(raw, int) and raw > 0     # normalized durably
+    assert trader.mint_info_calls == []             # no serial path, ever
+
+    restarted = Trader(cfg, cfg.data_dir)           # durably persisted
+    assert restarted.micro_bags["BAG00000"]["decimals"] == 9
+    assert restarted.micro_bags["BAG00000"]["qty_raw"] > 0
+
+    # steady state after the cold drain: near-zero batch spend
+    before = len(batch.calls)
+    asyncio.run(trader.refresh({}, {}, 100.0))
+    assert len(batch.calls) == before
+
+    # the probe remainder shrinks to zero within a few epochs, and the
+    # probe journal keeps oscillating the whole way
+    journal = os.path.join(cfg.data_dir, "bag-probe-checkpoints.jsonl")
+    epochs = 0
+    last_remaining = None
+    while epochs < 20:
+        remaining = int((trader.last_maintenance_remainder or {}).get(
+            "probe_due") or 0)
+        if last_remaining is not None:
+            assert remaining < last_remaining       # monotonic drain
+        last_remaining = remaining
+        if remaining == 0:
+            break
+        size_before = os.path.getsize(journal)
+        asyncio.run(trader.refresh({}, {}, 100.0))
+        epochs += 1
+        assert os.path.getsize(journal) > size_before
+    assert last_remaining == 0
+    assert epochs <= 15
+
+
+def test_load_batch_failure_degrades_without_serial_calls(cfg):
+    """A batch RPC failure is skipped, counted, and retried next epoch —
+    it must NOT reintroduce 163 per-bag serial calls, and the epoch body
+    still completes."""
+    batch = _BatchAccounts(decimals=9, fail=True)
+    trader = _bag_trader(cfg, 40, 20, batch=batch)
+    audit = _AuditSpy()
+    trader.audit = audit
+
+    asyncio.run(trader.refresh({}, {}, 100.0))      # completes despite it
+
+    assert trader.mint_info_calls == []             # never serial
+    assert "decimals" not in trader.micro_bags["BAG00000"]
+    deferred = [row for row in audit.rows
+                if row.get("action") == "bag-decimals"
+                and row.get("decision") == "defer"]
+    assert deferred and deferred[0]["reason"] == "batch-failed"
+    assert int((trader.last_maintenance_remainder or {}).get(
+        "decimals_missing") or 0) == 20
+
+    batch.fail = False                              # next epoch heals
+    asyncio.run(trader.refresh({}, {}, 100.0))
+    assert trader.micro_bags["BAG00000"]["decimals"] == 9
+    assert int((trader.last_maintenance_remainder or {}).get(
+        "decimals_missing") or 0) == 0
+    assert trader.mint_info_calls == []
+
+
+def test_load_epoch_completes_inside_soft_budget_with_remainder(cfg):
+    """Budgeted graceful epochs: a workload that cannot fit finishes as
+    a COMPLETED epoch with a remainder — never a timeout-cancel. The
+    hard timeout stays as the pathological backstop only."""
+    batch = _BatchAccounts(decimals=9)
+    trader = _bag_trader(cfg, 60, 0, batch=batch, probe_sleep=0.05)
+    cfg.exits._d["bag_probe_max_per_scan"] = 60     # unthrottled probes
+
+    async def scenario():
+        events = []
+        worker = LatestMaintenanceWorker(
+            run_one=run_epoch, timeout_s=5.0,
+            on_event=lambda kind, _s: events.append(kind))
+        stop = asyncio.Event()
+        task = asyncio.create_task(worker.run(stop))
+        worker.offer(MaintenanceSnapshot.build(
+            epoch=1, created_at=time.time(), sol_price=100.0,
+            prices={}, tokens={}))
+        for _ in range(200):
+            if worker.completed or worker.timeouts:
+                break
+            await asyncio.sleep(0.05)
+        stop.set()
+        await task
+        return events, worker
+
+    async def run_epoch(_snapshot):
+        trader.maintenance_deadline_s = time.time() + 0.4  # soft budget
+        await trader.refresh({}, {}, 100.0)
+
+    started = time.time()
+    events, worker = asyncio.run(scenario())
+    assert worker.completed == 1
+    assert worker.timeouts == 0                     # zero timeout rows
+    assert "maintenance-done" in events
+    assert time.time() - started < 5.0              # ended, not cancelled
+    remaining = int((trader.last_maintenance_remainder or {}).get(
+        "probe_due") or 0)
+    assert remaining > 0                            # honest remainder
+    probed = sum(1 for b in trader.micro_bags.values()
+                 if float(b.get("probe_t") or 0.0) > 0)
+    assert 0 < probed < 60                          # finished mid-list
+
+
+def test_load_10x_bags_drain_monotonically_with_zero_timeouts(cfg):
+    """10x the live workload: 3,400 bags, 1,630 missing decimals. The
+    decimals backlog is 17 protocol calls once; every epoch completes
+    gracefully; the probe remainder drains monotonically."""
+    batch = _BatchAccounts(decimals=9)
+    trader = _bag_trader(cfg, 3400, 1630, batch=batch)
+
+    asyncio.run(trader.refresh({}, {}, 100.0))
+    assert len(batch.calls) == 17                   # 1,630 / 100, once
+    assert sum(batch.calls) == 1630
+    assert trader.mint_info_calls == []
+
+    remainders = [int((trader.last_maintenance_remainder or {}).get(
+        "probe_due") or 0)]
+    for _ in range(4):
+        asyncio.run(trader.refresh({}, {}, 100.0))
+        remainders.append(int((trader.last_maintenance_remainder or {})
+                              .get("probe_due") or 0))
+        assert len(batch.calls) == 17               # steady state: no spend
+    assert all(b < a for a, b in zip(remainders, remainders[1:]))
+
+
+def test_maintenance_evidence_carries_the_remainder(cfg):
+    """The maintenance-done row now reports remaining=N so telemetry can
+    watch it shrink to zero."""
+    app = App.__new__(App)
+    app.cfg = cfg
+    app._maintenance_remainder = {"probe_due": 7, "decimals_missing": 0}
+    evidence = app._maintenance_evidence(3)
+    assert evidence["remaining"] == {"probe_due": 7, "decimals_missing": 0}

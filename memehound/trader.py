@@ -770,6 +770,19 @@ class Trader:
         # stamp must resolve this authoritatively; guessing 6 can quote the
         # wrong quantity by 1,000x.
         self.mint_info = None
+        # App wires Rpc.get_accounts_b64 (1A breach fix 2026-08-30): the
+        # legacy-decimals BACKLOG resolves through ONE batched account
+        # read (100 mints per protocol call) at the top of every
+        # maintenance refresh — 163 missing decimals cost 163 sequential
+        # paced mint_info calls and no epoch could ever fit them (live:
+        # 6 starts, 5 timeouts, 0 completions). mint_info stays the
+        # single-bag path for user-initiated closes only.
+        self.batch_accounts = None
+        # one-shot soft deadline the app arms before a maintenance
+        # refresh (attribute seam: nine test doubles keep their 3-arg
+        # refresh signature); consumed at refresh start
+        self.maintenance_deadline_s = None
+        self.last_maintenance_remainder: dict = {}
         self.price_observer = None       # daemon-only passive candle sink
         self.log = log or (lambda *_: None)
         self.clusters = clusters            # Clusters or None
@@ -6412,13 +6425,15 @@ class Trader:
         Delegates to `_probe_exit_route`, the shared primitive the position
         route stop and the dead-token reaper now use too, so a transient
         Jupiter failure defers everywhere instead of zeroing a live coin."""
-        decimals = await self._bag_decimals(b, persist=False)
+        decimals = await self._bag_decimals(b, persist=False,
+                                            allow_rpc=False)
         if decimals is None:
             return "unknown", 0.0
         return await self._probe_exit_route(
             b["mint"], float(b.get("qty") or 0.0), decimals, sol_price)
 
-    async def _fill_bag_prices(self, prices: dict, sol_price: float) -> dict:
+    async def _fill_bag_prices(self, prices: dict, sol_price: float,
+                               deadline_s: float | None = None) -> dict:
         """Every bag the feeds missed gets a ROUTE price attempt.
 
         Jupiter's `/price/v3` only carries tokens it indexes, and it drops
@@ -6435,6 +6450,7 @@ class Trader:
         first so no bag can starve. Returns a NEW dict — the caller's
         `prices` is never mutated (other lanes read it)."""
         bags = getattr(self, "micro_bags", None) or {}
+        self._probe_due_remaining = 0
         if not bags:
             return prices
         e = self.cfg.exits
@@ -6451,11 +6467,20 @@ class Trader:
                if not prices.get(m)
                and now - float(b.get("probe_t") or 0.0) >= every]
         if not due or budget <= 0:
+            self._probe_due_remaining = len(due) if budget <= 0 else 0
             return prices
         due.sort(key=lambda m: float(bags[m].get("probe_t") or 0.0))
         out = dict(prices)
-        probed = alive = no_route = 0
+        probed = alive = no_route = served = 0
+        deferred = False
         for mint in due[:budget]:
+            if deadline_s is not None and time.time() >= deadline_s:
+                # soft budget spent (1A graceful epochs): the current
+                # item finished, the rest carries to the next epoch as
+                # an honest remainder — an epoch always ENDS
+                deferred = True
+                break
+            served += 1
             b = bags.get(mint)
             if b is None:                 # closed mid-loop by another lane
                 continue
@@ -6470,13 +6495,16 @@ class Trader:
                 out[mint] = px
             elif verdict == "dead":
                 no_route += 1
+        self._probe_due_remaining = max(0, len(due) - served)
         if probed:
             self.audit.write(
                 "runtime", "bag-price-probe", decision="probe",
                 reason="feeds-missed-bags",
                 evidence={"bags": len(bags), "due": len(due),
                           "probed": probed, "alive": alive,
-                          "no_route": no_route, "budget": budget})
+                          "no_route": no_route, "budget": budget,
+                          "soft_deferred": deferred,
+                          "remaining": self._probe_due_remaining})
         return out
 
     async def _sweep_micro_bags(self, prices: dict, sol_price: float):
@@ -6655,14 +6683,90 @@ class Trader:
         return await self.close_micro_bag_fraction(
             mint, px, why, 1.0, sol_price=sol_price)
 
+    @staticmethod
+    def _mint_decimals_from_account(account) -> int | None:
+        """Decimals from a base64 getMultipleAccounts row: SPL mint
+        layout, u8 at byte offset 44 (after the 36-byte mint-authority
+        COption and the u64 supply); token-2022 keeps the same base
+        layout ahead of its extensions."""
+        import base64
+        if not isinstance(account, dict):
+            return None
+        data = account.get("data")
+        if isinstance(data, (list, tuple)) and data:
+            data = data[0]
+        if not isinstance(data, str):
+            return None
+        try:
+            raw = base64.b64decode(data)
+        except Exception:
+            return None
+        if len(raw) < 45:
+            return None
+        decimals = raw[44]
+        return decimals if 0 <= decimals <= 18 else None
+
+    async def _resolve_bag_decimals_backlog(self) -> int:
+        """ONE batched account read for every bag missing decimals (1A
+        breach fix): the whole 163-mint legacy backlog is 2 protocol
+        calls through Rpc.get_accounts_b64 (100/call, riding the
+        existing rpc day governor) instead of 163 sequential paced
+        mint_info calls that no epoch could fit. Resolution persists
+        decimals AND the qty_raw normalization durably in one save; the
+        existing per-bag lazy-normalize stays the consumer of the batch
+        result. A failed batch is skipped, audited, and retried next
+        epoch — never degraded back into per-bag serial calls. Returns
+        how many bags are STILL missing decimals."""
+        bags = getattr(self, "micro_bags", None) or {}
+        missing = [
+            mint for mint, b in bags.items()
+            if not (isinstance(b.get("decimals"), int)
+                    and not isinstance(b.get("decimals"), bool)
+                    and 0 <= b["decimals"] <= 18)]
+        if not missing or self.batch_accounts is None:
+            return len(missing)
+        try:
+            accounts = await self.batch_accounts(missing)
+        except Exception as exc:
+            self.audit.write(
+                "runtime", "bag-decimals", decision="defer",
+                reason="batch-failed",
+                evidence={"missing": len(missing),
+                          "error": type(exc).__name__})
+            return len(missing)
+        resolved = 0
+        for mint, account in zip(missing, accounts or ()):
+            decimals = self._mint_decimals_from_account(account)
+            if decimals is None:
+                continue
+            b = bags.get(mint)
+            if b is None:
+                continue                  # closed while the batch flew
+            b["decimals"] = decimals
+            self._normalize_bag_paper_raw(b, decimals)
+            resolved += 1
+        still_missing = len(missing) - resolved
+        if resolved:
+            self.save()                   # durable in ONE write
+        self.audit.write(
+            "runtime", "bag-decimals", decision="resolve",
+            reason="batched-account-read",
+            evidence={"missing": len(missing), "resolved": resolved,
+                      "unresolved": still_missing,
+                      "calls": (len(missing) + 99) // 100})
+        return still_missing
+
     async def _bag_decimals(
-            self, b: dict, *, persist: bool = True) -> int | None:
+            self, b: dict, *, persist: bool = True,
+            allow_rpc: bool = True) -> int | None:
         value = b.get("decimals") if "decimals" in b else None
         if (isinstance(value, int) and not isinstance(value, bool)
                 and 0 <= value <= 18):
             self._normalize_bag_paper_raw(b, value)
             return value
-        if self.mint_info is None:
+        if not allow_rpc or self.mint_info is None:
+            # maintenance never pays per-bag serial reads (1A breach):
+            # the batched backlog resolver owns missing decimals there
             return None
         try:
             info = await self.mint_info(str(b.get("mint") or ""))
@@ -6888,13 +6992,31 @@ class Trader:
 
     async def refresh(self, prices: dict[str, float],
                       tokens: dict[str, Token], sol_price: float):
-        """Run the exit ladder over every open position."""
+        """Run the exit ladder over every open position.
+
+        Budgeted graceful epochs (1A breach fix): the app arms a
+        one-shot soft deadline (``maintenance_deadline_s``); only the
+        BAG PROBE loop honors it — position exits and the bag mark sweep
+        are priority work and always complete. When the budget is spent
+        the epoch still ENDS normally with the leftover recorded in
+        ``last_maintenance_remainder`` for the done-row telemetry; the
+        hard worker timeout stays as the pathological backstop only."""
         e = self.cfg.exits
         now = time.time()
+        deadline_s = self.maintenance_deadline_s
+        self.maintenance_deadline_s = None          # one-shot
+        # the legacy-decimals BACKLOG resolves in one batched read FIRST,
+        # so the probes below never meet a bag they cannot quote
+        decimals_missing = await self._resolve_bag_decimals_backlog()
         # bags the feeds missed get a ROUTE price before the sweep judges
         # them — the sweep must never read our own blindness as a dead coin
         await self._sweep_micro_bags(
-            await self._fill_bag_prices(prices, sol_price), sol_price)
+            await self._fill_bag_prices(prices, sol_price,
+                                        deadline_s=deadline_s), sol_price)
+        self.last_maintenance_remainder = {
+            "probe_due": int(getattr(self, "_probe_due_remaining", 0)),
+            "decimals_missing": int(decimals_missing),
+        }
         for mint in list(self.positions):
             pos = self.positions.get(mint)
             if pos is None:     # closed mid-sweep by tick/warden/manual —

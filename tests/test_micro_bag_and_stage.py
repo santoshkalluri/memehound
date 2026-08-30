@@ -476,14 +476,28 @@ def test_bag_probe_journals_each_verdict_then_saves_full_state_once(
     ]
 
 
-def test_bag_probe_with_missing_decimals_still_full_saves_once(
+def test_bag_probe_with_missing_decimals_defers_to_the_batch(
         cfg, monkeypatch):
+    """1A breach fix (2026-08-30) — BEHAVIOR CHANGE from the old pin
+    (`test_bag_probe_with_missing_decimals_still_full_saves_once`): the
+    sweep probe no longer resolves missing decimals through one paced
+    mint_info call per bag — 163 of those could never fit an epoch (6
+    starts, 5 timeouts, 0 completions live). The probe returns unknown
+    without spending; the batched backlog resolver at refresh start owns
+    the resolution, still with exactly ONE full save for the whole
+    batch."""
+    import base64
+
     t = _bagged(cfg)
     bag = t.micro_bags[MINT]
     bag.pop("decimals", None)
+    bag.pop("qty_raw", None)
     bag["probe_t"] = 0.0
 
-    async def mint_info(_mint):
+    serial = []
+
+    async def mint_info(mint):
+        serial.append(mint)
         return {"decimals": 6}
 
     t.mint_info = mint_info
@@ -499,12 +513,25 @@ def test_bag_probe_with_missing_decimals_still_full_saves_once(
     monkeypatch.setattr(t, "_save_state", counted_save_state)
 
     out = run(t._fill_bag_prices({}, SOL))
+    assert MINT not in out                    # unknown: no serial spend
+    assert "decimals" not in bag
+    assert serial == []                       # the per-bag path is gone
 
-    assert out[MINT] == pytest.approx(2.0)
+    async def batch(pubkeys):
+        raw = bytes(44) + bytes([6]) + bytes(37)
+        return [{"data": [base64.b64encode(raw).decode(), "base64"]}
+                for _ in pubkeys]
+
+    t.batch_accounts = batch
+    assert run(t._resolve_bag_decimals_backlog()) == 0
     assert bag["decimals"] == 6
-    assert saves == 0
-    t.save()
-    assert saves == 1
+    assert bag["qty_raw"] > 0
+    assert saves == 1                         # one save for the batch
+    assert serial == []
+
+    bag["probe_t"] = 0.0
+    out = run(t._fill_bag_prices({}, SOL))
+    assert out[MINT] == pytest.approx(2.0)    # resolved: it prices now
 
 
 def test_fast_bag_route_verdict_survives_restart_without_full_save(
