@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import copy
 import time
 from dataclasses import dataclass
@@ -9,6 +10,40 @@ from types import MappingProxyType
 from typing import Awaitable, Callable, Mapping
 
 from .models import Token
+
+# Bounded maintenance admission (2026-08-30, live-confirmed hang:
+# `phase: position-exits ... exit:E9YKkrxD` dying at the 120s axe behind
+# the shared Jupiter scheduler queue, price-fill eating ~80s first).
+# True only inside the maintenance epoch's task tree; every other task —
+# the trade path above all — keeps unbounded admission semantics.
+MAINTENANCE_CONTEXT: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "maintenance_context", default=False)
+
+
+async def admit_maintenance(coro, timeout_s: float, recorder=None):
+    """(admitted, result) — the ONE maintenance-admission seam.
+
+    Outside maintenance context the coroutine is awaited plainly:
+    identical call sites keep unbounded semantics, and a trade-path
+    request can never time out at admission. Inside the context the
+    await is bounded by ``maintenance_admission_timeout_s``: a timeout
+    cancels the queued item (the Jupiter scheduler's CancelledError
+    path removes it cleanly), counts a skip on the phase recorder, and
+    returns (False, None) — the item is SKIPPED into the remainder,
+    never retried within the same epoch, and the epoch proceeds, so no
+    single await can outlive the soft budget any more."""
+    if not MAINTENANCE_CONTEXT.get():
+        return True, await coro
+    try:
+        return True, await asyncio.wait_for(
+            coro, timeout=max(0.1, float(timeout_s)))
+    except asyncio.TimeoutError:
+        if recorder is not None:
+            try:
+                recorder.skip()
+            except Exception:
+                pass
+        return False, None
 
 
 class MaintenancePhase:
@@ -23,6 +58,14 @@ class MaintenancePhase:
         self.phase = "idle"
         self.since_mono = time.monotonic()
         self.last_label = ""
+        self.skips: dict[str, int] = {}   # phase -> admission skips
+
+    def skip(self) -> None:
+        """Count one admission-timeout skip under the CURRENT phase."""
+        self.skips[self.phase] = self.skips.get(self.phase, 0) + 1
+
+    def reset_skips(self) -> None:
+        self.skips = {}
 
     def enter(self, phase: str, label: str = "") -> None:
         self.phase = str(phase)

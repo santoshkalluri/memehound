@@ -16,6 +16,12 @@ DEFAULTS = {
     # concurrency rollback, not restoration of the pre-Category-1A bot.
     "async_maintenance_enabled": False,
     "maintenance_timeout_s": 120,
+    # bounded maintenance admission (2026-08-30 live hang): every
+    # scheduler/pacer-queued network call made FROM the maintenance
+    # epoch waits at most this long at queue admission; a timed-out item
+    # is skipped into the remainder and the epoch proceeds. Non-
+    # maintenance call paths (the trade path above all) are untouched.
+    "maintenance_admission_timeout_s": 10,
     "enrich_top_n": 10,
     "data_dir": "data",
     "audit": {

@@ -6196,8 +6196,14 @@ class Trader:
             if raw <= 0:
                 continue
             oc: dict = {}
-            quote = await S.jup_quote(mint, SOL_MINT, raw,
-                                      self.cfg.copy.slippage_bps, outcome=oc)
+            admitted, quote = await self._admit(
+                S.jup_quote(mint, SOL_MINT, raw,
+                            self.cfg.copy.slippage_bps, outcome=oc))
+            if not admitted:
+                # maintenance admission timed out behind the shared
+                # scheduler queue: the probe defers whole ("unknown"),
+                # never books no-route, and the epoch proceeds
+                return "unknown", 0.0
             out = float((quote or {}).get("outAmount") or 0) / 1e9
             if out > 0 and slice_qty > 0:
                 return "alive", out * sol_price / slice_qty
@@ -6212,8 +6218,9 @@ class Trader:
         # every attempted size got a clean no-route. Confirm Jupiter itself is
         # up before booking a total loss (a whole-market outage is not a dead
         # coin) — the reaper's original control probe, kept where it is correct.
-        control = await S.jup_quote(SOL_MINT, USDC_MINT, 10 ** 9)
-        if not (control or {}).get("outAmount"):
+        admitted, control = await self._admit(
+            S.jup_quote(SOL_MINT, USDC_MINT, 10 ** 9))
+        if not admitted or not (control or {}).get("outAmount"):
             return "unknown", 0.0
         return "dead", 0.0
 
@@ -6688,6 +6695,16 @@ class Trader:
         return await self.close_micro_bag_fraction(
             mint, px, why, 1.0, sol_price=sol_price)
 
+    def _admission_timeout(self) -> float:
+        return float(getattr(self.cfg, "maintenance_admission_timeout_s",
+                             10.0) or 10.0)
+
+    async def _admit(self, coro):
+        """Maintenance-context bounded admission (no-op elsewhere)."""
+        from .maintenance import admit_maintenance
+        return await admit_maintenance(coro, self._admission_timeout(),
+                                       self.maintenance_phase)
+
     def _note_phase(self, phase: str = "", label: str = "") -> None:
         """Hang-hunt breadcrumb: best-effort, never breaks maintenance."""
         recorder = self.maintenance_phase
@@ -7008,6 +7025,45 @@ class Trader:
         self._intent_done(close_id)
         return True
 
+    async def _refresh_position_pass(self, mint: str, pos, tokens: dict,
+                                     prices: dict, sol_price: float,
+                                     now: float) -> None:
+        """One position's maintenance pass — extracted verbatim from the
+        refresh loop so bounded admission can wrap it as ONE item."""
+        e = self.cfg.exits
+        tok = tokens.get(mint)
+        price = prices.get(mint) or 0.0
+        if not price:
+            price = self._fresh_feed_exit_price(pos, tok, now)
+        if not price:
+            # A due retry must not be gated on having a price: the retry
+            # used to live inside `_exit_ladder`, which the `continue`
+            # below skips, so a position that needed one could never get
+            # one. It re-offers the stored trigger price and re-quotes
+            # through Jupiter — no price is invented here.
+            if await self._retry_pending_exit(mint, pos, sol_price, now):
+                return
+            # dead-token reaper: no price/route for too long = the exit is
+            # gone. But a feed outage is not a dead token — before booking
+            # -100%, ask Jupiter directly whether an exit still routes.
+            last = self.last_price_at.get(mint, pos.opened)
+            if now - last >= e.dead_after_min * 60:
+                verdict, px = await self._reaper_verdict(pos, sol_price)
+                if verdict == "alive":
+                    self.last_price_at[mint] = now
+                    if px:
+                        await self._exit_ladder(mint, pos, tok, px,
+                                                sol_price, now)
+                elif verdict == "dead":
+                    await self.close(mint, 0.0, "dead-token", sol_price,
+                                     force=True)
+                else:               # Jupiter unreachable: nothing knowable
+                    self.audit.write("trade", "reaper_deferred", mint=mint,
+                                     decision="wait", reason="feed-outage")
+            return
+        self.last_price_at[mint] = now
+        await self._exit_ladder(mint, pos, tok, price, sol_price, now)
+
     async def refresh(self, prices: dict[str, float],
                       tokens: dict[str, Token], sol_price: float):
         """Run the exit ladder over every open position.
@@ -7034,9 +7090,11 @@ class Trader:
                                                  deadline_s=deadline_s)
         self._note_phase("mark-sweep")
         await self._sweep_micro_bags(bag_prices, sol_price)
+        recorder = self.maintenance_phase
         self.last_maintenance_remainder = {
             "probe_due": int(getattr(self, "_probe_due_remaining", 0)),
             "decimals_missing": int(decimals_missing),
+            "admission_skips": dict(getattr(recorder, "skips", None) or {}),
         }
         self._note_phase("position-exits")
         for mint in list(self.positions):
@@ -7044,38 +7102,20 @@ class Trader:
             if pos is None:     # closed mid-sweep by tick/warden/manual —
                 continue        # a KeyError here would abort the whole sweep
             self._note_phase(label=f"exit:{mint[:8]}")
-            tok = tokens.get(mint)
-            price = prices.get(mint) or 0.0
-            if not price:
-                price = self._fresh_feed_exit_price(pos, tok, now)
-            if not price:
-                # A due retry must not be gated on having a price: the retry
-                # used to live inside `_exit_ladder`, which the `continue`
-                # below skips, so a position that needed one could never get
-                # one. It re-offers the stored trigger price and re-quotes
-                # through Jupiter — no price is invented here.
-                if await self._retry_pending_exit(mint, pos, sol_price, now):
-                    continue
-                # dead-token reaper: no price/route for too long = the exit is
-                # gone. But a feed outage is not a dead token — before booking
-                # -100%, ask Jupiter directly whether an exit still routes.
-                last = self.last_price_at.get(mint, pos.opened)
-                if now - last >= e.dead_after_min * 60:
-                    verdict, px = await self._reaper_verdict(pos, sol_price)
-                    if verdict == "alive":
-                        self.last_price_at[mint] = now
-                        if px:
-                            await self._exit_ladder(mint, pos, tok, px,
-                                                    sol_price, now)
-                    elif verdict == "dead":
-                        await self.close(mint, 0.0, "dead-token", sol_price,
-                                         force=True)
-                    else:               # Jupiter unreachable: nothing knowable
-                        self.audit.write("trade", "reaper_deferred", mint=mint,
-                                         decision="wait", reason="feed-outage")
-                continue
-            self.last_price_at[mint] = now
-            await self._exit_ladder(mint, pos, tok, price, sol_price, now)
+            # bounded admission for the MAINTENANCE pass only (the live
+            # 2026-08-30 hang died here at exit:E9YKkrxD): a skipped
+            # pass leaves the position untouched and immediately
+            # eligible for the primary exit engines — tick loop, 1Hz
+            # priority marks, route-stop cadence — which never run in
+            # maintenance context and never time out at admission
+            await self._admit(self._refresh_position_pass(
+                mint, pos, tokens, prices, sol_price, now))
+
+        # position-exit skips land after the remainder snapshot above —
+        # refresh the map so the done row carries the WHOLE epoch's skips
+        if isinstance(self.last_maintenance_remainder, dict):
+            self.last_maintenance_remainder["admission_skips"] = dict(
+                getattr(self.maintenance_phase, "skips", None) or {})
 
         # route-stop bookkeeping is per-OPEN-position; drop closed mints so a
         # re-entry starts with a clean strike count

@@ -1209,6 +1209,8 @@ def test_maintenance_lifecycle_audit_is_deferred_nonraising_and_bounded(cfg):
                 "timeout_count": 2,
                 "remaining": {},      # 1A graceful epochs: done rows
                                       # carry the soft-budget carryover
+                "admission_skips": {},  # bounded admission: per-phase
+                                        # skip counters for the epoch
                 "phase": None,        # hang-hunt breadcrumb defaults on
                 "phase_age_s": None,  # fakes without the recorder
                 "last_label": "",
@@ -2125,3 +2127,290 @@ def test_phase_snapshot_defaults_when_absent(cfg):
     assert evidence["phase"] is None
     assert evidence["phase_age_s"] is None
     assert evidence["last_label"] == ""
+
+
+# ---- bounded maintenance admission (2026-08-30): the live daemon named
+# the death (`phase: position-exits ... exit:E9YKkrxD` at the 120s axe,
+# price-fill eating ~80s first). Every maintenance-context network item
+# gets a wait_for at queue admission; a timed-out item is SKIPPED into
+# the remainder and the epoch proceeds. Live-shaped matrix, RED-first.
+
+
+def _in_maintenance():
+    from memehound.maintenance import MAINTENANCE_CONTEXT
+    return MAINTENANCE_CONTEXT
+
+
+async def _hang(*_a, **_k):
+    await asyncio.Event().wait()
+
+
+def test_admission_is_unbounded_outside_maintenance_context():
+    """The trade-path law: the SAME call outside maintenance context
+    keeps unbounded semantics — admission never times out there."""
+    from memehound.maintenance import admit_maintenance
+
+    async def slow():
+        await asyncio.sleep(0.3)
+        return "answer"
+
+    async def scenario():
+        # outside: completes despite exceeding the admission timeout
+        admitted, result = await admit_maintenance(slow(), 0.05)
+        assert admitted is True and result == "answer"
+        # inside: the identical call is bounded and skipped
+        token = _in_maintenance().set(True)
+        try:
+            admitted, result = await admit_maintenance(slow(), 0.05)
+        finally:
+            _in_maintenance().reset(token)
+        assert admitted is False and result is None
+
+    asyncio.run(scenario())
+
+
+def _saturation_trader(cfg, *, bags: int, positions: int,
+                       quote_grants: int):
+    """Real trader, real probe ladder, jup layer granting only the first
+    `quote_grants` admissions then hanging forever — the live pacer
+    saturation, shaped."""
+    from memehound.models import Position
+
+    cfg._d["maintenance_admission_timeout_s"] = 0.1
+    batch = _BatchAccounts(decimals=9)
+    trader = Trader(cfg, cfg.data_dir)
+    for i in range(bags):
+        mint = f"BAG{i:05d}"
+        trader.micro_bags[mint] = _legacy_bag(mint, decimals=9)
+        trader.micro_bags[mint]["qty_raw"] = 1_000_000_000
+    trader.batch_accounts = batch
+    state = {"granted": 0}
+
+    async def jup_quote(*_a, **_k):
+        if state["granted"] < quote_grants:
+            state["granted"] += 1
+            return {"outAmount": str(10 ** 9)}
+        await asyncio.Event().wait()
+
+    import memehound.trader as trader_mod
+    for i in range(positions):
+        mint = f"POS{i:02d}"
+        trader.positions[mint] = Position(
+            mint=mint, symbol=f"P{i}", qty=10.0, entry_price=1.0,
+            opened=time.time(), pair_address=f"PAIR{i}", sol_in=0.1,
+            usd_in=10.0, reason="test")
+    return trader, trader_mod, jup_quote, state
+
+
+def _run_refresh_in_context(trader, prices):
+    async def scenario():
+        token = _in_maintenance().set(True)
+        try:
+            await trader.refresh(prices, {}, 100.0)
+        finally:
+            _in_maintenance().reset(token)
+
+    asyncio.run(scenario())
+
+
+def test_saturated_admission_epoch_still_completes(cfg, monkeypatch):
+    """NEVER-granting scheduler: the epoch completes within the soft
+    budget with every network item skipped and counted — no single
+    await can exceed the budget any more."""
+    from memehound.maintenance import MaintenancePhase
+
+    trader, trader_mod, jup_quote, _state = _saturation_trader(
+        cfg, bags=8, positions=2, quote_grants=0)
+    monkeypatch.setattr(trader_mod.S, "jup_quote", jup_quote)
+    monkeypatch.setattr(trader, "_exit_ladder", _hang)  # the live hang
+    recorder = MaintenancePhase()
+    trader.maintenance_phase = recorder
+    prices = {m: 1.0 for m in trader.positions}     # ladder is reachable
+
+    started = time.time()
+    _run_refresh_in_context(trader, prices)
+
+    assert time.time() - started < 5.0              # ended, never hung
+    skips = recorder.skips
+    assert skips.get("bag-probes", 0) == 8          # every probe skipped
+    assert skips.get("position-exits", 0) == 2      # both passes skipped
+    assert trader.last_maintenance_remainder["admission_skips"] == dict(
+        skips)
+    assert set(trader.positions) == {"POS00", "POS01"}   # untouched
+    for i in range(8):                              # unknown, never dead
+        bag = trader.micro_bags[f"BAG{i:05d}"]
+        assert bag.get("route") == "unknown"
+        assert "no_route_since" not in bag
+
+
+def test_half_saturated_admission_makes_partial_progress(
+        cfg, monkeypatch):
+    trader, trader_mod, jup_quote, state = _saturation_trader(
+        cfg, bags=6, positions=0, quote_grants=3)
+    monkeypatch.setattr(trader_mod.S, "jup_quote", jup_quote)
+    from memehound.maintenance import MaintenancePhase
+    recorder = MaintenancePhase()
+    trader.maintenance_phase = recorder
+
+    _run_refresh_in_context(trader, {})
+
+    alive = sum(1 for b in trader.micro_bags.values()
+                if b.get("route") == "alive")
+    assert alive == 3                               # partial progress
+    assert recorder.skips.get("bag-probes", 0) == 3
+    assert state["granted"] == 3
+
+
+def test_unsaturated_admission_changes_nothing(cfg, monkeypatch):
+    trader, trader_mod, jup_quote, _state = _saturation_trader(
+        cfg, bags=5, positions=0, quote_grants=10 ** 6)
+    monkeypatch.setattr(trader_mod.S, "jup_quote", jup_quote)
+    from memehound.maintenance import MaintenancePhase
+    recorder = MaintenancePhase()
+    trader.maintenance_phase = recorder
+
+    _run_refresh_in_context(trader, {})
+
+    assert recorder.skips == {}                     # zero skips
+    assert all(b.get("route") == "alive"
+               for b in trader.micro_bags.values())
+
+
+def test_maintenance_skip_leaves_position_fast_path_eligible(
+        cfg, monkeypatch):
+    """Safety pin: exit-ladder skips are acceptable ONLY because the
+    primary exit engines are untouched — a skipped maintenance pass
+    leaves the position immediately eligible outside the context."""
+    trader, trader_mod, jup_quote, _state = _saturation_trader(
+        cfg, bags=0, positions=1, quote_grants=0)
+    ladder_runs = []
+
+    async def hanging_ladder(*_a, **_k):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(trader, "_exit_ladder", hanging_ladder)
+    prices = {"POS00": 1.0}
+    _run_refresh_in_context(trader, prices)         # maintenance skips it
+    assert "POS00" in trader.positions
+
+    async def recording_ladder(mint, *_a, **_k):
+        ladder_runs.append(mint)
+
+    monkeypatch.setattr(trader, "_exit_ladder", recording_ladder)
+
+    async def fast_path():
+        # the tick/fast lane runs OUTSIDE maintenance context: unbounded
+        pos = trader.positions["POS00"]
+        await trader._refresh_position_pass(
+            "POS00", pos, {}, prices, 100.0, time.time())
+
+    asyncio.run(fast_path())
+    assert ladder_runs == ["POS00"]                 # exits ran instantly
+
+
+def test_saturated_cycle_emits_done_with_phase_progression(
+        cfg, monkeypatch):
+    """Worker-level, saturated: the epoch lands as maintenance-done (not
+    timeout) and the breadcrumb walked every trader phase."""
+    from memehound.maintenance import MaintenancePhase
+
+    trader, trader_mod, jup_quote, _state = _saturation_trader(
+        cfg, bags=4, positions=1, quote_grants=0)
+    monkeypatch.setattr(trader_mod.S, "jup_quote", jup_quote)
+    monkeypatch.setattr(trader, "_exit_ladder", _hang)
+    recorder = MaintenancePhase()
+    phases = []
+    real_enter = recorder.enter
+    recorder.enter = lambda p, label="": (phases.append(p),
+                                          real_enter(p, label))
+    trader.maintenance_phase = recorder
+
+    async def run_epoch(_snapshot):
+        token = _in_maintenance().set(True)
+        try:
+            await trader.refresh({m: 1.0 for m in trader.positions},
+                                 {}, 100.0)
+        finally:
+            _in_maintenance().reset(token)
+
+    async def scenario():
+        events = []
+        worker = LatestMaintenanceWorker(
+            run_one=run_epoch, timeout_s=5.0,
+            on_event=lambda kind, _s: events.append(kind))
+        stop = asyncio.Event()
+        task = asyncio.create_task(worker.run(stop))
+        worker.offer(MaintenanceSnapshot.build(
+            epoch=1, created_at=time.time(), sol_price=100.0,
+            prices={}, tokens={}))
+        for _ in range(200):
+            if worker.completed or worker.timeouts:
+                break
+            await asyncio.sleep(0.05)
+        stop.set()
+        await task
+        return events, worker
+
+    events, worker = asyncio.run(scenario())
+    assert worker.completed == 1 and worker.timeouts == 0
+    assert "maintenance-done" in events
+    assert phases == ["decimals-batch", "bag-probes", "mark-sweep",
+                      "position-exits"]
+
+
+def test_cycle_price_fill_skip_completes_and_counts(cfg, monkeypatch):
+    """App half: a never-granting price-fill is skipped into the
+    remainder and the cycle proceeds to refresh and completion."""
+    from types import SimpleNamespace
+
+    from memehound import app as app_mod
+    from memehound.audit import NullAudit
+    from memehound.maintenance import MaintenancePhase
+
+    async def scenario():
+        calls = []
+
+        class FakeTrader:
+            persist = False
+            positions = {"P": object()}
+            micro_bags = {}
+            shadow = SimpleNamespace(marks=[])
+            last_maintenance_remainder = {}
+
+            async def refresh(self, prices, tokens, solp):
+                calls.append("refresh")
+
+            def save(self):
+                calls.append("save")
+
+        app = App.__new__(App)
+        app.cfg = cfg
+        cfg._d["maintenance_admission_timeout_s"] = 0.1
+        app.trader = FakeTrader()
+        app.scanner = SimpleNamespace(tokens={}, scans=1)
+        app.audit = NullAudit()
+        app.prices = {}
+        app._price_observed_at = {}
+        app._maintenance_phase = MaintenancePhase()
+
+        async def resolve_bags():
+            calls.append("resolve-bags")
+
+        app._resolve_bag_pairs = resolve_bags
+        app._sync_pool_subs = lambda: None
+        app._publish_radar = lambda: None
+        app._prune_prices = lambda: None
+        monkeypatch.setattr(app, "_fetch_existing_fill_prices", _hang)
+
+        snapshot = MaintenanceSnapshot.build(
+            epoch=1, created_at=time.time(), sol_price=100.0,
+            prices={}, tokens={})
+        started = time.time()
+        await app._maintenance_cycle(snapshot)
+        assert time.time() - started < 3.0
+        assert "refresh" in calls and "save" in calls
+        assert app._maintenance_phase.skips.get("price-fill", 0) >= 1
+        evidence = app._maintenance_evidence(1)
+        assert evidence["admission_skips"].get("price-fill", 0) >= 1
+
+    asyncio.run(scenario())

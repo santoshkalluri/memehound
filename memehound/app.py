@@ -3499,6 +3499,18 @@ class App:
 
     async def _maintenance_cycle(
             self, snapshot: MaintenanceSnapshot) -> None:
+        """Maintenance-context wrapper: the epoch's whole task tree runs
+        with bounded admission armed; any exit path resets the flag so
+        serial mode can never leak it into the scan task."""
+        from .maintenance import MAINTENANCE_CONTEXT
+        context_token = MAINTENANCE_CONTEXT.set(True)
+        try:
+            await self._maintenance_cycle_inner(snapshot)
+        finally:
+            MAINTENANCE_CONTEXT.reset(context_token)
+
+    async def _maintenance_cycle_inner(
+            self, snapshot: MaintenanceSnapshot) -> None:
         stage_t = self._scan_stage_start("price-fill")
         now = time.time()
         breadcrumb = self.__dict__.get("_maintenance_phase")
@@ -3515,6 +3527,15 @@ class App:
                 pass
 
         note("price-fill")
+        if breadcrumb is not None:
+            try:
+                breadcrumb.reset_skips()
+            except Exception:
+                pass
+        from .maintenance import admit_maintenance
+        admission_s = float(getattr(getattr(self, "cfg", None),
+                                    "maintenance_admission_timeout_s",
+                                    10.0) or 10.0)
 
         def held_mints() -> list[str]:
             held = list(self.trader.positions)
@@ -3593,8 +3614,10 @@ class App:
 
         if need:
             note(label=f"jup-price-batch:{len(need)}")
-            fetched = await self._fetch_existing_fill_prices(need)
-            accepted = accept_fetched(fetched, time.time())
+            _ok, fetched = await admit_maintenance(
+                self._fetch_existing_fill_prices(need), admission_s,
+                breadcrumb)
+            accepted = accept_fetched(fetched or {}, time.time())
             trusted_holdings.update(accepted & set(held_mints()))
 
         # Entries can land while the first provider request is suspended.
@@ -3615,8 +3638,10 @@ class App:
                     late_need.append(mint)
         if late_need:
             note(label=f"jup-price-batch:late:{len(late_need)}")
-            fetched = await self._fetch_existing_fill_prices(late_need)
-            accepted = accept_fetched(fetched, time.time())
+            _ok, fetched = await admit_maintenance(
+                self._fetch_existing_fill_prices(late_need), admission_s,
+                breadcrumb)
+            accepted = accept_fetched(fetched or {}, time.time())
             trusted_holdings.update(accepted & set(held_mints()))
 
         final_holdings = set(held_mints())
@@ -3664,14 +3689,22 @@ class App:
         self._maintenance_remainder = dict(
             getattr(self.trader, "last_maintenance_remainder", None) or {})
         self._scan_stage_done("position-refresh", stage_t)
-        note("save")
-        self.trader.save()
-        self._publish_radar()
-        note("bag-pairs", "dex-pair-lookup")
-        await self._resolve_bag_pairs()
-        self._sync_pool_subs()
-        self._prune_prices()
-        note("idle")
+        try:
+            note("save")
+            self.trader.save()
+            self._publish_radar()
+            note("bag-pairs", "dex-pair-lookup")
+            await admit_maintenance(self._resolve_bag_pairs(), admission_s,
+                                    breadcrumb)
+            self._sync_pool_subs()
+            self._prune_prices()
+        finally:
+            if breadcrumb is not None and isinstance(
+                    self._maintenance_remainder, dict):
+                # the done row reports the WHOLE epoch's skips
+                self._maintenance_remainder["admission_skips"] = dict(
+                    breadcrumb.skips)
+            note("idle")
 
     async def _offer_maintenance(
             self, snapshot: MaintenanceSnapshot) -> None:
@@ -4085,6 +4118,10 @@ class App:
             # budget carried over, so telemetry can watch it reach zero
             "remaining": dict(
                 self.__dict__.get("_maintenance_remainder", None) or {}),
+            # bounded admission: per-phase skip counters for this epoch
+            "admission_skips": dict(getattr(
+                self.__dict__.get("_maintenance_phase"), "skips", None)
+                or {}),
             # hang-hunt breadcrumb: which phase was running when this
             # row was written, since when, and the last awaited label
             **(self.__dict__["_maintenance_phase"].snapshot()
