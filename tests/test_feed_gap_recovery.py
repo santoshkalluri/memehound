@@ -956,7 +956,8 @@ def test_matrix_wal_repair_is_idempotent_across_double_boots(
 
     first_boot = store_at(tmp_path)
     repaired_size = os_module.path.getsize(_wal_path(tmp_path))
-    repaired_bytes = open(_wal_path(tmp_path), "rb").read()
+    with open(_wal_path(tmp_path), "rb") as fh:
+        repaired_bytes = fh.read()
     assert not repaired_bytes or repaired_bytes.endswith(b"\n")
     assert b"torn" not in repaired_bytes      # garbage REMOVED
     assert first_boot.get(gap.id) is not None

@@ -317,7 +317,8 @@ def test_migration_at_scale_loses_zero_claims(cfg, monkeypatch, tmp_path):
     any_active = next(m for m, w in migrated.items() if not w.parked)
     assert scanner.discovery_work.defer(
         migrated[any_active], now=now, error="retry")
-    rewritten = json.loads(open(claims_path, encoding="utf-8").read())
+    with open(claims_path, encoding="utf-8") as fh:
+        rewritten = json.load(fh)
     assert rewritten["version"] == 2
     assert len(rewritten["items"]) == 500
     from memehound.discovery_work import DiscoveryWorkStore
