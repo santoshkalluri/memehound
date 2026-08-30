@@ -895,6 +895,110 @@ def test_matrix_both_files_fail_is_loud_degradation(
     assert len(store_at(tmp_path).rows()) == 2
 
 
+def _wal_path(tmp_path):
+    return str(tmp_path / "feed-gaps.json.wal")
+
+
+def _tear_wal(tmp_path, garbage='{"row": {"id": "torn'):
+    with open(_wal_path(tmp_path), "a", encoding="utf-8") as fh:
+        fh.write(garbage)                     # partial line, NO newline
+
+
+def test_matrix_torn_tail_cannot_fuse_with_the_next_append(
+        tmp_path, monkeypatch):
+    """Re-verdict blocker, the exact repro inverted: gap OPEN on disk,
+    torn WAL tail, snapshots failing — close_transport()'s WAL append
+    must NOT fuse with the torn bytes. A restart must read the
+    TRANSITION (recovery-pending), never the stale OPEN."""
+    store = store_at(tmp_path)
+    gap = store.open_gap("wallet-ws", "primary", at=100.0)  # OPEN on disk
+    _tear_wal(tmp_path)                       # prior crash mid-append
+    fail = {"on": True}
+    _flaky_replace(monkeypatch, fail, suffix="feed-gaps.json")
+
+    store.close_transport(gap.id, at=110.0)   # the WAL is the only lane
+
+    rebooted = store_at(tmp_path)
+    assert rebooted.get(gap.id).state is GapState.RECOVERY_PENDING
+    assert rebooted.get(gap.id).reconnected_at == 110.0
+
+
+def test_matrix_torn_tail_between_appends_keeps_both(
+        tmp_path, monkeypatch):
+    """Torn bytes injected BETWEEN two appends mid-run: both transitions
+    stay readable — the garbage is fenced off, swallowing neither
+    neighbor."""
+    store = store_at(tmp_path)
+    fail = {"on": True}
+    _flaky_replace(monkeypatch, fail, suffix="feed-gaps.json")
+    first = store.open_gap("tape", "tape1", at=100.0)       # append A
+    _tear_wal(tmp_path)
+    second = store.open_gap("pool", "primary", at=101.0)    # append B
+
+    rebooted = store_at(tmp_path)
+    assert rebooted.get(first.id) is not None
+    assert rebooted.get(second.id) is not None
+    assert len(rebooted.rows()) == 2
+
+
+def test_matrix_wal_repair_is_idempotent_across_double_boots(
+        tmp_path, monkeypatch):
+    """Boot repair TRUNCATES the torn tail (removed, not just skipped —
+    the file physically ends at the last complete line) and is a no-op
+    on every later boot: same bytes, same rows, twice over."""
+    import os as os_module
+
+    store = store_at(tmp_path)
+    fail = {"on": True}
+    _flaky_replace(monkeypatch, fail, suffix="feed-gaps.json")
+    gap = store.open_gap("tape", "tape1", at=100.0)
+    _tear_wal(tmp_path)
+
+    first_boot = store_at(tmp_path)
+    repaired_size = os_module.path.getsize(_wal_path(tmp_path))
+    repaired_bytes = open(_wal_path(tmp_path), "rb").read()
+    assert not repaired_bytes or repaired_bytes.endswith(b"\n")
+    assert b"torn" not in repaired_bytes      # garbage REMOVED
+    assert first_boot.get(gap.id) is not None
+
+    second_boot = store_at(tmp_path)
+    assert os_module.path.getsize(_wal_path(tmp_path)) == repaired_size
+    assert second_boot.get(gap.id) is not None
+    assert len(second_boot.rows()) == 1
+
+
+def test_matrix_torn_fence_is_still_a_boundary(tmp_path, monkeypatch):
+    """A fence write that itself tears leaves at worst a bare newline —
+    still a boundary: the next append stays clean and replay skips the
+    empty line."""
+    store = store_at(tmp_path)
+    fail = {"on": True}
+    _flaky_replace(monkeypatch, fail, suffix="feed-gaps.json")
+    first = store.open_gap("tape", "tape1", at=100.0)
+    _tear_wal(tmp_path)
+    with open(_wal_path(tmp_path), "a", encoding="utf-8") as fh:
+        fh.write("\n")                        # the fence landed, record died
+    second = store.open_gap("pool", "primary", at=101.0)
+
+    rebooted = store_at(tmp_path)
+    assert rebooted.get(first.id) is not None
+    assert rebooted.get(second.id) is not None
+    assert len(rebooted.rows()) == 2
+
+
+def test_matrix_healthy_consolidation_still_truncates_the_wal(tmp_path):
+    """The healthy path is unchanged: a successful snapshot consolidates
+    and truncates the WAL to zero bytes."""
+    import os as os_module
+
+    store = store_at(tmp_path)
+    gap = store.open_gap("tape", "tape1", at=100.0)
+    store.close_transport(gap.id, at=110.0)
+    assert os_module.path.getsize(_wal_path(tmp_path)) == 0
+    assert store_at(tmp_path).get(gap.id).state \
+        is GapState.RECOVERY_PENDING
+
+
 def test_matrix_budget_fail_once_refuses_without_counting(
         tmp_path, monkeypatch):
     """BLOCKER-1 fail-once: a spend whose receipt cannot land is REFUSED

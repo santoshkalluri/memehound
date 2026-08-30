@@ -123,6 +123,7 @@ class FeedGapStore:
         self._irrecoverable_total = 0
         self._seq = 0
         self._load()
+        self._repair_wal()
         self._replay_wal()
 
     # ------------------------------------------------------------- loading
@@ -190,11 +191,60 @@ class FeedGapStore:
 
     # ------------------------------------------- write-ahead log (BLOCKER-2)
 
+    def _repair_wal(self) -> None:
+        """Boot repair (re-verdict blocker): truncate the WAL to its last
+        complete newline-terminated line — the torn tail is REMOVED, not
+        merely skipped, so a later append can never fuse with it. House
+        pattern: agbook's ``Tail`` (mcaptape's tailer, byte-verified in
+        the tape validation) consumes only newline-terminated lines;
+        this applies the same fence law on the writer's own file.
+        Crash-safety: ``os.truncate`` to a byte offset either lands or
+        leaves the old length (in which case this repair simply re-runs
+        on the next boot) — no intermediate state the line parser cannot
+        handle."""
+        try:
+            size = os.path.getsize(self._wal_path)
+        except OSError:
+            return
+        if size <= 0:
+            return
+        try:
+            keep = 0
+            with open(self._wal_path, "rb") as fh:
+                pos = size
+                while pos > 0:                 # bounded scan from the end
+                    start = max(0, pos - 4096)
+                    fh.seek(start)
+                    chunk = fh.read(pos - start)
+                    index = chunk.rfind(b"\n")
+                    if index != -1:
+                        keep = start + index + 1
+                        break
+                    pos = start
+            if keep < size:
+                os.truncate(self._wal_path, keep)
+        except OSError:
+            pass    # unrepaired tail is still fenced at the next append
+
     def _wal_write(self, line: str) -> None:
-        """The raw fsynced append — the fault-injection seam."""
+        """The raw fsynced append — the fault-injection seam. Fence
+        check on EVERY append (belt and braces for torn bytes appearing
+        mid-run): when the file's last byte exists and is not a newline,
+        a ``\\n`` fence lands first so this record can never fuse with a
+        torn tail. A fence that itself tears is still a boundary."""
         os.makedirs(os.path.dirname(self._wal_path) or ".", exist_ok=True)
-        with open(self._wal_path, "a", encoding="utf-8") as fh:
-            fh.write(line)
+        fence = b""
+        try:
+            size = os.path.getsize(self._wal_path)
+            if size > 0:
+                with open(self._wal_path, "rb") as fh:
+                    fh.seek(size - 1)
+                    if fh.read(1) != b"\n":
+                        fence = b"\n"
+        except OSError:
+            pass                               # no file yet: nothing to fence
+        with open(self._wal_path, "ab") as fh:
+            fh.write(fence + line.encode("utf-8"))
             fh.flush()
             os.fsync(fh.fileno())
         try:                       # best-effort directory entry durability
@@ -227,7 +277,10 @@ class FeedGapStore:
         skipped; replaying already-consolidated lines is a no-op by
         construction."""
         try:
-            with open(self._wal_path, encoding="utf-8") as fh:
+            # errors="replace": a tail torn inside a multibyte character
+            # must degrade to a skipped garbage line, never a boot crash
+            with open(self._wal_path, encoding="utf-8",
+                      errors="replace") as fh:
                 lines = fh.readlines()
         except OSError:
             return
