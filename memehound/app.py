@@ -3510,6 +3510,25 @@ class App:
             tokens=self.scanner.tokens,
         )
 
+    def _maintenance_soft_deadline_s(self) -> float:
+        """Resolved epoch soft deadline (`maintenance_soft_deadline_s`):
+        None derives 0.75 x maintenance_timeout_s, and explicit-or-
+        derived clamps to [30, maintenance_timeout_s - 10] so the
+        governor always fires before the axe with room left to sweep a
+        little and save; an unparseable knob falls back to the
+        derivation."""
+        cfg = getattr(self, "cfg", None)
+        timeout_s = float(getattr(cfg, "maintenance_timeout_s", 120) or 120)
+        raw = getattr(cfg, "maintenance_soft_deadline_s", None)
+        try:
+            soft_s = float(raw)
+            if not math.isfinite(soft_s):
+                raise ValueError(raw)
+        except (TypeError, ValueError):
+            soft_s = 0.75 * timeout_s
+        hi = max(5.0, timeout_s - 10.0)
+        return min(max(soft_s, min(30.0, hi)), hi)
+
     async def _maintenance_cycle(
             self, snapshot: MaintenanceSnapshot) -> None:
         """Maintenance-context wrapper: the epoch's whole task tree runs
@@ -3526,6 +3545,24 @@ class App:
             self, snapshot: MaintenanceSnapshot) -> None:
         stage_t = self._scan_stage_start("price-fill")
         now = time.time()
+        # epoch soft-deadline governor (2026-08-31 night 2: the phases
+        # before the exit sweep ate 75-105s under a saturated Jupiter
+        # queue, so the maintenance_timeout_s axe kept falling while the
+        # sweep was inside its own budget — 7/7 epochs died, no done
+        # rows, no saves). Past the deadline the epoch stops STARTING
+        # skippable phases and drives to the save: every epoch ENDS as a
+        # done row, degrading coverage honestly instead of dying.
+        soft_deadline_mono = (time.monotonic()
+                              + self._maintenance_soft_deadline_s())
+        app_phases_skipped: list[str] = []
+        pre_refresh_skips: list[str] = []
+
+        def soft_over(phase: str) -> bool:
+            if time.monotonic() < soft_deadline_mono:
+                return False
+            app_phases_skipped.append(phase)
+            return True
+
         breadcrumb = self.__dict__.get("_maintenance_phase")
 
         def note(phase: str = "", label: str = "") -> None:
@@ -3625,7 +3662,7 @@ class App:
                 accepted.add(mint)
             return accepted
 
-        if need:
+        if need and not soft_over("price-fill"):
             note(label=f"jup-price-batch:{len(need)}")
             _ok, fetched = await admit_maintenance(
                 self._fetch_existing_fill_prices(need), admission_s,
@@ -3649,7 +3686,7 @@ class App:
                 prices.pop(mint, None)
                 if mint not in attempted:
                     late_need.append(mint)
-        if late_need:
+        if late_need and not soft_over("price-fill:late"):
             note(label=f"jup-price-batch:late:{len(late_need)}")
             _ok, fetched = await admit_maintenance(
                 self._fetch_existing_fill_prices(late_need), admission_s,
@@ -3697,26 +3734,49 @@ class App:
                                   "maintenance_timeout_s", 120) or 120)
         self.trader.maintenance_deadline_s = \
             time.time() + 0.6 * timeout_s
+        # the governor's seam into the trader: refresh gates its own
+        # pre-sweep phases and composes the exit sweep's effective
+        # budget against the SAME deadline instant the app governs by
+        self.trader.maintenance_soft_deadline_mono = soft_deadline_mono
         await self.trader.refresh(
             prices, snapshot.tokens, snapshot.sol_price)
         self._maintenance_remainder = dict(
             getattr(self.trader, "last_maintenance_remainder", None) or {})
+        pre_refresh_skips = list(app_phases_skipped)
         self._scan_stage_done("position-refresh", stage_t)
         try:
+            # the save, _publish_radar and the done row are UNSKIPPABLE:
+            # they are the whole point of the governor. Everything after
+            # them is next-epoch work when the deadline has passed.
             note("save")
             self.trader.save()
             self._publish_radar()
-            note("bag-pairs", "dex-pair-lookup")
-            await admit_maintenance(self._resolve_bag_pairs(), admission_s,
-                                    breadcrumb)
-            self._sync_pool_subs()
-            self._prune_prices()
+            if not soft_over("bag-pairs"):
+                note("bag-pairs", "dex-pair-lookup")
+                await admit_maintenance(self._resolve_bag_pairs(),
+                                        admission_s, breadcrumb)
+            if not soft_over("pool-subs"):
+                self._sync_pool_subs()
+            if not soft_over("prune"):
+                self._prune_prices()
         finally:
             if breadcrumb is not None and isinstance(
                     self._maintenance_remainder, dict):
                 # the done row reports the WHOLE epoch's skips
                 self._maintenance_remainder["admission_skips"] = dict(
                     breadcrumb.skips)
+            remainder = self.__dict__.get("_maintenance_remainder")
+            if isinstance(remainder, dict):
+                # ...and the whole epoch's governor verdict: app-side
+                # skips wrap the trader-side ones in epoch order
+                trader_skipped = list(
+                    remainder.get("phases_skipped", None) or [])
+                remainder["phases_skipped"] = (
+                    pre_refresh_skips + trader_skipped
+                    + app_phases_skipped[len(pre_refresh_skips):])
+                remainder["soft_deadline_hit"] = bool(
+                    remainder.get("soft_deadline_hit", False)
+                    or app_phases_skipped)
             note("idle")
 
     async def _offer_maintenance(
@@ -4129,6 +4189,8 @@ class App:
 
     def _maintenance_evidence(self, epoch: int | None) -> dict:
         worker = getattr(self, "_maintenance_worker", None)
+        remaining = dict(
+            self.__dict__.get("_maintenance_remainder", None) or {})
         return {
             "epoch": epoch,
             "worker_active_epoch": (
@@ -4140,8 +4202,13 @@ class App:
             "timeout_count": worker.timeouts if worker is not None else 0,
             # 1A graceful epochs: the done row reports what the soft
             # budget carried over, so telemetry can watch it reach zero
-            "remaining": dict(
-                self.__dict__.get("_maintenance_remainder", None) or {}),
+            "remaining": remaining,
+            # epoch soft-deadline governor: whether the last completed
+            # epoch crossed its deadline, and which phases it shed
+            "soft_deadline_hit": bool(
+                remaining.get("soft_deadline_hit", False)),
+            "phases_skipped": list(
+                remaining.get("phases_skipped", None) or []),
             # bounded admission: per-phase skip counters for this epoch
             "admission_skips": dict(getattr(
                 self.__dict__.get("_maintenance_phase"), "skips", None)

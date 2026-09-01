@@ -1209,6 +1209,8 @@ def test_maintenance_lifecycle_audit_is_deferred_nonraising_and_bounded(cfg):
                 "timeout_count": 2,
                 "remaining": {},      # 1A graceful epochs: done rows
                                       # carry the soft-budget carryover
+                "soft_deadline_hit": False,   # epoch soft-deadline
+                "phases_skipped": [],         # governor verdict
                 "admission_skips": {},  # bounded admission: per-phase
                                         # skip counters for the epoch
                 "phase": None,        # hang-hunt breadcrumb defaults on

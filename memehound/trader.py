@@ -38,6 +38,11 @@ from .v2gate import BlockedGate
 LEDGER = "ledger.jsonl"
 STATE = "trader_state.json"
 BAG_PROBE_CHECKPOINTS = "bag-probe-checkpoints.jsonl"
+# the exit sweep's floor: _exit_sweep_budget clamps a broken knob up to
+# this, and the epoch soft-deadline governor never composes the sweep's
+# effective budget below it — a late-starting sweep always serves a few
+# least-recently-served positions before the save
+EXIT_SWEEP_FLOOR_S = 5.0
 
 
 class BagProbeCheckpointUncertain(OSError):
@@ -782,6 +787,11 @@ class Trader:
         # refresh (attribute seam: nine test doubles keep their 3-arg
         # refresh signature); consumed at refresh start
         self.maintenance_deadline_s = None
+        # one-shot EPOCH soft deadline (absolute time.monotonic instant,
+        # same attribute seam): the always-reach-the-save governor. Past
+        # it refresh skips its pre-sweep phases by name and the exit
+        # sweep composes down to the time left (floored); None = ungoverned
+        self.maintenance_soft_deadline_mono = None
         self.last_maintenance_remainder: dict = {}
         # hang-hunt breadcrumb (2026-08-30): app wires MaintenancePhase;
         # refresh marks each phase and labels each cheap await so a
@@ -878,6 +888,10 @@ class Trader:
         # Whole-position quotes supplied by the Jupiter priority loop. The
         # route-stop consumes these only when quantity and age still match.
         self._primed_route_quotes: dict[str, tuple[int, dict, float]] = {}
+        # mint -> monotonic ts of its last completed-or-skipped maintenance
+        # exit pass; orders the sweep least-recently-served so a budget
+        # stop can never starve the tail of the book (RAM only)
+        self._exit_pass_served: dict[str, float] = {}
         self.recently_closed: dict[str, float] = {}
         # post-rug re-buy ban: mint -> [close_ts, exit_reason]. A rug-class
         # exit (RUG_EXIT_REASONS) bans re-buying the mint for
@@ -6699,6 +6713,15 @@ class Trader:
         return float(getattr(self.cfg, "maintenance_admission_timeout_s",
                              10.0) or 10.0)
 
+    def _exit_sweep_budget(self) -> float:
+        try:
+            budget_s = float(getattr(
+                self.cfg, "maintenance_exit_sweep_budget_s", 60.0))
+        except (TypeError, ValueError):
+            budget_s = 60.0
+        # a broken knob must never mean 0s
+        return max(EXIT_SWEEP_FLOOR_S, budget_s)
+
     async def _admit(self, coro):
         """Maintenance-context bounded admission (no-op elsewhere)."""
         from .maintenance import admit_maintenance
@@ -6741,6 +6764,17 @@ class Trader:
         decimals = raw[44]
         return decimals if 0 <= decimals <= 18 else None
 
+    def _bags_missing_decimals(self) -> list[str]:
+        """Bags whose stored decimals are absent or invalid — the batch
+        resolver's work list, also countable without any network when
+        the governor skips the decimals phase."""
+        bags = getattr(self, "micro_bags", None) or {}
+        return [
+            mint for mint, b in bags.items()
+            if not (isinstance(b.get("decimals"), int)
+                    and not isinstance(b.get("decimals"), bool)
+                    and 0 <= b["decimals"] <= 18)]
+
     async def _resolve_bag_decimals_backlog(self) -> int:
         """ONE batched account read for every bag missing decimals (1A
         breach fix): the whole 163-mint legacy backlog is 2 protocol
@@ -6753,11 +6787,7 @@ class Trader:
         epoch — never degraded back into per-bag serial calls. Returns
         how many bags are STILL missing decimals."""
         bags = getattr(self, "micro_bags", None) or {}
-        missing = [
-            mint for mint, b in bags.items()
-            if not (isinstance(b.get("decimals"), int)
-                    and not isinstance(b.get("decimals"), bool)
-                    and 0 <= b["decimals"] <= 18)]
+        missing = self._bags_missing_decimals()
         if not missing or self.batch_accounts is None:
             return len(missing)
         try:
@@ -7074,22 +7104,61 @@ class Trader:
         are priority work and always complete. When the budget is spent
         the epoch still ENDS normally with the leftover recorded in
         ``last_maintenance_remainder`` for the done-row telemetry; the
-        hard worker timeout stays as the pathological backstop only."""
+        hard worker timeout stays as the pathological backstop only.
+
+        Epoch soft-deadline governor (2026-08-31 night 2): the app may
+        also arm ``maintenance_soft_deadline_mono`` (absolute monotonic,
+        one-shot). Past it the pre-sweep phases here are SKIPPED by name
+        (``phases_skipped``) and the position-exit sweep runs on
+        min(its own budget, the time left), floored — so refresh always
+        returns in time for the epoch save."""
         e = self.cfg.exits
         now = time.time()
         deadline_s = self.maintenance_deadline_s
         self.maintenance_deadline_s = None          # one-shot
+        soft_deadline = self.maintenance_soft_deadline_mono
+        self.maintenance_soft_deadline_mono = None  # one-shot, same law
+        soft_hit = False
+        phases_skipped: list[str] = []
+
+        def soft_over(phase: str) -> bool:
+            """Epoch soft-deadline gate (always-reach-the-save governor,
+            2026-08-31 night 2): a phase ENTERED past the deadline is
+            skipped by name — next-epoch work — while the position-exit
+            sweep below is never skipped, only composed down to the
+            time that remains."""
+            nonlocal soft_hit
+            if (soft_deadline is None
+                    or time.monotonic() < soft_deadline):
+                return False
+            soft_hit = True
+            phases_skipped.append(phase)
+            return True
+
         # the legacy-decimals BACKLOG resolves in one batched read FIRST,
         # so the probes below never meet a bag they cannot quote
         self._note_phase("decimals-batch", "getMultipleAccounts")
-        decimals_missing = await self._resolve_bag_decimals_backlog()
+        if soft_over("decimals-batch"):
+            decimals_missing = len(self._bags_missing_decimals())
+        else:
+            decimals_missing = await self._resolve_bag_decimals_backlog()
         # bags the feeds missed get a ROUTE price before the sweep judges
         # them — the sweep must never read our own blindness as a dead coin
         self._note_phase("bag-probes")
+        if soft_deadline is not None:
+            # compose the probe loop's wall deadline with the epoch soft
+            # deadline: past it the loop defers every due probe (zero
+            # network) and still counts the honest probe_due remainder
+            soft_wall = time.time() + max(
+                0.0, soft_deadline - time.monotonic())
+            deadline_s = (soft_wall if deadline_s is None
+                          else min(deadline_s, soft_wall))
+            soft_over("bag-probes")     # name the phase when already past
         bag_prices = await self._fill_bag_prices(prices, sol_price,
                                                  deadline_s=deadline_s)
         self._note_phase("mark-sweep")
-        await self._sweep_micro_bags(bag_prices, sol_price)
+        if not soft_over("mark-sweep"):
+            await self._sweep_micro_bags(bag_prices, sol_price)
         recorder = self.maintenance_phase
         self.last_maintenance_remainder = {
             "probe_due": int(getattr(self, "_probe_due_remaining", 0)),
@@ -7097,7 +7166,37 @@ class Trader:
             "admission_skips": dict(getattr(recorder, "skips", None) or {}),
         }
         self._note_phase("position-exits")
-        for mint in list(self.positions):
+        # least-recently-served order: never-served (new) and starved
+        # mints go first, so a position deferred by the budget below
+        # rises to the front next epoch instead of never being reached
+        sweep_order = sorted(
+            list(self.positions),
+            key=lambda m: self._exit_pass_served.get(m, 0.0))
+        sweep_budget_s = self._exit_sweep_budget()
+        if soft_deadline is not None:
+            # governor composition: a late-starting sweep gets only what
+            # remains until the epoch soft deadline, floored so a few
+            # least-recently-served positions are always served before
+            # the save (the floor never exceeds the knob's own
+            # >=EXIT_SWEEP_FLOOR_S-clamped budget)
+            remaining_s = soft_deadline - time.monotonic()
+            if remaining_s <= 0:
+                soft_hit = True
+            sweep_budget_s = min(
+                sweep_budget_s,
+                max(min(EXIT_SWEEP_FLOOR_S, sweep_budget_s), remaining_s))
+        sweep_start = time.monotonic()
+        exit_served = 0
+        exit_deferred = 0
+        for i, mint in enumerate(sweep_order):
+            # sweep wall-clock budget (2026-08-31 live starvation: a
+            # 40-position book x 10s admission bound outruns the 120s
+            # epoch axe, which then always fell at the same depth); the
+            # deferred rest stays covered by the primary exit engines
+            # and goes first next sweep, and the epoch proceeds to save
+            if time.monotonic() - sweep_start >= sweep_budget_s:
+                exit_deferred = len(sweep_order) - i
+                break
             pos = self.positions.get(mint)
             if pos is None:     # closed mid-sweep by tick/warden/manual —
                 continue        # a KeyError here would abort the whole sweep
@@ -7110,12 +7209,25 @@ class Trader:
             # maintenance context and never time out at admission
             await self._admit(self._refresh_position_pass(
                 mint, pos, tokens, prices, sol_price, now))
+            # admitted AND admission-skipped both count as served: a
+            # skip is a deliberate defer, and the front spot must
+            # rotate rather than re-eat every sweep's budget
+            self._exit_pass_served[mint] = time.monotonic()
+            exit_served += 1
 
         # position-exit skips land after the remainder snapshot above —
         # refresh the map so the done row carries the WHOLE epoch's skips
         if isinstance(self.last_maintenance_remainder, dict):
             self.last_maintenance_remainder["admission_skips"] = dict(
                 getattr(self.maintenance_phase, "skips", None) or {})
+            self.last_maintenance_remainder["exit_served"] = exit_served
+            self.last_maintenance_remainder["exit_deferred"] = exit_deferred
+            # epoch soft-deadline governor verdict: which phases this
+            # refresh shed, and whether the deadline was crossed at any
+            # of its decision points (the app merges its own on top)
+            self.last_maintenance_remainder["soft_deadline_hit"] = soft_hit
+            self.last_maintenance_remainder["phases_skipped"] = \
+                list(phases_skipped)
 
         # route-stop bookkeeping is per-OPEN-position; drop closed mints so a
         # re-entry starts with a clean strike count
@@ -7131,6 +7243,9 @@ class Trader:
         for m in list(self._primed_route_quotes):
             if m not in self.positions:
                 self._primed_route_quotes.pop(m, None)
+        for m in list(self._exit_pass_served):
+            if m not in self.positions:
+                self._exit_pass_served.pop(m, None)
         # GC the convergence windows so multi-day runs don't accrete mints
         cutoff = now - self.cfg.copy.convergence_window_min * 60
         for m in list(self.recent_buys):
