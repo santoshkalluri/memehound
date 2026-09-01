@@ -1026,6 +1026,14 @@ DEFAULTS = {
         "queue_bound": 64,          # priority-set bound; positions/pending
                                 # (classes 1-2) always admit — sheds start
                                 # at the lowest class
+        "positions_refresh_per_cycle": 2,   # class-1 producer: held mints
+                                # re-enriched per cycle at most this many —
+                                # the cap that keeps positions from
+                                # monopolizing the queue
+        "position_refresh_min_s": 300,      # per-mint producer cooldown
+                                # (classes 1/4/5/6 share it): a mint just
+                                # refreshed is not refreshed again inside
+                                # this window
     },
     "fees": {
         "priority_estimate": False, # record Helius getPriorityFeeEstimate

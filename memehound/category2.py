@@ -27,8 +27,7 @@ from dataclasses import dataclass
 
 from . import safety
 
-# 2E priority classes, strict order. Class 6 is a PLACEHOLDER label until
-# Phase C wires Fomo trending — nothing in B2 reads any Fomo feed.
+# 2E priority classes, strict order.
 CLASS_POSITION = 1
 CLASS_PENDING = 2
 CLASS_CANDIDATE = 3
@@ -50,6 +49,23 @@ LANES = ("immediate", "fast", "normal", "slow")
 LANE_SLOW = "slow"
 
 DEFAULT_QUEUE_BOUND = 64
+# ---- producer knobs (PRODUCERS round). Classes 1/2/4/5/6 are fed on THIS
+# runtime's clock from state that already exists — no new I/O sources.
+# Position refresh is capped per cycle and cooled per mint so held coins
+# get their 2E slow-lane security/rug/holder/roundtrip refresh WITHOUT
+# monopolizing the queue away from discovery candidates.
+DEFAULT_POSITIONS_REFRESH_PER_CYCLE = 2
+DEFAULT_POSITION_REFRESH_MIN_S = 300.0
+# class-4 recency: the AG combo study's lever was "called <= 60 min ago"
+# (+$335 inside the hour, ~nothing after) — older marks are history, not
+# a reason to spend an enrichment seat
+MENTION_RECENT_S = 3600.0
+# class-6 spare capacity: trending may only fill the queue's idle half —
+# it must never compete with discovery for the contended half
+TREND_SPARE_CAPACITY_DIVISOR = 2
+# classes with a producer in this runtime (3 stays the scan seam's)
+PRODUCER_CLASSES = (CLASS_POSITION, CLASS_PENDING, CLASS_MENTION,
+                    CLASS_WATCHLIST, CLASS_FOMO_TREND)
 # one hung provider must not freeze the slow lane forever: GMGN deep is
 # ~85s worst case for one token (4 CLI calls behind the global
 # Semaphore(1)), so the per-item ceiling sits above that with margin
@@ -197,7 +213,7 @@ class Category2Runtime:
     _cycle on this runtime's own task."""
 
     def __init__(self, cfg, scanner, *, positions_fn=None, pending_fn=None,
-                 log=None):
+                 trader=None, kolbook=None, log=None):
         self.cfg = cfg
         self.scanner = scanner
         c2cfg = getattr(cfg, "category2", None)
@@ -206,7 +222,27 @@ class Category2Runtime:
             or DEFAULT_QUEUE_BOUND))
         self.positions_fn = positions_fn
         self.pending_fn = pending_fn
+        # producer state owners (PRODUCERS round): the trader carries
+        # second_look + the AG stamp index, the kolbook carries the X
+        # mention sightings. Read-only here — the destructive drains
+        # (x_first_mints, agbook.mints) stay the scanner's alone.
+        self.trader = trader
+        self.kolbook = kolbook
         self.log = log or (lambda *_a, **_k: None)
+        # producers arm ONLY under category2.enabled: dark builds nothing
+        # and produce() touches no provider at all
+        self._producers_armed = bool(getattr(c2cfg, "enabled", False))
+        self.produced_by_class = {klass: 0 for klass in PRODUCER_CLASSES}
+        self.producer_errors = 0
+        self._produced_at: dict[str, float] = {}
+        self.positions_refresh_per_cycle = max(1, int(
+            getattr(c2cfg, "positions_refresh_per_cycle",
+                    DEFAULT_POSITIONS_REFRESH_PER_CYCLE)
+            or DEFAULT_POSITIONS_REFRESH_PER_CYCLE))
+        self.position_refresh_min_s = max(0.0, float(
+            getattr(c2cfg, "position_refresh_min_s",
+                    DEFAULT_POSITION_REFRESH_MIN_S)
+            or DEFAULT_POSITION_REFRESH_MIN_S))
         self.served = 0
         self.expired = 0
         self.enrich_ok = 0
@@ -273,6 +309,159 @@ class Category2Runtime:
             return "off"
         return self.shadow.enqueue(entries)
 
+    # ------------------------------------------------------------ producers
+
+    def _tracked(self) -> dict:
+        return getattr(self.scanner, "tokens", None) or {}
+
+    def _cooldown_ok(self, mint: str, now: float) -> bool:
+        return (now - self._produced_at.get(mint, 0.0)
+                >= self.position_refresh_min_s)
+
+    def _submit_produced(self, mint: str, klass: int, now: float) -> None:
+        self.submit(mint, klass, now=now)
+        self.produced_by_class[klass] += 1
+        # one shared per-mint stamp across classes 1/4/5/6: a mint just
+        # refreshed for ANY producer reason was just enriched — spending
+        # another seat on it under a different label is the same waste
+        self._produced_at[mint] = now
+
+    def _produce_positions(self, now: float) -> int:
+        """Class 1 (2E slow lane): held mints get their security/rug/
+        holder/roundtrip evidence re-earned, least-recently-enriched
+        first, capped per cycle and cooled per mint so positions never
+        monopolize the queue away from discovery."""
+        if self.positions_fn is None:
+            return 0
+        held = sorted({str(m) for m in (self.positions_fn() or ()) if m})
+        eligible = [m for m in held if self._cooldown_ok(m, now)]
+        eligible.sort(key=lambda m: (self._produced_at.get(m, 0.0), m))
+        batch = eligible[:self.positions_refresh_per_cycle]
+        for mint in batch:
+            self._submit_produced(mint, CLASS_POSITION, now)
+        return len(batch)
+
+    def _produce_pending(self, now: float) -> int:
+        """Class 2: exits ordered but not booked — few and short-lived,
+        submitted every cycle, never cooled, never stamped (a stamp here
+        would push the same mint's class-1 refresh back)."""
+        if self.pending_fn is None:
+            return 0
+        pending = sorted({str(m) for m in (self.pending_fn() or ()) if m})
+        for mint in pending:
+            self.submit(mint, CLASS_PENDING, now=now)
+            self.produced_by_class[CLASS_PENDING] += 1
+        return len(pending)
+
+    def _produce_mentions(self, now: float) -> int:
+        """Class 4: mints socially marked within MENTION_RECENT_S, read
+        from the in-RAM stamp stores that already exist — KolBook's X
+        sighting map and the trader's AG call index. Pure attribute
+        reads; the destructive x-first/ag drains are never touched."""
+        recent: set[str] = set()
+        sightings = getattr(self.kolbook, "_x_sightings", None) or {}
+        for mint, handles in list(sightings.items()):
+            try:
+                last = max(float(t) for t in handles.values())
+            except (AttributeError, TypeError, ValueError):
+                continue
+            if now - last <= MENTION_RECENT_S:
+                recent.add(str(mint))
+        ag_mints = getattr(getattr(self.trader, "ag", None),
+                           "mints", None) or {}
+        for mint, rec in list(ag_mints.items()):
+            try:
+                first_call = float(rec[0])
+            except (IndexError, TypeError, ValueError):
+                continue
+            if now - first_call <= MENTION_RECENT_S:
+                recent.add(str(mint))
+        tracked = self._tracked()
+        produced = 0
+        for mint in sorted(recent):
+            # 2D-style policy: a mentioned mint the scanner does not
+            # track is never created here — mentions annotate, the
+            # nomination lanes own creation
+            if mint not in tracked or not self._cooldown_ok(mint, now):
+                continue
+            self._submit_produced(mint, CLASS_MENTION, now)
+            produced += 1
+        return produced
+
+    def _produce_watchlist(self, now: float) -> int:
+        """Class 5: the trader's second_look set (skipped entries under
+        re-examination) plus coins our watch-tier wallets are in
+        (Token.in_watch), on the position-cooldown cadence."""
+        wanted = {str(m) for m in
+                  (getattr(self.trader, "second_look", None) or {}) if m}
+        tracked = self._tracked()
+        for mint, tok in list(tracked.items()):
+            if getattr(tok, "in_watch", None):
+                wanted.add(str(mint))
+        produced = 0
+        for mint in sorted(wanted):
+            if mint not in tracked or not self._cooldown_ok(mint, now):
+                continue
+            self._submit_produced(mint, CLASS_WATCHLIST, now)
+            produced += 1
+        return produced
+
+    def _produce_trending(self, now: float) -> int:
+        """Class 6: the fomo attach layer's retained trending rows —
+        structurally dark unless category2.fomo_evidence built the
+        attacher, and spare-capacity only: trending fills at most the
+        queue's idle half, freshest rows first."""
+        if self.fomo is None:
+            return 0
+        budget = (self.queue.bound // TREND_SPARE_CAPACITY_DIVISOR
+                  - len(self.queue))
+        if budget <= 0:
+            return 0
+        latest = getattr(self.fomo, "trending_latest", None) or {}
+        fresh_s = max(1.0, float(getattr(self.fomo, "freshness_s", 300.0)
+                                 or 300.0))
+        tracked = self._tracked()
+        eligible = []
+        for mint, stamp in list(latest.items()):
+            mint = str(mint)
+            try:
+                stamp = float(stamp)
+            except (TypeError, ValueError):
+                continue
+            if now - stamp > fresh_s:
+                continue
+            if mint not in tracked or not self._cooldown_ok(mint, now):
+                continue
+            eligible.append((stamp, mint))
+        eligible.sort(reverse=True)
+        batch = eligible[:budget]
+        for _stamp, mint in batch:
+            self._submit_produced(mint, CLASS_FOMO_TREND, now)
+        return len(batch)
+
+    def produce(self, *, now: float | None = None) -> int:
+        """One producer pass on THIS runtime's clock (start of every
+        cycle). Each producer is guarded alone: one broken source costs
+        only its own class, counted and scrubbed, never raised — and the
+        dark flag produces nothing and touches no provider."""
+        if not self._producers_armed:
+            return 0
+        now = time.time() if now is None else float(now)
+        produced = 0
+        for producer in (self._produce_positions, self._produce_pending,
+                         self._produce_mentions, self._produce_watchlist,
+                         self._produce_trending):
+            try:
+                produced += producer(now)
+            except Exception as exc:
+                self.producer_errors += 1
+                self.last_error = self._err(exc)
+        horizon = 2.0 * max(self.position_refresh_min_s, MENTION_RECENT_S)
+        for mint in [m for m, stamp in self._produced_at.items()
+                     if now - stamp > horizon]:
+            del self._produced_at[mint]     # cooldown memory stays bounded
+        return produced
+
     # -------------------------------------------------------------- serving
 
     def _err(self, exc: BaseException) -> str:
@@ -320,6 +509,7 @@ class Category2Runtime:
         self.cycles += 1
         started = time.monotonic()
         now = time.time()
+        self.produce(now=now)
         batch_n = max(1, int(getattr(self.cfg, "enrich_top_n", 10) or 10))
         pairs = []
         for item in self.queue.take(batch_n):
@@ -474,6 +664,10 @@ class Category2Runtime:
                 "expired": self.expired,
                 "enrich_ok": self.enrich_ok,
                 "enrich_fail": self.enrich_fail,
+                "produced_by_class": {
+                    CLASS_NAMES[klass]: count for klass, count
+                    in sorted(self.produced_by_class.items())},
+                "producer_errors": self.producer_errors,
             },
             "lanes": {lane: dict(stats)
                       for lane, stats in self.lane_stats.items()},
@@ -484,6 +678,12 @@ class Category2Runtime:
                 "health_write_errors": self.health_write_errors,
             },
         }
+        conflict_sink = getattr(self.scanner, "conflict_sink", None)
+        if conflict_sink is not None:
+            # scanner-held refusal-conflict counter; absent when the
+            # scanner has no sink — unknown is not zero
+            payload["counters"]["conflicts_recorded"] = int(
+                getattr(conflict_sink, "recorded", 0) or 0)
         if self.fomo is not None:
             # 2I fomo block — same file, same atomic writer; absent
             # entirely while the flag is dark

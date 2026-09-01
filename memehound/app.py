@@ -1687,6 +1687,8 @@ class App:
                 cfg, self.scanner,
                 positions_fn=lambda: set(self.trader.positions),
                 pending_fn=self._category2_pending_mints,
+                trader=self.trader,     # second_look + ag stamp index
+                kolbook=self.kolbook,   # X mention sightings (read-only)
                 log=self.log)
             self.scanner.category2 = self.category2
         # priority-fee calibration (fees.priority_estimate): the recommended
