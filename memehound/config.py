@@ -985,6 +985,16 @@ DEFAULTS = {
         "enrichment_offloaded": False,  # stage 2 — scan() hands the enrich
                                 # block to the runtime instead of awaiting
                                 # it on the discovery clock (2C seam)
+        "fomo_evidence": False,     # phase C (2D) — the runtime's attach
+                                # loop reads the fomo sidecars' LOCAL files
+                                # (data/fomo-discovery.sqlite +
+                                # data/fomo-latest.json; the daemon never
+                                # touches Fomo auth) and submits
+                                # evidence-only observations for mints the
+                                # scanner already tracks — fomo-only mints
+                                # are counted, never created or nominated
+        "fomo_attach_interval_s": 60,   # attach cadence (slow lane)
+        "fomo_freshness_s": 300,    # rows older than this never attach
         "queue_bound": 64,          # priority-set bound; positions/pending
                                 # (classes 1-2) always admit — sheds start
                                 # at the lowest class
@@ -1141,12 +1151,16 @@ def load(path: str = "config.yaml") -> Section:
     # contradiction (enrichment would be submitted to nothing) — refused
     # loudly at load, mirroring the discovery ladder above.
     category2_cfg = cfg["category2"]
-    for flag in ("enabled", "enrichment_offloaded"):
+    for flag in ("enabled", "enrichment_offloaded", "fomo_evidence"):
         if type(category2_cfg.get(flag)) is not bool:
             raise ValueError(f"category2.{flag} must be boolean")
     if category2_cfg["enrichment_offloaded"] and not category2_cfg["enabled"]:
         raise ValueError(
             "category2.enrichment_offloaded requires category2.enabled "
+            "(the category 2 runtime arms in stages)")
+    if category2_cfg["fomo_evidence"] and not category2_cfg["enabled"]:
+        raise ValueError(
+            "category2.fomo_evidence requires category2.enabled "
             "(the category 2 runtime arms in stages)")
     # env overrides
     if os.environ.get("MEMEHOUND_RPC_URL"):

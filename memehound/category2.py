@@ -220,6 +220,14 @@ class Category2Runtime:
             lane: {"last_cycle_at": None, "last_cycle_s": None, "served": 0}
             for lane in LANES}
         self._secrets = _secret_values(cfg)
+        # phase C (2D): the fomo attach rides THIS runtime's lifecycle on
+        # its own slow cadence — flag off builds nothing, and the attacher
+        # inherits the runtime's credential scrub for its error strings
+        self.fomo = None
+        if bool(getattr(c2cfg, "fomo_evidence", False)):
+            from .fomo_evidence import FomoEvidenceAttacher
+            self.fomo = FomoEvidenceAttacher(cfg, scanner,
+                                             err_fn=self._err)
 
     # ------------------------------------------------------------ admission
 
@@ -366,22 +374,46 @@ class Category2Runtime:
             self._write_health_guarded()
         self._write_health_guarded()        # parting snapshot on clean stop
 
+    async def _fomo_loop(self, stop: asyncio.Event) -> None:
+        """2D attach on its own cadence. The cycle guards every phase
+        internally; this outer guard exists so even a counter-code bug
+        can only ever cost fomo evidence, never discovery or trading."""
+        c2cfg = getattr(self.cfg, "category2", None)
+        interval = max(0.05, float(
+            getattr(c2cfg, "fomo_attach_interval_s", 60) or 60))
+        while not stop.is_set():
+            try:
+                self.fomo.attach_cycle()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.fomo.note_crash(exc)
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=interval)
+                return
+            except asyncio.TimeoutError:
+                pass
+
     async def run(self, stop: asyncio.Event) -> None:
-        await asyncio.gather(self._worker_loop(stop),
-                             self._health_loop(stop))
+        loops = [self._worker_loop(stop), self._health_loop(stop)]
+        if self.fomo is not None:
+            loops.append(self._fomo_loop(stop))
+        await asyncio.gather(*loops)
 
     # --------------------------------------------------- health surface (2I)
 
     def health_payload(self, *, now: float | None = None) -> dict:
         wall = time.time() if now is None else float(now)
         c2cfg = getattr(self.cfg, "category2", None)
-        return {
+        payload = {
             "version": 1,
             "generated_at": wall,
             "flags": {
                 "enabled": bool(getattr(c2cfg, "enabled", False)),
                 "enrichment_offloaded": bool(
                     getattr(c2cfg, "enrichment_offloaded", False)),
+                "fomo_evidence": bool(
+                    getattr(c2cfg, "fomo_evidence", False)),
             },
             "queue": {
                 "bound": self.queue.bound,
@@ -412,6 +444,11 @@ class Category2Runtime:
                 "health_write_errors": self.health_write_errors,
             },
         }
+        if self.fomo is not None:
+            # 2I fomo block — same file, same atomic writer; absent
+            # entirely while the flag is dark
+            payload["fomo"] = self.fomo.health_fragment(now=wall)
+        return payload
 
     def write_health(self, *, now: float | None = None) -> None:
         """Atomic tmp+rename in the discovery-health.json style: a reader
