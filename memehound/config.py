@@ -976,6 +976,19 @@ DEFAULTS = {
         "work_limit": 5000,         # durable inbox ceiling (= the legacy
                                 # DISCOVERY_CLAIM_MAX)
     },
+    # ---- category 2 worker spine (2026-08-31): staged flags, all default
+    # false. Flag-off behavior is current main exactly. Arming order is
+    # enforced at load: the offload seam requires the runtime under it.
+    "category2": {
+        "enabled": False,           # stage 1 — Category2Runtime worker +
+                                # bounded priority set + category2-health.json
+        "enrichment_offloaded": False,  # stage 2 — scan() hands the enrich
+                                # block to the runtime instead of awaiting
+                                # it on the discovery clock (2C seam)
+        "queue_bound": 64,          # priority-set bound; positions/pending
+                                # (classes 1-2) always admit — sheds start
+                                # at the lowest class
+    },
     "fees": {
         "priority_estimate": False, # record Helius getPriorityFeeEstimate
                                     # (recommended) on each paper fill —
@@ -1124,6 +1137,17 @@ def load(path: str = "config.yaml") -> Section:
         raise ValueError(
             "discovery.source_aware_enabled and discovery.wake_enabled "
             "require discovery.inbox_enabled (the 1B port arms in stages)")
+    # category 2 spine: the offload seam without the runtime under it is a
+    # contradiction (enrichment would be submitted to nothing) — refused
+    # loudly at load, mirroring the discovery ladder above.
+    category2_cfg = cfg["category2"]
+    for flag in ("enabled", "enrichment_offloaded"):
+        if type(category2_cfg.get(flag)) is not bool:
+            raise ValueError(f"category2.{flag} must be boolean")
+    if category2_cfg["enrichment_offloaded"] and not category2_cfg["enabled"]:
+        raise ValueError(
+            "category2.enrichment_offloaded requires category2.enabled "
+            "(the category 2 runtime arms in stages)")
     # env overrides
     if os.environ.get("MEMEHOUND_RPC_URL"):
         cfg["rpc_url"] = os.environ["MEMEHOUND_RPC_URL"]

@@ -450,6 +450,14 @@ class Scanner:
         # scheduler/seats/admission can deploy independently of it
         self.strategy_dedupe = bool(getattr(dcfg, "strategy_dedupe",
                                             False))
+        # category 2 seam (2C, default off): armed AND runtime wired by
+        # the app -> scan() submits the enrichment seats instead of
+        # awaiting them. Flag off — or runtime unwired — keeps the inline
+        # path exactly; enrichment is never silently dropped.
+        self.category2_offloaded = getattr(
+            getattr(cfg, "category2", None),
+            "enrichment_offloaded", False) is True
+        self.category2 = None           # app wires Category2Runtime here
         self.pair_batch = max(1, int(getattr(dcfg, "pair_batch", 400)
                                      or 400))
         self.retry_after_s = float(getattr(dcfg, "retry_after_s", 90) or 90)
@@ -2350,29 +2358,46 @@ class Scanner:
         # (2026-07-07 burn incident: 74MB/min with the full top-10 streaming)
         leader_cap = int(getattr(self.cfg.radar, "tape_stream_subs", 5))
         self.tape_wants = [t.mint for t in top if t.mint][:leader_cap]
-        if self.enricher.tape_window is not None:
-            cap = int(getattr(self.cfg.radar, "gecko_tape_max_per_scan", 4))
-            self.enricher.gecko_tape_allowed = {t.mint for t in top[:cap]}
-        if top:
-            deep_limit = getattr(self.cfg.gmgn, "deep_max_per_scan", None)
-            if deep_limit is None:
-                self.enricher.gmgn_deep_allowed = None
-            else:
-                deep_n = max(0, int(deep_limit))
-                self.enricher.gmgn_deep_allowed = {
-                    t.mint for t in top[:deep_n]
-                }
-            try:
-                # the receipt kwarg rides only where a seat was actually
-                # allocated — the legacy path keeps its exact call shape
-                await asyncio.gather(
-                    *((self.enricher.enrich(t, receipt=receipts[t.mint])
-                       if t.mint in receipts else self.enricher.enrich(t))
-                      for t in top))
-            finally:
-                self.enricher.gmgn_deep_allowed = None
-            for tok in top:
-                safety.score(tok, self.cfg)
+        if self.category2_offloaded and self.category2 is not None:
+            # 2C seam: the SAME selected seats go to the category 2
+            # runtime and this scan proceeds on the state it already has
+            # — the discovery clock stops paying enrichment latency. The
+            # runtime enriches under the same per-cycle deep/tape quotas
+            # this block enforced per scan and re-scores each token when
+            # its evidence lands, so verdicts refresh progressively
+            # across cycles instead of stalling the scan.
+            for t in top:
+                self.category2.submit(t.mint, receipt=receipts.get(t.mint))
+        else:
+            if self.enricher.tape_window is not None:
+                cap = int(getattr(self.cfg.radar,
+                                  "gecko_tape_max_per_scan", 4))
+                self.enricher.gecko_tape_allowed = {
+                    t.mint for t in top[:cap]}
+            if top:
+                deep_limit = getattr(self.cfg.gmgn, "deep_max_per_scan",
+                                     None)
+                if deep_limit is None:
+                    self.enricher.gmgn_deep_allowed = None
+                else:
+                    deep_n = max(0, int(deep_limit))
+                    self.enricher.gmgn_deep_allowed = {
+                        t.mint for t in top[:deep_n]
+                    }
+                try:
+                    # the receipt kwarg rides only where a seat was
+                    # actually allocated — the legacy path keeps its
+                    # exact call shape
+                    await asyncio.gather(
+                        *((self.enricher.enrich(t,
+                                                receipt=receipts[t.mint])
+                           if t.mint in receipts
+                           else self.enricher.enrich(t))
+                          for t in top))
+                finally:
+                    self.enricher.gmgn_deep_allowed = None
+                for tok in top:
+                    safety.score(tok, self.cfg)
 
         # winner narratives feed the meta radar; candidates get tagged
         for tok in self.tokens.values():

@@ -1676,6 +1676,19 @@ class App:
         self.kolbook.on_mention = self.trader.xheat.note
         # tiny sells of mints we HOLD must never be dust-filtered
         self.tracker.hold_check = lambda mint: mint in self.trader.positions
+        # category 2 worker spine (2J): constructed only when armed — flag
+        # absent/false builds NOTHING and scanner.category2 stays None, so
+        # the scan path is exactly today's (dark parity)
+        self.category2 = None
+        if getattr(getattr(cfg, "category2", None),
+                   "enabled", False) is True:
+            from .category2 import Category2Runtime
+            self.category2 = Category2Runtime(
+                cfg, self.scanner,
+                positions_fn=lambda: set(self.trader.positions),
+                pending_fn=self._category2_pending_mints,
+                log=self.log)
+            self.scanner.category2 = self.category2
         # priority-fee calibration (fees.priority_estimate): the recommended
         # Helius fee rides every paper fill's ledger row — live fills will
         # inherit a measured fee policy instead of a guess
@@ -3715,6 +3728,17 @@ class App:
             return
         worker.offer(snapshot)
 
+    def _category2_pending_mints(self) -> set[str]:
+        """2E class 2: exits already ORDERED but not yet booked (the paper
+        single-flight pending marker on the position). Entries are
+        synchronous today, so pending-entry has nothing to read yet."""
+        pending: set[str] = set()
+        for mint, pos in self.trader.positions.items():
+            if (getattr(pos, "evidence", None)
+                    or {}).get("paper_exit_pending"):
+                pending.add(mint)
+        return pending
+
     def _discovery_now(self) -> float:
         return time.monotonic()
 
@@ -5430,6 +5454,11 @@ class App:
                  asyncio.create_task(tick_loop()),
                  asyncio.create_task(jupiter_priority_loop()),
                  asyncio.create_task(ui_command_loop())]
+        if self.category2 is not None:
+            # category 2 lifecycle (2J): starts with the workers above and
+            # is cancelled by the same shutdown finally — enrichment
+            # latency lives on this task, never on the scan task
+            tasks.append(asyncio.create_task(self.category2.run(stop)))
         if self.trader.executor is not None:
             tasks.append(asyncio.create_task(live_recovery_loop(
                 self.trader.executor, self.trader, stop, self.log)))
