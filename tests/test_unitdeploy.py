@@ -82,7 +82,9 @@ def test_live_manifest_has_one_canonical_source_for_intended_units():
     specs = load_manifest(REPO / "systemd/units-manifest.json", REPO)
     names = {spec.name for spec in specs}
     states = {spec.name: spec.expected_state for spec in specs}
-    assert len(specs) == 45
+    # 46 = 45 + memehound-fomo-feed.service (phase C3, manifested opt-in)
+    assert len(specs) == 46
+    assert states["memehound-fomo-feed.service"] == "disabled"
     assert "memehound.service" in names
     assert states["memehound-dune-pull.service"] == "disabled"
     assert "gmgn-wallet.service" in names
@@ -216,6 +218,32 @@ def test_fomo_discovery_sidecar_is_manifested_but_opt_in():
     unit = (REPO / row["source"]).read_text()
     assert "/home/user/private_feeds/scripts/fomo_discovery_collect.py" in unit
     assert "--interval 300" in unit
+    # phase C3 hardening: restart policy + journal identity
+    assert "Restart=on-failure" in unit
+    assert "RestartSec=30" in unit
+    assert "SyslogIdentifier=memehound-fomo-discovery" in unit
+
+
+def test_fomo_feed_sidecar_is_manifested_opt_in_with_bounded_profile():
+    """The prices-fast collector's ToS-bounded profile is pinned IN THE
+    UNIT: one connection (the script opens exactly one), --limit 100 (the
+    script's hard cap and the spec's topic bound), read-only paths, no
+    trade routes. The unit is a repo file only — enable happens at deploy
+    on the owner's word."""
+    manifest = json.loads((REPO / "systemd/units-manifest.json").read_text())
+    rows = {row["name"]: row for row in manifest["units"]}
+    row = rows["memehound-fomo-feed.service"]
+
+    assert row["expected_state"] == "disabled"
+    unit = (REPO / row["source"]).read_text()
+    assert "/home/user/private_feeds/scripts/fomo_memehound_feed.py" in unit
+    assert "--limit 100" in unit
+    assert "Restart=on-failure" in unit
+    assert "RestartSec=30" in unit
+    assert "SyslogIdentifier=memehound-fomo-feed" in unit
+    # no credential material may ride the unit file
+    for forbidden in ("token", "session-file", "password", "Authorization"):
+        assert forbidden not in unit, forbidden
 
 
 def test_alert_transition_emits_drift_once_then_one_recovery(tmp_path):
