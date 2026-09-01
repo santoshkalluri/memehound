@@ -119,7 +119,7 @@ def offline_config(tmp_path, tag, *, top_n=3):
     return cfg
 
 
-def scripted_sources(monkeypatch, state):
+def scripted_sources(monkeypatch, state, *, fields_fn=market_fields):
     async def profiles():
         state["i"] += 1
         return list(MINTS)
@@ -128,7 +128,7 @@ def scripted_sources(monkeypatch, state):
         return {}
 
     async def pairs(mints):
-        return {m: market_fields(m, state["i"]) for m in mints
+        return {m: fields_fn(m, state["i"]) for m in mints
                 if m in MINTS}
 
     monkeypatch.setattr(S_mod, "dex_profile_mints", profiles)
@@ -136,6 +136,14 @@ def scripted_sources(monkeypatch, state):
     monkeypatch.setattr(S_mod, "gecko_pools", empty_dict)
     monkeypatch.setattr(S_mod, "gmgn_market_tokens", empty_dict)
     monkeypatch.setattr(S_mod, "dex_token_pairs", pairs)
+
+
+def fresh_market_fields(mint, scan_i):
+    """market_fields for tests running on the REAL clock: pair birth sits
+    5 minutes ago so the radar age/staleness gates pass."""
+    fields = market_fields(mint, scan_i)
+    fields["pair_created_ms"] = int((time.time() - 300.0) * 1000)
+    return fields
 
 
 def scripted_enrich(monkeypatch):
@@ -164,6 +172,15 @@ def scripted_enrich(monkeypatch):
     monkeypatch.setattr(S_mod, "sol_price", sol_price)
 
 
+class ThinTapeWindow:
+    """A present-but-thin stream: snapshot None forces the gecko fallback,
+    and its mere presence arms the gecko_tape_max_per_scan quota line —
+    without it that branch would sit outside the parity net."""
+
+    def snapshot(self, _mint, _solp, _now):
+        return None
+
+
 def run_sequence(scanner_cls, cfg, state, enrich_sink, scans=4):
     """One full scripted run under the tick clock; returns the record."""
     state["i"] = -1
@@ -174,6 +191,7 @@ def run_sequence(scanner_cls, cfg, state, enrich_sink, scans=4):
     try:
         async def go():
             scanner = scanner_cls(cfg, rpc=FakeRpc(), audit=AuditSpy())
+            scanner.enricher.tape_window = ThinTapeWindow()
             record = []
             for _ in range(scans):
                 ranked = await scanner.scan()
@@ -218,12 +236,17 @@ def test_dark_parity_scan_matches_dbc2789(cfg, monkeypatch, tmp_path):
 
         monkeypatch.setattr(safety.Enricher, "enrich", spying)
 
+        # five seats over six mints: the deep (2) and tape (4) quota
+        # boundaries both fall strictly INSIDE top, so an off-by-one on
+        # either cap changes a recorded set instead of hiding at the edge
         head_record = run_sequence(
-            head_mod.Scanner, offline_config(tmp_path, "head"), state, sink)
+            head_mod.Scanner,
+            offline_config(tmp_path, "head", top_n=5), state, sink)
 
         from memehound.scanner import Scanner
         built_record = run_sequence(
-            Scanner, offline_config(tmp_path, "built"), state, sink)
+            Scanner,
+            offline_config(tmp_path, "built", top_n=5), state, sink)
 
         assert built_record == head_record
         # the probe exercised real work: enrichment ran with a live deep
@@ -239,7 +262,7 @@ def test_dark_parity_scan_matches_dbc2789(cfg, monkeypatch, tmp_path):
 def test_offload_holds_scan_cadence_where_inline_stalls(
         cfg, monkeypatch, tmp_path):
     state = {"i": -1}
-    scripted_sources(monkeypatch, state)
+    scripted_sources(monkeypatch, state, fields_fn=fresh_market_fields)
     scripted_enrich(monkeypatch)
 
     async def hang_forever(_mint):
@@ -298,7 +321,7 @@ def test_offload_flag_without_wired_runtime_keeps_inline_path(
     """The seam flips only when the runtime is wired: a flag-on scanner
     with no runtime must keep enriching inline, never silently drop."""
     state = {"i": -1}
-    scripted_sources(monkeypatch, state)
+    scripted_sources(monkeypatch, state, fields_fn=fresh_market_fields)
     scripted_enrich(monkeypatch)
     cfg._d["enrich_top_n"] = 3
     cfg._d["category2"] = {"enabled": True, "enrichment_offloaded": True,
