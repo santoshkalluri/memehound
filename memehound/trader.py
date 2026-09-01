@@ -878,6 +878,10 @@ class Trader:
         # Whole-position quotes supplied by the Jupiter priority loop. The
         # route-stop consumes these only when quantity and age still match.
         self._primed_route_quotes: dict[str, tuple[int, dict, float]] = {}
+        # mint -> monotonic ts of its last completed-or-skipped maintenance
+        # exit pass; orders the sweep least-recently-served so a budget
+        # stop can never starve the tail of the book (RAM only)
+        self._exit_pass_served: dict[str, float] = {}
         self.recently_closed: dict[str, float] = {}
         # post-rug re-buy ban: mint -> [close_ts, exit_reason]. A rug-class
         # exit (RUG_EXIT_REASONS) bans re-buying the mint for
@@ -6699,6 +6703,14 @@ class Trader:
         return float(getattr(self.cfg, "maintenance_admission_timeout_s",
                              10.0) or 10.0)
 
+    def _exit_sweep_budget(self) -> float:
+        try:
+            budget_s = float(getattr(
+                self.cfg, "maintenance_exit_sweep_budget_s", 60.0))
+        except (TypeError, ValueError):
+            budget_s = 60.0
+        return max(5.0, budget_s)   # a broken knob must never mean 0s
+
     async def _admit(self, coro):
         """Maintenance-context bounded admission (no-op elsewhere)."""
         from .maintenance import admit_maintenance
@@ -7097,7 +7109,25 @@ class Trader:
             "admission_skips": dict(getattr(recorder, "skips", None) or {}),
         }
         self._note_phase("position-exits")
-        for mint in list(self.positions):
+        # least-recently-served order: never-served (new) and starved
+        # mints go first, so a position deferred by the budget below
+        # rises to the front next epoch instead of never being reached
+        sweep_order = sorted(
+            list(self.positions),
+            key=lambda m: self._exit_pass_served.get(m, 0.0))
+        sweep_budget_s = self._exit_sweep_budget()
+        sweep_start = time.monotonic()
+        exit_served = 0
+        exit_deferred = 0
+        for i, mint in enumerate(sweep_order):
+            # sweep wall-clock budget (2026-08-31 live starvation: a
+            # 40-position book x 10s admission bound outruns the 120s
+            # epoch axe, which then always fell at the same depth); the
+            # deferred rest stays covered by the primary exit engines
+            # and goes first next sweep, and the epoch proceeds to save
+            if time.monotonic() - sweep_start >= sweep_budget_s:
+                exit_deferred = len(sweep_order) - i
+                break
             pos = self.positions.get(mint)
             if pos is None:     # closed mid-sweep by tick/warden/manual —
                 continue        # a KeyError here would abort the whole sweep
@@ -7110,12 +7140,19 @@ class Trader:
             # maintenance context and never time out at admission
             await self._admit(self._refresh_position_pass(
                 mint, pos, tokens, prices, sol_price, now))
+            # admitted AND admission-skipped both count as served: a
+            # skip is a deliberate defer, and the front spot must
+            # rotate rather than re-eat every sweep's budget
+            self._exit_pass_served[mint] = time.monotonic()
+            exit_served += 1
 
         # position-exit skips land after the remainder snapshot above —
         # refresh the map so the done row carries the WHOLE epoch's skips
         if isinstance(self.last_maintenance_remainder, dict):
             self.last_maintenance_remainder["admission_skips"] = dict(
                 getattr(self.maintenance_phase, "skips", None) or {})
+            self.last_maintenance_remainder["exit_served"] = exit_served
+            self.last_maintenance_remainder["exit_deferred"] = exit_deferred
 
         # route-stop bookkeeping is per-OPEN-position; drop closed mints so a
         # re-entry starts with a clean strike count
@@ -7131,6 +7168,9 @@ class Trader:
         for m in list(self._primed_route_quotes):
             if m not in self.positions:
                 self._primed_route_quotes.pop(m, None)
+        for m in list(self._exit_pass_served):
+            if m not in self.positions:
+                self._exit_pass_served.pop(m, None)
         # GC the convergence windows so multi-day runs don't accrete mints
         cutoff = now - self.cfg.copy.convergence_window_min * 60
         for m in list(self.recent_buys):

@@ -22,6 +22,13 @@ DEFAULTS = {
     # is skipped into the remainder and the epoch proceeds. Non-
     # maintenance call paths (the trade path above all) are untouched.
     "maintenance_admission_timeout_s": 10,
+    # wall-clock budget for the epoch's position-exit sweep (2026-08-31
+    # live starvation: a 40-position book at 10s admission each outruns
+    # the 120s epoch axe, so the axe always fell at the same depth and
+    # the tail of the book NEVER got a pass). Over budget the sweep
+    # stops cleanly; the unserved rest is counted into the remainder and
+    # goes first next epoch (least-recently-served order). Clamped >= 5.
+    "maintenance_exit_sweep_budget_s": 60.0,
     "enrich_top_n": 10,
     "data_dir": "data",
     "audit": {

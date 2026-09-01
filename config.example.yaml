@@ -16,6 +16,7 @@ maintenance_admission_timeout_s: 10 # max wait at queue admission for any
                            # a timed-out item is skipped into the remainder,
                            # the epoch completes, and non-maintenance paths
                            # (the trade path above all) are untouched
+maintenance_exit_sweep_budget_s: 60 # wall-clock cap for one epoch's position-exit sweep; leftovers go first next epoch
 enrich_top_n: 10           # deep-check (authorities/holders/rugcheck) this many per scan
 data_dir: data             # runtime state directory
 
