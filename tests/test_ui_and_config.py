@@ -1,5 +1,6 @@
 """Formatters, charts, config semantics."""
 import asyncio
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -2639,6 +2640,12 @@ def test_config_defaults_and_env(tmp_path, monkeypatch):
 
 
 def test_deployed_discovery_maintenance_config():
+    # deployed-drift pin: these values pin the LIVE box's config.yaml,
+    # not the code defaults — on a checkout without the deployed file
+    # (worktrees, CI) there is nothing to pin against
+    if not os.path.exists("config.yaml"):
+        pytest.skip("deployed-drift pin: no deployed config.yaml at "
+                    "this checkout")
     c = config.load("config.yaml")
 
     assert c.scan_interval_s == 30
@@ -2649,8 +2656,8 @@ def test_deployed_discovery_maintenance_config():
 
 def test_category_1b_port_flags_default_off_with_exact_cadences(tmp_path):
     """The 1B port arms in three stages, every stage default false —
-    flag-off is current main exactly, and the deployed config (which
-    names none of these keys) must resolve to all-off."""
+    flag-off is current main exactly: a config naming none of these
+    keys must resolve to all-off."""
     c = config.load(str(tmp_path / "none.yaml"))
 
     assert c.discovery.inbox_enabled is False
@@ -2670,10 +2677,20 @@ def test_category_1b_port_flags_default_off_with_exact_cadences(tmp_path):
     assert c.discovery.retry_cap_s == 300
     assert c.discovery.work_limit == 5000
 
+
+def test_deployed_1b_flags_pinned_armed():
+    """Deployed-drift pin: the live box runs with all three 1B stages
+    armed — the owner flipped them by word on 2026-08-30. Code defaults
+    stay false (the defaults test above is the law on that); this pins
+    the DEPLOYED file's reality so silent disarming or partial arming
+    shows up as drift, not as background."""
+    if not os.path.exists("config.yaml"):
+        pytest.skip("deployed-drift pin: no deployed config.yaml at "
+                    "this checkout")
     deployed = config.load("config.yaml")
-    assert deployed.discovery.inbox_enabled is False
-    assert deployed.discovery.source_aware_enabled is False
-    assert deployed.discovery.wake_enabled is False
+    assert deployed.discovery.inbox_enabled is True
+    assert deployed.discovery.source_aware_enabled is True
+    assert deployed.discovery.wake_enabled is True
 
 
 @pytest.mark.parametrize("flag", [
