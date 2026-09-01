@@ -228,6 +228,15 @@ class Category2Runtime:
             from .fomo_evidence import FomoEvidenceAttacher
             self.fomo = FomoEvidenceAttacher(cfg, scanner,
                                              err_fn=self._err)
+        # phase D (2G SHADOW): the scan's post-rank hook enqueues each
+        # cycle's captured outputs here; assembly runs on _shadow_loop,
+        # this runtime's own task. Flag off builds nothing. The records
+        # are consumed by NOTHING — category 3 wiring (evidence_serving)
+        # is a later phase, after live soak.
+        self.shadow = None
+        if bool(getattr(c2cfg, "evidence_shadow", False)):
+            from .evidence_shadow import EvidenceShadow
+            self.shadow = EvidenceShadow(cfg, scanner, err_fn=self._err)
 
     # ------------------------------------------------------------ admission
 
@@ -255,6 +264,14 @@ class Category2Runtime:
             return "ignored"
         return self.queue.submit(mint, self._true_class(mint, klass),
                                  receipt=receipt, now=now)
+
+    def shadow_enqueue(self, entries) -> str:
+        """Scan-seam entry for the 2G shadow: bounded (one batch store +
+        one event set), and inert while the flag is dark. Runs on the
+        discovery clock, so it must never raise — enqueue is pure."""
+        if self.shadow is None:
+            return "off"
+        return self.shadow.enqueue(entries)
 
     # -------------------------------------------------------------- serving
 
@@ -394,10 +411,31 @@ class Category2Runtime:
             except asyncio.TimeoutError:
                 pass
 
+    async def _shadow_loop(self, stop: asyncio.Event) -> None:
+        """2G shadow assembly on THIS runtime's task, woken by the scan
+        seam's enqueue. Every cycle is guarded: a counter-code bug can
+        only ever cost shadow records, never discovery or trading."""
+        while not stop.is_set():
+            try:
+                await asyncio.wait_for(self.shadow.wake.wait(),
+                                       timeout=1.0)
+            except asyncio.TimeoutError:
+                pass
+            if stop.is_set():
+                return
+            try:
+                self.shadow.assemble_pending()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.shadow.note_crash(exc)
+
     async def run(self, stop: asyncio.Event) -> None:
         loops = [self._worker_loop(stop), self._health_loop(stop)]
         if self.fomo is not None:
             loops.append(self._fomo_loop(stop))
+        if self.shadow is not None:
+            loops.append(self._shadow_loop(stop))
         await asyncio.gather(*loops)
 
     # --------------------------------------------------- health surface (2I)
@@ -414,6 +452,8 @@ class Category2Runtime:
                     getattr(c2cfg, "enrichment_offloaded", False)),
                 "fomo_evidence": bool(
                     getattr(c2cfg, "fomo_evidence", False)),
+                "evidence_shadow": bool(
+                    getattr(c2cfg, "evidence_shadow", False)),
             },
             "queue": {
                 "bound": self.queue.bound,
@@ -448,6 +488,9 @@ class Category2Runtime:
             # 2I fomo block — same file, same atomic writer; absent
             # entirely while the flag is dark
             payload["fomo"] = self.fomo.health_fragment(now=wall)
+        if self.shadow is not None:
+            # 2G shadow parity metrics — absent entirely while dark
+            payload["evidence"] = self.shadow.health_fragment(now=wall)
         return payload
 
     def write_health(self, *, now: float | None = None) -> None:

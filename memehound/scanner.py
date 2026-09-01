@@ -445,6 +445,18 @@ def _sync_seen_from_pair_market(tok: Token,
     return None
 
 
+def cycle_decision(tok, cfg) -> tuple[str, tuple]:
+    """(decision, reasons) exactly as the scan's candidate audit rows
+    record them. ONE mapping with two readers — the audit loop and the 2G
+    shadow capture — so the shadow's ``reasons`` can never drift from
+    what the scan itself testified for the same cycle."""
+    if tok.verdict == "🟢":
+        return "green", ("score-green",)
+    if tok.verdict == "🟡":
+        return "watch", ("score-yellow",)
+    return "reject", tuple(score_reasons(tok, cfg))
+
+
 class Scanner:
     def __init__(self, cfg, rpc: Rpc, audit=None):
         self.cfg = cfg
@@ -485,6 +497,12 @@ class Scanner:
         self.category2_offloaded = getattr(
             getattr(cfg, "category2", None),
             "enrichment_offloaded", False) is True
+        # phase D (2G SHADOW, default off): armed AND runtime wired ->
+        # the post-rank seam captures each cycle's outputs and ENQUEUES
+        # them to the runtime; assembly never runs on the discovery clock.
+        self.evidence_shadow = getattr(
+            getattr(cfg, "category2", None),
+            "evidence_shadow", False) is True
         self.category2 = None           # app wires Category2Runtime here
         self.pair_batch = max(1, int(getattr(dcfg, "pair_batch", 400)
                                      or 400))
@@ -2462,17 +2480,31 @@ class Scanner:
                 changed.add(tok.mint)
         self.changed_mints = frozenset(changed)
 
+        if self.evidence_shadow and self.category2 is not None:
+            # 2G SHADOW seam (phase D): capture THIS cycle's outputs —
+            # score/verdict/rank/reasons/generation, scalars only — and
+            # ENQUEUE them. Bounded work: one pure capture per ranked
+            # token plus one event set; no I/O, no awaits. Assembly,
+            # parity metering and the capped artifact all run on the
+            # category 2 runtime's own task, and a late runtime replaces-
+            # and-counts the batch instead of queueing (the scan never
+            # waits either way). The records are consumed by NOTHING —
+            # category 3 wiring (evidence_serving) is a later phase,
+            # after live soak. Crash-isolated: a shadow bug may cost
+            # shadow records only, never a scan.
+            try:
+                self.category2.shadow_enqueue(tuple(
+                    (t.mint, t.score, t.verdict, ranks[t.mint],
+                     cycle_decision(t, self.cfg)[1],
+                     self._obs_gen.get(t.mint, 0))
+                    for t in candidates))
+            except Exception:
+                pass
+
         audited = set()
         for tok in candidates:
-            if tok.verdict == "🟢":
-                decision = "green"
-                reason = "score-green"
-            elif tok.verdict == "🟡":
-                decision = "watch"
-                reason = "score-yellow"
-            else:
-                decision = "reject"
-                reason = ",".join(score_reasons(tok, self.cfg))
+            decision, cycle_reasons = cycle_decision(tok, self.cfg)
+            reason = ",".join(cycle_reasons)
             audited.add(tok.mint)
             self.audit.write(
                 "radar", "candidate",

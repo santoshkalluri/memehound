@@ -1,0 +1,407 @@
+"""Category 2G SHADOW assembly — phase D, behind category2.evidence_shadow.
+
+The staged-cutover half of 2G (build-order counterweight #5): after each
+completed scan cycle the scanner's post-rank hook hands this module the
+cycle's OUTPUTS (mint, score, verdict, rank, reasons, generation — scalars
+captured at the seam, so they are the scan's own numbers, not a later
+recomputation), and one ``EvidenceRecord`` per ranked token is assembled
+BESIDE the old path from state that already exists on the token. Nothing
+moves: every Inventory-A construction site stays where it is, and the
+record is CONSUMED BY NOTHING — Category 3 wiring (evidence_serving) is a
+later phase, after live soak of this shadow's parity meter.
+
+Laws this module enforces at its boundary:
+
+- ENQUEUE-ONLY on the scan side: ``enqueue`` stores one pending batch and
+  sets a wake event — no I/O, no awaits, no token walks. Assembly, parity
+  metering and artifact writes all run on the category 2 runtime's own
+  task (2J: never on the discovery clock).
+- LATE CYCLES ARE SKIPPED-AND-COUNTED: a batch still pending when the
+  next scan lands is replaced by the newer one (``cycles_skipped``).
+  Keeping the stale batch would manufacture parity mismatches; queueing
+  both would be unbounded. Newest wins, the skip is testimony.
+- BOUNDED ARTIFACT: records append to ``data/evidence-shadow.jsonl``
+  through Phase A's capped ledger (byte cap + single ``.1`` rotation —
+  two disk crises this summer; the cap is law). In memory only the
+  latest record per mint survives, pruned with the token registry.
+- PARITY METER: at assembly time the captured cycle outputs are compared
+  against the token's CURRENT score/verdict and the scanner's current
+  generation; drift increments ``mismatch`` counters. The record always
+  carries the captured (scan's) values — the meter measures how far the
+  beside-path drifts, which is the cutover decision's evidence.
+- HONEST DEBT (2H): per-field source/provider_ts/receipt_ts stamps ride
+  only where the underlying state HAS them (the fomo_* stamps Phase C
+  started; the B1 gmgn src/age stamps; tape_src). Absent stamps are never
+  fabricated — they are counted in ``stamps_missing`` and listed on the
+  record, the debt ledger for the cutover decision.
+- CRASH ISOLATION (2J): a poisoned token, a corrupt artifact path or a
+  malformed capture row is counted and skipped; nothing raises into the
+  runtime loop, and nothing here can reach discovery or trading at all.
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+import time
+from dataclasses import dataclass
+
+from .discovery_contract import ConflictLedger
+from .evidence_record import EvidenceRecord
+
+EVIDENCE_SHADOW_FILE = "evidence-shadow.jsonl"
+DEFAULT_SHADOW_MAX_BYTES = 4_000_000
+
+# canonical market fields carried verbatim on the record's market block —
+# the 2A matrix's pair-market set, read from the token, never renamed
+_MARKET_FIELDS = (
+    "price_usd", "liquidity_usd", "fdv", "market_cap_usd",
+    "vol_m5", "vol_h1", "vol_h24",
+    "buys_m5", "sells_m5", "buys_h1", "sells_h1",
+    "chg_m5", "chg_m30", "chg_h1", "chg_h24",
+    "pair_created_ms", "pair_address", "dex",
+)
+# the subset whose truthy presence means "this record carries market
+# readings" — the granularity of the src:market debt line below
+_MARKET_VALUE_FIELDS = ("price_usd", "liquidity_usd", "fdv",
+                        "market_cap_usd", "vol_m5", "vol_h1", "vol_h24")
+_SECURITY_FIELDS = (
+    "mint_renounced", "freeze_renounced", "token2022", "t22_traps",
+    "xfer_fee_bps", "supply", "decimals", "top10_pct",
+    "rug_score", "rug_risks",
+    "gmgn_rug_ratio", "gmgn_rug_src", "gmgn_rug_age_h",
+    "gmgn_is_honeypot", "gmgn_is_wash_trading", "gmgn_top10_holder_rate",
+    "gmgn_bundler_rate", "gmgn_insider_rate", "gmgn_sniper_count",
+    "gmgn_risk_src", "gmgn_risk_age_h", "gmgn_creator_token_status",
+)
+# the B1 verdict-veto family: value present + empty gmgn_risk_src means
+# evidence without a who/when stamp — counted debt, never a fake stamp
+_GMGN_VETO_FIELDS = ("gmgn_is_honeypot", "gmgn_is_wash_trading",
+                     "gmgn_top10_holder_rate", "gmgn_bundler_rate",
+                     "gmgn_insider_rate")
+_FLOW_FIELDS = (
+    "tape_organic", "tape_src", "phase", "shakeout",
+    "whale_buy", "whale_net_sol", "dolphin_net_sol",
+    "large_buyers", "flow_breadth",
+)
+# social/KOL context is READ from stamps that already landed on the token
+# (confluence annotate, gmgn lanes, discovery source labels). The x-first
+# and ag-alert drains (kolbook.x_first_mints, agbook.mints) are DESTRUCTIVE
+# pops owned by the scanner — the shadow must never call them, so those
+# contexts ride as their source-label stamps.
+_SOCIAL_FIELDS = (
+    "confluence", "confl", "meta_heat", "socials", "websites", "boosts",
+    "in_roster", "in_watch", "inflow_promising", "inflow_dumb",
+    "gmgn_rank", "gmgn_hot_level", "gmgn_visiting_count",
+    "gmgn_smart_degen_count", "gmgn_renowned_count",
+    "gmgn_smart_buyers", "gmgn_kol_buyers",
+    "gmgn_smart_buy_count", "gmgn_kol_buy_count",
+    "gmgn_smart_buy_usd", "gmgn_kol_buy_usd", "gmgn_signal_count",
+)
+# 2H fomo stamps exactly as Phase C's attacher writes them; the record
+# carries whichever exist, under short names (source/generation/...)
+_FOMO_STAMPS = (
+    ("source", "fomo_source"),
+    ("generation", "fomo_generation"),
+    ("received_at", "fomo_received_at"),
+    ("source_at", "fomo_source_at"),
+    ("price_usd", "fomo_price_usd"),
+    ("market_cap_usd", "fomo_market_cap_usd"),
+    ("liquidity_usd", "fomo_liquidity_usd"),
+    ("block_number", "fomo_block_number"),
+)
+
+
+@dataclass(frozen=True)
+class _Batch:
+    """One scan cycle's captured outputs, waiting for assembly."""
+
+    seq: int
+    captured_at: float
+    entries: tuple
+
+
+def _num(value) -> float:
+    try:
+        return float(value or 0.0)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+
+
+class EvidenceShadow:
+    """Beside-the-path assembler of the 2G record, wired to nothing."""
+
+    def __init__(self, cfg, scanner, *, err_fn=None):
+        self.cfg = cfg
+        self.scanner = scanner
+        c2cfg = getattr(cfg, "category2", None)
+        max_bytes = int(
+            getattr(c2cfg, "evidence_shadow_max_bytes",
+                    DEFAULT_SHADOW_MAX_BYTES) or DEFAULT_SHADOW_MAX_BYTES)
+        data_dir = getattr(cfg, "data_dir", "data")
+        self._artifact_path = os.path.join(data_dir, EVIDENCE_SHADOW_FILE)
+        self.ledger = ConflictLedger(self._artifact_path,
+                                     max_bytes=max_bytes)
+        self._err = err_fn or (
+            lambda exc: f"{type(exc).__name__}: {exc}"[:200])
+        # the runtime's shadow loop sleeps on this; enqueue() sets it so
+        # assembly starts within one scheduler turn of the scan's seam
+        self.wake = asyncio.Event()
+        self._pending: _Batch | None = None
+        self._seq = 0
+        self.latest: dict[str, EvidenceRecord] = {}
+        self.cycles_enqueued = 0
+        self.cycles_skipped = 0
+        self.cycles_assembled = 0
+        self.records_built = 0
+        self.build_failures = 0
+        self.expired = 0
+        self.artifact_refused = 0
+        self.artifact_errors = 0
+        self.stamps_missing = 0
+        self.mismatch = {"score": 0, "verdict": 0, "generation": 0}
+        self.last_cycle_ms: float | None = None
+        self.last_error = ""
+
+    # ------------------------------------------------------- scan-side hook
+
+    def enqueue(self, entries) -> str:
+        """Bounded scan-side work: ONE tuple store + one event set. The
+        entries are pre-captured scalars; no token, file or provider is
+        touched here — that is the whole overhead contract of the hook."""
+        batch = _Batch(seq=self._seq + 1, captured_at=time.time(),
+                       entries=tuple(entries))
+        self._seq = batch.seq
+        replaced = self._pending is not None
+        if replaced:
+            # the runtime is late: the unassembled older cycle is dropped
+            # and counted — newest wins, backlog never grows
+            self.cycles_skipped += 1
+        self._pending = batch
+        self.cycles_enqueued += 1
+        self.wake.set()
+        return "replaced" if replaced else "enqueued"
+
+    # ------------------------------------------------------- runtime side
+
+    def assemble_pending(self, *, now: float | None = None) -> int:
+        batch, self._pending = self._pending, None
+        self.wake.clear()
+        if batch is None:
+            return 0
+        now = time.time() if now is None else float(now)
+        started = time.monotonic()
+        tokens = getattr(self.scanner, "tokens", None) or {}
+        built = 0
+        for entry in batch.entries:
+            try:
+                mint = str(entry[0])
+                tok = tokens.get(mint)
+                if tok is None:
+                    self.expired += 1   # pruned while queued: nothing to do
+                    continue
+                record = self._build_record(tok, entry, now,
+                                            captured_at=batch.captured_at)
+                self._meter_parity(tok, mint, entry)
+                self.latest[mint] = record
+                self._append_artifact(record, batch, now)
+                self.records_built += 1
+                built += 1
+            except Exception as exc:
+                self.build_failures += 1
+                self.last_error = self._err(exc)
+        # latest-per-mint memory stays bounded by the token registry
+        for mint in [m for m in self.latest if m not in tokens]:
+            del self.latest[mint]
+        self.cycles_assembled += 1
+        self.last_cycle_ms = round(
+            (time.monotonic() - started) * 1000.0, 3)
+        return built
+
+    def _meter_parity(self, tok, mint: str, entry) -> None:
+        """The cutover's parity meter: captured cycle outputs vs the live
+        state at assembly time. Drift is counted, never corrected — the
+        record keeps the scan's own numbers."""
+        if _num(getattr(tok, "score", None)) != _num(entry[1]):
+            self.mismatch["score"] += 1
+        if str(getattr(tok, "verdict", "")) != str(entry[2]):
+            self.mismatch["verdict"] += 1
+        live_generation = getattr(self.scanner, "observation_generation",
+                                  None)
+        if callable(live_generation) \
+                and int(live_generation(mint)) != int(entry[5]):
+            self.mismatch["generation"] += 1
+
+    def _append_artifact(self, record: EvidenceRecord, batch: _Batch,
+                         now: float) -> None:
+        row = {"cycle": batch.seq, "assembled_at": now,
+               **record.to_dict()}
+        try:
+            if not self.ledger.append(row):
+                self.artifact_refused += 1  # one record larger than the cap
+        except Exception as exc:
+            # a squatted/corrupt/unwritable artifact path is testimony,
+            # never an exception into the runtime loop
+            self.artifact_errors += 1
+            self.last_error = self._err(exc)
+
+    # ------------------------------------------------------- record build
+
+    def _build_record(self, tok, entry, now: float, *,
+                      captured_at: float | None = None) -> EvidenceRecord:
+        _mint, score, verdict, rank, reasons, generation = entry[:6]
+        missing: list[str] = []
+        get = lambda name, default=None: getattr(tok, name, default)  # noqa: E731
+
+        market = {name: get(name) for name in _MARKET_FIELDS}
+        seen_at = _num(get("seen_at"))
+        pair_seen = _num(get("_pair_market_seen_at"))
+        market["seen_at"] = seen_at
+        market["pair_market_seen_at"] = pair_seen
+        market["pair_trusted"] = bool(pair_seen)
+        market["sources"] = sorted(str(s) for s in (get("sources") or ()))
+        market["graduated_at"] = _num(get("graduated_at"))
+        market["first_seen"] = _num(get("first_seen"))
+        market["first_seen_price"] = get("first_seen_price")
+        has_market_reading = any(_num(market.get(name)) > 0
+                                 for name in _MARKET_VALUE_FIELDS)
+        if has_market_reading:
+            # per-field provider stamps do not exist until the 2B merge
+            # integration wires FieldProvenance — one debt line for the
+            # whole snapshot (one merge path, one work item)
+            missing.append("src:market")
+            if not seen_at and not pair_seen:
+                missing.append("receipt:market")
+
+        fomo = {}
+        for short, attr in _FOMO_STAMPS:
+            value = get(attr)
+            if value is not None:
+                fomo[short] = value
+        if fomo:
+            market["fomo"] = fomo
+            if "source_at" not in fomo:
+                missing.append("provider_ts:fomo")
+
+        security = {name: get(name) for name in _SECURITY_FIELDS}
+        if security.get("top10_pct") is not None:
+            # scout hotspot 5: dual-source (rpc + gmgn fallback), no
+            # src/age stamp on either writer
+            missing.append("src:top10_pct")
+        if security.get("rug_score") is not None:
+            missing.append("ts:rug_score")      # single writer, no stamp
+        if any(security.get(name) is not None
+               for name in _GMGN_VETO_FIELDS) \
+                and not security.get("gmgn_risk_src"):
+            missing.append("src:gmgn_risk")
+        if any(security.get(name) is not None
+               for name in ("mint_renounced", "freeze_renounced",
+                            "token2022")):
+            missing.append("ts:mint_config")    # permanent-cache chain
+                                                # reads carry no timestamp
+
+        sellability = {"roundtrip_pct": get("roundtrip_pct")}
+        if sellability["roundtrip_pct"] is not None:
+            missing.append("ts:roundtrip_pct")
+        route = get("route")
+        if route is not None:
+            # route knowledge lives on bag dicts today, not tokens — carry
+            # it only if a later phase stamps it; absent stays absent
+            sellability["route"] = route
+
+        flow = {name: get(name) for name in _FLOW_FIELDS}
+        if flow.get("tape_organic") is not None \
+                and not flow.get("tape_src"):
+            missing.append("src:tape_organic")
+
+        social = {name: get(name) for name in _SOCIAL_FIELDS}
+        social["smart_buyers"] = len(get("smart_buyers") or ())
+        social["inflow_proven"] = len(get("inflow_proven") or ())
+        source_set = set(market["sources"])
+        social["x_first"] = "x-first" in source_set
+        social["ag_alert"] = "ag-alert" in source_set
+
+        # Phase A's ConflictRing has no production writer yet; when the 2B
+        # merge integration wires one onto the scanner, its retained
+        # disagreements ride here without another code change
+        ring = getattr(self.scanner, "conflict_ring", None)
+        conflicts: tuple = ()
+        if ring is not None:
+            conflicts = tuple(
+                conflict.to_dict() if hasattr(conflict, "to_dict")
+                else conflict
+                for conflict in ring.conflicts(tok.mint))
+
+        freshness = {
+            "assembled_at": now,
+            "capture_age_s": (round(now - captured_at, 3)
+                              if captured_at is not None else None),
+            "seen_age_s": round(now - seen_at, 3) if seen_at else None,
+            "pair_market_age_s": (round(now - pair_seen, 3)
+                                  if pair_seen else None),
+            "first_seen_age_s": (round(now - market["first_seen"], 3)
+                                 if market["first_seen"] else None),
+            "gmgn_rug_age_h": get("gmgn_rug_age_h"),
+            "gmgn_risk_age_h": get("gmgn_risk_age_h"),
+            "stamps_missing": sorted(missing),
+        }
+        received = fomo.get("received_at")
+        if received is not None:
+            freshness["fomo_received_age_s"] = round(now - _num(received),
+                                                     3)
+        self.stamps_missing += len(missing)
+        return EvidenceRecord(
+            mint=str(tok.mint),
+            market=market,
+            security=security,
+            sellability=sellability,
+            flow=flow,
+            social=social,
+            conflicts=conflicts,
+            freshness=freshness,
+            score=_num(score),
+            verdict=str(verdict),
+            rank=int(rank),
+            reasons=tuple(str(reason) for reason in (reasons or ())),
+            generation=int(generation),
+        )
+
+    # ------------------------------------------------------------- health
+
+    def _artifact_bytes(self) -> int:
+        total = 0
+        for suffix in ("", ".1"):
+            try:
+                total += os.path.getsize(self._artifact_path + suffix)
+            except OSError:
+                pass
+        return total
+
+    def health_fragment(self, *, now: float | None = None) -> dict:
+        return {
+            "cycles_enqueued": self.cycles_enqueued,
+            "cycles_assembled": self.cycles_assembled,
+            "cycles_skipped": self.cycles_skipped,
+            "records_built": self.records_built,
+            "build_failures": self.build_failures,
+            "expired": self.expired,
+            "mismatch": dict(self.mismatch),
+            "stamps_missing": self.stamps_missing,
+            "last_cycle_ms": self.last_cycle_ms,
+            "artifact_bytes": self._artifact_bytes(),
+            "artifact_refused": self.artifact_refused,
+            "artifact_errors": self.artifact_errors,
+            "latest_mints": len(self.latest),
+            "last_error": self.last_error,
+        }
+
+    def note_crash(self, exc: BaseException) -> None:
+        """Loop-level guard hook: count without raising (2J)."""
+        self.build_failures += 1
+        self.last_error = self._err(exc)
+
+
+__all__ = [
+    "DEFAULT_SHADOW_MAX_BYTES",
+    "EVIDENCE_SHADOW_FILE",
+    "EvidenceShadow",
+]

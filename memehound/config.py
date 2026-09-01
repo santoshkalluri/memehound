@@ -993,6 +993,16 @@ DEFAULTS = {
                                 # evidence-only observations for mints the
                                 # scanner already tracks — fomo-only mints
                                 # are counted, never created or nominated
+        "evidence_shadow": False,   # phase D (2G SHADOW) — after each
+                                # completed scan the runtime assembles one
+                                # EvidenceRecord per ranked token BESIDE
+                                # the old path (staged cutover, build-order
+                                # counterweight #5). Consumed by NOTHING:
+                                # category 3 wiring (evidence_serving) is a
+                                # later phase, after live soak.
+        "evidence_shadow_max_bytes": 4_000_000,  # artifact byte cap; disk
+                                # exposure bounded at 2x (one rotation) —
+                                # two disk crises this summer, the cap is law
         "fomo_attach_interval_s": 60,   # attach cadence (slow lane)
         "fomo_freshness_s": 300,    # rows older than this never attach
         "queue_bound": 64,          # priority-set bound; positions/pending
@@ -1151,7 +1161,8 @@ def load(path: str = "config.yaml") -> Section:
     # contradiction (enrichment would be submitted to nothing) — refused
     # loudly at load, mirroring the discovery ladder above.
     category2_cfg = cfg["category2"]
-    for flag in ("enabled", "enrichment_offloaded", "fomo_evidence"):
+    for flag in ("enabled", "enrichment_offloaded", "fomo_evidence",
+                 "evidence_shadow"):
         if type(category2_cfg.get(flag)) is not bool:
             raise ValueError(f"category2.{flag} must be boolean")
     if category2_cfg["enrichment_offloaded"] and not category2_cfg["enabled"]:
@@ -1161,6 +1172,10 @@ def load(path: str = "config.yaml") -> Section:
     if category2_cfg["fomo_evidence"] and not category2_cfg["enabled"]:
         raise ValueError(
             "category2.fomo_evidence requires category2.enabled "
+            "(the category 2 runtime arms in stages)")
+    if category2_cfg["evidence_shadow"] and not category2_cfg["enabled"]:
+        raise ValueError(
+            "category2.evidence_shadow requires category2.enabled "
             "(the category 2 runtime arms in stages)")
     # env overrides
     if os.environ.get("MEMEHOUND_RPC_URL"):

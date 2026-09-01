@@ -415,9 +415,13 @@ def test_health_file_atomic_counters_move_and_no_secrets(cfg, monkeypatch):
     assert secret not in raw
     first = json.loads(raw)
     assert first["version"] == 1 and first["generated_at"] > 0
-    # phase C added the fomo_evidence flag to the testimony (dark here)
+    # phase C added the fomo_evidence flag, phase D the evidence_shadow
+    # flag, to the testimony (both dark here) — this equality is the
+    # ladder's exhaustive-flags pin: a new stage flag must extend it
+    # CONSCIOUSLY, in the commit that adds the stage
     assert first["flags"] == {"enabled": True, "enrichment_offloaded": True,
-                              "fomo_evidence": False}
+                              "fomo_evidence": False,
+                              "evidence_shadow": False}
     assert first["queue"]["bound"] == 7 and first["queue"]["depth"] == 0
     counters = first["counters"]
     assert counters["admitted"] == 2 and counters["served"] == 1

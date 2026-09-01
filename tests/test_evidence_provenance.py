@@ -241,6 +241,14 @@ _NEW_NAMES = frozenset({
 })
 _DEFINING = {"discovery_contract.py", "source_contract.py",
              "evidence_record.py"}
+# Phase D (2G SHADOW) is the FIRST deliberate consumer, breaking this pin
+# exactly as the docstring below demands: evidence_shadow.py may name
+# EvidenceRecord and ConflictLedger. It assembles records BESIDE the old
+# path, consumed by nothing (its own suite pins that the scan hook only
+# enqueues and that exit paths never read shadow names). Everything else
+# — app, scanner, trader, safety — stays dark until its own phase.
+_SHADOW_CONSUMER = "evidence_shadow.py"
+_SHADOW_ALLOWED_NAMES = frozenset({"EvidenceRecord", "ConflictLedger"})
 
 
 def _production_modules():
@@ -286,18 +294,24 @@ def test_phase_a_provenance_path_has_no_production_caller_yet():
     """Phase A is dark by construction: the new contract/provenance/record
     names may not be imported or referenced anywhere in production. The
     later phase that wires apply_market_observation onto merge_provenance
-    must break this pin deliberately."""
+    must break this pin deliberately — Phase D did exactly that for the
+    2G shadow assembler, and ONLY for it: evidence_shadow.py may consume
+    EvidenceRecord + ConflictLedger, nothing else may, and no other new
+    name leaks anywhere."""
     offenders = []
     for path in _production_modules():
+        allowed = (_SHADOW_ALLOWED_NAMES if path.name == _SHADOW_CONSUMER
+                   else frozenset())
+        forbidden = _NEW_NAMES - allowed
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom):
                 for alias in node.names:
-                    if alias.name in _NEW_NAMES:
+                    if alias.name in forbidden:
                         offenders.append(
                             f"{path.name}:{node.lineno}:import {alias.name}")
-            elif isinstance(node, ast.Name) and node.id in _NEW_NAMES:
+            elif isinstance(node, ast.Name) and node.id in forbidden:
                 offenders.append(f"{path.name}:{node.lineno}:{node.id}")
-            elif isinstance(node, ast.Attribute) and node.attr in _NEW_NAMES:
+            elif isinstance(node, ast.Attribute) and node.attr in forbidden:
                 offenders.append(f"{path.name}:{node.lineno}:.{node.attr}")
     assert not offenders, offenders
