@@ -19,16 +19,25 @@ liveness claim in discovery must derive from validated evidence:
 - ``MergeResult`` is the single merge authority's receipt: only
   ``market_applied`` with a non-null ``observed_at`` may advance market
   freshness, price history or claim acknowledgement.
+- ``FieldProvenance``/``merge_provenance`` (category 2B, additive): the
+  per-field provenance carrier and the pure value rules the merge
+  authority will call in a later phase — stale never replaces fresh,
+  zero/unknown never become values, secondaries never move the canonical
+  pair, generations never rewind, fresh disagreements are retained
+  BOUNDED. No production caller yet (pinned by tripwire).
 
 This module holds types and validation only — no scanner, provider, network
 or trading dependencies.
 """
 from __future__ import annotations
 
+import json
 import math
+import os
 import time
+from collections import deque
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from types import MappingProxyType
 from typing import Generic, TypeVar
@@ -406,3 +415,230 @@ class SourceLedger:
 
     def rows(self, now: float | None = None) -> list[dict]:
         return [self.row(source, now) for source in sorted(self._rows)]
+
+
+# --------------------------------------------------------------------------
+# Category 2B: per-field provenance on this same lineage. Pure carriers and
+# merge rules only; ``apply_market_observation`` stays the sole merge entry
+# and will CALL these in a later phase — nothing wires them up yet.
+
+
+class FieldState(Enum):
+    """One field value's freshness verdict at classification time."""
+
+    FRESH = "fresh"
+    STALE = "stale"
+    UNKNOWN = "unknown"
+
+
+def provenance_state(provider_ts: float | None = None,
+                     receipt_ts: float | None = None,
+                     freshness_limit_s: float | None = None,
+                     now: float | None = None) -> FieldState:
+    """Classify a stamp pair against a field's freshness bound.
+
+    No receipt = never observed = UNKNOWN. Age is measured from the
+    provider's own stamp when one exists — a slow pipe must not launder
+    old data into freshness — and a ``None`` bound means the value does
+    not expire once actually read (chain mint config)."""
+    now = time.time() if now is None else float(now)
+    if receipt_ts is None or not _finite(receipt_ts):
+        return FieldState.UNKNOWN
+    anchor = provider_ts if provider_ts is not None \
+        and _finite(provider_ts) else receipt_ts
+    if freshness_limit_s is None:
+        return FieldState.FRESH
+    return (FieldState.FRESH if now - anchor <= float(freshness_limit_s)
+            else FieldState.STALE)
+
+
+@dataclass(frozen=True)
+class FieldProvenance:
+    """One field's value plus the provenance septuple (2B).
+
+    ``provider`` carries the 2A canonical label ("dexscreener"), which is
+    NOT a 1C source root ("dex") — never feed it to
+    ``source_authority_ceiling``. ``authority`` is the existing
+    ``MarketAuthority`` enum: 2B adds no confidence float."""
+
+    value: object
+    provider: str
+    provider_ts: float | None
+    receipt_ts: float | None
+    state: FieldState
+    authority: MarketAuthority
+    generation: int = 0
+
+    def __post_init__(self):
+        if not isinstance(self.state, FieldState):
+            raise TypeError(f"state must be FieldState, got {self.state!r}")
+        if not isinstance(self.authority, MarketAuthority):
+            raise TypeError(
+                f"authority must be MarketAuthority, got {self.authority!r}")
+
+
+@dataclass(frozen=True)
+class FieldConflict:
+    """A retained fresh-vs-fresh disagreement, kept for diagnosis."""
+
+    field: str
+    incumbent: FieldProvenance
+    challenger: FieldProvenance
+    noted_at: float
+
+    @staticmethod
+    def _side(prov: FieldProvenance) -> dict:
+        value = prov.value
+        if not isinstance(value, (int, float, str, bool, type(None))):
+            value = str(value)
+        return {"value": value, "provider": prov.provider,
+                "provider_ts": prov.provider_ts,
+                "receipt_ts": prov.receipt_ts, "state": prov.state.value,
+                "authority": prov.authority.value,
+                "generation": prov.generation}
+
+    def to_dict(self) -> dict:
+        return {"field": self.field, "noted_at": self.noted_at,
+                "incumbent": self._side(self.incumbent),
+                "challenger": self._side(self.challenger)}
+
+
+@dataclass(frozen=True)
+class ProvenanceMerge:
+    """Receipt from one provenance merge: what now sits in the slot."""
+
+    accepted: bool
+    merged: FieldProvenance | None
+    conflict: FieldConflict | None
+    reason: str = ""
+
+
+# Live book run 2026-08-24: Fomo tracked Jupiter within ~1.1% on the
+# overlapping positions, so ~10x that agreement noise is a disagreement
+# worth retaining; anything under it is provider jitter, not a conflict.
+CONFLICT_MATERIAL_REL_DIFF = 0.10
+
+
+def _materially_different(a, b) -> bool:
+    if _finite(a) and _finite(b):
+        if a == b:
+            return False
+        base = max(abs(a), abs(b))
+        return bool(base) and abs(a - b) / base > CONFLICT_MATERIAL_REL_DIFF
+    return a != b
+
+
+def _zero_like(value) -> bool:
+    # bool is excluded on purpose: freeze_renounced=False is a reading,
+    # never a zero (the 1C bool-as-number lesson)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value == 0
+    return value == ""
+
+
+def merge_provenance(field: str, incumbent: FieldProvenance | None,
+                     challenger: FieldProvenance, *,
+                     zero_valid: bool = False,
+                     source_field: str | None = None,
+                     now: float | None = None) -> ProvenanceMerge:
+    """Pure 2B value rules for one field slot.
+
+    ``zero_valid`` comes from the field's 2A row (the caller passes
+    ``contract_for(field).zero_valid``); this module stays decoupled from
+    the matrix so neither import can make the other hot. ``source_field``
+    names where the value was READ when that differs from where it is
+    being written — any mismatch is refused, market_cap↔fdv being the
+    founding case ("never silently derived into each other")."""
+    now = time.time() if now is None else float(now)
+
+    def refused(reason: str) -> ProvenanceMerge:
+        return ProvenanceMerge(False, incumbent, None, reason)
+
+    if source_field is not None and source_field != field:
+        return refused("cross-field")
+    if challenger is None or challenger.value is None \
+            or challenger.state is FieldState.UNKNOWN:
+        return refused("unknown-never-merges")
+    if not zero_valid and _zero_like(challenger.value):
+        return refused("zero-means-unknown")
+    if (field in _IDENTITY_FIELDS and incumbent is not None
+            and incumbent.authority is MarketAuthority.CANONICAL_PAIR
+            and challenger.authority is not MarketAuthority.CANONICAL_PAIR):
+        return refused("canonical-pair-held")
+    if (incumbent is not None and incumbent.state is FieldState.FRESH
+            and challenger.state is not FieldState.FRESH):
+        return refused("stale-never-replaces-fresh")
+    conflict = None
+    if (incumbent is not None and incumbent.state is FieldState.FRESH
+            and challenger.state is FieldState.FRESH
+            and _materially_different(incumbent.value, challenger.value)):
+        conflict = FieldConflict(field=field, incumbent=incumbent,
+                                 challenger=challenger, noted_at=now)
+    generation = challenger.generation if incumbent is None \
+        else max(incumbent.generation, challenger.generation)
+    merged = challenger if generation == challenger.generation \
+        else replace(challenger, generation=generation)
+    return ProvenanceMerge(True, merged, conflict, "")
+
+
+class ConflictRing:
+    """Bounded in-memory retention of merge conflicts, per mint.
+
+    Retention without a cap is how diagnosis becomes the next incident
+    (two disk crises this summer; this is memory, same law): at most
+    ``per_mint`` conflicts survive per mint and at most ``max_mints``
+    mints are tracked, oldest-tracked evicted first."""
+
+    def __init__(self, per_mint: int = 8, max_mints: int = 512):
+        self._per_mint = max(1, int(per_mint))
+        self._max_mints = max(1, int(max_mints))
+        self._rings: dict[str, deque] = {}
+
+    def note(self, mint: str, conflict: FieldConflict) -> None:
+        mint = str(mint)
+        ring = self._rings.get(mint)
+        if ring is None:
+            while len(self._rings) >= self._max_mints:
+                self._rings.pop(next(iter(self._rings)))
+            ring = self._rings[mint] = deque(maxlen=self._per_mint)
+        ring.append(conflict)
+
+    def conflicts(self, mint: str) -> tuple:
+        return tuple(self._rings.get(str(mint)) or ())
+
+
+class ConflictLedger:
+    """Capped JSONL appender for conflict records. Wired to NOTHING yet.
+
+    One rotation generation only (``<path>.1``), so disk exposure is
+    bounded at 2×``max_bytes`` forever; a single record larger than the
+    cap is refused outright — it must never rotate its way in."""
+
+    def __init__(self, path, max_bytes: int = 4_000_000):
+        self._path = str(path)
+        self._max_bytes = max(1, int(max_bytes))
+        self._size: int | None = None    # measured lazily on first append
+
+    def append(self, record: Mapping) -> bool:
+        line = (json.dumps(record, default=str, separators=(",", ":"))
+                + "\n").encode("utf-8")
+        if len(line) > self._max_bytes:
+            return False
+        if self._size is None:
+            try:
+                self._size = os.path.getsize(self._path)
+            except OSError:
+                self._size = 0
+        if self._size + len(line) > self._max_bytes:
+            try:
+                os.replace(self._path, self._path + ".1")
+            except OSError:
+                pass                     # nothing on disk yet to rotate
+            self._size = 0
+        directory = os.path.dirname(self._path)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        with open(self._path, "ab") as fh:
+            fh.write(line)
+        self._size += len(line)
+        return True
