@@ -546,7 +546,10 @@ def test_latest_records_prune_with_the_token_registry(cfg, monkeypatch):
     run(scanner.scan())
     runtime.shadow.assemble_pending()
     assert MINTS[0] in runtime.shadow.latest
+    # the registry prunes the mint (scan-side PRUNE_AFTER_S in production;
+    # deleted directly here so the scripted sources cannot re-discover it)
     del scanner.tokens[MINTS[0]]
-    run(scanner.scan())
+    runtime.shadow.enqueue(())
     runtime.shadow.assemble_pending()
     assert MINTS[0] not in runtime.shadow.latest
+    assert MINTS[1] in runtime.shadow.latest
