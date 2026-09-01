@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import time
 from collections import deque
@@ -14,6 +15,11 @@ from .audit import NullAudit, radar_gate, score_reasons, token_snapshot
 from .discovery_contract import (
     PAIR_MARKET_FIELDS,
     SUPPORTING_COMMON_FIELDS,
+    ConflictLedger,
+    ConflictRing,
+    FieldConflict,
+    FieldProvenance,
+    FieldState,
     MarketAuthority,
     MarketObservation,
     MergeResult,
@@ -279,9 +285,110 @@ def merge_pair_fields(tok: Token, fields: dict,
     return applied
 
 
+# ---- refusal-conflict retention (Phase A ConflictRing's production
+# writer). A refusal is only a CONFLICT when two CURRENT readings
+# disagree materially: 25% relative delta — live agreement noise between
+# providers on the same pool ran ~1% (fomo-vs-jupiter book check
+# 2026-08-24), so 25% is a genuine two-story disagreement, never jitter.
+CONFLICT_MATERIAL_REL_DELTA = 0.25
+# both sides must be CURRENT for the loser to matter: same window the
+# fomo attach treats as fresh (category2.fomo_freshness_s default) —
+# beyond it the refused side is old data, not a live disagreement
+CONFLICT_FRESH_WINDOW_S = 300.0
+EVIDENCE_CONFLICTS_FILE = "evidence-conflicts.jsonl"
+# the refusal reasons where market fields were actually turned away with
+# an incumbent standing — the only places a conflict can exist
+_CONFLICT_REFUSALS = frozenset({"rejected-pair-downgrade",
+                                "untrusted-pair-source",
+                                "evidence-only-source"})
+# identity is not a reading: two pools NAMING differently is the pair
+# authority's business, never a value disagreement
+_CONFLICT_IDENTITY_FIELDS = ("pair_address", "dex")
+
+
+class ConflictSink:
+    """One scanner-held drop point: the in-memory ring the 2G shadow
+    probes (scanner.conflict_ring) plus the byte-capped JSONL ledger.
+    note() never raises — recording is diagnosis and runs on the
+    discovery clock; a broken disk is a counter, not a scan crash."""
+
+    def __init__(self, ring: ConflictRing, ledger: ConflictLedger):
+        self.ring = ring
+        self.ledger = ledger
+        self.recorded = 0
+        self.errors = 0
+
+    def note(self, mint: str, conflict: FieldConflict) -> None:
+        self.ring.note(mint, conflict)
+        self.recorded += 1
+        try:
+            self.ledger.append({"mint": mint, **conflict.to_dict()})
+        except Exception:
+            self.errors += 1
+
+
+def _finite_reading(value) -> bool:
+    return isinstance(value, (int, float)) \
+        and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _note_refused_market_conflicts(sink: ConflictSink, tok: Token,
+                                   obs: MarketObservation,
+                                   now: float) -> None:
+    """Record fresh-vs-fresh material disagreements from ONE refused
+    observation. Non-conflicts never record: a stale challenger (age from
+    the provider's own stamp — a slow pipe must not launder old data into
+    a disagreement), a stale/unknown incumbent, definitional zeros (B1),
+    None, identity fields, and sub-threshold deltas."""
+    anchor = obs.provider_at if obs.provider_at is not None \
+        else obs.received_at
+    if now - anchor > CONFLICT_FRESH_WINDOW_S:
+        return
+    incumbent_seen = max(
+        float(getattr(tok, "_pair_market_seen_at", 0.0) or 0.0),
+        float(getattr(tok, "seen_at", 0.0) or 0.0))
+    if not incumbent_seen or now - incumbent_seen > CONFLICT_FRESH_WINDOW_S:
+        return
+    incumbent_src = str(getattr(tok, "market_src", "") or "")
+    for field in sorted(obs.market_fields):
+        if field in _CONFLICT_IDENTITY_FIELDS:
+            continue
+        challenger_value = obs.market_fields[field]
+        if not _finite_reading(challenger_value) or challenger_value == 0:
+            continue
+        incumbent_value = getattr(tok, field, None)
+        if not _finite_reading(incumbent_value) or incumbent_value == 0:
+            continue
+        base = max(abs(incumbent_value), abs(challenger_value))
+        if abs(incumbent_value - challenger_value) / base \
+                <= CONFLICT_MATERIAL_REL_DELTA:
+            continue
+        sink.note(tok.mint, FieldConflict(
+            field=field,
+            incumbent=FieldProvenance(
+                value=incumbent_value,
+                provider=incumbent_src or "?",
+                provider_ts=None,       # the snapshot stamp is a receipt;
+                                        # a provider stamp it never had is
+                                        # not invented (2H)
+                receipt_ts=incumbent_seen,
+                state=FieldState.FRESH,
+                authority=source_authority_ceiling(incumbent_src)),
+            challenger=FieldProvenance(
+                value=challenger_value,
+                provider=str(obs.source),
+                provider_ts=obs.provider_at,
+                receipt_ts=obs.received_at,
+                state=FieldState.FRESH,
+                authority=obs.authority),
+            noted_at=now))
+
+
 def apply_market_observation(tok: Token, obs: MarketObservation, *,
                              now: float | None = None,
-                             price_hist: dict | None = None) -> MergeResult:
+                             price_hist: dict | None = None,
+                             conflicts: ConflictSink | None = None
+                             ) -> MergeResult:
     """The single authority through which market fields reach a token.
 
     Authority decides the merge shape (category 1C):
@@ -360,6 +467,12 @@ def apply_market_observation(tok: Token, obs: MarketObservation, *,
         # a refused pool or an evidence-only row (fomo:*, unknown
         # providers) can never claim the snapshot it never wrote
         tok.market_src = str(obs.source)
+
+    if conflicts is not None and rejected in _CONFLICT_REFUSALS:
+        try:
+            _note_refused_market_conflicts(conflicts, tok, obs, now)
+        except Exception:
+            pass                # diagnosis must never break the merge
 
     observed_at = None
     if market_applied and obs.has_market_anchor:
@@ -625,6 +738,16 @@ class Scanner:
                     self._claims_by_source[source] = \
                         self._claims_by_source.get(source, 0) + 1
         self.enricher = safety.Enricher(rpc, cfg)
+        # refusal-conflict retention: the ring is the EXACT attribute the
+        # 2G shadow probes (evidence_shadow reads scanner.conflict_ring),
+        # the ledger is disk-bounded at 2x its cap forever (one rotation),
+        # and the sink is what every merge call site hands to
+        # apply_market_observation
+        self.conflict_ring = ConflictRing()
+        self.conflict_ledger = ConflictLedger(os.path.join(
+            getattr(cfg, "data_dir", "data"), EVIDENCE_CONFLICTS_FILE))
+        self.conflict_sink = ConflictSink(self.conflict_ring,
+                                          self.conflict_ledger)
         self.tokens: dict[str, Token] = {}
         self.history: dict[str, deque] = {}     # mint -> recent scores
         self._stale_audited: set[str] = set()   # stale-market: once per spell
@@ -1293,7 +1416,8 @@ class Scanner:
             tok = self.tokens.get(work.mint) or Token(mint=work.mint)
             tok.sources |= set(work.candidate_sources)
             result = apply_market_observation(
-                tok, observation, now=received_at)
+                tok, observation, now=received_at,
+                conflicts=self.conflict_sink)
             _sync_seen_from_pair_market(tok, self.price_hist)
             self.note_first_seen(tok)
             self.note_graduation(tok)
@@ -1458,7 +1582,7 @@ class Scanner:
                 tok = self.tokens.get(mint) or Token(mint=mint)
                 apply_market_observation(tok, MarketObservation.build(
                     source=min(item.sources), received_at=time.time(),
-                    fields=item.fields))
+                    fields=item.fields), conflicts=self.conflict_sink)
                 self.tokens[mint] = tok
                 continue
             if item.lane != "gmgn":
@@ -1481,7 +1605,8 @@ class Scanner:
                 MarketObservation.build(
                     source=min(item.sources), received_at=time.time(),
                     fields=all_fields),
-                price_hist=self.price_hist)
+                price_hist=self.price_hist,
+                conflicts=self.conflict_sink)
             self.tokens[mint] = tok
             self.audit.write(
                 "gmgn", "nomination", mint=mint, decision="nominate",
@@ -1790,7 +1915,8 @@ class Scanner:
             tok = self.tokens.get(m) or Token(mint=m)
             apply_market_observation(tok, MarketObservation.build(
                 source="gecko-new" if m in newp else "gecko-trend",
-                received_at=time.time(), fields=fields))
+                received_at=time.time(), fields=fields),
+                conflicts=self.conflict_sink)
             self.tokens[m] = tok
         # seam #2: Token Book ignitions (CTO/KOL/FDV/overlap re-promotions)
         # re-enter discovery; the normal radar-gate/safety pipeline judges them
@@ -1881,7 +2007,8 @@ class Scanner:
                 MarketObservation.build(
                     source=min(srcs), received_at=time.time(),
                     fields=all_fields),
-                price_hist=self.price_hist)
+                price_hist=self.price_hist,
+                conflicts=self.conflict_sink)
             self.tokens[m] = tok
             self.audit.write(
                 "gmgn", "nomination",
@@ -2358,7 +2485,8 @@ class Scanner:
             fields = fields_by_mint.get(mint) or {}
             observation = MarketObservation.build(
                 source="dex-pairs", received_at=now, fields=fields)
-            result = apply_market_observation(tok, observation, now=now)
+            result = apply_market_observation(tok, observation, now=now,
+                                              conflicts=self.conflict_sink)
             _sync_seen_from_pair_market(tok, self.price_hist)
             if observation.has_market_anchor:
                 if self.inbox_enabled:
@@ -2612,7 +2740,7 @@ class Scanner:
         pair_fields = fields.get(mint) or {}
         result = apply_market_observation(tok, MarketObservation.build(
             source="dex-pairs", received_at=time.time(),
-            fields=pair_fields))
+            fields=pair_fields), conflicts=self.conflict_sink)
         if result.observed_at is not None:
             # market fields just refreshed from a live pair fetch — sync the
             # freshness gate exactly like the scan loop does. resolve_token's

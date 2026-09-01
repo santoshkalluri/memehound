@@ -246,9 +246,20 @@ _DEFINING = {"discovery_contract.py", "source_contract.py",
 # EvidenceRecord and ConflictLedger. It assembles records BESIDE the old
 # path, consumed by nothing (its own suite pins that the scan hook only
 # enqueues and that exit paths never read shadow names). Everything else
-# — app, scanner, trader, safety — stays dark until its own phase.
+# — app, trader, safety — stays dark until its own phase.
 _SHADOW_CONSUMER = "evidence_shadow.py"
 _SHADOW_ALLOWED_NAMES = frozenset({"EvidenceRecord", "ConflictLedger"})
+# PRODUCERS round: scanner.py is the SECOND deliberate consumer — the
+# ConflictRing production writer at apply_market_observation's refusal
+# paths (test_category2_producers.py pins its behavior). It may name the
+# conflict vocabulary ONLY; merge_provenance and the 2A matrix names
+# (contract_for/may_overwrite/FieldContract/FIELD_CONTRACTS) stay dark
+# everywhere until the 2B merge integration's own phase.
+_CONFLICT_WRITER = "scanner.py"
+_CONFLICT_WRITER_ALLOWED_NAMES = frozenset({
+    "ConflictRing", "ConflictLedger", "FieldConflict", "FieldProvenance",
+    "FieldState",
+})
 
 
 def _production_modules():
@@ -292,16 +303,19 @@ def test_apply_market_observation_remains_the_sole_merge_caller():
 
 def test_phase_a_provenance_path_has_no_production_caller_yet():
     """Phase A is dark by construction: the new contract/provenance/record
-    names may not be imported or referenced anywhere in production. The
-    later phase that wires apply_market_observation onto merge_provenance
-    must break this pin deliberately — Phase D did exactly that for the
-    2G shadow assembler, and ONLY for it: evidence_shadow.py may consume
-    EvidenceRecord + ConflictLedger, nothing else may, and no other new
-    name leaks anywhere."""
+    names may not be imported or referenced anywhere in production, and
+    every later consumer must break this pin DELIBERATELY. Two have:
+    Phase D's 2G shadow assembler (evidence_shadow.py: EvidenceRecord +
+    ConflictLedger) and the PRODUCERS round's refusal-conflict writer
+    (scanner.py: the conflict vocabulary only). merge_provenance and the
+    2A matrix names stay dark everywhere — the phase that wires
+    apply_market_observation onto merge_provenance breaks this pin next,
+    consciously."""
     offenders = []
+    consumers = {_SHADOW_CONSUMER: _SHADOW_ALLOWED_NAMES,
+                 _CONFLICT_WRITER: _CONFLICT_WRITER_ALLOWED_NAMES}
     for path in _production_modules():
-        allowed = (_SHADOW_ALLOWED_NAMES if path.name == _SHADOW_CONSUMER
-                   else frozenset())
+        allowed = consumers.get(path.name, frozenset())
         forbidden = _NEW_NAMES - allowed
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
