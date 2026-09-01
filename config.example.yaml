@@ -9,6 +9,12 @@ scan_timeout_s: 120        # abort one stuck scan before the dashboard goes stal
 async_maintenance_enabled: false  # false = same maintenance serially; it only
                                   # rolls back concurrency, not bot behavior
 maintenance_timeout_s: 120 # timeout for one independent maintenance epoch
+maintenance_soft_deadline_s: null # epoch soft deadline: past it the epoch
+                           # sheds remaining skippable phases (named in the
+                           # done row) and shrinks the exit sweep to the time
+                           # left, so every epoch saves before the axe;
+                           # null = 0.75 x maintenance_timeout_s, clamped to
+                           # [30, maintenance_timeout_s - 10]
 maintenance_admission_timeout_s: 10 # max wait at queue admission for any
                            # network call made FROM the maintenance epoch
                            # (2026-08-30 live hang: exit quotes queued

@@ -16,6 +16,17 @@ DEFAULTS = {
     # concurrency rollback, not restoration of the pre-Category-1A bot.
     "async_maintenance_enabled": False,
     "maintenance_timeout_s": 120,
+    # epoch soft deadline — the always-reach-the-save governor
+    # (2026-08-31 night 2: pre-sweep phases ate 75-105s under a
+    # saturated Jupiter queue, so the 120s axe kept falling while the
+    # exit sweep was inside its own budget — 7/7 epochs died with no
+    # done row and no save). Past this many seconds into an epoch the
+    # remaining skippable phases are shed by name into the done row and
+    # the exit sweep composes down to the time left (floored), so the
+    # save + done row always land before the axe. Constraint: None
+    # derives 0.75 x maintenance_timeout_s; explicit-or-derived clamps
+    # to [30, maintenance_timeout_s - 10].
+    "maintenance_soft_deadline_s": None,
     # bounded maintenance admission (2026-08-30 live hang): every
     # scheduler/pacer-queued network call made FROM the maintenance
     # epoch waits at most this long at queue admission; a timed-out item
