@@ -14,6 +14,16 @@ STALL INJECTION (the 2J promise): with the flags ON and RugCheck hung
 forever, scan() keeps returning at discovery speed while the runtime
 queue absorbs the work — and the same hang provably wedges the inline
 path (the RED shape at HEAD semantics).
+
+POST-MERGE VALIDITY (merge f89d960, main 43e1a56 brought in): main's
+two maintenance fixes — b142b1c (position-exit sweep budget + rotation)
+and 43e1a56 (epoch soft-deadline governor) — live in trader.py, app.py
+and config.py, entirely outside the scan surface this differential
+compares, and the merge was verified byte-identical (same git blob
+hashes) on scanner.py and the whole category-2 surface between the
+pre-merge branch tip and the merged tree. dbc2789 therefore remains the
+correct scanner-surface baseline after the merge; the standing guard
+below pins that premise in git history itself.
 """
 import asyncio
 import importlib.util
@@ -30,6 +40,8 @@ from memehound.audit import token_snapshot
 from memehound.models import Token
 
 HEAD_PIN = "dbc2789"
+MERGE_BASE_PIN = "77dc033"   # merge-base of the branch and merged-in main
+MAIN_TIP_PIN = "43e1a56"     # main tip the f89d960 merge brought in
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MINTS = ["AAA", "BBB", "CCC", "DDD", "EEE", "FFF"]
 BASE_EPOCH = 1_756_600_000.0
@@ -257,6 +269,22 @@ def test_dark_parity_scan_matches_dbc2789(cfg, monkeypatch, tmp_path):
                    for scan in head_record[:-1])
     finally:
         sys.modules.pop("memehound._head_scanner_dbc2789", None)
+
+
+def test_main_side_never_touched_scanner_surface():
+    """Standing guard for the post-merge baseline ruling: the dbc2789
+    dark-parity baseline stays valid only while NO commit on main's
+    merged-in side (merge-base..main tip) touches scanner.py. Any name
+    in this log means the premise broke and the baseline must be
+    re-ruled, not assumed."""
+    proc = subprocess.run(
+        ["git", "log", f"{MERGE_BASE_PIN}..{MAIN_TIP_PIN}", "--name-only",
+         "--", "memehound/scanner.py"],
+        capture_output=True, text=True, cwd=REPO_ROOT)
+    if proc.returncode != 0:
+        pytest.skip("git history unavailable — standing guard needs "
+                    f"{MERGE_BASE_PIN}..{MAIN_TIP_PIN} reachable")
+    assert proc.stdout.strip() == ""
 
 
 def test_offload_holds_scan_cadence_where_inline_stalls(
