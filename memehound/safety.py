@@ -249,6 +249,10 @@ class Enricher:
             if info is None:
                 info = await self.rpc.mint_info(tok.mint)
                 if info:
+                    # 2H ts:mint_config — the cache row is immutable, so
+                    # the fetch time rides INSIDE it: every later re-land
+                    # carries this first read's stamp, never "now"
+                    info["_fetched_at"] = now
                     self._mint[tok.mint] = info
             if info:
                 tok.mint_renounced = info["mint_renounced"]
@@ -258,14 +262,21 @@ class Enricher:
                 tok.token2022 = info.get("token2022")
                 tok.t22_traps = info.get("t22_traps") or []
                 tok.xfer_fee_bps = info.get("xfer_fee_bps") or 0
+                tok.mint_config_at = info.get("_fetched_at")
 
             at, rug = self._rug.get(tok.mint, (0.0, None))
             if now - at > RUG_TTL:
                 rug = await S.rug_summary(tok.mint)
-                self._rug[tok.mint] = (now, rug)
+                at = now
+                self._rug[tok.mint] = (at, rug)
             if rug:
                 tok.rug_score = rug["score"]
                 tok.rug_risks = rug["risks"]
+                # 2H ts:rug_score — the FETCH time the cache records: a
+                # cache-hit re-land keeps the old stamp, and a failed
+                # refresh (rug None keeps the old value above) cannot
+                # refresh the stamp either
+                tok.rug_score_at = at
 
             ttl = float(getattr(self.cfg.gmgn, "deep_ttl_s", 600))
             fetched_at, gmgn = self._gmgn.get(tok.mint, (0.0, {}))
@@ -289,17 +300,27 @@ class Enricher:
                     and not hrpc.unavailable("getTokenLargestAccounts")):
                 pct = await hrpc.top10_pct(tok.mint, tok.supply)
                 self._top10[tok.mint] = (now, pct)
+            # 2H src:top10_pct (scout hotspot 5): provenance follows the
+            # value exactly at BOTH writers — rpc holder read here, the
+            # gmgn-deep rate fallback below. Value math unchanged.
             tok.top10_pct = pct
+            tok.top10_src = "rpc" if pct is not None else ""
             if tok.top10_pct is None and tok.gmgn_top10_holder_rate is not None:
                 tok.top10_pct = round(tok.gmgn_top10_holder_rate * 100, 2)
+                tok.top10_src = "gmgn-deep"
 
             at, trip = self._trip.get(tok.mint, (0.0, None))
             if now - at > TRIP_TTL:
                 trip = await S.roundtrip_pct(
                     tok.mint, self.cfg.honeypot.probe_sol,
                     lane=FREE_CANDIDATES, priority="candidate_enrichment")
-                self._trip[tok.mint] = (now, trip)
+                at = now
+                self._trip[tok.mint] = (at, trip)
             tok.roundtrip_pct = trip
+            # 2H ts:roundtrip_pct — the probe's fetch time from the cache
+            # (same law as rug), following the value to unknown: a wiped
+            # probe result must not keep a stamp vouching for it
+            tok.roundtrip_at = at if trip is not None else None
 
             at, cached = self._tape.get(tok.mint, (0.0, None))
             # the streamed window is free local math -> rescore every scan

@@ -29,11 +29,14 @@ Laws this module enforces at its boundary:
   generation; drift increments ``mismatch`` counters. The record always
   carries the captured (scan's) values — the meter measures how far the
   beside-path drifts, which is the cutover decision's evidence.
-- HONEST DEBT (2H): per-field source/provider_ts/receipt_ts stamps ride
-  only where the underlying state HAS them (the fomo_* stamps Phase C
-  started; the B1 gmgn src/age stamps; tape_src). Absent stamps are never
-  fabricated — they are counted in ``stamps_missing`` and listed on the
-  record, the debt ledger for the cutover decision.
+- HONEST DEBT (2H): source/provider_ts/receipt_ts stamps ride only where
+  the underlying state HAS them (the fomo_* stamps Phase C started; the
+  B1 gmgn src/age stamps; tape_src; Phase E's five linkage stamps —
+  market_src, top10_src, mint_config_at, rug_score_at, roundtrip_at —
+  written at their value write sites). Absent stamps are never
+  fabricated — a value that arrived without its stamp is counted in
+  ``stamps_missing`` and listed on the record, the debt ledger for the
+  cutover decision.
 - CRASH ISOLATION (2J): a poisoned token, a corrupt artifact path or a
   malformed capture row is counted and skipped; nothing raises into the
   runtime loop, and nothing here can reach discovery or trading at all.
@@ -65,9 +68,10 @@ _MARKET_FIELDS = (
 _MARKET_VALUE_FIELDS = ("price_usd", "liquidity_usd", "fdv",
                         "market_cap_usd", "vol_m5", "vol_h1", "vol_h24")
 _SECURITY_FIELDS = (
-    "mint_renounced", "freeze_renounced", "token2022", "t22_traps",
-    "xfer_fee_bps", "supply", "decimals", "top10_pct",
-    "rug_score", "rug_risks",
+    "mint_renounced", "freeze_renounced", "mint_config_at",
+    "token2022", "t22_traps",
+    "xfer_fee_bps", "supply", "decimals", "top10_pct", "top10_src",
+    "rug_score", "rug_score_at", "rug_risks",
     "gmgn_rug_ratio", "gmgn_rug_src", "gmgn_rug_age_h",
     "gmgn_is_honeypot", "gmgn_is_wash_trading", "gmgn_top10_holder_rate",
     "gmgn_bundler_rate", "gmgn_insider_rate", "gmgn_sniper_count",
@@ -262,13 +266,17 @@ class EvidenceShadow:
         market["graduated_at"] = _num(get("graduated_at"))
         market["first_seen"] = _num(get("first_seen"))
         market["first_seen_price"] = get("first_seen_price")
+        market_src = str(get("market_src") or "")
+        if market_src:
+            market["src"] = market_src
         has_market_reading = any(_num(market.get(name)) > 0
                                  for name in _MARKET_VALUE_FIELDS)
         if has_market_reading:
-            # per-field provider stamps do not exist until the 2B merge
-            # integration wires FieldProvenance — one debt line for the
-            # whole snapshot (one merge path, one work item)
-            missing.append("src:market")
+            # 2H src:market — one whole-snapshot stamp from the merge
+            # authority (per-field provenance stays a 2B-integration
+            # item). Readings that arrived without it are counted debt.
+            if not market_src:
+                missing.append("src:market")
             if not seen_at and not pair_seen:
                 missing.append("receipt:market")
 
@@ -283,24 +291,29 @@ class EvidenceShadow:
                 missing.append("provider_ts:fomo")
 
         security = {name: get(name) for name in _SECURITY_FIELDS}
-        if security.get("top10_pct") is not None:
-            # scout hotspot 5: dual-source (rpc + gmgn fallback), no
-            # src/age stamp on either writer
+        # 2H closure: the write sites stamp now (safety.py enrich). A
+        # value present WITHOUT its stamp — an older process, a path
+        # that skipped the site — is still counted, never back-filled.
+        if security.get("top10_pct") is not None \
+                and not security.get("top10_src"):
             missing.append("src:top10_pct")
-        if security.get("rug_score") is not None:
-            missing.append("ts:rug_score")      # single writer, no stamp
+        if security.get("rug_score") is not None \
+                and security.get("rug_score_at") is None:
+            missing.append("ts:rug_score")
         if any(security.get(name) is not None
                for name in _GMGN_VETO_FIELDS) \
                 and not security.get("gmgn_risk_src"):
             missing.append("src:gmgn_risk")
         if any(security.get(name) is not None
                for name in ("mint_renounced", "freeze_renounced",
-                            "token2022")):
-            missing.append("ts:mint_config")    # permanent-cache chain
-                                                # reads carry no timestamp
+                            "token2022")) \
+                and security.get("mint_config_at") is None:
+            missing.append("ts:mint_config")
 
-        sellability = {"roundtrip_pct": get("roundtrip_pct")}
-        if sellability["roundtrip_pct"] is not None:
+        sellability = {"roundtrip_pct": get("roundtrip_pct"),
+                       "roundtrip_at": get("roundtrip_at")}
+        if sellability["roundtrip_pct"] is not None \
+                and sellability["roundtrip_at"] is None:
             missing.append("ts:roundtrip_pct")
         route = get("route")
         if route is not None:

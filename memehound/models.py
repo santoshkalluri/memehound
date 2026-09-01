@@ -53,6 +53,11 @@ class Token:
     boosts: int = 0
     first_seen: float = field(default_factory=time.time)
     seen_at: float = 0.0      # last time market fields were refreshed from a feed
+    # 2H src:market — which provider last wrote market fields through the
+    # merge authority ("" = none ever did). Written ONLY inside
+    # apply_market_observation on an actual market apply; a refused or
+    # evidence-only row can never claim the snapshot it never wrote.
+    market_src: str = ""
     first_seen_price: float | None = None  # first price memehound EVER saw for
                               # this mint (persisted by the scanner) — the
                               # anchor the first-seen momentum dock reads
@@ -60,12 +65,27 @@ class Token:
     # on-chain / third-party enrichment (None = not checked yet)
     mint_renounced: bool | None = None
     freeze_renounced: bool | None = None
+    # 2H ts:mint_config — when the mint account was actually READ from
+    # chain (None = never). The enricher's mint cache is immutable, so
+    # this is the first fetch time forever: a re-land from the permanent
+    # cache must never look freshly observed.
+    mint_config_at: float | None = None
     decimals: int = 6
     supply: float = 0.0
     top10_pct: float | None = None      # excludes largest account (usually the pool)
+    # 2H src:top10_pct — "rpc" (holder read) | "gmgn-deep" (rate
+    # fallback) | "" (unknown value). Follows the value exactly: wiped
+    # with it, never a stamp without its reading. Scout hotspot 5.
+    top10_src: str = ""
     rug_score: float | None = None      # RugCheck normalised risk, 0 good .. 100 bad
+    # 2H ts:rug_score — the FETCH time the enricher's rug cache records
+    # (cache hits re-land the old reading; the stamp rides with it)
+    rug_score_at: float | None = None
     rug_risks: list = field(default_factory=list)
     roundtrip_pct: float | None = None  # honeypot probe: % of SOL retained buy+sell
+    # 2H ts:roundtrip_pct — the probe's fetch time, same cache law; None
+    # whenever roundtrip_pct is unknown
+    roundtrip_at: float | None = None
     tape_organic: float | None = None   # tape forensics: 0 manufactured .. 100 organic
     tape_src: str | None = None         # which transport scored it: stream|gecko
     token2022: bool | None = None

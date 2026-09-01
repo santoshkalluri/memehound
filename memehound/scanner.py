@@ -354,6 +354,13 @@ def apply_market_observation(tok: Token, obs: MarketObservation, *,
         else:
             rejected = "evidence-only-source"
 
+    if market_applied:
+        # 2H src:market — whole-snapshot provenance, written ONLY here in
+        # the one authority and only when market fields actually applied:
+        # a refused pool or an evidence-only row (fomo:*, unknown
+        # providers) can never claim the snapshot it never wrote
+        tok.market_src = str(obs.source)
+
     observed_at = None
     if market_applied and obs.has_market_anchor:
         observed_at = now
