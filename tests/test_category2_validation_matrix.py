@@ -148,11 +148,15 @@ def test_v3_stale_malformed_non_solana_fomo_changes_nothing(
     assert counters["submitted"] == 0
 
 
-def test_v4_positions_remain_highest_priority_over_100_requested():
+def test_v4_positions_remain_highest_priority_over_100_requested(
+        cfg, monkeypatch):
     """Spec check 4 (B2 class-1 guarantee) at the spec's own scale: a
     120-mint trending flood against a 100-bound queue. Positions always
     admit, serve first and are NEVER the shed victim. Plus the units
-    pin: the deployed feed profile is one process, ``--limit 100``."""
+    pin: the deployed feed profile is one process, ``--limit 100``.
+    PRODUCERS round: the same guarantee re-proven with the REAL
+    producers running (positions/pending/mentions/watch/trending + the
+    scan-seam candidate flood) — no synthetic queue entries."""
     from memehound import category2 as c2
     q = c2.Category2Queue(bound=100)
     for i in range(120):
@@ -171,6 +175,14 @@ def test_v4_positions_remain_highest_priority_over_100_requested():
     assert "POS-HELD" in q
     assert set(q.shed_by_class) == {c2.CLASS_FOMO_TREND}
     assert c2.CLASS_POSITION not in q.shed_by_class
+
+    import test_category2_producers as producers
+    runtime, _scanner, calls, _now = producers.displacement_scenario(
+        cfg, monkeypatch)
+    producers.assert_displacement_core(runtime)
+    producers.run(runtime._cycle())
+    assert {"POS1", "POS2", "PEND1"} <= set(calls["rug"])
+    producers.assert_displacement_core_after_serve(runtime)
 
     unit_path = os.path.join(REPO_ROOT, "systemd",
                              "memehound-fomo-feed.service")
