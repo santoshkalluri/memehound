@@ -25,7 +25,13 @@ the fault the phase promises to survive:
 - overhead: the scan-side hook only ENQUEUES — assembly, parity metering
   and artifact I/O all run on the category 2 runtime's own task;
 - 2H linkage: fomo per-field stamps ride where Phase C put them; absent
-  stamps stay absent and are counted as stamps_missing honest debt.
+  stamps stay absent and are counted as stamps_missing honest debt;
+- 2H closure (phase E): the five structural debts the D report counted on
+  every fully-enriched record (src:market, src:top10_pct, ts:mint_config,
+  ts:rug_score, ts:roundtrip_pct) have real write sites now — a fully
+  enriched record carries all five stamps and ZERO debt, while a token
+  whose values arrived without stamps still counts every missing line
+  (tests/test_linkage_stamps.py pins each write site itself).
 
 The evidence_shadow import stays lazy so the config-ladder pins run (and
 fail red) even while the module does not exist yet.
@@ -501,8 +507,33 @@ def test_health_evidence_block_and_flag_testimony(cfg, monkeypatch):
     assert block["cycles_skipped"] == 0
     assert block["last_cycle_ms"] is not None
     assert block["artifact_bytes"] > 0
-    assert block["stamps_missing"] > 0      # honest debt is testified
+    # 2H closed (phase E): the rig fully enriches every token, so all
+    # five structural stamps ride and the debt counter testifies ZERO —
+    # unstamped state still counts (the stripped-token test below)
+    assert block["stamps_missing"] == 0
     assert set(block["mismatch"]) == {"score", "verdict", "generation"}
+
+
+def test_fully_enriched_record_carries_all_five_stamps_zero_debt(
+        cfg, monkeypatch):
+    """2H closure (phase E). RED at 83ef162: every fully-enriched record
+    counted exactly five structural stamps_missing lines — src:market,
+    src:top10_pct, ts:mint_config, ts:rug_score, ts:roundtrip_pct. The
+    write sites stamp now, the shadow reads the stamps, the debt is 0."""
+    scanner, runtime = rigged(cfg, monkeypatch)
+    run(scanner.scan())
+    runtime.shadow.assemble_pending()
+
+    assert runtime.shadow.stamps_missing == 0
+    for mint in MINTS:
+        record = runtime.shadow.latest[mint]
+        assert record.freshness["stamps_missing"] == [], mint
+        # the stamps themselves ride on the record, values sane
+        assert record.market["src"] == "dex-pairs", mint
+        assert record.security["top10_src"] == "rpc", mint
+        assert record.security["rug_score_at"] > 0, mint
+        assert record.security["mint_config_at"] > 0, mint
+        assert record.sellability["roundtrip_at"] > 0, mint
 
 
 def test_fomo_stamps_ride_and_absent_stamps_are_counted_debt(
@@ -532,12 +563,26 @@ def test_fomo_stamps_ride_and_absent_stamps_are_counted_debt(
 
     bare_record = runtime.shadow.latest[bare.mint]
     assert "fomo" not in bare_record.market
-    # the structural debt the cutover decision needs, per record:
-    # market fields carry no per-field src until 2B merge integration,
-    # and top10_pct is the scout's unstamped dual-source hotspot
-    debt = bare_record.freshness["stamps_missing"]
+    # never-fabricate stays law after the 2H closure: a token whose
+    # values arrived WITHOUT their stamps (an older process, a code path
+    # that skipped the write sites) counts every missing line — the
+    # shadow must read the stamps, never derive them from the values
+    stripped = scanner.tokens[MINTS[2]]
+    stripped.market_src = ""
+    stripped.top10_src = ""
+    stripped.mint_config_at = None
+    stripped.rug_score_at = None
+    stripped.roundtrip_at = None
+    runtime.shadow.enqueue(
+        ((stripped.mint, stripped.score, stripped.verdict, 1,
+          ("score-yellow",), 1),))
+    runtime.shadow.assemble_pending()
+    debt = runtime.shadow.latest[stripped.mint].freshness["stamps_missing"]
     assert "src:market" in debt
     assert "src:top10_pct" in debt
+    assert "ts:mint_config" in debt
+    assert "ts:rug_score" in debt
+    assert "ts:roundtrip_pct" in debt
     assert runtime.shadow.stamps_missing >= len(debt)
 
 
