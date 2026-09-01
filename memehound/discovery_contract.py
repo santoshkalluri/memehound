@@ -85,6 +85,13 @@ _RESERVED_TOKEN_FIELDS = frozenset({
 _SUPPORTING_COMMON = frozenset({
     "symbol", "name", "socials", "websites", "boosts",
 })
+# Public name for the merge authority (scout INVENTORY C hotspot 4): the
+# shared supporting slots are FILL-ONLY for evidence-only sources — an
+# unknown provider may complete a bare token's identity but never displace
+# what a stronger source already delivered. The rule itself lives at the
+# merge site (scanner.apply_market_observation); this export is the one
+# field list both sides share so they cannot drift apart.
+SUPPORTING_COMMON_FIELDS = _SUPPORTING_COMMON
 _SUPPORTING_DROPS: dict[str, int] = {}
 _SUPPORTING_DROPS_MAX_ROOTS = 64
 _DROPPED_FIELDS_MAX = 8

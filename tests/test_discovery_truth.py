@@ -880,10 +880,18 @@ def test_acceptance_fomo_fields_evidence_only(cfg, monkeypatch):
 
     Category 2 will supply untrusted observations through this same typed
     contract. A fake ``fomo:trending`` row carrying a full market payload
-    may add provenance and metadata, but cannot set the canonical pair,
-    price, liquidity, market cap, volume, buys/sells, market freshness,
-    another provider's source health, or an acknowledgement without its own
-    examination."""
+    may add provenance and namespaced metadata, but cannot set the
+    canonical pair, price, liquidity, market cap, volume, buys/sells,
+    market freshness, another provider's source health, or an
+    acknowledgement without its own examination.
+
+    CONSCIOUS FLIP (phase C, scout hotspot 4): this test previously
+    pinned ``tok.symbol == "FOMO"`` — the supporting-common merge ran
+    unguarded at every authority, so an evidence-only row could rename a
+    token the moment any fomo adapter went live. It now pins the
+    REFUSAL: symbol/socials slots already delivered by a stronger source
+    stay put; evidence-only may only fill open slots (pinned below in
+    ``test_evidence_only_supporting_fills_empty_slots_only``)."""
     from memehound import gmgn_meter
     from memehound import sources as S
     from memehound.discovery_contract import SourceLedger
@@ -908,6 +916,8 @@ def test_acceptance_fomo_fields_evidence_only(cfg, monkeypatch):
 
     old_seen = time.time() - 400
     tok = trusted_token("FOMO-COIN", seen=old_seen)
+    tok.symbol = "REAL"                  # delivered by the canonical batch
+    tok.socials = 4
     scanner.tokens[tok.mint] = tok
     hist_before = dict(scanner.price_hist)
 
@@ -919,7 +929,7 @@ def test_acceptance_fomo_fields_evidence_only(cfg, monkeypatch):
             "vol_m5": 1e6, "vol_h1": 2e6, "vol_h24": 3e6,
             "buys_m5": 400, "sells_m5": 3, "buys_h1": 900, "sells_h1": 9,
             "chg_m5": 55.0, "chg_h1": 150.0,
-            "symbol": "FOMO", "fomo_trending_rank": 2,
+            "symbol": "FOMO", "socials": 1, "fomo_trending_rank": 2,
         })
     result = apply_market_observation(tok, observation,
                                       price_hist=scanner.price_hist)
@@ -941,9 +951,12 @@ def test_acceptance_fomo_fields_evidence_only(cfg, monkeypatch):
     assert tok.seen_at == old_seen
     assert tok._pair_market_seen_at == old_seen
     assert dict(scanner.price_hist) == hist_before
-    # provenance and metadata still flow
+    # occupied identity/social slots hold against the evidence-only row
+    # (hotspot-4 closure — the old pin asserted the overwrite landed)
+    assert tok.symbol == "REAL"
+    assert tok.socials == 4
+    # provenance and NAMESPACED metadata still flow
     assert result.supporting_applied
-    assert tok.symbol == "FOMO"
     assert tok.fomo_trending_rank == 2
     # no acknowledgement without its own examination
     assert "FOMO-COIN" in scanner._discovery_claims
@@ -953,6 +966,56 @@ def test_acceptance_fomo_fields_evidence_only(cfg, monkeypatch):
     assert after["last_ok"] == meter_before["last_ok"]
     assert after["last_attempt"] == meter_before["last_attempt"]
     assert after["calls"] == meter_before["calls"]
+
+
+def test_evidence_only_supporting_fills_empty_slots_only():
+    """The other half of the hotspot-4 closure: an evidence-only row may
+    still COMPLETE a bare token — symbol "?", empty name, zero social
+    counts are open slots — and its own namespaced keys always remain its
+    business, occupied or not."""
+    now = time.time()
+    bare = trusted_token("FOMO-FILL")
+    assert bare.symbol == "?" and bare.name == "" and bare.socials == 0
+    observation = MarketObservation.build(
+        source="fomo:trending", received_at=now, fields={
+            "symbol": "NEWB", "name": "New Coin", "socials": 2,
+            "websites": 1, "fomo_trending_rank": 5,
+        })
+    result = apply_market_observation(bare, observation, now=now)
+
+    assert result.supporting_applied
+    assert bare.symbol == "NEWB" and bare.name == "New Coin"
+    assert bare.socials == 2 and bare.websites == 1
+    assert bare.fomo_trending_rank == 5
+
+    # the namespaced key updates even while the shared slots hold
+    held = trusted_token("FOMO-HELD")
+    held.symbol = "REAL"
+    held.fomo_trending_rank = 9
+    update = MarketObservation.build(
+        source="fomo:trending", received_at=now,
+        fields={"symbol": "EVIL", "fomo_trending_rank": 3})
+    apply_market_observation(held, update, now=now)
+    assert held.symbol == "REAL"
+    assert held.fomo_trending_rank == 3
+
+
+def test_market_evidence_supporting_overwrite_keeps_todays_behavior():
+    """The fill-only rule is scoped to EVIDENCE_ONLY: GMGN
+    (MARKET_EVIDENCE) keeps refreshing the shared supporting slots
+    exactly as before the closure."""
+    now = time.time()
+    tok = trusted_token("GMGN-KEEP")
+    tok.symbol = "OLD"
+    tok.socials = 1
+    observation = MarketObservation.build(
+        source="gmgn-hot-1h", received_at=now,
+        fields={"symbol": "NEW", "socials": 3, "gmgn_rank": 2})
+    result = apply_market_observation(tok, observation, now=now)
+
+    assert result.supporting_applied
+    assert tok.symbol == "NEW" and tok.socials == 3
+    assert tok.gmgn_rank == 2
 
 
 def test_every_unknown_provider_defaults_to_evidence_only():

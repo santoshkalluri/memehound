@@ -13,9 +13,11 @@ from . import discovery_fairness as fairness, safety, sources as S
 from .audit import NullAudit, radar_gate, score_reasons, token_snapshot
 from .discovery_contract import (
     PAIR_MARKET_FIELDS,
+    SUPPORTING_COMMON_FIELDS,
     MarketAuthority,
     MarketObservation,
     MergeResult,
+    source_authority_ceiling,
 )
 from .discovery_schedule import SourceSchedule
 from .discovery_work import (
@@ -202,6 +204,13 @@ def _far_apart(a, b, max_ratio: float) -> bool:
     return max(left / right, right / left) > max_ratio
 
 
+def _supporting_slot_open(tok: Token, key: str) -> bool:
+    """A shared supporting slot is open only while it holds nothing — the
+    model's "?" placeholder included (safety's identity rule, same shape)."""
+    current = getattr(tok, key, None)
+    return not current or current == "?"
+
+
 def _implausible_pair_switch(tok: Token, fields: dict) -> bool:
     if _far_apart(tok.price_usd, fields.get("price_usd"),
                   PAIR_SWITCH_MAX_PRICE_RATIO):
@@ -308,8 +317,27 @@ def apply_market_observation(tok: Token, obs: MarketObservation, *,
             rejected = "rejected-pair-downgrade"
     else:
         if obs.supporting_fields:
-            supporting_applied = merge_pair_fields(
-                tok, dict(obs.supporting_fields), protect_downgrade=False)
+            supporting = dict(obs.supporting_fields)
+            if source_authority_ceiling(obs.source) \
+                    is MarketAuthority.EVIDENCE_ONLY:
+                # scout hotspot 4: the shared supporting slots (symbol,
+                # name, socials, websites, boosts) merged UNGUARDED for
+                # evidence-only sources — with the Fomo attach live, a
+                # forged fomo:* row could rename a token or restamp its
+                # social counts. An evidence-only SOURCE may FILL an open
+                # slot, never displace a delivered value; its own
+                # namespaced keys (fomo_*) stay its business. The guard
+                # keys on the source's earned CEILING, not the row's
+                # downgraded authority: a metadata-only GMGN row is
+                # evidence-only for THIS row but GMGN keeps today's
+                # supporting behavior — only unknown providers change.
+                supporting = {
+                    key: value for key, value in supporting.items()
+                    if key not in SUPPORTING_COMMON_FIELDS
+                    or _supporting_slot_open(tok, key)}
+            if supporting:
+                supporting_applied = merge_pair_fields(
+                    tok, supporting, protect_downgrade=False)
         if not obs.market_fields:
             pass
         elif obs.authority is MarketAuthority.MARKET_EVIDENCE:
