@@ -245,10 +245,16 @@ def merge_pair_fields(tok: Token, fields: dict,
             # rejected "low-liquidity" for their whole curve life (HOPIUM).
             # Graduated pools keep the rule: a same-pair zero IS the rug.
             continue
-        if (v or k in ("chg_m5", "chg_m30", "chg_h1", "chg_h24")
+        # chg zeros are real flat readings, but an ABSENT chg is unknown:
+        # None never merges (absent GMGN/Dex percents used to coerce to
+        # 0.0 and flatten real readings — chg_h24 drives re-examination).
+        # A zero market cap is definitional (the dex/gmgn virtual-curve
+        # marker), never a reading: it must not erase the other provider's
+        # real number and must not fill an empty slot as 0.
+        if (v or (v is not None
+                  and k in ("chg_m5", "chg_m30", "chg_h1", "chg_h24"))
                 or (same and k in ("liquidity_usd", "price_usd",
-                                   "vol_m5", "vol_h1"))
-                or k == "market_cap_usd"):
+                                   "vol_m5", "vol_h1"))):
             setattr(tok, k, v)      # a same-pair zero IS the rug signal
             applied = True
     if (applied and is_curve_dex(prev_dex) and tok.dex

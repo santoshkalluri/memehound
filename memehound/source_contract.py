@@ -158,9 +158,10 @@ FIELD_CONTRACTS: dict[str, FieldContract] = {c.field: c for c in (
     _market("liquidity_usd", "usd", False,
             (RADAR_GATES, SAFETY_GATES, EXIT_LADDER)),
     _market("fdv", "usd", False, (RADAR_GATES, ENTRY_SCORING)),
-    # zero mcap is WRITTEN deliberately: the virtual-curve marker
-    # (_pair_market_cap/_gmgn_market_cap return 0.0 for dbc/dyn pools)
-    _market("market_cap_usd", "usd", True,
+    # adapters still WRITE zero mcap deliberately (the virtual-curve
+    # marker from _pair_market_cap/_gmgn_market_cap), but since 2B hole 1
+    # the merge refuses it: zero mcap means unknown, never a reading
+    _market("market_cap_usd", "usd", False,
             (RADAR_GATES, ENTRY_SCORING, EVIDENCE_CARD)),
     _market("vol_m5", "usd", False, (ENTRY_SCORING,)),
     _market("vol_h1", "usd", False, (ENTRY_SCORING,)),

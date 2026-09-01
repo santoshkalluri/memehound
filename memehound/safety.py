@@ -65,6 +65,124 @@ PAIR_MARKET_FRESH_TTL = 180
 # the scanner's (1C validator WARN-1).
 GMGN_MARKET_FIELDS = PAIR_MARKET_FIELDS
 
+# Identity/supporting metadata a deep row may FILL but never use to
+# displace a canonical-pair-source value (2A matrix rows symbol/name/
+# socials/websites: dexscreener primary, gmgn last fallback, no expiry —
+# may_overwrite refuses gmgn over a held canonical value; checked locally
+# against the canonical trust stamp so the Phase A matrix stays dark).
+_GMGN_DEEP_IDENTITY = frozenset({"symbol", "name", "socials", "websites"})
+# Hard verdict vetoes score() consumes — these land with src/age stamps.
+_GMGN_DEEP_VETO = frozenset({
+    "gmgn_is_honeypot", "gmgn_is_wash_trading", "gmgn_top10_holder_rate",
+    "gmgn_bundler_rate", "gmgn_insider_rate",
+})
+# Every key gmgn_token_deep actually produces (sources._apply_info_fields,
+# _apply_security_fields, _apply_pool_fields, the holders/traders counts
+# and _kline_fields) plus the signal-types union this path has always
+# honored. A payload must never be able to name its way onto arbitrary
+# Token attributes (verdict, positions, __class__): anything outside this
+# set is dropped and counted, mirroring the discovery contract's
+# reserved-key quarantine — Token fields are earned, never delivered by
+# whatever a provider row happens to name.
+GMGN_DEEP_ALLOWED = (
+    GMGN_MARKET_FIELDS | _GMGN_DEEP_IDENTITY | _GMGN_DEEP_VETO
+    | frozenset({
+        "mint_renounced", "freeze_renounced",   # named to be REFUSED below
+        "gmgn_rug_ratio", "gmgn_sniper_count", "gmgn_creator_token_status",
+        "gmgn_launchpad", "gmgn_pool_exchange", "gmgn_hot_level",
+        "gmgn_smart_degen_count", "gmgn_renowned_count",
+        "gmgn_holder_count", "gmgn_signal_types", "gmgn_kline_trend_pct",
+        "gmgn_kline_volume_usd", "gmgn_kline_volatility_pct",
+    }))
+_GMGN_DEEP_DROPS: dict[str, int] = {}
+_GMGN_DEEP_DROPS_MAX_KEYS = 64
+
+
+def gmgn_deep_drop_counts() -> dict[str, int]:
+    """Dropped deep-payload key -> count (in-process diagnostics, same
+    lifetime as the discovery contract's supporting-drop counter)."""
+    return dict(_GMGN_DEEP_DROPS)
+
+
+def _note_gmgn_deep_drop(key: str) -> None:
+    key = str(key)
+    if key not in _GMGN_DEEP_DROPS \
+            and len(_GMGN_DEEP_DROPS) >= _GMGN_DEEP_DROPS_MAX_KEYS:
+        key = "?"
+    _GMGN_DEEP_DROPS[key] = _GMGN_DEEP_DROPS.get(key, 0) + 1
+
+
+def _identity_slot_open(tok: Token, key: str) -> bool:
+    current = getattr(tok, key)
+    return not current or current == "?"
+
+
+def _apply_gmgn_deep(tok: Token, gmgn: dict | None, fetched_at: float,
+                     now: float) -> None:
+    """The ONE apply path for a gmgn_token_deep payload (2B hole 3).
+
+    Every raw ``setattr`` here is reachable only through the
+    ``GMGN_DEEP_ALLOWED`` gate above — the pre-fix loop let ANY payload
+    key land (no authority, no whitelist), hard verdict vetoes included.
+    Market-bearing keys still route through the merge authority, the
+    chain-authority pair is still refused, and identity may fill but
+    never displace a canonical-pair value."""
+    pair_market_at = float(getattr(tok, "_pair_market_seen_at", 0.0) or 0.0)
+    pair_market_fresh = now - pair_market_at <= PAIR_MARKET_FRESH_TTL
+    # only canonical pair rows (dex/gecko/manual) ever advance the trust
+    # stamp, so a nonzero stamp means a canonical row has delivered the
+    # supporting metadata at least once and now holds those slots
+    canonical_held = pair_market_at > 0.0
+    market_bearing: dict = {}
+    veto_landed = False
+    for key, value in (gmgn or {}).items():
+        if value is None:
+            continue
+        if key not in GMGN_DEEP_ALLOWED:
+            _note_gmgn_deep_drop(key)
+            continue
+        if key in GMGN_MARKET_FIELDS:
+            if not pair_market_fresh:
+                market_bearing[key] = value
+            continue         # a fresh pair market is never rewound
+        if key in ("mint_renounced", "freeze_renounced"):
+            # authorities are CHAIN-ONLY: gmgn "renounced" during an
+            # RPC outage must never satisfy the fail-closed gates —
+            # enrich reads the mint account itself for every token
+            continue
+        if key == "gmgn_signal_types":
+            tok.gmgn_signal_types |= set(value)
+        elif value or isinstance(value, bool):
+            if (key in _GMGN_DEEP_IDENTITY and canonical_held
+                    and not _identity_slot_open(tok, key)):
+                continue     # canonical-pair-held: fill-only, never displace
+            setattr(tok, key, value)
+            if key in _GMGN_DEEP_VETO:
+                veto_landed = True
+    if veto_landed:
+        # who/when for the verdict vetoes, the rug ladder's stamp shape:
+        # age counts from the deep FETCH so a cached row re-applied later
+        # can never look freshly observed
+        tok.gmgn_risk_src = "gmgn-deep"
+        tok.gmgn_risk_age_h = round(max(0.0, now - fetched_at) / 3600, 2)
+    if market_bearing:
+        # Market-bearing deep fields go through the ONE merge
+        # authority (1C validator WARN-1): a deep row naming a
+        # different pool than the trusted pair merged via raw
+        # setattr here, and one poisoned enrich made the authority
+        # reject the REAL Dex pool as a downgrade. GMGN authority
+        # rules now apply — same pool (or no trusted pair) only,
+        # never pair trust — and the merge is stamped with the
+        # provider FETCH time, so a cached row re-applied later
+        # can never invent market freshness.
+        from .scanner import apply_market_observation
+        apply_market_observation(
+            tok,
+            MarketObservation.build(
+                source="gmgn-deep", received_at=fetched_at,
+                fields=market_bearing),
+            now=fetched_at)
+
 
 def combine(tok: Token):
     tok.score = round(W_SAFETY * tok.safety + W_MOMENTUM * tok.momentum, 1)
@@ -157,45 +275,7 @@ class Enricher:
                 gmgn = await S.gmgn_token_deep(tok.mint, self.cfg.gmgn)
                 fetched_at = time.time()
                 self._gmgn[tok.mint] = (fetched_at, gmgn or {})
-            pair_market_at = float(getattr(tok, "_pair_market_seen_at", 0.0)
-                                   or 0.0)
-            pair_market_fresh = now - pair_market_at <= PAIR_MARKET_FRESH_TTL
-            market_bearing: dict = {}
-            for key, value in (gmgn or {}).items():
-                if value is None:
-                    continue
-                if key in GMGN_MARKET_FIELDS:
-                    if not pair_market_fresh:
-                        market_bearing[key] = value
-                    continue         # a fresh pair market is never rewound
-                if key in ("mint_renounced", "freeze_renounced"):
-                    # authorities are CHAIN-ONLY: gmgn "renounced" during an
-                    # RPC outage must never satisfy the fail-closed gates —
-                    # enrich reads the mint account itself for every token
-                    continue
-                if key == "gmgn_signal_types":
-                    tok.gmgn_signal_types |= set(value)
-                elif (value or isinstance(value, bool)
-                      or key in ("chg_m5", "chg_h1", "chg_h24")):
-                    setattr(tok, key, value)
-            if market_bearing:
-                # Market-bearing deep fields go through the ONE merge
-                # authority (1C validator WARN-1): a deep row naming a
-                # different pool than the trusted pair merged via raw
-                # setattr here, and one poisoned enrich made the authority
-                # reject the REAL Dex pool as a downgrade. GMGN authority
-                # rules now apply — same pool (or no trusted pair) only,
-                # never pair trust — and the merge is stamped with the
-                # provider FETCH time, so a cached row re-applied later
-                # can never invent market freshness. Supporting and
-                # security fields keep the legacy path above.
-                from .scanner import apply_market_observation
-                apply_market_observation(
-                    tok,
-                    MarketObservation.build(
-                        source="gmgn-deep", received_at=fetched_at,
-                        fields=market_bearing),
-                    now=fetched_at)
+            _apply_gmgn_deep(tok, gmgn, fetched_at, now)
             if (gmgn or {}).get("gmgn_rug_ratio") is not None:
                 # a live number arrived (possibly over an earlier cache fill):
                 # live always wins and clears the cache stamp

@@ -510,8 +510,10 @@ def pair_to_fields(p: dict) -> dict:
         "sells_m5": int(_f((txns.get("m5") or {}).get("sells"))),
         "buys_h1": int(_f((txns.get("h1") or {}).get("buys"))),
         "sells_h1": int(_f((txns.get("h1") or {}).get("sells"))),
-        "chg_m5": _f(chg.get("m5")), "chg_h1": _f(chg.get("h1")),
-        "chg_h24": _f(chg.get("h24")),
+        # absent change percents stay None (unknown): young pairs lack
+        # h1/h24 and a coerced 0.0 would merge as a fake flat reading
+        "chg_m5": _maybe_f(chg.get("m5")), "chg_h1": _maybe_f(chg.get("h1")),
+        "chg_h24": _maybe_f(chg.get("h24")),
         "pair_created_ms": int(_f(p.get("pairCreatedAt"))),
         "pair_address": p.get("pairAddress") or "",
         "dex": p.get("dexId") or "",
@@ -583,8 +585,11 @@ async def gecko_pools_result(kind: str = "new_pools") -> SourceResult:
             "sells_m5": int(_f((tx.get("m5") or {}).get("sells"))),
             "buys_h1": int(_f((tx.get("h1") or {}).get("buys"))),
             "sells_h1": int(_f((tx.get("h1") or {}).get("sells"))),
-            "chg_m5": _f(chg.get("m5")), "chg_h1": _f(chg.get("h1")),
-            "chg_h24": _f(chg.get("h24")),
+            # absent change percents stay None (unknown), same rule as
+            # pair_to_fields — a coerced 0.0 is a fake flat reading
+            "chg_m5": _maybe_f(chg.get("m5")),
+            "chg_h1": _maybe_f(chg.get("h1")),
+            "chg_h24": _maybe_f(chg.get("h24")),
             "pair_created_ms": _iso_ms(a.get("pool_created_at")),
             "pair_address": (a.get("address") or ""),
             "dex": "gecko",
@@ -911,26 +916,32 @@ def _rank_fields(row: dict, source: str, interval: str = "") -> dict:
     volume = _f(row.get("volume") or row.get("volume_usd"))
     buys = int(_f(row.get("buys")))
     sells = int(_f(row.get("sells")))
-    chg = _f(row.get("price_change_percent"))
+    # absent change percents are UNKNOWN, never 0.0: lanes that don't
+    # carry the field (flow/track rows carry none) used to write a fake
+    # flat line over real Dex readings every scan — and chg_h24 drives
+    # re-examination. None never merges; a present 0 stays a real flat.
+    chg = _maybe_f(row.get("price_change_percent"))
+    chg_5m = _maybe_f(row.get("price_change_percent5m"))
+    chg_1h = _maybe_f(row.get("price_change_percent1h"))
     if interval in {"1m", "5m"}:
         fields["vol_m5"] = volume
         fields["buys_m5"] = buys
         fields["sells_m5"] = sells
-        fields["chg_m5"] = _f(row.get("price_change_percent5m"), chg)
+        fields["chg_m5"] = chg_5m if chg_5m is not None else chg
     elif interval == "1h":
         fields["vol_h1"] = volume
         fields["buys_h1"] = buys
         fields["sells_h1"] = sells
-        fields["chg_h1"] = _f(row.get("price_change_percent1h"), chg)
+        fields["chg_h1"] = chg_1h if chg_1h is not None else chg
     elif interval == "24h":
         fields["vol_h24"] = volume
         fields["chg_h24"] = chg
     elif interval == "6h":
         fields["vol_h1"] = max(_f(fields.get("vol_h1")), volume / 6)
-    fields["chg_m5"] = _f(row.get("price_change_percent5m"),
-                          fields.get("chg_m5", 0.0))
-    fields["chg_h1"] = _f(row.get("price_change_percent1h"),
-                          fields.get("chg_h1", 0.0))
+    if chg_5m is not None:
+        fields["chg_m5"] = chg_5m
+    if chg_1h is not None:
+        fields["chg_h1"] = chg_1h
     fields["vol_h1"] = _f(row.get("volume_1h"), fields.get("vol_h1", 0.0))
     fields["vol_h24"] = _f(row.get("volume_24h"), fields.get("vol_h24", 0.0))
     fields["buys_h1"] = int(_f(row.get("buys_1h"), fields.get("buys_h1", 0)))

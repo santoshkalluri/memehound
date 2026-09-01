@@ -108,11 +108,12 @@ def test_matrix_reflects_current_writers_not_the_spec():
 
 def test_zero_semantics_match_the_merge_code():
     # merge_pair_fields refuses a bare zero price/volume/count; a zero
-    # market cap IS written (curve-phase marker), zero change is a real
-    # reading, zero roundtrip is "you can buy but never leave"
+    # market cap is the virtual-curve marker and REFUSED at the merge
+    # since 2B hole 1 (this pin flipped consciously with that fix), zero
+    # change is a real reading, zero roundtrip is "buy but never leave"
     assert contract_for("price_usd").zero_valid is False
     assert contract_for("buys_m5").zero_valid is False
-    assert contract_for("market_cap_usd").zero_valid is True
+    assert contract_for("market_cap_usd").zero_valid is False
     assert contract_for("chg_h1").zero_valid is True
     assert contract_for("roundtrip_pct").zero_valid is True
     assert contract_for("mint_renounced").zero_valid is True

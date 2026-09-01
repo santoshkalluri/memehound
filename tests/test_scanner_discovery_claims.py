@@ -619,8 +619,11 @@ def test_transaction_bucket_merge_policy_is_deliberate():
       (except curve-phase liquidity, whose zero means "no pool to read");
     - a DIFFERENT/absent-pair row's zero buckets are "no data" and preserve
       the incumbent values;
-    - change fields always overwrite (zero is a real reading);
-    - market_cap_usd always overwrites (virtual-curve zeroing).
+    - a PRESENT zero change is a real flat reading and overwrites; an
+      absent change is None and never merges (2B hole 2);
+    - a zero market_cap_usd is the definitional virtual-curve marker,
+      never a reading: it must not overwrite and must not fill (2B hole 1
+      — this bullet flipped consciously; it used to pin the corruption).
     """
     from memehound.scanner import merge_pair_fields
 
@@ -634,8 +637,8 @@ def test_transaction_bucket_merge_policy_is_deliberate():
     })
     assert same.liquidity_usd == 0.0        # same-pair zero = drained
     assert same.vol_m5 == 0.0
-    assert same.chg_m5 == 0.0
-    assert same.market_cap_usd == 0.0
+    assert same.chg_m5 == 0.0               # present zero: real flat
+    assert same.market_cap_usd == 1e6       # definitional zero refused
     assert same.buys_m5 == 30               # zero counts stay "no data"
     assert same.sells_m5 == 10
 

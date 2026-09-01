@@ -126,6 +126,12 @@ class Token:
     gmgn_sniper_count: int = 0
     gmgn_is_wash_trading: bool | None = None
     gmgn_is_honeypot: bool | None = None
+    # who/when for the verdict-veto family above (honeypot/wash/top10/
+    # bundler/insider) — same shape as the rug ladder's src/age stamps.
+    # "" = no veto evidence has landed; age counts from the deep FETCH,
+    # so a cached row re-applied later never looks freshly observed.
+    gmgn_risk_src: str = ""
+    gmgn_risk_age_h: float | None = None
     gmgn_creator_token_status: str = ""
     gmgn_launchpad: str = ""
     gmgn_pool_exchange: str = ""
