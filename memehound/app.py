@@ -5454,11 +5454,12 @@ class App:
                  asyncio.create_task(tick_loop()),
                  asyncio.create_task(jupiter_priority_loop()),
                  asyncio.create_task(ui_command_loop())]
-        if self.category2 is not None:
+        category2 = getattr(self, "category2", None)
+        if category2 is not None:
             # category 2 lifecycle (2J): starts with the workers above and
             # is cancelled by the same shutdown finally — enrichment
             # latency lives on this task, never on the scan task
-            tasks.append(asyncio.create_task(self.category2.run(stop)))
+            tasks.append(asyncio.create_task(category2.run(stop)))
         if self.trader.executor is not None:
             tasks.append(asyncio.create_task(live_recovery_loop(
                 self.trader.executor, self.trader, stop, self.log)))
