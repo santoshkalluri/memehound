@@ -148,3 +148,108 @@ def test_result_age_parse():
     age = dw._result_age_h(body)
     assert age == pytest.approx(2.0, abs=0.1)
     assert dw._result_age_h({}) is None
+
+
+# ---------------------------------------------------------------------------
+# HTTP retry. 2026-08-31 05:10: the timer run died on http.client.
+# IncompleteRead mid-page (dune_wallets._req -> json.load(resp)). Bounded
+# retry: 3 attempts, 5/15/45 s backoff, on torn reads, URL errors, 429/5xx,
+# timeouts. A 4xx other than 429 fails fast.
+# ---------------------------------------------------------------------------
+import http.client
+import io
+import urllib.error
+
+
+class _Resp(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+class _TornResp:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def read(self, *a):
+        raise http.client.IncompleteRead(b"x" * 1276405)
+
+
+def _fake_urlopen(script, calls):
+    """script: list of callables/values per call; a callable raises."""
+    def urlopen(req, timeout=None):
+        calls.append((req.full_url, timeout))
+        step = script[min(len(calls) - 1, len(script) - 1)]
+        if isinstance(step, BaseException):
+            raise step
+        return step
+    return urlopen
+
+
+def _http_error(code):
+    return urllib.error.HTTPError("https://api.dune.com/x", code, "nope",
+                                  {}, io.BytesIO(b""))
+
+
+def _patch(monkeypatch, script):
+    calls, sleeps = [], []
+    monkeypatch.setattr(dw, "_urlopen", _fake_urlopen(script, calls))
+    monkeypatch.setattr(dw, "_sleep", lambda s: sleeps.append(s))
+    return calls, sleeps
+
+
+def test_req_retries_once_after_incomplete_read(monkeypatch):
+    calls, sleeps = _patch(monkeypatch, [
+        _TornResp(), _Resp(b'{"result": {"rows": [1]}}')])
+    body = dw._req("https://api.dune.com/q", "k")
+    assert body == {"result": {"rows": [1]}}
+    assert len(calls) == 2
+    assert sleeps == [5]
+
+
+def test_req_retries_a_torn_json_body(monkeypatch):
+    calls, sleeps = _patch(monkeypatch, [
+        _Resp(b'{"result": {"rows": ['), _Resp(b'{"ok": 1}')])
+    assert dw._req("https://api.dune.com/q", "k") == {"ok": 1}
+    assert len(calls) == 2 and sleeps == [5]
+
+
+def test_req_gives_up_after_three_attempts_with_backoff(monkeypatch):
+    calls, sleeps = _patch(monkeypatch, [
+        urllib.error.URLError("connection reset")])
+    with pytest.raises(urllib.error.URLError):
+        dw._req("https://api.dune.com/q", "k")
+    assert len(calls) == 3
+    assert sleeps == [5, 15]
+
+
+def test_req_retries_429_5xx_and_timeouts(monkeypatch):
+    for fault in (_http_error(429), _http_error(503), TimeoutError("t"),
+                  ConnectionResetError("r")):
+        calls, sleeps = _patch(monkeypatch, [fault, _Resp(b'{"a": 1}')])
+        assert dw._req("https://api.dune.com/q", "k") == {"a": 1}
+        assert len(calls) == 2, fault
+        assert sleeps == [5], fault
+
+
+def test_req_fails_fast_on_other_4xx(monkeypatch):
+    calls, sleeps = _patch(monkeypatch, [_http_error(403), _Resp(b'{}')])
+    with pytest.raises(urllib.error.HTTPError):
+        dw._req("https://api.dune.com/q", "k")
+    assert len(calls) == 1
+    assert sleeps == []
+
+
+def test_pull_survives_exhausted_incomplete_read(tmp_path, monkeypatch):
+    """The 08-31 crash shape: every read torn. pull must return a failed
+    summary (exit 1 via main), not raise a traceback out of the unit."""
+    _patch(monkeypatch, [_TornResp()])
+    summary = dw.pull(_cfg(), str(tmp_path), log=lambda *a: None)
+    assert summary["ok"] is False
+    assert "IncompleteRead" in summary["note"]
+    assert not (tmp_path / "dune-wallets.txt").exists()

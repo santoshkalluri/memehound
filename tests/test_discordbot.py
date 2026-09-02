@@ -94,6 +94,67 @@ def test_systemd_drift_and_recovery_render_as_loud_alerts():
     assert clear["color"] == COLOR_WIN
 
 
+def test_pulse_soft_rows_render_by_health_flag():
+    """pulsecheck writes three shapes of kind:"pulse" soft rows: the quiet
+    ledger (no health flag), a health finding row (health:true, failures
+    = finding kinds, detail = kind -> message) and a health-clear row.
+    Each must get its own title; findings land as embed fields."""
+    quiet = embed_alert({
+        "kind": "pulse", "status": "soft", "at": 1.0,
+        "failures": ["ledger-quiet"],
+        "detail": {"ledger-quiet": "no trade for 3h"},
+        "action": "alert-only",
+    })
+    assert quiet["title"] == "PULSE — QUIET LEDGER"
+    assert quiet["fields"] == []
+
+    health = embed_alert({
+        "kind": "pulse", "status": "soft", "at": 1.0,
+        "failures": ["radar-stale", "disk-low"],
+        "detail": {"radar-stale": "radar.json is 900s old",
+                   "disk-low": "3% free on /"},
+        "action": "alert-only", "health": True,
+    })
+    assert health["title"] == "PULSE — HEALTH"
+    assert health["color"] == discordbot.COLOR_ALERT
+    assert [(f["name"], f["value"]) for f in health["fields"]] == [
+        ("radar-stale", "radar.json is 900s old"),
+        ("disk-low", "3% free on /"),
+    ]
+    assert all(f["inline"] is False for f in health["fields"])
+
+    cleared = embed_alert({
+        "kind": "pulse", "status": "soft", "at": 1.0,
+        "failures": ["health-clear"],
+        "detail": {"health-clear": "cleared: radar-stale, disk-low"},
+        "action": "alert-only", "health": True,
+    })
+    assert cleared["title"] == "PULSE — HEALTH CLEARED"
+    assert cleared["color"] == COLOR_WIN
+    assert "radar-stale" in cleared["description"]
+    assert cleared["fields"] == []
+
+    hard = embed_alert({
+        "kind": "pulse", "status": "hard", "at": 1.0,
+        "failures": ["daemon-dead"], "detail": {}, "action": "restart",
+    })
+    assert hard["title"] == "PULSE — DAEMON JOB DEAD"
+
+
+def test_pulse_health_fields_are_capped_and_clipped():
+    """Discord allows 25 fields; a probe explosion must not 400 the
+    webhook. Long messages are clipped to the field limit."""
+    row = {"kind": "pulse", "status": "soft", "at": 1.0,
+           "failures": [f"probe-{i}" for i in range(30)],
+           "detail": {f"probe-{i}": "x" * 3000 for i in range(30)},
+           "action": "alert-only", "health": True}
+    e = embed_alert(row)
+    assert e["title"] == "PULSE — HEALTH"
+    assert len(e["fields"]) <= 25
+    assert all(len(f["value"]) <= EMBED_FIELD for f in e["fields"])
+    assert "5 more" in e["description"]
+
+
 def test_paper_exit_pending_renders_as_actionable_alert():
     pending = embed_alert({
         "kind": "paper-exit-pending", "mint": "MINT", "symbol": "PEND",

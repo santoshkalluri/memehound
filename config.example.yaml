@@ -23,6 +23,19 @@ maintenance_admission_timeout_s: 10 # max wait at queue admission for any
                            # the epoch completes, and non-maintenance paths
                            # (the trade path above all) are untouched
 maintenance_exit_sweep_budget_s: 60 # wall-clock cap for one epoch's position-exit sweep; leftovers go first next epoch
+maintenance_bag_probe_budget_s: 0 # wall-clock cap for one epoch's bag-probe phase; leftovers go
+                           # first next epoch (least-recently-probed), a deferred bag is
+                           # left untouched. 0 = off (today's probe list). Intended: 15
+maintenance_price_reuse_s: 0 # maintenance price-fill serves a held mint from
+                           # its shared mark (1Hz priority loop / pool tick,
+                           # via _merge_price) when the mark is at most this
+                           # many seconds old, instead of re-asking Jupiter;
+                           # 0 = off (today's exact fetch list). Intended: 5
+maintenance_phase_round_robin: false # under soft-deadline pressure still run
+                           # ONE skippable phase per epoch on rotation
+                           # (mark-sweep, bag-pairs, pool-subs, prune) so
+                           # each runs at least every 4th pressured epoch;
+                           # the position-exit sweep is never rotated
 enrich_top_n: 10           # deep-check (authorities/holders/rugcheck) this many per scan
 data_dir: data             # runtime state directory
 
@@ -131,6 +144,16 @@ tracker:
   #     tx_per_day: 10000
   max_tx_per_poll: 6
   min_sol_amount: 0.1      # ignore trades smaller than this (dust/noise)
+  max_event_age_s: 0       # event-age gate: a wallet BUY/SELL whose chain time
+                           # (blockTime) is older than this is marked STALE: it
+                           # still updates holdings bookkeeping but never opens,
+                           # votes in a quorum, or fires leader-sold/leader-exit
+                           # (audit: ingest/stale-event + copy/skip stale-event).
+                           # Unknown chain time = not stale. 0 = off (legacy: a
+                           # 7-day-old poll-sweep BUY was booked as a live copy on
+                           # 2026-08-24). Deploy intent: 180 (one fallback poll —
+                           # the ~18 min full sweep and gap replays are where old
+                           # events arrive).
 
 grade:
   rpc_url: ""              # optional: Alchemy/QuickNode/etc for batch imports only
@@ -770,6 +793,28 @@ pumpportal:                # extra subscriptions on the ONE allowed socket
 #   tape_max_gap_age_s: 900
 #   max_pages_per_gap: 3            # signature pages per walk
 
+# pulsecheck:               # external job-liveness watchdog (memehound-pulse
+#                           # timer, every 5 min, OUTSIDE the daemon). HARD
+#                           # checks restart the daemon; the HEALTH stage below
+#                           # is alert-only and OFF until you flip it. It
+#                           # reads data/discovery-health.json, feed-gaps.json,
+#                           # `systemctl --user list-units --state=failed`,
+#                           # statvfs on data/ and /proc RSS; alerts land in
+#                           # data/discord-alerts.jsonl once per set change
+#                           # and at most every health_realert_h while held.
+#   health_alerts_enabled: false
+#   health_realert_h: 6
+#   source_fail_n: 3              # discovery source failures in a row
+#   source_stale_x: 3             # or last success > 3x its interval
+#   source_stale_floor_min: 10    # never stale under 10 minutes
+#   health_file_stale_min: 30     # discovery-health.json not rewritten
+#   inbox_oldest_h: 12            # oldest pending inbox item
+#   inbox_pending_frac: 0.8       # pending >= 0.8 x max_items
+#   disk_min_free_gb: 100         # free GB on the data/ filesystem
+#   memory_max_gb: 6              # RSS of each memory_services main pid
+#   memory_services: [memehound.service, memehound-v2-bridge.service]
+#   failed_unit_patterns: ["memehound*", "gmgn*"]
+
 # discovery:                # category 1E discovery capacity & fairness. The
 #                           # selector sits ABOVE the durable inbox and only
 #                           # decides WHO is served next — every market and
@@ -838,6 +883,18 @@ pumpportal:                # extra subscriptions on the ONE allowed socket
 #   retry_base_s: 5                 # inbox/source retry backoff bounds
 #   retry_cap_s: 300
 #   work_limit: 5000                # durable inbox ceiling
+#                           # ---- second resolver (2026-09-01): Dex is the
+#                           # inbox's only resolver and never answers for
+#                           # foreign launchpad births. Default off.
+#   second_resolver_enabled: true   # requires inbox_enabled
+#   second_resolver_per_epoch: 5    # Gecko token->pools lookups per epoch
+#   second_resolver_after_attempts: 2  # Dex empty answers before Gecko
+#   second_resolver_max_tries: 3    # Gecko misses per claim, then defer/expire only
+#                           # ---- stale-pair refresh (2026-09-01): gmgn/v2-
+#                           # only tokens are Dex-re-resolved only when their
+#                           # 300s/45s clock fires; radar TTL is 180s.
+#   refresh_stale_pairs: true       # requires inbox_enabled
+#   refresh_stale_per_epoch: 20     # trusted pairs re-resolved per epoch
 
 fees:
   priority_estimate: false # record Helius getPriorityFeeEstimate (recommended

@@ -407,6 +407,58 @@ def test_discovery_health_distinguishes_attempt_success_and_failure_ages(
         assert "DO-NOT-PUBLISH" not in fh.read()
 
 
+def _snapshot_inbox(cfg, health):
+    """Write the daemon snapshot from one health dict; return its inbox
+    block and the raw file text."""
+    from memehound.diagnostics import write_discovery_health_snapshot
+
+    _inbox_cfg(cfg)
+
+    class Work:
+        max_items = 5000
+
+        def health(self, *, now):
+            return health
+
+    scanner = SimpleNamespace(
+        _source_schedule=None, _discovery_now=lambda: 100.0,
+        discovery_work=Work())
+    write_discovery_health_snapshot(
+        cfg, scanner, now=1_000.0, monotonic_now=100.0)
+    with open(os.path.join(cfg.data_dir, "discovery-health.json"),
+              encoding="utf-8") as fh:
+        raw = fh.read()
+    return json.loads(raw)["inbox"], raw
+
+
+def test_discovery_health_snapshot_relays_second_resolver_verbatim(cfg):
+    """DiscoveryWorkStore.health() ships a second_resolver counter block;
+    the snapshot must carry it byte-equal under inbox.second_resolver."""
+    block = {"attempts": 7, "hits": 4, "misses": 3}
+    inbox, raw = _snapshot_inbox(
+        cfg, _work_health(second_resolver=dict(block)))
+    assert inbox["second_resolver"] == block
+    assert json.dumps(block, separators=(",", ":"), sort_keys=True) in raw
+
+
+def test_discovery_health_snapshot_omits_absent_second_resolver(cfg):
+    inbox, raw = _snapshot_inbox(cfg, _work_health())
+    assert "second_resolver" not in inbox
+    assert "second_resolver" not in raw
+
+
+def test_discovery_health_snapshot_relays_second_resolver_as_data_only(
+        cfg):
+    """No type whitelist: the block comes from in-process counters, not a
+    parsed file, so it is relayed as-is. A string lands as a JSON string —
+    data, never a parsed structure or a dropped key."""
+    inbox, _ = _snapshot_inbox(cfg, _work_health(
+        second_resolver={"attempts": "7", "hits": 4, "misses": 3}))
+    assert inbox["second_resolver"] == {"attempts": "7", "hits": 4,
+                                        "misses": 3}
+    assert isinstance(inbox["second_resolver"]["attempts"], str)
+
+
 def test_discovery_health_snapshot_missing_corrupt_and_stale(cfg):
     from memehound.diagnostics import (
         DISCOVERY_HEALTH_FILE,

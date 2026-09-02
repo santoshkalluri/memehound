@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import calendar
+import http.client
 import json
 import os
 import re
@@ -60,13 +61,46 @@ QUERY_PARAMS = {
 }
 
 
+# 2026-08-31 05:10: the timer run died on http.client.IncompleteRead
+# (1,276,405 bytes read) mid-page inside json.load(resp) and the unit sat in
+# `failed` unnoticed. One torn read must not cost a whole (possibly paid)
+# pull, so every request gets a bounded retry: RETRY_ATTEMPTS tries with
+# RETRY_BACKOFF_S between them (the 45 is the third gap if attempts is ever
+# raised to 4). Retried: torn/incomplete reads, torn JSON bodies, URL/socket
+# errors, timeouts, HTTP 429 and 5xx. Any other 4xx (bad key, bad query id)
+# fails fast — retrying a rejection is not persistence.
+RETRY_ATTEMPTS = 3
+RETRY_BACKOFF_S = (5, 15, 45)
+_urlopen = urllib.request.urlopen    # module attrs so tests can fake them
+_sleep = time.sleep
+
+
+def _retryable(e: BaseException) -> bool:
+    if isinstance(e, urllib.error.HTTPError):
+        return e.code == 429 or e.code >= 500
+    return isinstance(e, (urllib.error.URLError, http.client.HTTPException,
+                          TimeoutError, ConnectionError,
+                          json.JSONDecodeError))
+
+
 def _req(url: str, key: str, payload: dict | None = None) -> dict:
     data = json.dumps(payload).encode() if payload is not None else None
-    req = urllib.request.Request(
-        url, data=data, method="POST" if data else "GET",
-        headers={"X-Dune-API-Key": key, "Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        return json.load(resp)
+    for attempt in range(1, RETRY_ATTEMPTS + 1):
+        req = urllib.request.Request(
+            url, data=data, method="POST" if data else "GET",
+            headers={"X-Dune-API-Key": key,
+                     "Content-Type": "application/json"})
+        try:
+            with _urlopen(req, timeout=60) as resp:
+                return json.load(resp)
+        except Exception as e:
+            if not _retryable(e) or attempt >= RETRY_ATTEMPTS:
+                raise
+            delay = RETRY_BACKOFF_S[min(attempt - 1, len(RETRY_BACKOFF_S) - 1)]
+            print(f"dune: {type(e).__name__} on attempt "
+                  f"{attempt}/{RETRY_ATTEMPTS} — retrying in {delay}s")
+            _sleep(delay)
+    raise RuntimeError("unreachable: retry loop exhausted without raising")
 
 
 def _result_age_h(body: dict) -> float | None:
@@ -211,8 +245,8 @@ def pull(cfg, data_dir: str = "data", log=print, *,
         archive = _write_files(wallets, data_dir, mode, today)
         summary.update(ok=True, archive=archive, via=f"dune-{today}")
         log(f"✅ {len(wallets)} wallets → {archive} + dune-wallets.txt")
-    except (urllib.error.URLError, RuntimeError, OSError,
-            json.JSONDecodeError) as e:
+    except (urllib.error.URLError, http.client.HTTPException, RuntimeError,
+            OSError, json.JSONDecodeError) as e:
         summary["note"] = f"{type(e).__name__}: {e}"
         log(f"⚠ pull failed, previous files untouched — {summary['note']}")
     return _log_row(data_dir, summary)

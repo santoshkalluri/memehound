@@ -40,6 +40,40 @@ DEFAULTS = {
     # stops cleanly; the unserved rest is counted into the remainder and
     # goes first next epoch (least-recently-served order). Clamped >= 5.
     "maintenance_exit_sweep_budget_s": 60.0,
+    # wall-clock budget for the epoch's bag-probe phase (2026-09-01
+    # measured, 6h / 83 done rows: epoch start -> end of the bag probes
+    # p50 81.6s, p90 101.4s of a p50 97.4s epoch, on ~4 admission skips
+    # x 10s per epoch plus 429-failed rungs, for 3-8 probes served that
+    # came back "unknown" almost every time; the budgeted exit sweep
+    # was left the floored remainder and served p50 4 of 37 positions).
+    # Over budget the probe loop stops cleanly; the unserved rest is
+    # counted into the remainder (bag_served / bag_deferred) and goes
+    # first next epoch (least-recently-probed RAM order, a skip under
+    # admission counts as probed). A deferred bag is untouched: no
+    # verdict, no probe stamp, no dead clock. 0 = off (today's exact
+    # probe list, no counters). Intended deployed value: 15.
+    "maintenance_bag_probe_budget_s": 0,
+    # maintenance price-fill mark reuse (2026-09-01 queue relief): the
+    # 1Hz priority loop and the pool ticks stamp `self.prices` through
+    # `_merge_price` (`_price_observed_at`); a held mint whose mark is
+    # at most this many seconds old is fed to the exit sweep from that
+    # mark and left OUT of the epoch's Jupiter price batch — only mints
+    # without a fresh mark go to the network. A mint the loop reported
+    # stale/unknown never gets its stamp advanced, so it ages out of
+    # the window and is fetched as before. 0 = off (today's exact fetch
+    # list). Intended deployed value: 5.
+    "maintenance_price_reuse_s": 0,
+    # round-robin ONE skippable phase per epoch under soft-deadline
+    # pressure (2026-09-01: bag-pairs / pool-subs / prune were shed on
+    # 216 of 219 epochs in 6h — prune never ran). With this on, the
+    # phase whose turn it is (mark-sweep, bag-pairs, pool-subs, prune,
+    # rotating; the turn persists in RAM) still runs past the soft
+    # deadline, bounded by its own budget and a hard-axe guard
+    # (maintenance_timeout_s - maintenance_admission_timeout_s - 5s);
+    # the others are shed as before, so each runs at least every 4th
+    # pressured epoch. The position-exit sweep is never in the rotation
+    # and never skipped. Done-row telemetry gains `phases_served_rr`.
+    "maintenance_phase_round_robin": False,
     "enrich_top_n": 10,
     "data_dir": "data",
     "audit": {
@@ -181,6 +215,15 @@ DEFAULTS = {
                                     # ~400 — top-20 bots are 57% of demand)
         "max_tx_per_poll": 6,
         "min_sol_amount": 0.1,
+        "max_event_age_s": 0,       # event-age gate (1C late events): a
+                                    # BUY/SELL whose chain time (blockTime)
+                                    # is older than this is marked stale —
+                                    # still emitted for holdings bookkeeping,
+                                    # never copied/quorum'd/leader-exited.
+                                    # ts unknown = not stale. 0 = off legacy
+                                    # (a 7-day-old poll-sweep BUY was booked
+                                    # as a live copy 2026-08-24); deploy
+                                    # intent ~180 (= fallback_poll_s)
     },
     "grade": {
         "cache_enabled": True,      # wallet event cache: never fetch immutable
@@ -993,6 +1036,24 @@ DEFAULTS = {
         "retry_cap_s": 300,
         "work_limit": 5000,         # durable inbox ceiling (= the legacy
                                 # DISCOVERY_CLAIM_MAX)
+        # ---- second resolver (2026-09-01): DexScreener is the inbox's
+        # only resolver and never answers for foreign launchpad births
+        # (85 pending / 384 lost measured). Default off = today exactly.
+        "second_resolver_enabled": False,  # requires inbox_enabled
+        "second_resolver_per_epoch": 5,    # GeckoTerminal token->pools
+                                # lookups per incremental epoch, oldest
+                                # nomination first (0.45 rps host pacer)
+        "second_resolver_after_attempts": 2,  # Dex empty-market-row
+                                # failures before Gecko is asked
+        "second_resolver_max_tries": 3,    # Gecko misses per claim before
+                                # it is left to the ordinary defer/expire
+        # ---- stale-pair refresh (2026-09-01): a gmgn/v2-only token is
+        # Dex-re-resolved only when its 300s/45s clock fires while the
+        # radar TTL is 180s (1,264 mints/day flip stale, p50 220s).
+        "refresh_stale_pairs": False,      # requires inbox_enabled
+        "refresh_stale_per_epoch": 20,     # trusted pairs re-resolved per
+                                # incremental epoch, oldest first; the Dex
+                                # batch path packs 20 mints per request
     },
     # ---- category 2 worker spine (2026-08-31): staged flags, all default
     # false. Flag-off behavior is current main exactly. Arming order is
@@ -1111,6 +1172,30 @@ DEFAULTS = {
                                     # capped runs alarm but do not restart
         "soft_alert_cap_h": 6,      # quiet-ledger alert at most once per 6h
         "service": "memehound.service",
+                                # Soft HEALTH stage (2026-09-01): the daemon
+                                # already writes honest discovery-health.json
+                                # and feed-gaps.json but nothing told a
+                                # human; GMGN dead 17 days, dune-pull failed
+                                # since 08-31, 2,000-restart sidecar storms
+                                # and two disk-full kills all went unalerted.
+                                # Alert-only, transition-based, never a
+                                # restart. Master knob OFF until flipped.
+        "health_alerts_enabled": False,
+        "health_realert_h": 6,      # re-alert a persisting finding at most
+                                    # once per 6h (set change alerts at once)
+        "source_fail_n": 3,         # discovery source: consecutive failures
+        "source_stale_x": 3,        # ...or last success > 3x its interval
+        "source_stale_floor_min": 10,   # never call a source stale under 10m
+                                    # (a failing source's next_due is a short
+                                    # backoff, not its interval)
+        "health_file_stale_min": 30,    # discovery-health.json itself unwritten
+        "inbox_oldest_h": 12,       # oldest pending inbox item
+        "inbox_pending_frac": 0.8,  # pending >= 0.8 x max_items
+        "disk_min_free_gb": 100,    # free GB on the data/ filesystem
+        "memory_max_gb": 6,         # main-pid RSS of each memory_services unit
+        "memory_services": ["memehound.service",
+                            "memehound-v2-bridge.service"],
+        "failed_unit_patterns": ["memehound*", "gmgn*"],   # list-units globs
     },
     "tape": {                   # the market-cap/price tape sidecar
                                 # (mcaptape.py, memehound-tape.service).
@@ -1174,7 +1259,8 @@ def load(path: str = "config.yaml") -> Section:
     # that asks for schedules or wakes over the legacy registry is a
     # contradiction, refused loudly at load rather than half-honored.
     discovery_cfg = cfg["discovery"]
-    for flag in ("inbox_enabled", "source_aware_enabled", "wake_enabled"):
+    for flag in ("inbox_enabled", "source_aware_enabled", "wake_enabled",
+                 "second_resolver_enabled", "refresh_stale_pairs"):
         if type(discovery_cfg.get(flag)) is not bool:
             raise ValueError(f"discovery.{flag} must be boolean")
     if ((discovery_cfg["source_aware_enabled"]
@@ -1183,6 +1269,13 @@ def load(path: str = "config.yaml") -> Section:
         raise ValueError(
             "discovery.source_aware_enabled and discovery.wake_enabled "
             "require discovery.inbox_enabled (the 1B port arms in stages)")
+    # the second resolver and the stale-pair refresh both live in the
+    # inbox's incremental epoch: without the inbox they would be armed
+    # over nothing — refused loudly, like the ladder above
+    for flag in ("second_resolver_enabled", "refresh_stale_pairs"):
+        if discovery_cfg[flag] and not discovery_cfg["inbox_enabled"]:
+            raise ValueError(
+                f"discovery.{flag} requires discovery.inbox_enabled")
     # category 2 spine: the offload seam without the runtime under it is a
     # contradiction (enrichment would be submitted to nothing) — refused
     # loudly at load, mirroring the discovery ladder above.

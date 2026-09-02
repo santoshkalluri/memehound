@@ -229,6 +229,12 @@ def write_discovery_health_snapshot(
         "persistence_error": persistence_error,
         "load_error": load_error,
     }
+    # Pure relay of the in-process second-resolver counters
+    # (DiscoveryWorkStore.health()["second_resolver"]): copied verbatim,
+    # absent when the store did not ship it. No type whitelist — the block
+    # never comes from a parsed file, only from our own counters.
+    if "second_resolver" in health:
+        inbox["second_resolver"] = health["second_resolver"]
     payload = (json.dumps({
         "version": 1,
         "generated_at": wall_now,

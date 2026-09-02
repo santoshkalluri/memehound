@@ -554,6 +554,52 @@ def _iso_ms(s) -> int:
         return 0
 
 
+def _gecko_pool_row(row) -> tuple[str, dict] | None:
+    """One GeckoTerminal pool object -> (base mint, partial Token fields),
+    or None for a malformed/SOL-base row. Shared by the list pages and
+    the token->pools resolver so both read a pool the same way."""
+    if not isinstance(row, dict):
+        return None
+    a = row.get("attributes") or {}
+    rel = row.get("relationships") or {}
+    base = ((rel.get("base_token") or {}).get("data") or {}).get("id") or ""
+    mint = base.removeprefix("solana_")
+    if not mint or mint == SOL_MINT:
+        return None
+    tx = a.get("transactions") or {}
+    vol = a.get("volume_usd") or {}
+    chg = a.get("price_change_percentage") or {}
+    name = (a.get("name") or "?").split(" / ")[0].strip()
+    return mint, {
+        "symbol": name, "name": name,
+        "price_usd": _f(a.get("base_token_price_usd")),
+        "liquidity_usd": _f(a.get("reserve_in_usd")),
+        "fdv": _f(a.get("fdv_usd")),
+        "market_cap_usd": _f(a.get("market_cap_usd")),
+        "vol_m5": _f(vol.get("m5")), "vol_h1": _f(vol.get("h1")),
+        "vol_h24": _f(vol.get("h24")),
+        "buys_m5": int(_f((tx.get("m5") or {}).get("buys"))),
+        "sells_m5": int(_f((tx.get("m5") or {}).get("sells"))),
+        "buys_h1": int(_f((tx.get("h1") or {}).get("buys"))),
+        "sells_h1": int(_f((tx.get("h1") or {}).get("sells"))),
+        # absent change percents stay None (unknown), same rule as
+        # pair_to_fields — a coerced 0.0 is a fake flat reading
+        "chg_m5": _maybe_f(chg.get("m5")),
+        "chg_h1": _maybe_f(chg.get("h1")),
+        "chg_h24": _maybe_f(chg.get("h24")),
+        "pair_created_ms": _iso_ms(a.get("pool_created_at")),
+        "pair_address": (a.get("address") or ""),
+        "dex": "gecko",
+    }
+
+
+def _gecko_deeper(row: dict, cur: dict | None) -> bool:
+    """Deepest-pool rule: liquidity, then h24 volume — a $73 dust pool
+    must never represent a mint whose real pool is trading."""
+    return (cur is None or (row["liquidity_usd"], row["vol_h24"])
+            > (cur["liquidity_usd"], cur["vol_h24"]))
+
+
 async def gecko_pools_result(kind: str = "new_pools") -> SourceResult:
     """gecko_pools as a typed result: ``value`` holds the parsed pool map;
     the outcome drives the armed source clock."""
@@ -561,46 +607,34 @@ async def gecko_pools_result(kind: str = "new_pools") -> SourceResult:
     result = _http_result(f"gecko-{kind}", res, "data")
     out: dict[str, dict] = {}
     for row in result.value or []:
-        if not isinstance(row, dict):
+        parsed = _gecko_pool_row(row)
+        if parsed is None:
             continue
-        a = row.get("attributes") or {}
-        rel = row.get("relationships") or {}
-        base = ((rel.get("base_token") or {}).get("data") or {}).get("id") or ""
-        mint = base.removeprefix("solana_")
-        if not mint or mint == SOL_MINT:
-            continue
-        tx = a.get("transactions") or {}
-        vol = a.get("volume_usd") or {}
-        chg = a.get("price_change_percentage") or {}
-        name = (a.get("name") or "?").split(" / ")[0].strip()
-        row = {
-            "symbol": name, "name": name,
-            "price_usd": _f(a.get("base_token_price_usd")),
-            "liquidity_usd": _f(a.get("reserve_in_usd")),
-            "fdv": _f(a.get("fdv_usd")),
-            "market_cap_usd": _f(a.get("market_cap_usd")),
-            "vol_m5": _f(vol.get("m5")), "vol_h1": _f(vol.get("h1")),
-            "vol_h24": _f(vol.get("h24")),
-            "buys_m5": int(_f((tx.get("m5") or {}).get("buys"))),
-            "sells_m5": int(_f((tx.get("m5") or {}).get("sells"))),
-            "buys_h1": int(_f((tx.get("h1") or {}).get("buys"))),
-            "sells_h1": int(_f((tx.get("h1") or {}).get("sells"))),
-            # absent change percents stay None (unknown), same rule as
-            # pair_to_fields — a coerced 0.0 is a fake flat reading
-            "chg_m5": _maybe_f(chg.get("m5")),
-            "chg_h1": _maybe_f(chg.get("h1")),
-            "chg_h24": _maybe_f(chg.get("h24")),
-            "pair_created_ms": _iso_ms(a.get("pool_created_at")),
-            "pair_address": (a.get("address") or ""),
-            "dex": "gecko",
-        }
+        mint, row = parsed
         # a mint can list several pools on one page (real + dbc dust);
         # keep the deepest — never let a dust pool represent the mint
-        cur = out.get(mint)
-        if (cur is None or (row["liquidity_usd"], row["vol_h24"])
-                > (cur["liquidity_usd"], cur["vol_h24"])):
+        if _gecko_deeper(row, out.get(mint)):
             out[mint] = row
     return dataclasses.replace(result, value=out)
+
+
+async def gecko_token_pools_result(mint: str) -> SourceResult:
+    """Second resolver for one mint: GeckoTerminal's token->pools page as
+    a typed result whose ``value`` is the deepest pool where ``mint`` is
+    the BASE token (a pool that quotes in the mint would price the other
+    side), or ``{}`` when Gecko knows no such pool. Same host pacer as the
+    list pages (0.45 rps), same classifier, same row reader."""
+    res = await HTTP.get_json(
+        f"{GECKO}/networks/solana/tokens/{mint}/pools?page=1")
+    result = _http_result("gecko-token-pools", res, "data")
+    best: dict | None = None
+    for row in result.value or []:
+        parsed = _gecko_pool_row(row)
+        if parsed is None or parsed[0] != mint:
+            continue
+        if _gecko_deeper(parsed[1], best):
+            best = parsed[1]
+    return dataclasses.replace(result, value=best or {})
 
 
 async def gecko_pools(kind: str = "new_pools") -> dict[str, dict]:

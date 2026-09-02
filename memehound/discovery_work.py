@@ -305,6 +305,7 @@ class DiscoveryWorkStore:
         self._items: dict[str, DiscoveryWork] = {}
         self._generations: dict[str, int] = {}
         self._totals = {name: 0 for name in _TOTAL_NAMES}
+        self._second_resolver = {"attempts": 0, "hits": 0, "misses": 0}
         self._pending_refusals = 0
         self._persistence_dirty = False
         self._persistence_error = ""
@@ -816,6 +817,13 @@ class DiscoveryWorkStore:
         self._persist_replacement(updated, totals)
         return expired
 
+    def note_second_resolver(self, *, hit: bool) -> None:
+        """Count one second-resolver (GeckoTerminal token->pools) attempt.
+        In-memory telemetry only — the durable totals file keeps today's
+        exact key set — surfaced under ``health()["second_resolver"]``."""
+        self._second_resolver["attempts"] += 1
+        self._second_resolver["hits" if hit else "misses"] += 1
+
     def health(self, *, now: float) -> dict[str, object]:
         now = self._valid_time(now)
         works = list(self._items.values())
@@ -842,6 +850,7 @@ class DiscoveryWorkStore:
                 len(works) >= self.max_items - self.candidate_reserve),
             **totals,
             "refusal_pending": self._pending_refusals,
+            "second_resolver": dict(self._second_resolver),
             "refusal_totals_durable": (
                 self._pending_refusals == 0 and not self.mutation_locked),
             "persistence_dirty": self._persistence_dirty,

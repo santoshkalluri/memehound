@@ -19,6 +19,16 @@ from .models import Token
 MAINTENANCE_CONTEXT: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "maintenance_context", default=False)
 
+# Phase round-robin (2026-09-01 queue relief, `maintenance_phase_round_
+# robin`): the skippable phases that take turns under soft-deadline
+# pressure, in epoch order. The position-exit sweep is deliberately NOT
+# here — it is never skipped, only composed down to the time left.
+RR_PHASES: tuple[str, ...] = ("mark-sweep", "bag-pairs", "pool-subs",
+                              "prune")
+# room the round-robin turn needs before the hard axe, on top of the
+# admission bound: the exit-sweep floor plus save/radar/done-row time
+RR_AXE_MARGIN_S = 5.0
+
 
 async def admit_maintenance(coro, timeout_s: float, recorder=None):
     """(admitted, result) — the ONE maintenance-admission seam.

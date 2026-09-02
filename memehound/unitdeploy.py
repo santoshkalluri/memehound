@@ -12,7 +12,14 @@ from pathlib import Path
 from typing import Callable
 
 
-VALID_STATES = {"enabled", "disabled", "static"}
+# "opt-in": the definition is manifested (so its source is validated and a
+# drifted INSTALLED copy is still a failure), but installing it is the
+# owner's word, not the deployer's (the fomo sidecars: limits boundary, dark by
+# design). Not installed = reported as a note, never an issue — the drift
+# timer must not sit in `failed` forever over a unit nobody has asked for.
+VALID_STATES = {"enabled", "disabled", "static", "opt-in"}
+OPT_IN = "opt-in"
+NOT_INSTALLED_NOTE = "opt-in-not-installed"
 
 
 @dataclass(frozen=True)
@@ -30,6 +37,7 @@ class UnitStatus:
     installed_kind: str
     content_match: bool
     issues: tuple[str, ...]
+    notes: tuple[str, ...] = ()      # informational, never a failure
 
 
 @dataclass(frozen=True)
@@ -37,6 +45,7 @@ class DeployResult:
     changed: tuple[str, ...]
     restart_required: tuple[str, ...]
     backup_dir: Path | None
+    skipped: tuple[str, ...] = ()    # opt-in units left uninstalled
 
 
 class DeploymentError(RuntimeError):
@@ -80,6 +89,7 @@ def compare_files(specs: list[UnitSpec], repo_root: str | Path,
         source = root / spec.source
         installed = installed_root / spec.name
         issues = []
+        notes = []
         if not source.is_file():
             issues.append("source-missing")
         if installed.is_symlink():
@@ -89,7 +99,10 @@ def compare_files(specs: list[UnitSpec], repo_root: str | Path,
             kind = "copy"
         else:
             kind = "missing"
-            issues.append("installed-missing")
+            if spec.expected_state == OPT_IN:
+                notes.append(NOT_INSTALLED_NOTE)
+            else:
+                issues.append("installed-missing")
         match = False
         if source.is_file() and kind != "missing":
             try:
@@ -99,7 +112,8 @@ def compare_files(specs: list[UnitSpec], repo_root: str | Path,
             if not match:
                 issues.append("content-drift")
         result[spec.name] = UnitStatus(
-            spec.name, source, installed, kind, match, tuple(issues))
+            spec.name, source, installed, kind, match, tuple(issues),
+            tuple(notes))
     return result
 
 
@@ -132,13 +146,19 @@ def apply_runtime_status(
         status = out[spec.name]
         row = runtime.get(spec.name) or {}
         issues = list(status.issues)
+        notes = list(status.notes)
         actual = row.get("UnitFileState")
-        if status.installed_kind != "missing" and actual != spec.expected_state:
-            issues.append(f"unexpected-state:{actual or 'unknown'}!="
-                          f"{spec.expected_state}")
+        if status.installed_kind != "missing":
+            if spec.expected_state == OPT_IN:
+                # enabled or disabled is the owner's call for an opt-in unit
+                notes.append(f"opt-in-installed:{actual or 'unknown'}")
+            elif actual != spec.expected_state:
+                issues.append(f"unexpected-state:{actual or 'unknown'}!="
+                              f"{spec.expected_state}")
         if row.get("NeedDaemonReload") == "yes":
             issues.append("daemon-reload-needed")
-        out[spec.name] = replace(status, issues=tuple(issues))
+        out[spec.name] = replace(status, issues=tuple(issues),
+                                 notes=tuple(notes))
     return out
 
 
@@ -163,8 +183,11 @@ def deploy_units(
         specs: list[UnitSpec], repo_root: str | Path,
         unit_dir: str | Path, backup_root: str | Path,
         *, runner: Callable = subprocess.run, stamp: str | None = None,
-        ) -> DeployResult:
-    """Validate and install definitions, reload systemd, never restart units."""
+        include_opt_in: bool = False) -> DeployResult:
+    """Validate and install definitions, reload systemd, never restart units.
+
+    An opt-in unit that is not installed is skipped unless include_opt_in
+    (main sets it only for an explicit --unit request: the owner's word)."""
     root = Path(repo_root)
     installed_root = Path(unit_dir)
     sources = [str((root / spec.source).resolve()) for spec in specs]
@@ -176,9 +199,16 @@ def deploy_units(
         raise DeploymentError(f"source verification failed: {detail}")
 
     statuses = compare_files(specs, root, installed_root)
-    changed_specs = [spec for spec in specs if statuses[spec.name].issues]
+    changed_specs, skipped = [], []
+    for spec in specs:
+        status = statuses[spec.name]
+        if status.issues:
+            changed_specs.append(spec)
+        elif NOT_INSTALLED_NOTE in status.notes:
+            (changed_specs if include_opt_in else skipped).append(spec)
+    skipped_names = tuple(spec.name for spec in skipped)
     if not changed_specs:
-        return DeployResult((), (), None)
+        return DeployResult((), (), None, skipped_names)
 
     stamp = stamp or time.strftime("%Y%m%d-%H%M%S")
     backup_dir = Path(backup_root) / stamp
@@ -223,7 +253,8 @@ def deploy_units(
         if active.returncode == 0:
             restart.append(spec.name)
     return DeployResult(
-        tuple(spec.name for spec in changed_specs), tuple(restart), backup_dir)
+        tuple(spec.name for spec in changed_specs), tuple(restart), backup_dir,
+        skipped_names)
 
 
 def audit_units(specs: list[UnitSpec], repo_root: str | Path,
@@ -300,6 +331,7 @@ def _payload(statuses: dict[str, UnitStatus]) -> dict:
                 "installed_kind": status.installed_kind,
                 "content_match": status.content_match,
                 "issues": list(status.issues),
+                "notes": list(status.notes),
             }
             for name, status in sorted(statuses.items())
         },
@@ -351,14 +383,19 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(payload, sort_keys=True))
         else:
             for name, status in statuses.items():
-                print(f"{name}: " + (", ".join(status.issues) or "ok"))
+                line = f"{name}: " + (", ".join(status.issues) or "ok")
+                if status.notes:
+                    line += " (" + ", ".join(status.notes) + ")"
+                print(line)
         return 0 if payload["ok"] else 1
 
-    result = deploy_units(specs, root, unit_dir, backup_root)
+    result = deploy_units(specs, root, unit_dir, backup_root,
+                          include_opt_in=bool(requested))
     payload = {
         "changed": list(result.changed),
         "restart_required": list(result.restart_required),
         "backup_dir": str(result.backup_dir) if result.backup_dir else None,
+        "skipped_opt_in": list(result.skipped),
     }
     if args.json:
         print(json.dumps(payload, sort_keys=True))
@@ -368,4 +405,7 @@ def main(argv: list[str] | None = None) -> int:
               + (", ".join(result.restart_required) or "none"))
         if result.backup_dir:
             print(f"backup: {result.backup_dir}")
+        if result.skipped:
+            print("skipped opt-in (not installed; name it with --unit to "
+                  "install): " + ", ".join(result.skipped))
     return 0

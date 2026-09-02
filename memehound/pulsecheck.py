@@ -13,6 +13,28 @@ being done?". This one checks the job by its artifacts:
   SOFT (alert only, at most one per 6h — never a restart):
     - newest kind=="close" row in data/ledger.jsonl older than 12h
       (a bear market may legitimately produce no trades)
+  HEALTH (alert only, knob pulsecheck.health_alerts_enabled, default OFF;
+  transition-based — one row when the set of findings changes, a re-alert
+  at most every 6h while a finding persists, one row when it clears):
+    - discovery-source-stale   data/discovery-health.json sources: N
+                               consecutive failures, or last success older
+                               than 3x the source interval
+    - discovery-health-stale   that file itself not rewritten (daemon side)
+    - discovery-inbox-pressure inbox lost_total grew since last tick, oldest
+                               pending > 12h, pending >= 0.8 x max_items
+    - feed-gap                 data/feed-gaps.json unrecovered gap count or
+                               irrecoverable_total grew since last tick
+    - unit-failed              `systemctl --user list-units --state=failed`
+                               non-empty for memehound*/gmgn*
+    - disk-low                 free space on the data/ filesystem < 100 GB
+                               (disk-full killed the daemon 08-17, 08-24/26)
+    - memory-high              main pid RSS of memehound.service or the v2
+                               bridge > 6 GB (the bridge sat at 8.7 GB)
+  Every HEALTH probe runs inside its own try/except and the whole stage
+  inside another, AFTER the hard verdict is settled, so a broken probe can
+  neither hide a dead job nor trigger anything. The health code never
+  references the restart helper (tests pin this statically and by fault
+  injection).
 
 It runs OUTSIDE the daemon as a systemd oneshot on a 5-minute timer
 (memehound-pulse.timer) because the sick process cannot be trusted to
@@ -48,6 +70,25 @@ DEFAULT_STATE_STALE_S = 15 * 60
 DEFAULT_LEDGER_QUIET_S = 12 * 3600
 DEFAULT_RESTART_CAP_S = 3600
 DEFAULT_SOFT_CAP_S = 6 * 3600
+
+HEALTH_FILE = "discovery-health.json"
+GAPS_FILE = "feed-gaps.json"
+GAP_DONE_STATES = ("recovered", "closed")
+HEALTH_DEFAULTS = {
+    "enabled": False,                 # pulsecheck.health_alerts_enabled
+    "realert_s": 6 * 3600.0,          # pulsecheck.health_realert_h
+    "source_fail_n": 3,               # pulsecheck.source_fail_n
+    "source_stale_x": 3.0,            # pulsecheck.source_stale_x
+    "source_stale_floor_s": 600.0,    # pulsecheck.source_stale_floor_min
+    "health_file_stale_s": 1800.0,    # pulsecheck.health_file_stale_min
+    "inbox_oldest_s": 12 * 3600.0,    # pulsecheck.inbox_oldest_h
+    "inbox_pending_frac": 0.8,        # pulsecheck.inbox_pending_frac
+    "disk_min_free_gb": 100.0,        # pulsecheck.disk_min_free_gb
+    "memory_max_gb": 6.0,             # pulsecheck.memory_max_gb
+    "memory_services": ("memehound.service",
+                        "memehound-v2-bridge.service"),
+    "unit_patterns": ("memehound*", "gmgn*"),
+}
 
 
 def _iso(ts: float) -> str:
@@ -171,6 +212,322 @@ def _fmt_age(age: float | None) -> str:
     return "missing" if age is None else f"{age / 60:.1f}m old"
 
 
+# ---------------------------------------------------------------------------
+# HEALTH probes — soft, alert-only. Each takes one ctx dict
+# {data_dir, now, runner, opts, baseline} and returns {kind: message}.
+# They are looked up through HEALTH_CHECKS at call time (tests swap one for
+# a bomb) and never touch the daemon.
+# ---------------------------------------------------------------------------
+
+def health_options(**over) -> dict:
+    opts = dict(HEALTH_DEFAULTS)
+    opts.update(over)
+    return opts
+
+
+def health_options_from_config(pc) -> dict:
+    """Map the pulsecheck.* knobs (config.py) onto the probe options."""
+    return health_options(
+        enabled=bool(pc.health_alerts_enabled),
+        realert_s=float(pc.health_realert_h) * 3600,
+        source_fail_n=int(pc.source_fail_n),
+        source_stale_x=float(pc.source_stale_x),
+        source_stale_floor_s=float(pc.source_stale_floor_min) * 60,
+        health_file_stale_s=float(pc.health_file_stale_min) * 60,
+        inbox_oldest_s=float(pc.inbox_oldest_h) * 3600,
+        inbox_pending_frac=float(pc.inbox_pending_frac),
+        disk_min_free_gb=float(pc.disk_min_free_gb),
+        memory_max_gb=float(pc.memory_max_gb),
+        memory_services=tuple(str(x) for x in pc.memory_services),
+        unit_patterns=tuple(str(x) for x in pc.failed_unit_patterns))
+
+
+def _read_json(path: str) -> dict | None:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+        return doc if isinstance(doc, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _num(value) -> float | None:
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if out == out else None      # NaN guard
+
+
+def _free_gb(path: str) -> float | None:
+    """Free gigabytes on the filesystem holding path (statvfs)."""
+    try:
+        st = os.statvfs(path)
+    except OSError:
+        return None
+    return st.f_bavail * st.f_frsize / 1e9
+
+
+def _rss_gb(pid: int) -> float | None:
+    """Resident set of one pid from /proc, in GB; None if unreadable."""
+    try:
+        with open(f"/proc/{int(pid)}/status", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    return float(line.split()[1]) * 1024 / 1e9
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def check_discovery_sources(ctx: dict) -> dict:
+    opts, now = ctx["opts"], ctx["now"]
+    doc = _read_json(os.path.join(ctx["data_dir"], HEALTH_FILE))
+    if doc is None:
+        return {}                        # inbox not enabled: nothing to judge
+    generated = _num(doc.get("generated_at"))
+    limit = float(opts["health_file_stale_s"])
+    if generated is not None and now - generated > limit:
+        return {"discovery-health-stale":
+                f"{HEALTH_FILE} {(now - generated) / 60:.1f}m old "
+                f"(limit {limit / 60:.0f}m) — the daemon stopped "
+                "publishing discovery health"}
+    fail_n = int(opts["source_fail_n"])
+    stale_x = float(opts["source_stale_x"])
+    floor = float(opts["source_stale_floor_s"])
+    bad = []
+    sources = doc.get("sources") or {}
+    for name in sorted(sources):
+        src = sources[name] or {}
+        failures = int(_num(src.get("failures")) or 0)
+        if failures >= fail_n:
+            bad.append(f"{name}: {failures} failures in a row")
+            continue
+        last_ok = _num(src.get("last_success_at"))
+        if last_ok is None:
+            continue                     # never succeeded yet: young source
+        attempt = _num(src.get("last_attempt_at"))
+        due = _num(src.get("next_due_at"))
+        interval = (due - attempt if attempt is not None and due is not None
+                    and due > attempt else 0.0)
+        allowed = max(stale_x * interval, floor)
+        age = now - last_ok
+        if age > allowed:
+            bad.append(f"{name}: last success {age / 60:.1f}m ago "
+                       f"(limit {allowed / 60:.0f}m)")
+    return {"discovery-source-stale": "; ".join(bad)} if bad else {}
+
+
+def check_inbox(ctx: dict) -> dict:
+    opts, now, baseline = ctx["opts"], ctx["now"], ctx["baseline"]
+    doc = _read_json(os.path.join(ctx["data_dir"], HEALTH_FILE))
+    if doc is None:
+        return {}
+    inbox = doc.get("inbox") or {}
+    parts = []
+    oldest = _num(inbox.get("oldest_age_s"))
+    limit = float(opts["inbox_oldest_s"])
+    if oldest is not None and oldest > limit:
+        parts.append(f"oldest pending {oldest / 3600:.1f}h "
+                     f"(limit {limit / 3600:.0f}h)")
+    pending = _num(inbox.get("pending"))
+    max_items = _num(inbox.get("max_items"))
+    if (pending is not None and max_items and max_items > 0
+            and pending >= float(opts["inbox_pending_frac"]) * max_items):
+        parts.append(f"pending {int(pending)}/{int(max_items)}")
+    lost = _num(inbox.get("lost_total"))
+    if lost is not None:
+        prev = _num(baseline.get("lost_total"))
+        if prev is not None and lost > prev:
+            parts.append(f"lost_total {int(prev)}->{int(lost)}")
+        baseline["lost_total"] = lost
+    return {"discovery-inbox-pressure": ", ".join(parts)} if parts else {}
+
+
+def check_feed_gaps(ctx: dict) -> dict:
+    baseline = ctx["baseline"]
+    doc = _read_json(os.path.join(ctx["data_dir"], GAPS_FILE))
+    if doc is None:
+        return {}
+    gaps = doc.get("gaps") or []
+    unrecovered = sum(1 for g in gaps if isinstance(g, dict)
+                      and str(g.get("state")) not in GAP_DONE_STATES)
+    irrecoverable = int(_num(doc.get("irrecoverable_total")) or 0)
+    parts = []
+    prev = _num(baseline.get("unrecovered_gaps"))
+    if prev is not None and unrecovered > prev:
+        parts.append(f"unrecovered {int(prev)}->{unrecovered}")
+    prev = _num(baseline.get("irrecoverable_total"))
+    if prev is not None and irrecoverable > prev:
+        parts.append(f"irrecoverable {int(prev)}->{irrecoverable}")
+    baseline["unrecovered_gaps"] = unrecovered
+    baseline["irrecoverable_total"] = irrecoverable
+    return {"feed-gap": ", ".join(parts) + f" (of {len(gaps)} gaps on file)"
+            } if parts else {}
+
+
+def check_failed_units(ctx: dict) -> dict:
+    patterns = list(ctx["opts"]["unit_patterns"])
+    proc = ctx["runner"](
+        ["systemctl", "--user", "list-units", *patterns, "--state=failed",
+         "--no-legend", "--plain"], capture_output=True, text=True,
+        timeout=30)
+    names = [line.split()[0] for line in (proc.stdout or "").splitlines()
+             if line.strip()]
+    if not names:
+        return {}
+    return {"unit-failed": f"{len(names)} failed: " + ", ".join(names)}
+
+
+def check_disk(ctx: dict) -> dict:
+    free = _free_gb(ctx["data_dir"])
+    limit = float(ctx["opts"]["disk_min_free_gb"])
+    if free is None or free >= limit:
+        return {}
+    return {"disk-low": f"{free:.1f} GB free on the data/ filesystem "
+                        f"(limit {limit:.0f} GB)"}
+
+
+def check_memory(ctx: dict) -> dict:
+    limit = float(ctx["opts"]["memory_max_gb"])
+    over = []
+    for service in ctx["opts"]["memory_services"]:
+        proc = ctx["runner"](
+            ["systemctl", "--user", "show", service, "-p", "MainPID",
+             "--value"], capture_output=True, text=True, timeout=30)
+        try:
+            pid = int((proc.stdout or "0").strip() or 0)
+        except ValueError:
+            pid = 0
+        if pid <= 0:
+            continue
+        rss = _rss_gb(pid)
+        if rss is not None and rss > limit:
+            over.append(f"{service} {rss:.1f} GB")
+    if not over:
+        return {}
+    return {"memory-high": f"RSS over {limit:.0f} GB: " + ", ".join(over)}
+
+
+HEALTH_CHECKS = {
+    "discovery-sources": check_discovery_sources,
+    "inbox": check_inbox,
+    "feed-gaps": check_feed_gaps,
+    "units": check_failed_units,
+    "disk": check_disk,
+    "memory": check_memory,
+}
+
+
+def run_health_checks(data_dir: str, *, now: float, runner, state: dict,
+                      opts: dict) -> dict:
+    """Run every probe (each in its own try/except), then decide what to say
+    by transition against state["health"]. Pure apart from mutating state;
+    the rows it returns are for the caller to append. Never touches systemd
+    beyond read-only list/show calls."""
+    hstate = state.get("health")
+    if not isinstance(hstate, dict):
+        hstate = {}
+        state["health"] = hstate
+    baseline = hstate.get("baseline")
+    if not isinstance(baseline, dict):
+        baseline = {}
+        hstate["baseline"] = baseline
+    active = hstate.get("active")
+    if not isinstance(active, dict):
+        active = {}
+    ctx = {"data_dir": data_dir, "now": now, "runner": runner, "opts": opts,
+           "baseline": baseline}
+    findings: dict[str, str] = {}
+    errors: dict[str, str] = {}
+    for name, probe in HEALTH_CHECKS.items():
+        try:
+            findings.update(probe(ctx) or {})
+        except Exception as e:           # one broken probe, not the stage
+            errors[name] = f"{type(e).__name__}: {e}"
+
+    realert_s = float(opts["realert_s"])
+    new = [k for k in findings if k not in active]
+    due = [k for k in findings if k in active and
+           now - float((active[k] or {}).get("last_alert_at") or 0)
+           >= realert_s]
+    cleared = sorted(k for k in active if k not in findings)
+    alert_kinds = sorted(new + due)
+    rows = []
+    if alert_kinds:
+        rows.append({"kind": "pulse", "status": "soft", "at": now,
+                     "failures": alert_kinds,
+                     "detail": {k: findings[k] for k in alert_kinds},
+                     "action": "alert-only", "health": True})
+    if cleared:
+        rows.append({"kind": "pulse", "status": "soft", "at": now,
+                     "failures": ["health-clear"],
+                     "detail": {"health-clear":
+                                "cleared: " + ", ".join(cleared)},
+                     "action": "alert-only", "health": True})
+    next_active = {}
+    for k, msg in findings.items():
+        prev = active.get(k) or {}
+        next_active[k] = {
+            "since": prev.get("since", now),
+            "last_alert_at": (now if k in alert_kinds
+                              else prev.get("last_alert_at", now)),
+            "detail": msg}
+    hstate["active"] = next_active
+    hstate["last_run_at"] = now
+    return {"findings": findings, "errors": errors, "rows": rows,
+            "new": sorted(new), "realerted": sorted(due), "cleared": cleared}
+
+
+def _health_stage(data_dir: str, now: float, runner, state: dict,
+                  opts: dict | None, result: dict) -> None:
+    """Soft stage: runs after the hard verdict is final, writes alert rows
+    and log lines, and can change nothing else — any exception ends up in
+    result["health"]["errors"], never in the caller."""
+    result["health"] = None
+    if not opts or not opts.get("enabled"):
+        return
+    try:
+        out = run_health_checks(data_dir, now=now, runner=runner,
+                                state=state, opts=opts)
+    except Exception as e:
+        err = f"{type(e).__name__}: {e}"
+        result["health"] = {"findings": {}, "errors": {"stage": err},
+                            "alerted": 0, "new": [], "cleared": []}
+        _log(data_dir, now, f"HEALTH stage error: {err}")
+        return
+    alerted = sum(1 for row in out["rows"] if _alert(data_dir, row))
+    for kind, msg in out["findings"].items():
+        tag = ("new" if kind in out["new"] else
+               "re-alert" if kind in out["realerted"] else "holding")
+        _log(data_dir, now, f"HEALTH {kind}: {msg} — {tag}, alert only")
+    for kind in out["cleared"]:
+        _log(data_dir, now, f"HEALTH {kind}: cleared")
+    for name, err in out["errors"].items():
+        _log(data_dir, now, f"HEALTH check {name} error: {err}")
+    if not out["findings"] and not out["errors"]:
+        _log(data_dir, now, "HEALTH ok")
+    result["health"] = {"findings": out["findings"], "errors": out["errors"],
+                        "alerted": alerted, "new": out["new"],
+                        "cleared": out["cleared"]}
+
+
+def preview_health(data_dir: str, *, now: float | None = None,
+                   runner=subprocess.run, opts: dict | None = None) -> dict:
+    """Run the probes against the live files and report — no state save, no
+    alert row, no log line. For `--health-preview` and for eyeballing what
+    the knob would say before flipping it."""
+    now = time.time() if now is None else now
+    state = json.loads(json.dumps(
+        _load_state(os.path.join(data_dir, STATE_FILE))))    # deep copy
+    out = run_health_checks(data_dir, now=now, runner=runner,
+                            state=state, opts=health_options(
+                                **{**(opts or {}), "enabled": True}))
+    return {"findings": out["findings"], "errors": out["errors"],
+            "would_alert": out["rows"], "cleared": out["cleared"],
+            "baseline_after": state["health"].get("baseline", {})}
+
+
 def run_check(data_dir: str, *,
               now: float | None = None,
               runner=subprocess.run,
@@ -179,11 +536,15 @@ def run_check(data_dir: str, *,
               ledger_quiet_s: float = DEFAULT_LEDGER_QUIET_S,
               restart_cap_s: float = DEFAULT_RESTART_CAP_S,
               soft_cap_s: float = DEFAULT_SOFT_CAP_S,
-              service: str = SERVICE) -> dict:
-    """One pulse. Returns {"failures", "soft_failures", "action", "alerted"}.
+              service: str = SERVICE,
+              health: dict | None = None) -> dict:
+    """One pulse. Returns {"failures", "soft_failures", "action", "alerted",
+    "health"}.
 
     action: "none" | "restart" | "restart-failed" | "restart-capped"
-            | "alert-only" (soft) | "soft-capped" (soft, deduped)."""
+            | "alert-only" (soft) | "soft-capped" (soft, deduped).
+    health: None unless the soft health stage is enabled (health_options
+            with enabled=True); it never changes action or failures."""
     now = time.time() if now is None else now
     state_path = os.path.join(data_dir, STATE_FILE)
     state = _load_state(state_path)
@@ -210,7 +571,7 @@ def run_check(data_dir: str, *,
         detail["service-inactive"] = f"{service} is not active"
 
     result = {"failures": failures, "soft_failures": [], "action": "none",
-              "alerted": False}
+              "alerted": False, "health": None}
     state["last_run_at"] = now
 
     if failures:
@@ -238,6 +599,7 @@ def run_check(data_dir: str, *,
                                 f"{_iso(last_restart)}) — alarm only",
               }[action] + ("" if result["alerted"]
                            else " (discord append failed)"))
+        _health_stage(data_dir, now, runner, state, health, result)
         _save_state(state_path, state)
         return result
 
@@ -265,6 +627,7 @@ def run_check(data_dir: str, *,
                                 f"alerted {_iso(last_soft)}, holding")
     else:
         _log(data_dir, now, "ok")
+    _health_stage(data_dir, now, runner, state, health, result)
     _save_state(state_path, state)
     return result
 
@@ -275,10 +638,19 @@ def main(argv: list[str] | None = None) -> int:
         description="memehound job-liveness pulse (external watchdog)")
     parser.add_argument("--data", default=None,
                         help="data dir (default: config data_dir)")
+    parser.add_argument("--health-preview", action="store_true",
+                        help="run ONLY the soft health probes against the "
+                             "live files and print the findings; writes "
+                             "nothing, restarts nothing, ignores the knob")
     args = parser.parse_args(argv)
     cfg = config.load()
     pc = cfg.pulsecheck
     data_dir = args.data or cfg.data_dir
+    health = health_options_from_config(pc)
+    if args.health_preview:
+        print(json.dumps(preview_health(data_dir, opts=health),
+                         sort_keys=True, indent=1))
+        return 0
     result = run_check(
         data_dir,
         radar_stale_s=float(pc.radar_stale_min) * 60,
@@ -286,7 +658,8 @@ def main(argv: list[str] | None = None) -> int:
         ledger_quiet_s=float(pc.ledger_quiet_h) * 3600,
         restart_cap_s=float(pc.restart_cap_min) * 60,
         soft_cap_s=float(pc.soft_alert_cap_h) * 3600,
-        service=str(pc.service))
+        service=str(pc.service),
+        health=health)
     print(json.dumps(result, sort_keys=True))
     return 1 if result["failures"] else 0
 

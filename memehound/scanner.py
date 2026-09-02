@@ -23,6 +23,7 @@ from .discovery_contract import (
     MarketAuthority,
     MarketObservation,
     MergeResult,
+    SourceResult,
     source_authority_ceiling,
 )
 from .discovery_schedule import SourceSchedule
@@ -53,6 +54,9 @@ EVENT_DRAIN_RESERVATION = 310
 # Leave that contract intact while reserving most of the outer 120s scan budget
 # for enrichment, strategy, and exits.
 PAIR_RESOLUTION_TIMEOUT_S = 45.0
+# second resolver (2026-09-01): one GeckoTerminal token->pools lookup per
+# claim; per_epoch x this + the Dex batch must stay inside the 120s epoch
+SECOND_RESOLVER_TIMEOUT_S = 10.0
 FIRST_SEEN_FILE = "first_seen.json"
 GRAD_FILE = "graduations.json"
 GRAD_KEEP_S = 48 * 3600   # a 30-min fresh gate never needs week-old stamps
@@ -514,6 +518,9 @@ class IncrementalResult:
     changed: tuple[str, ...] = ()
     acknowledged: tuple[str, ...] = ()
     deferred: tuple[str, ...] = ()
+    # trusted registry pairs re-resolved by the stale-pair refresh (not
+    # inbox work: never attempted/acknowledged, only examined/changed)
+    refreshed: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -666,6 +673,22 @@ class Scanner:
         self.source_aware = (self.inbox_enabled and getattr(
             dcfg, "source_aware_enabled", False) is True)
         self._discovery_now = time.monotonic
+        # second resolver + stale-pair refresh (2026-09-01): both live in
+        # the inbox's incremental epoch (resolve_pending); default off
+        self.second_resolver_enabled = (self.inbox_enabled and getattr(
+            dcfg, "second_resolver_enabled", False) is True)
+        self.second_resolver_per_epoch = max(0, int(getattr(
+            dcfg, "second_resolver_per_epoch", 5) or 0))
+        self.second_resolver_after_attempts = max(1, int(getattr(
+            dcfg, "second_resolver_after_attempts", 2) or 1))
+        self.second_resolver_max_tries = max(1, int(getattr(
+            dcfg, "second_resolver_max_tries", 3) or 1))
+        self._second_resolver_tries: dict[str, int] = {}   # in-memory
+        self.refresh_stale_pairs = (self.inbox_enabled and getattr(
+            dcfg, "refresh_stale_pairs", False) is True)
+        self.refresh_stale_per_epoch = max(0, int(getattr(
+            dcfg, "refresh_stale_per_epoch", 20) or 0))
+        self._epoch_found: frozenset = frozenset()
         if self.source_aware:
             schedule_cfg = getattr(dcfg, "source_intervals_s", None)
             if hasattr(schedule_cfg, "as_dict"):
@@ -1314,7 +1337,12 @@ class Scanner:
 
     async def collect_due_sources(self) -> dict[str, set[str]]:
         """Collect due sources under the owner's serialization."""
-        return await self._discover_source_aware()
+        found = await self._discover_source_aware()
+        if self.refresh_stale_pairs:
+            # the epoch's offered set: the stale-pair refresh must not
+            # fetch a mint the collection just served (consumed there)
+            self._epoch_found = frozenset(found)
+        return found
 
     def _defer_snapshot(self, snapshot, *, now: float,
                         reason: str) -> tuple[str, ...]:
@@ -1352,7 +1380,10 @@ class Scanner:
             self, "_incremental_batch_mints", 20)))
         snapshot = tuple(self.discovery_work.due(now=now, limit=batch_limit))
         if not snapshot:
-            return IncrementalResult()
+            if not self.refresh_stale_pairs:
+                return IncrementalResult()
+            return await self._refresh_stale_pairs(
+                now, IncrementalResult(), skip=frozenset())
         mints = [work.mint for work in snapshot]
         attempted_generations = tuple(
             (work.mint, work._generation) for work in snapshot)
@@ -1413,36 +1444,22 @@ class Scanner:
                     settle_rows.append(current)
                     defer_errors[work.mint] = "empty-market-row"
                 continue
-            tok = self.tokens.get(work.mint) or Token(mint=work.mint)
-            tok.sources |= set(work.candidate_sources)
-            result = apply_market_observation(
-                tok, observation, now=received_at,
-                conflicts=self.conflict_sink)
-            _sync_seen_from_pair_market(tok, self.price_hist)
-            self.note_first_seen(tok)
-            self.note_graduation(tok)
-            self.tokens[work.mint] = tok
-            self._pair_served_at[work.mint] = received_at
-            examined.append(work.mint)
-            fingerprint = self._market_fingerprint(tok)
-            if self._obs_fp.get(work.mint) != fingerprint:
-                self._obs_fp[work.mint] = fingerprint
-                self._obs_gen[work.mint] = \
-                    self._obs_gen.get(work.mint, 0) + 1
-                changed.append(work.mint)
-            if current is None:
-                row = self.discovery_work.get(work.mint)
-                if row is not None:
-                    self.audit.write(
-                        "radar", "discovery-claim", mint=work.mint,
-                        decision="retain", reason="newer-nomination",
-                        evidence={"sources": sorted(row.sources),
-                                  "claimed_at": row.first_received_at,
-                                  "examined_at": work.first_received_at},
-                    )
-                continue
-            settle_rows.append(current)
-            ack_rows[work.mint] = (current, result)
+            self._examine_pending_row(
+                work, current, observation, received_at,
+                examined=examined, changed=changed,
+                settle_rows=settle_rows, ack_rows=ack_rows)
+        if self.second_resolver_enabled and defer_errors:
+            try:
+                await self._second_resolve(
+                    snapshot, examined=examined, changed=changed,
+                    settle_rows=settle_rows, ack_rows=ack_rows,
+                    defer_errors=defer_errors)
+            except asyncio.CancelledError:
+                # cancel never consumes: exactly the Dex path's rule
+                self._defer_snapshot(snapshot, now=time.time(),
+                                     reason="cancelled")
+                raise
+            received_at = time.time()
         acknowledged: tuple[str, ...] = ()
         deferred: tuple[str, ...] = ()
         if settle_rows:
@@ -1471,13 +1488,234 @@ class Scanner:
                 "radar", "discovery-claim", mint=mint,
                 decision="ack", reason="market-row", evidence=evidence,
             )
-        return IncrementalResult(
+        result = IncrementalResult(
             attempted=tuple(mints),
             attempted_generations=attempted_generations,
             examined=tuple(examined),
             changed=tuple(changed),
             acknowledged=acknowledged,
             deferred=deferred,
+        )
+        if self.refresh_stale_pairs:
+            result = await self._refresh_stale_pairs(
+                now, result, skip=frozenset(mints))
+        return result
+
+    def _examine_pending_row(self, work: DiscoveryWork, current,
+                             observation: MarketObservation,
+                             received_at: float, *, examined: list,
+                             changed: list, settle_rows: list,
+                             ack_rows: dict) -> None:
+        """ONE anchored examination of an inbox row, whichever resolver
+        answered: market truth applies through the merge authority, the
+        observation generation advances on real change, and the claim is
+        staged for ack only while its generation is still the one this
+        pass looked at (compare-before-transition)."""
+        tok = self.tokens.get(work.mint) or Token(mint=work.mint)
+        tok.sources |= set(work.candidate_sources)
+        result = apply_market_observation(
+            tok, observation, now=received_at,
+            conflicts=self.conflict_sink)
+        _sync_seen_from_pair_market(tok, self.price_hist)
+        self.note_first_seen(tok)
+        self.note_graduation(tok)
+        self.tokens[work.mint] = tok
+        self._pair_served_at[work.mint] = received_at
+        examined.append(work.mint)
+        fingerprint = self._market_fingerprint(tok)
+        if self._obs_fp.get(work.mint) != fingerprint:
+            self._obs_fp[work.mint] = fingerprint
+            self._obs_gen[work.mint] = \
+                self._obs_gen.get(work.mint, 0) + 1
+            changed.append(work.mint)
+        if current is None:
+            row = self.discovery_work.get(work.mint)
+            if row is not None:
+                self.audit.write(
+                    "radar", "discovery-claim", mint=work.mint,
+                    decision="retain", reason="newer-nomination",
+                    evidence={"sources": sorted(row.sources),
+                              "claimed_at": row.first_received_at,
+                              "examined_at": work.first_received_at},
+                )
+            return
+        settle_rows.append(current)
+        ack_rows[work.mint] = (current, result)
+
+    async def _second_resolve(self, snapshot, *, examined: list,
+                              changed: list, settle_rows: list,
+                              ack_rows: dict, defer_errors: dict) -> None:
+        """Second resolver (2026-09-01): claims DexScreener answered
+        empty ``second_resolver_after_attempts`` times running are offered
+        to GeckoTerminal's token->pools page, at most
+        ``second_resolver_per_epoch`` per epoch, least-tried and oldest
+        nomination first, ``second_resolver_max_tries`` misses per claim.
+        A hit is an ordinary anchored examination through
+        ``_examine_pending_row`` (same ack law); a miss leaves the staged
+        ``empty-market-row`` defer exactly as the Dex pass wrote it."""
+        for mint in [m for m in self._second_resolver_tries
+                     if self.discovery_work.get(m) is None]:
+            del self._second_resolver_tries[mint]   # claim left the inbox
+        eligible = []
+        for work in snapshot:
+            if work.mint not in defer_errors:
+                continue
+            if work.attempts + 1 < self.second_resolver_after_attempts:
+                continue          # attempts counts failures BEFORE this one
+            tries = self._second_resolver_tries.get(work.mint, 0)
+            if tries >= self.second_resolver_max_tries:
+                continue
+            eligible.append((tries, work.first_received_at, work.mint, work))
+        eligible.sort(key=lambda item: item[:3])
+        for tries, _at, mint, work in eligible[:self.second_resolver_per_epoch]:
+            self._second_resolver_tries[mint] = tries + 1
+            fields: dict = {}
+            error = ""
+            try:
+                answer = await asyncio.wait_for(
+                    S.gecko_token_pools_result(mint),
+                    timeout=SECOND_RESOLVER_TIMEOUT_S)
+                if type(answer) is not SourceResult:
+                    raise ValueError("pool resolver returned a non-result")
+                if type(answer.value) is dict:
+                    fields = answer.value
+            except asyncio.CancelledError:
+                raise
+            except asyncio.TimeoutError:
+                error = "timeout"
+            except Exception as failure:
+                error = f"{type(failure).__name__}: {failure}"[:160]
+            received_at = time.time()
+            observation = MarketObservation.build(
+                source="gecko-pools", received_at=received_at,
+                fields=fields)
+            hit = observation.has_market_anchor
+            self.discovery_work.note_second_resolver(hit=hit)
+            evidence = {"sources": sorted(work.sources),
+                        "dex_attempts": work.attempts + 1,
+                        "gecko_tries": tries + 1,
+                        "age_s": round(received_at - work.first_received_at,
+                                       1)}
+            if error:
+                evidence["error"] = error
+            self.audit.write(
+                "radar", "second-resolve", mint=mint,
+                decision="hit" if hit else "miss",
+                reason=("gecko-hit" if hit else
+                        "gecko-failure" if error else "gecko-empty"),
+                evidence=evidence)
+            if not hit:
+                continue          # the staged defer stands: normal path
+            # an examination after all: the staged defer is withdrawn and
+            # the row goes through the one ack path
+            defer_errors.pop(mint, None)
+            settle_rows[:] = [row for row in settle_rows if row.mint != mint]
+            current = self.discovery_work.current_generation(work)
+            self._examine_pending_row(
+                work, current, observation, received_at,
+                examined=examined, changed=changed,
+                settle_rows=settle_rows, ack_rows=ack_rows)
+
+    async def _refresh_stale_pairs(self, now: float,
+                                   result: IncrementalResult, *,
+                                   skip: frozenset) -> IncrementalResult:
+        """Stale-pair refresh (2026-09-01): registry tokens holding a
+        trusted Dex/Gecko pair whose stamp is past 0.6 x max_stale_s, that
+        would be radar candidates but for freshness, and that this epoch
+        did not already serve, are Dex-re-resolved oldest-first, at most
+        ``refresh_stale_per_epoch`` per epoch, through the same batch path
+        and merge authority as the full scan. Claims stay the inbox's
+        business; a miss rotates behind the served stamp instead of
+        re-requesting every epoch. No gate, score or clock moves."""
+        skip = set(skip) | set(self._epoch_found)
+        self._epoch_found = frozenset()              # consumed
+        bound = self.refresh_stale_per_epoch
+        window = 0.6 * float(getattr(
+            getattr(self.cfg, "radar", None), "max_stale_s", 180) or 0.0)
+        if bound <= 0 or window <= 0:
+            return result
+        due: list[tuple[float, str]] = []
+        for mint, tok in self.tokens.items():
+            seen = float(getattr(tok, "_pair_market_seen_at", 0.0) or 0.0)
+            if not seen or now - seen <= window or mint in skip:
+                continue
+            if now - self._pair_served_at.get(mint, 0.0) <= window:
+                continue                             # served recently
+            if self.discovery_work.get(mint) is not None:
+                continue                             # inbox work, not ours
+            _passed, reasons = radar_gate(tok, self.cfg, now)
+            if any(reason != "stale-market" for reason in reasons):
+                continue                             # freshness is not
+                                                     # what blocks it
+            due.append((seen, mint))
+        due.sort()
+        picked = [mint for _seen, mint in due[:bound]]
+        if not picked:
+            return result
+        for mint in picked:
+            self._pair_served_at[mint] = now         # rotation on a miss
+        try:
+            fields_by_mint = await asyncio.wait_for(
+                S.dex_token_pairs(picked), timeout=PAIR_RESOLUTION_TIMEOUT_S)
+            if type(fields_by_mint) is not dict:
+                raise ValueError("pair provider returned a non-map response")
+        except asyncio.CancelledError:
+            raise
+        except asyncio.TimeoutError:
+            self.audit.write(
+                "radar", "pair-refresh", decision="defer", reason="timeout",
+                evidence={"timeout_s": PAIR_RESOLUTION_TIMEOUT_S,
+                          "mints": len(picked)})
+            return result
+        except Exception as error:
+            self.audit.write(
+                "radar", "pair-refresh", decision="defer",
+                reason="provider-failure",
+                evidence={"mints": len(picked),
+                          "error": f"{type(error).__name__}: {error}"[:160]})
+            return result
+        received_at = time.time()
+        examined = list(result.examined)
+        changed = list(result.changed)
+        refreshed: list[str] = []
+        for mint in picked:
+            tok = self.tokens.get(mint)
+            if tok is None:
+                continue
+            fields = fields_by_mint.get(mint)
+            if type(fields) is not dict:
+                fields = {}
+            observation = MarketObservation.build(
+                source="dex-pairs", received_at=received_at, fields=fields)
+            if not observation.has_market_anchor:
+                continue                             # nothing to apply
+            merge = apply_market_observation(
+                tok, observation, now=received_at,
+                conflicts=self.conflict_sink)
+            _sync_seen_from_pair_market(tok, self.price_hist)
+            self.note_first_seen(tok)
+            self.note_graduation(tok)
+            if not merge.market_applied:
+                continue                             # refused (downgrade)
+            refreshed.append(mint)
+            examined.append(mint)
+            fingerprint = self._market_fingerprint(tok)
+            if self._obs_fp.get(mint) != fingerprint:
+                self._obs_fp[mint] = fingerprint
+                self._obs_gen[mint] = self._obs_gen.get(mint, 0) + 1
+                changed.append(mint)
+        self.audit.write(
+            "radar", "pair-refresh", decision="refresh", reason="stale-pair",
+            evidence={"mints": len(picked), "hits": len(refreshed),
+                      "waiting": max(0, len(due) - len(picked))})
+        return IncrementalResult(
+            attempted=result.attempted,
+            attempted_generations=result.attempted_generations,
+            examined=tuple(examined),
+            changed=tuple(changed),
+            acknowledged=result.acknowledged,
+            deferred=result.deferred,
+            refreshed=tuple(refreshed),
         )
 
     # ---- category 1B port: source-aware collection (stage 2). Each

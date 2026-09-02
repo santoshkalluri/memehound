@@ -3531,6 +3531,21 @@ class App:
         hi = max(5.0, timeout_s - 10.0)
         return min(max(soft_s, min(30.0, hi)), hi)
 
+    def _maintenance_price_reuse_s(self) -> float:
+        """Resolved `maintenance_price_reuse_s`: seconds a held mint's
+        shared mark may be old and still be served to the exit sweep
+        from RAM instead of the epoch's Jupiter batch. <= 0, missing or
+        unparseable = off (the fetch list is exactly what it was)."""
+        raw = getattr(getattr(self, "cfg", None),
+                      "maintenance_price_reuse_s", 0)
+        try:
+            reuse_s = float(raw)
+        except (TypeError, ValueError):
+            return 0.0
+        if not math.isfinite(reuse_s) or reuse_s <= 0:
+            return 0.0
+        return reuse_s
+
     async def _maintenance_cycle(
             self, snapshot: MaintenanceSnapshot) -> None:
         """Maintenance-context wrapper: the epoch's whole task tree runs
@@ -3554,13 +3569,50 @@ class App:
         # rows, no saves). Past the deadline the epoch stops STARTING
         # skippable phases and drives to the save: every epoch ENDS as a
         # done row, degrading coverage honestly instead of dying.
-        soft_deadline_mono = (time.monotonic()
+        epoch_start_mono = time.monotonic()
+        soft_deadline_mono = (epoch_start_mono
                               + self._maintenance_soft_deadline_s())
         app_phases_skipped: list[str] = []
         pre_refresh_skips: list[str] = []
+        cfg = getattr(self, "cfg", None)
+        timeout_s = float(getattr(cfg, "maintenance_timeout_s", 120) or 120)
+        admission_s = float(getattr(cfg, "maintenance_admission_timeout_s",
+                                    10.0) or 10.0)
+        # phase round-robin (2026-09-01 queue relief): measured 6h, the
+        # governor shed bag-pairs / pool-subs / prune on 216 of 219
+        # epochs — prune NEVER ran. With the knob on, the skippable phase
+        # whose turn it is still runs past the soft deadline (bounded by
+        # its own budget and the hard-axe guard below); the rest are shed
+        # as before, so each runs at least every 4th pressured epoch. The
+        # turn lives in RAM and advances whenever the turn-holder ran —
+        # on its turn or normally. Position exits are never in the
+        # rotation: the sweep keeps its guaranteed slot exactly as today.
+        rr_enabled = bool(getattr(cfg, "maintenance_phase_round_robin",
+                                  False))
+        rr_phase = None
+        rr_until_mono = None
+        rr_index = 0
+        app_phases_served_rr: list[str] = []
+        if rr_enabled:
+            from .maintenance import RR_AXE_MARGIN_S, RR_PHASES
+            try:
+                rr_index = int(
+                    self.__dict__.get("_maintenance_rr_index", 0) or 0)
+            except (TypeError, ValueError):
+                rr_index = 0
+            rr_phase = RR_PHASES[rr_index % len(RR_PHASES)]
+            # hard-axe guard: a turn is served only while its admission
+            # bound plus the sweep floor / save still fit under the
+            # worker's maintenance_timeout_s axe
+            rr_until_mono = (epoch_start_mono + timeout_s - admission_s
+                             - RR_AXE_MARGIN_S)
 
         def soft_over(phase: str) -> bool:
             if time.monotonic() < soft_deadline_mono:
+                return False
+            if (rr_phase == phase and rr_until_mono is not None
+                    and time.monotonic() < rr_until_mono):
+                app_phases_served_rr.append(phase)   # its turn: runs
                 return False
             app_phases_skipped.append(phase)
             return True
@@ -3585,9 +3637,6 @@ class App:
             except Exception:
                 pass
         from .maintenance import admit_maintenance
-        admission_s = float(getattr(getattr(self, "cfg", None),
-                                    "maintenance_admission_timeout_s",
-                                    10.0) or 10.0)
 
         def held_mints() -> list[str]:
             held = list(self.trader.positions)
@@ -3631,6 +3680,43 @@ class App:
                 return shared_price
             return 0.0
 
+        # price-fill mark reuse (2026-09-01 queue relief,
+        # `maintenance_price_reuse_s`): the 1Hz priority loop and the
+        # pool ticks stamp self.prices through _merge_price; a held mint
+        # whose mark is at most reuse_s old is served from that mark and
+        # left OUT of the network batch. The stamp IS the loop's flag: a
+        # stale (fresh=False) or unknown mark is never merged, so its
+        # stamp does not advance and the mint ages out of the window. 0
+        # = off — the fetch list is byte-identical to before.
+        reuse_s = self._maintenance_price_reuse_s()
+        reused_marks: set[str] = set()
+
+        def reusable_mark(mint: str, at: float) -> float:
+            if reuse_s <= 0:
+                return 0.0
+            try:
+                mark = float(self.prices.get(mint, 0.0))
+                mark_observed_at = float(
+                    self.__dict__.get("_price_observed_at", {}).get(
+                        mint, 0.0))
+            except (TypeError, ValueError):
+                return 0.0
+            if (math.isfinite(mark) and mark > 0
+                    and math.isfinite(mark_observed_at)
+                    and mark_observed_at > 0
+                    and at - mark_observed_at <= reuse_s):
+                return mark
+            return 0.0
+
+        def shared_or_reused(mint: str, at: float) -> float:
+            shared_price = shared_after_snapshot(mint)
+            if shared_price:
+                return shared_price
+            reused_price = reusable_mark(mint, at)
+            if reused_price:
+                reused_marks.add(mint)
+            return reused_price
+
         initial_holdings = set(held_mints())
         prices = {
             mint: observation.value
@@ -3639,7 +3725,7 @@ class App:
         }
         trusted_holdings = set()
         for mint in initial_holdings:
-            shared_price = shared_after_snapshot(mint)
+            shared_price = shared_or_reused(mint, now)
             if shared_price:
                 prices[mint] = shared_price
                 trusted_holdings.add(mint)
@@ -3680,7 +3766,7 @@ class App:
         for mint in late_holdings:
             if mint in trusted_holdings:
                 continue
-            shared_price = shared_after_snapshot(mint)
+            shared_price = shared_or_reused(mint, time.time())
             if shared_price:
                 prices[mint] = shared_price
                 trusted_holdings.add(mint)
@@ -3700,7 +3786,7 @@ class App:
         for mint in final_holdings:
             if mint in trusted_holdings:
                 continue
-            shared_price = shared_after_snapshot(mint)
+            shared_price = shared_or_reused(mint, time.time())
             if shared_price:
                 prices[mint] = shared_price
                 trusted_holdings.add(mint)
@@ -3732,18 +3818,25 @@ class App:
         # budget — 0.6 of the hard timeout, checked between probe items —
         # so the epoch always ENDS as a completed one with a remainder
         # instead of being timeout-cancelled at maintenance_timeout_s
-        timeout_s = float(getattr(getattr(self, "cfg", None),
-                                  "maintenance_timeout_s", 120) or 120)
         self.trader.maintenance_deadline_s = \
             time.time() + 0.6 * timeout_s
         # the governor's seam into the trader: refresh gates its own
         # pre-sweep phases and composes the exit sweep's effective
         # budget against the SAME deadline instant the app governs by
         self.trader.maintenance_soft_deadline_mono = soft_deadline_mono
+        if rr_enabled:
+            # the round-robin seam: only the mark-sweep turn is the
+            # trader's to serve; the same hard-axe guard bounds it
+            self.trader.maintenance_rr_phase = (
+                rr_phase if rr_phase == "mark-sweep" else None)
+            self.trader.maintenance_rr_until_mono = rr_until_mono
         await self.trader.refresh(
             prices, snapshot.tokens, snapshot.sol_price)
         self._maintenance_remainder = dict(
             getattr(self.trader, "last_maintenance_remainder", None) or {})
+        if reuse_s > 0:
+            self._maintenance_remainder["price_fill_reused"] = len(
+                reused_marks)
         pre_refresh_skips = list(app_phases_skipped)
         self._scan_stage_done("position-refresh", stage_t)
         try:
@@ -3779,6 +3872,16 @@ class App:
                 remainder["soft_deadline_hit"] = bool(
                     remainder.get("soft_deadline_hit", False)
                     or app_phases_skipped)
+                if rr_enabled:
+                    trader_served = list(
+                        remainder.get("phases_served_rr", None) or [])
+                    remainder["phases_served_rr"] = (
+                        trader_served + app_phases_served_rr)
+                    # the turn advances whenever the turn-holder ran —
+                    # on its turn or normally; a turn the axe guard
+                    # refused is kept for the next epoch
+                    if rr_phase not in remainder["phases_skipped"]:
+                        self._maintenance_rr_index = rr_index + 1
             note("idle")
 
     async def _offer_maintenance(
@@ -4211,6 +4314,12 @@ class App:
                 remaining.get("soft_deadline_hit", False)),
             "phases_skipped": list(
                 remaining.get("phases_skipped", None) or []),
+            # phase round-robin (knob-gated): which shed-eligible phases
+            # this epoch still ran on their turn; absent when the knob
+            # is off so the flag-off row keeps its exact shape
+            **({"phases_served_rr": list(
+                remaining.get("phases_served_rr", None) or [])}
+               if "phases_served_rr" in remaining else {}),
             # bounded admission: per-phase skip counters for this epoch
             "admission_skips": dict(getattr(
                 self.__dict__.get("_maintenance_phase"), "skips", None)

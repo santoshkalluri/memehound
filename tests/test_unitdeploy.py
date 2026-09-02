@@ -84,7 +84,7 @@ def test_live_manifest_has_one_canonical_source_for_intended_units():
     states = {spec.name: spec.expected_state for spec in specs}
     # 46 = 45 + memehound-fomo-feed.service (phase C3, manifested opt-in)
     assert len(specs) == 46
-    assert states["memehound-fomo-feed.service"] == "disabled"
+    assert states["memehound-fomo-feed.service"] == "opt-in"
     assert "memehound.service" in names
     assert states["memehound-dune-pull.service"] == "disabled"
     assert "gmgn-wallet.service" in names
@@ -214,7 +214,7 @@ def test_fomo_discovery_sidecar_is_manifested_but_opt_in():
     rows = {row["name"]: row for row in manifest["units"]}
     row = rows["memehound-fomo-discovery.service"]
 
-    assert row["expected_state"] == "disabled"
+    assert row["expected_state"] == "opt-in"
     unit = (REPO / row["source"]).read_text()
     assert "/home/user/private_feeds/scripts/fomo_discovery_collect.py" in unit
     assert "--interval 300" in unit
@@ -234,7 +234,7 @@ def test_fomo_feed_sidecar_is_manifested_opt_in_with_bounded_profile():
     rows = {row["name"]: row for row in manifest["units"]}
     row = rows["memehound-fomo-feed.service"]
 
-    assert row["expected_state"] == "disabled"
+    assert row["expected_state"] == "opt-in"
     unit = (REPO / row["source"]).read_text()
     assert "/home/user/private_feeds/scripts/fomo_memehound_feed.py" in unit
     assert "--limit 100" in unit
@@ -265,3 +265,127 @@ def test_alert_transition_emits_drift_once_then_one_recovery(tmp_path):
     assert [row["status"] for row in rows] == ["drift", "clear"]
     assert rows[0]["kind"] == "systemd-unit-drift"
     assert rows[0]["units"] == ["a.service"]
+
+
+# ---------------------------------------------------------------------------
+# "opt-in" units: manifested, installed only on the owner's word. Not
+# installed = reported, not a failure (the unit-drift timer must not sit in
+# `failed` forever over a sidecar that is dark by design). Installed but
+# drifted = still a failure + alert, exactly like any other unit.
+# ---------------------------------------------------------------------------
+
+def _opt_in_fixture(tmp_path, *, install_b=None):
+    root = tmp_path / "repo"
+    units = tmp_path / "installed"
+    backups = tmp_path / "backups"
+    (root / "systemd").mkdir(parents=True)
+    units.mkdir()
+    (root / "systemd/a.service").write_text("[Service]\nExecStart=/bin/true\n")
+    (units / "a.service").write_text("[Service]\nExecStart=/bin/true\n")
+    (root / "systemd/b.service").write_text("[Service]\nExecStart=/bin/b\n")
+    if install_b is not None:
+        (units / "b.service").write_text(install_b)
+    manifest = _manifest(root / "manifest.json", [
+        {"name": "a.service", "source": "systemd/a.service",
+         "expected_state": "static"},
+        {"name": "b.service", "source": "systemd/b.service",
+         "expected_state": "opt-in"},
+    ])
+    return root, units, backups, load_manifest(manifest, root)
+
+
+def _check_cli(root, units, backups, *extra):
+    return subprocess.run([
+        sys.executable, str(REPO / "scripts/systemd-units.py"),
+        "--repo-root", str(root), "--manifest", str(root / "manifest.json"),
+        "--unit-dir", str(units), "--backup-root", str(backups),
+        "check", "--json", "--no-runtime", *extra,
+    ], text=True, capture_output=True)
+
+
+def test_opt_in_not_installed_is_reported_not_failed(tmp_path):
+    root, units, backups, specs = _opt_in_fixture(tmp_path)
+
+    files = compare_files(specs, root, units)
+    assert files["b.service"].issues == ()
+    assert files["b.service"].notes == ("opt-in-not-installed",)
+    assert files["b.service"].installed_kind == "missing"
+    assert files["a.service"].issues == ()
+
+    proc = _check_cli(root, units, backups, "--alert")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is True
+    assert payload["units"]["b.service"]["notes"] == ["opt-in-not-installed"]
+    assert payload["alert_emitted"] is False
+    assert not (root / "data/discord-alerts.jsonl").exists()
+
+
+def test_opt_in_installed_content_drift_still_fails_and_alerts(tmp_path):
+    root, units, backups, _specs = _opt_in_fixture(
+        tmp_path, install_b="stale copy\n")
+
+    proc = _check_cli(root, units, backups, "--alert")
+    assert proc.returncode == 1
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is False
+    assert payload["units"]["b.service"]["issues"] == ["content-drift"]
+    assert payload["alert_emitted"] is True
+    rows = [json.loads(line) for line in
+            (root / "data/discord-alerts.jsonl").read_text().splitlines()]
+    assert rows[0]["kind"] == "systemd-unit-drift"
+    assert rows[0]["issues"] == {"b.service": ["content-drift"]}
+
+
+def test_opt_in_runtime_state_is_the_owners_choice(tmp_path):
+    root, units, _backups, specs = _opt_in_fixture(
+        tmp_path, install_b="[Service]\nExecStart=/bin/b\n")
+    files = compare_files(specs, root, units)
+    for actual in ("enabled", "disabled"):
+        result = apply_runtime_status(files, specs, {
+            "b.service": {"UnitFileState": actual, "NeedDaemonReload": "no"}})
+        assert result["b.service"].issues == ()
+        assert f"opt-in-installed:{actual}" in result["b.service"].notes
+    result = apply_runtime_status(files, specs, {
+        "b.service": {"UnitFileState": "enabled", "NeedDaemonReload": "yes"}})
+    assert result["b.service"].issues == ("daemon-reload-needed",)
+
+
+def test_opt_in_missing_unit_is_deployed_only_when_asked(tmp_path):
+    root, units, backups, specs = _opt_in_fixture(tmp_path)
+    runner = _Runner()
+
+    result = deploy_units(specs, root, units, backups, runner=runner)
+    assert result.changed == ()
+    assert result.skipped == ("b.service",)
+    assert not (units / "b.service").exists()
+
+    result = deploy_units(specs, root, units, backups, runner=runner,
+                          include_opt_in=True, stamp="s1")
+    assert result.changed == ("b.service",)
+    assert result.skipped == ()
+    assert (units / "b.service").read_text() == "[Service]\nExecStart=/bin/b\n"
+    forbidden = {"restart", "start", "stop", "enable", "disable"}
+    assert not any(forbidden.intersection(call) for call in runner.calls)
+
+
+def test_manifest_rejects_unknown_state_but_accepts_opt_in(tmp_path):
+    root = tmp_path / "repo"
+    (root / "systemd").mkdir(parents=True)
+    (root / "systemd/x.service").write_text("[Service]\n")
+    ok = _manifest(root / "m.json", [{"name": "x.service",
+                                      "source": "systemd/x.service",
+                                      "expected_state": "opt-in"}])
+    assert load_manifest(ok, root)[0].expected_state == "opt-in"
+    bad = _manifest(root / "b.json", [{"name": "x.service",
+                                       "source": "systemd/x.service",
+                                       "expected_state": "maybe"}])
+    with pytest.raises(ValueError, match="invalid expected state"):
+        load_manifest(bad, root)
+
+
+def test_live_manifest_marks_only_the_fomo_sidecars_opt_in():
+    specs = load_manifest(REPO / "systemd/units-manifest.json", REPO)
+    opt_in = sorted(s.name for s in specs if s.expected_state == "opt-in")
+    assert opt_in == ["memehound-fomo-discovery.service",
+                      "memehound-fomo-feed.service"]

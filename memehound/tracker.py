@@ -112,6 +112,15 @@ class Tracker:
         self._wallet_day: int | None = None
         self._wallet_counts: dict[str, int] = {}
         self._wallet_persisted = 0.0
+        # event-age gate (tracker.max_event_age_s, 0 = off legacy): a swap
+        # whose chain time is older than this is marked stale before it is
+        # emitted — the trader bookkeeps holdings from it but never acts.
+        # Read once here; the ingest audit is bounded to one row per wallet
+        # per 60s (measured 24h peak: 34 events from one wallet in a minute)
+        self.max_event_age_s = float(
+            getattr(getattr(cfg, "tracker", None), "max_event_age_s", 0)
+            or 0)
+        self._stale_audit_at: dict[str, float] = {}
 
     # ------------------------------------------------------------ membership
 
@@ -467,10 +476,45 @@ class Tracker:
                     if not tasks:
                         self._listener_tasks.pop(ev.wallet, None)
 
+    def _flag_stale(self, ev: WalletEvent, origin: str) -> None:
+        """Event-age gate (1C late events, 2026-09-01). Chain time older
+        than tracker.max_event_age_s marks the event stale; it is still
+        emitted so holdings bookkeeping stays truthful, and the trader
+        refuses to act on it. ts 0/None = unknown = NOT stale (never
+        guessed). Knob 0 = off: returns before touching the event."""
+        limit = self.max_event_age_s
+        if limit <= 0 or not ev.ts:
+            return
+        age = time.time() - float(ev.ts)
+        if age <= limit:
+            return
+        ev.stale = True
+        now = time.monotonic()
+        last = self._stale_audit_at.get(ev.wallet)
+        if last is not None and now - last < 60:
+            return                       # bounded: 1 row / wallet / 60s
+        if len(self._stale_audit_at) > 2000:
+            self._stale_audit_at.clear()
+        self._stale_audit_at[ev.wallet] = now
+        self.audit.write(
+            "ingest", "stale-event",
+            wallet=ev.wallet,
+            mint=ev.mint,
+            side=ev.side,
+            decision="mark",
+            reason="event-older-than-max-age",
+            evidence={"age_s": round(age, 1), "max_age_s": limit,
+                      "sig": ev.sig, "source": origin},
+        )
+
     async def process_sig(self, wallet: str, sig: str,
-                          generation: int | None = None
+                          generation: int | None = None,
+                          origin: str = "unknown",
                           ) -> list[WalletEvent]:
-        """Fetch one tx, parse the wallet's swaps, emit events past the dust bar."""
+        """Fetch one tx, parse the wallet's swaps, emit events past the dust bar.
+
+        origin labels the ingest lane (ws / poll / gap-replay) for the
+        stale-event audit only; it never changes what is emitted."""
         if generation is None:
             generation = self._wallet_generation.get(wallet)
         if not self._membership_current(wallet, generation):
@@ -549,7 +593,9 @@ class Tracker:
             bar = min_sol * (0.4 if e["side"] == "SELL" else 1.0)
             if (e["sol_amount"] >= bar
                     or (e["side"] == "SELL" and self.hold_check(e["mint"]))):
-                events.append(WalletEvent(wallet=wallet, sig=sig, **e))
+                ev = WalletEvent(wallet=wallet, sig=sig, **e)
+                self._flag_stale(ev, origin)
+                events.append(ev)
             else:
                 self.audit.write(
                     "ingest", "drop",
@@ -579,7 +625,7 @@ class Tracker:
             except asyncio.TimeoutError:
                 continue
             try:
-                await self.process_sig(wallet, sig, generation)
+                await self.process_sig(wallet, sig, generation, origin="ws")
             except Exception:
                 pass
 
@@ -609,7 +655,8 @@ class Tracker:
                 return []
             events: list[WalletEvent] = []
             for sig in retries[:self.cfg.tracker.max_tx_per_poll]:
-                events += await self.process_sig(addr, sig, generation)
+                events += await self.process_sig(addr, sig, generation,
+                                                 origin="poll")
             if (not any(wallet == addr for wallet, _sig in self._fetch_retry)
                     and addr not in self._fetch_retry_overflow
                     and self._membership_current(addr, generation)):
@@ -682,8 +729,10 @@ class Tracker:
             retry_budget = max(0, limit - 1) if fresh else limit
             selected = (overflow_retry + main_retry)[:retry_budget]
             selected += fresh[:max(0, limit - len(selected))]
+        origin = "gap-replay" if recovery_anchor is not None else "poll"
         for sig in selected:
-            events += await self.process_sig(addr, sig, generation)
+            events += await self.process_sig(addr, sig, generation,
+                                             origin=origin)
             if (addr, sig) in self.seen:
                 backlog.pop(sig, None)
         if (not backlog and self._membership_current(addr, generation)):

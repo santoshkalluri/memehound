@@ -892,6 +892,11 @@ class Trader:
         # exit pass; orders the sweep least-recently-served so a budget
         # stop can never starve the tail of the book (RAM only)
         self._exit_pass_served: dict[str, float] = {}
+        # mint -> monotonic ts of its last attempted (admitted-or-
+        # skipped) maintenance bag probe; orders the budgeted probe loop
+        # least-recently-probed so a budget stop can never starve the
+        # tail of the bag book (RAM only, GC'd when a bag closes)
+        self._bag_probe_served: dict[str, float] = {}
         self.recently_closed: dict[str, float] = {}
         # post-rug re-buy ban: mint -> [close_ts, exit_reason]. A rug-class
         # exit (RUG_EXIT_REASONS) bans re-buying the mint for
@@ -2925,26 +2930,65 @@ class Trader:
                 "copy", "observe", wallet=ev.wallet, mint=ev.mint,
                 decision="record", reason="gmgn-vote-recorded")
             return
-        if ev.mint in self.positions:
-            # every tracked wallet's move in a held mint feeds conviction —
-            # not just the leader's
-            self.conviction.note_event(ev.mint, ev.wallet, ev.side,
-                                       ev.sol_amount, ev.ts)
-        # leader-keep bookkeeping (ghost A/B): the ghost may still ride mints
-        # the real book already closed — its leader-flow view must not stop
-        # at self.positions. Buys are also remembered briefly so open() can
-        # seed the ghost with the trigger buy's size.
-        self.ghost.on_leader_event(ev.mint, ev.wallet, ev.side,
-                                   ev.token_amount, ev.ts)
-        # leader-keep bookkeeping (real book): track OUR leader's flow on the
-        # held position so a >=50% sell releases a kept clock (_exit_ladder).
-        self._note_leader_flow(ev.mint, ev.wallet, ev.side, ev.token_amount)
+        # event-age gate (1C late events, 2026-09-01): the tracker marks an
+        # event stale when its chain time is older than
+        # tracker.max_event_age_s (0 = off: stale is never set and this
+        # method runs exactly as before). A stale event is OLD information:
+        # it may only update what is true regardless of when it arrived.
+        stale = bool(getattr(ev, "stale", False))
+        if not stale:
+            if ev.mint in self.positions:
+                # every tracked wallet's move in a held mint feeds conviction —
+                # not just the leader's
+                self.conviction.note_event(ev.mint, ev.wallet, ev.side,
+                                           ev.sol_amount, ev.ts)
+            # leader-keep bookkeeping (ghost A/B): the ghost may still ride mints
+            # the real book already closed — its leader-flow view must not stop
+            # at self.positions. Buys are also remembered briefly so open() can
+            # seed the ghost with the trigger buy's size.
+            self.ghost.on_leader_event(ev.mint, ev.wallet, ev.side,
+                                       ev.token_amount, ev.ts)
+            # leader-keep bookkeeping (real book): track OUR leader's flow on the
+            # held position so a >=50% sell releases a kept clock (_exit_ladder).
+            self._note_leader_flow(ev.mint, ev.wallet, ev.side, ev.token_amount)
+        else:
+            # stale: leader flow is "since OUR entry" — a late event that
+            # happened AFTER we opened is real post-entry flow (a leader sell
+            # the WS missed and the poll net caught; leader-keep must not hold
+            # blind), one that predates the entry is not. No close fires
+            # from here either way — the kept clock simply resumes on the
+            # next ladder pass once _leader_exited reads true.
+            ev_ts = float(ev.ts or 0.0)
+            pos = self.positions.get(ev.mint)
+            if pos and ev_ts >= float(pos.opened or 0.0):
+                self._note_leader_flow(ev.mint, ev.wallet, ev.side,
+                                       ev.token_amount)
+            gp = (getattr(self.ghost, "pos", None) or {}).get(ev.mint)
+            if gp and ev_ts >= float(gp.get("opened") or 0.0):
+                self.ghost.on_leader_event(ev.mint, ev.wallet, ev.side,
+                                           ev.token_amount, ev.ts)
         # hold-share map (audit 2026-07-24): per-mint {wallet: net tokens} —
         # BUYS add, SELLS SUBTRACT (tok.smart_buyers only ever grew).
         # "smart wallets still HOLDING" lifted moon10 precision 15% -> 21%
         # on the same coins; convergence sizing reads this at entry.
+        # Runs for stale events too: net tokens are net tokens whenever the
+        # trade happened.
         self._note_hold_flow(ev.mint, ev.wallet, ev.side,
                              ev.token_amount or 0.0)
+        if stale:
+            # a stale event never seeds a trigger size, never votes in a
+            # quorum/convergence window, never trips pile-in, never fires
+            # leader-sold / leader-exit, never copies solo, never open()s.
+            self.audit.write(
+                "copy", "skip", wallet=ev.wallet, mint=ev.mint, side=ev.side,
+                decision="skip", reason="stale-event",
+                evidence={"age_s": (round(time.time() - ev_ts, 1)
+                                    if ev_ts else None),
+                          "sig": ev.sig, "source": ev.source,
+                          "sol_amount": ev.sol_amount,
+                          "token_amount": ev.token_amount},
+            )
+            return
         if ev.side == "BUY" and ev.token_amount:
             self._leader_buy_tokens[(ev.mint, ev.wallet)] = (
                 ev.token_amount, ev.ts or time.time())
@@ -6476,6 +6520,13 @@ class Trader:
         `prices` is never mutated (other lanes read it)."""
         bags = getattr(self, "micro_bags", None) or {}
         self._probe_due_remaining = 0
+        self._bag_probe_served_n = 0
+        self._bag_probe_deferred_n = 0
+        # the least-recently-probed map is GC'd with the bag book: a
+        # closed bag leaves it here, so it never accretes over a run
+        for m in list(self._bag_probe_served):
+            if m not in bags:
+                self._bag_probe_served.pop(m, None)
         if not bags:
             return prices
         e = self.cfg.exits
@@ -6495,15 +6546,39 @@ class Trader:
             self._probe_due_remaining = len(due) if budget <= 0 else 0
             return prices
         due.sort(key=lambda m: float(bags[m].get("probe_t") or 0.0))
+        wall_budget_s = self._bag_probe_budget()
+        if wall_budget_s > 0:
+            # least-recently-probed order (2026-09-01: the probe phase
+            # ate p50 81.6s of the epoch and starved the exit sweep):
+            # never-attempted and longest-waiting bags go first, so a
+            # bag deferred by the wall-clock budget below rises to the
+            # front next epoch instead of never being reached. Stable
+            # sort over the probe_t order above, so ties keep today's
+            # oldest-probe-first cut. Off (0): the map is not consulted
+            # and the list is byte-identical to today's.
+            due.sort(key=lambda m: self._bag_probe_served.get(m, 0.0))
         out = dict(prices)
         probed = alive = no_route = served = 0
         deferred = False
-        for mint in due[:budget]:
+        wall_deferred = 0
+        probe_list = due[:budget]
+        probe_start = time.monotonic()
+        for i, mint in enumerate(probe_list):
             if deadline_s is not None and time.time() >= deadline_s:
                 # soft budget spent (1A graceful epochs): the current
                 # item finished, the rest carries to the next epoch as
                 # an honest remainder — an epoch always ENDS
                 deferred = True
+                wall_deferred = len(probe_list) - i
+                break
+            if (wall_budget_s > 0
+                    and time.monotonic() - probe_start >= wall_budget_s):
+                # probe wall-clock budget: the deferred rest keeps its
+                # last price, verdict, probe stamp and dead clock
+                # exactly as they were (a deferral is OUR blindness and
+                # never a verdict), and goes first next epoch
+                deferred = True
+                wall_deferred = len(probe_list) - i
                 break
             served += 1
             b = bags.get(mint)
@@ -6511,17 +6586,26 @@ class Trader:
                 continue
             self._note_phase(label=f"jup-quote:{mint[:8]}")
             try:
-                verdict, px = await self._bag_route_price(b, sol_price)
-            except Exception:
-                continue                  # a probe must never break the sweep
-            probed += 1
-            self._commit_bag_route_verdict(b, verdict, px)
+                try:
+                    verdict, px = await self._bag_route_price(
+                        b, sol_price)
+                except Exception:
+                    continue              # a probe must never break the sweep
+                probed += 1
+                self._commit_bag_route_verdict(b, verdict, px)
+            finally:
+                # attempted is served — admitted, admission-skipped
+                # (the probe returns "unknown") or raised: the front
+                # spot must rotate rather than re-eat every budget
+                self._bag_probe_served[mint] = time.monotonic()
             if verdict == "alive" and px > 0:
                 alive += 1
                 out[mint] = px
             elif verdict == "dead":
                 no_route += 1
         self._probe_due_remaining = max(0, len(due) - served)
+        self._bag_probe_served_n = served
+        self._bag_probe_deferred_n = wall_deferred
         if probed:
             self.audit.write(
                 "runtime", "bag-price-probe", decision="probe",
@@ -6530,7 +6614,12 @@ class Trader:
                           "probed": probed, "alive": alive,
                           "no_route": no_route, "budget": budget,
                           "soft_deferred": deferred,
-                          "remaining": self._probe_due_remaining})
+                          "remaining": self._probe_due_remaining,
+                          # knob-gated so the flag-off row keeps its shape
+                          **({"budget_s": wall_budget_s,
+                              "served": served,
+                              "budget_deferred": wall_deferred}
+                             if wall_budget_s > 0 else {})})
         return out
 
     async def _sweep_micro_bags(self, prices: dict, sol_price: float):
@@ -6721,6 +6810,20 @@ class Trader:
             budget_s = 60.0
         # a broken knob must never mean 0s
         return max(EXIT_SWEEP_FLOOR_S, budget_s)
+
+    def _bag_probe_budget(self) -> float:
+        """Wall-clock budget for one epoch's bag-probe loop; 0 = off
+        (today's exact probe list). Unlike the exit sweep there is no
+        floor: off is a valid, and the shipped, state — garbage,
+        negative, NaN and inf all mean off, never a runaway."""
+        try:
+            budget_s = float(getattr(
+                self.cfg, "maintenance_bag_probe_budget_s", 0) or 0)
+        except (TypeError, ValueError):
+            return 0.0
+        if not math.isfinite(budget_s) or budget_s <= 0:
+            return 0.0
+        return budget_s
 
     async def _admit(self, coro):
         """Maintenance-context bounded admission (no-op elsewhere)."""
@@ -7120,6 +7223,17 @@ class Trader:
         self.maintenance_soft_deadline_mono = None  # one-shot, same law
         soft_hit = False
         phases_skipped: list[str] = []
+        # phase round-robin seam (2026-09-01 queue relief, app-armed
+        # only when `maintenance_phase_round_robin` is on): the app may
+        # hand the mark-sweep its turn — served past the soft deadline
+        # while the hard-axe guard instant leaves room. Same one-shot
+        # law; unarmed refreshes are untouched.
+        rr_phase = getattr(self, "maintenance_rr_phase", None)
+        rr_until = getattr(self, "maintenance_rr_until_mono", None)
+        if rr_phase is not None or rr_until is not None:
+            self.maintenance_rr_phase = None
+            self.maintenance_rr_until_mono = None
+        phases_served_rr: list[str] = []
 
         def soft_over(phase: str) -> bool:
             """Epoch soft-deadline gate (always-reach-the-save governor,
@@ -7132,6 +7246,10 @@ class Trader:
                     or time.monotonic() < soft_deadline):
                 return False
             soft_hit = True
+            if (rr_phase == phase and rr_until is not None
+                    and time.monotonic() < rr_until):
+                phases_served_rr.append(phase)     # its turn: runs
+                return False
             phases_skipped.append(phase)
             return True
 
@@ -7164,6 +7282,12 @@ class Trader:
             "probe_due": int(getattr(self, "_probe_due_remaining", 0)),
             "decimals_missing": int(decimals_missing),
             "admission_skips": dict(getattr(recorder, "skips", None) or {}),
+            # bag-probe budget counters (knob-gated: the flag-off done
+            # row keeps its exact shape), beside the exit counters below
+            **({"bag_served": int(getattr(self, "_bag_probe_served_n", 0)),
+                "bag_deferred": int(getattr(
+                    self, "_bag_probe_deferred_n", 0))}
+               if self._bag_probe_budget() > 0 else {}),
         }
         self._note_phase("position-exits")
         # least-recently-served order: never-served (new) and starved
@@ -7228,6 +7352,10 @@ class Trader:
             self.last_maintenance_remainder["soft_deadline_hit"] = soft_hit
             self.last_maintenance_remainder["phases_skipped"] = \
                 list(phases_skipped)
+            if rr_phase is not None:
+                # round-robin verdict, only when the app armed a turn
+                self.last_maintenance_remainder["phases_served_rr"] = \
+                    list(phases_served_rr)
 
         # route-stop bookkeeping is per-OPEN-position; drop closed mints so a
         # re-entry starts with a clean strike count

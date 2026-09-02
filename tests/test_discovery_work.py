@@ -517,6 +517,8 @@ def test_health_reports_exact_durable_lifecycle_counters(tmp_path):
         "optional_saturated": True,
         # the refusal above was folded durably by the later mutations
         "refusal_pending": 0,
+        # in-memory second-resolver telemetry (2026-09-01), never durable
+        "second_resolver": {"attempts": 0, "hits": 0, "misses": 0},
         "refusal_totals_durable": True,
         "persistence_dirty": False,
         "persistence_error": "",

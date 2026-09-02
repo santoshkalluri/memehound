@@ -206,6 +206,10 @@ class WalletEvent:
     symbol: str = "?"
     source: str = "chain"
     source_lag_s: float | None = None
+    # event-age gate (1C late events, 2026-09-01): the tracker sets this
+    # when chain age exceeds tracker.max_event_age_s. The event still flows
+    # (holdings bookkeeping stays truthful); the trader refuses to act on it.
+    stale: bool = False
 
     def as_dict(self):
         return asdict(self)

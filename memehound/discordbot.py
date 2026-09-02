@@ -40,6 +40,7 @@ STATE_FILE = "discord-push-state.json"
 EMBED_TITLE = 256
 EMBED_DESC = 4096
 EMBED_FIELD = 1024
+EMBED_MAX_FIELDS = 25           # Discord hard cap per embed
 EMBED_FOOTER = 2048
 EMBED_TOTAL = 6000              # sum of text across all embeds in ONE message
 EMBEDS_PER_MSG = 10
@@ -270,6 +271,35 @@ def embed_alert(row: dict) -> dict | None:
                 "color": COLOR_LOSS,
                 "description": _clip("\n".join(lines), EMBED_DESC),
                 "fields": []}
+    if row.get("kind") == "pulse" and row.get("health"):
+        # pulsecheck soft health stage (run_health_checks): one row per
+        # sweep with failures = finding kinds and detail = kind -> message,
+        # or a single "health-clear" row once every finding is gone.
+        detail = row.get("detail") or {}
+        failures = [str(name) for name in (row.get("failures") or [])]
+        if failures == ["health-clear"]:
+            return {"title": "PULSE — HEALTH CLEARED",
+                    "color": COLOR_WIN,
+                    "description": _clip(str(
+                        detail.get("health-clear") or "cleared"),
+                        EMBED_DESC),
+                    "fields": []}
+        fields = [{"name": _clip(name, EMBED_TITLE),
+                   "value": _clip(str(detail.get(name) or "failed"),
+                                  EMBED_FIELD),
+                   "inline": False}
+                  for name in failures[:EMBED_MAX_FIELDS]]
+        # short line per finding so 25 of them fit the 4096 description;
+        # the full message lives in the field
+        desc = [f"`{name}`: {_clip(str(detail.get(name) or 'failed'), 120)}"
+                for name in failures[:EMBED_MAX_FIELDS]]
+        if len(failures) > EMBED_MAX_FIELDS:
+            desc.append(f"...and {len(failures) - EMBED_MAX_FIELDS} more")
+        desc.append("**soft health probe; alert only, no restart**")
+        return {"title": "PULSE — HEALTH",
+                "color": COLOR_ALERT,
+                "description": _clip("\n".join(desc), EMBED_DESC),
+                "fields": fields}
     if row.get("kind") == "pulse":
         detail = row.get("detail") or {}
         lines = [f"`{name}`: {detail.get(name) or 'failed'}"
