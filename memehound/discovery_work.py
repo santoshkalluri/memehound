@@ -45,6 +45,9 @@ _MAX_ERROR_LENGTH = 512
 _RETRY_BASE_S = 5.0
 _RETRY_MAX_S = 300.0
 _MAX_ATTEMPTS = 8
+# rate-aware second resolver (2026-09-01): in-memory policy counters
+_SECOND_RESOLVER_POLICY_KEYS = (
+    "yielded_backoff", "yielded_bucket", "terminal_404")
 _TOTAL_NAMES = (
     "acked_total",
     "expired_total",
@@ -306,6 +309,8 @@ class DiscoveryWorkStore:
         self._generations: dict[str, int] = {}
         self._totals = {name: 0 for name in _TOTAL_NAMES}
         self._second_resolver = {"attempts": 0, "hits": 0, "misses": 0}
+        # policy counters (yielded_backoff, yielded_bucket, terminal_404)
+        # join the block only once arm_second_resolver_policy() ran
         self._pending_refusals = 0
         self._persistence_dirty = False
         self._persistence_error = ""
@@ -823,6 +828,25 @@ class DiscoveryWorkStore:
         exact key set — surfaced under ``health()["second_resolver"]``."""
         self._second_resolver["attempts"] += 1
         self._second_resolver["hits" if hit else "misses"] += 1
+
+    def arm_second_resolver_policy(self) -> None:
+        """Rate-aware resolver (2026-09-01): the scanner arms the policy
+        counters when the resolver is enabled, so the block carries them
+        from zero. Dark, the block keeps today's three keys exactly."""
+        for name in _SECOND_RESOLVER_POLICY_KEYS:
+            self._second_resolver.setdefault(name, 0)
+
+    def note_second_resolver_policy(self, kind: str) -> None:
+        """Count one rate-policy event: ``yielded_backoff`` (an epoch
+        with eligible claims skipped whole because the Gecko host is in
+        429 backoff or gecko-lists has a failure streak),
+        ``yielded_bucket`` (an epoch that wanted more calls than the
+        sliding-minute bucket allowed) or ``terminal_404`` (a mint Gecko
+        answered 404 for, held out of the resolver for 6h)."""
+        if kind not in _SECOND_RESOLVER_POLICY_KEYS:
+            raise ValueError(f"unknown second-resolver policy event {kind}")
+        self.arm_second_resolver_policy()
+        self._second_resolver[kind] += 1
 
     def health(self, *, now: float) -> dict[str, object]:
         now = self._valid_time(now)

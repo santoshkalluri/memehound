@@ -218,6 +218,14 @@ _gmgn_market_cache: tuple[float, dict[str, dict]] = (0.0, {})
 _gmgn_track_cache: tuple[float, list[dict]] = (0.0, [])
 _gmgn_backoff_until = 0.0
 _gmgn_cli_sem = asyncio.Semaphore(1)
+# GeckoTerminal host backoff (2026-09-01): every Gecko adapter (lists,
+# tape, second resolver) shares one 0.45 rps pacer, and the host throttles
+# this process at ~4-5 attempts per trailing minute (P(429 | 5 attempts in
+# the preceding 60s) = 21%, 24h audit). One 429 on ANY path arms a 60s
+# hold on the monotonic clock; the second resolver yields while it runs.
+# Lists and tape keep their own behaviour — the hold is advisory to them.
+GECKO_RATE_LIMIT_HOLD_S = 60.0
+_gecko_backoff_until = 0.0
 _gmgn_tokens = GMGN_BURST
 _gmgn_budget_at = time.time()
 _gmgn_last_call = 0.0
@@ -242,6 +250,18 @@ async def _communicate_or_kill(proc, timeout: float):
 
 def _gmgn_backoff_active() -> bool:
     return time.time() < _gmgn_backoff_until
+
+
+def _gecko_note_rate_limit() -> None:
+    """HTTP layer callback: one Gecko 429 seen (any path, any attempt)."""
+    global _gecko_backoff_until
+    _gecko_backoff_until = max(
+        _gecko_backoff_until, time.monotonic() + GECKO_RATE_LIMIT_HOLD_S)
+
+
+def gecko_backoff_active(now: float | None = None) -> bool:
+    """Whether the Gecko host is inside its 429 hold (monotonic clock)."""
+    return (time.monotonic() if now is None else now) < _gecko_backoff_until
 
 
 def _gmgn_note_rate_limit(stderr: str) -> None:
@@ -603,7 +623,8 @@ def _gecko_deeper(row: dict, cur: dict | None) -> bool:
 async def gecko_pools_result(kind: str = "new_pools") -> SourceResult:
     """gecko_pools as a typed result: ``value`` holds the parsed pool map;
     the outcome drives the armed source clock."""
-    res = await HTTP.get_json(f"{GECKO}/networks/solana/{kind}?page=1")
+    res = await HTTP.get_json(f"{GECKO}/networks/solana/{kind}?page=1",
+                              on_rate_limit=_gecko_note_rate_limit)
     result = _http_result(f"gecko-{kind}", res, "data")
     out: dict[str, dict] = {}
     for row in result.value or []:
@@ -624,8 +645,18 @@ async def gecko_token_pools_result(mint: str) -> SourceResult:
     the BASE token (a pool that quotes in the mint would price the other
     side), or ``{}`` when Gecko knows no such pool. Same host pacer as the
     list pages (0.45 rps), same classifier, same row reader."""
+    outcome: dict = {}
     res = await HTTP.get_json(
-        f"{GECKO}/networks/solana/tokens/{mint}/pools?page=1")
+        f"{GECKO}/networks/solana/tokens/{mint}/pools?page=1",
+        on_rate_limit=_gecko_note_rate_limit, outcome=outcome)
+    if res is None and outcome.get("kind") == "not_found":
+        # Gecko decided: it knows no such token. A valid EMPTY, tagged so
+        # the resolver can hold the mint out for 6h instead of retrying a
+        # 404 like a transport failure (18 of 32 live calls were 404s).
+        at = time.time()
+        result = SourceResult(SourceOutcome.EMPTY, {}, at, at, "not-found")
+        SOURCE_LEDGER.note("gecko-token-pools", result)
+        return result
     result = _http_result("gecko-token-pools", res, "data")
     best: dict | None = None
     for row in result.value or []:
@@ -645,7 +676,8 @@ async def gecko_pools(kind: str = "new_pools") -> dict[str, dict]:
 async def gecko_trades(pool: str) -> list[dict]:
     """Last ~300 trades for a pool: wallet, side, USD size, SOL-in leg, ts.
     One call feeds the whole tape-forensics fingerprint — no RPC needed."""
-    res = await HTTP.get_json(f"{GECKO}/networks/solana/pools/{pool}/trades")
+    res = await HTTP.get_json(f"{GECKO}/networks/solana/pools/{pool}/trades",
+                              on_rate_limit=_gecko_note_rate_limit)
     out = []
     for row in (res or {}).get("data") or []:
         a = row.get("attributes") or {}

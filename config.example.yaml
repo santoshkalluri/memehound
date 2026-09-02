@@ -888,6 +888,9 @@ pumpportal:                # extra subscriptions on the ONE allowed socket
 #                           # foreign launchpad births. Default off.
 #   second_resolver_enabled: true   # requires inbox_enabled
 #   second_resolver_per_epoch: 5    # Gecko token->pools lookups per epoch
+#   second_resolver_per_min: 2      # resolver calls per sliding minute (RAM
+#                           # bucket); the resolver also yields entirely while
+#                           # Gecko is in 429 backoff or gecko-lists is failing
 #   second_resolver_after_attempts: 2  # Dex empty answers before Gecko
 #   second_resolver_max_tries: 3    # Gecko misses per claim, then defer/expire only
 #                           # ---- stale-pair refresh (2026-09-01): gmgn/v2-

@@ -23,6 +23,7 @@ from .discovery_contract import (
     MarketAuthority,
     MarketObservation,
     MergeResult,
+    SourceOutcome,
     SourceResult,
     source_authority_ceiling,
 )
@@ -57,6 +58,15 @@ PAIR_RESOLUTION_TIMEOUT_S = 45.0
 # second resolver (2026-09-01): one GeckoTerminal token->pools lookup per
 # claim; per_epoch x this + the Dex batch must stay inside the 120s epoch
 SECOND_RESOLVER_TIMEOUT_S = 10.0
+# rate-aware second resolver (2026-09-01 21:47-22:05 arming starved
+# gecko-lists on the shared 0.45 rps host pacer): resolver calls are
+# bucketed per sliding minute, the resolver yields whole while the host is
+# in 429 backoff or gecko-lists is failing, and a Gecko 404 holds the mint
+# out for 6h (RAM map, bounded). Nothing here touches the flag-off path.
+SECOND_RESOLVER_WINDOW_S = 60.0
+SECOND_RESOLVER_404_HOLD_S = 6 * 3600.0
+SECOND_RESOLVER_404_MAX = 5000
+GECKO_LISTS_SOURCE = "gecko-lists"
 FIRST_SEEN_FILE = "first_seen.json"
 GRAD_FILE = "graduations.json"
 GRAD_KEEP_S = 48 * 3600   # a 30-min fresh gate never needs week-old stamps
@@ -584,6 +594,32 @@ def cycle_decision(tok, cfg) -> tuple[str, tuple]:
     return "reject", tuple(score_reasons(tok, cfg))
 
 
+class _SlidingMinuteBucket:
+    """At most ``per_min`` takes in ANY trailing ``window_s`` seconds. A
+    refill bucket that starts full would let 2 x per_min through in the
+    first minute (full burst, then a full refill); the sliding window is
+    the rate Gecko's own limiter measures. RAM only: a restart starts
+    empty of history, which is also what the host sees."""
+
+    __slots__ = ("per_min", "window_s", "_taken")
+
+    def __init__(self, per_min: int, window_s: float = 60.0):
+        self.per_min = max(0, int(per_min))
+        self.window_s = float(window_s)
+        self._taken: deque = deque()
+
+    def available(self, now: float) -> int:
+        while self._taken and now - self._taken[0] >= self.window_s:
+            self._taken.popleft()
+        return max(0, self.per_min - len(self._taken))
+
+    def take(self, now: float) -> bool:
+        if self.available(now) <= 0:
+            return False
+        self._taken.append(now)
+        return True
+
+
 class Scanner:
     def __init__(self, cfg, rpc: Rpc, audit=None):
         self.cfg = cfg
@@ -684,6 +720,12 @@ class Scanner:
         self.second_resolver_max_tries = max(1, int(getattr(
             dcfg, "second_resolver_max_tries", 3) or 1))
         self._second_resolver_tries: dict[str, int] = {}   # in-memory
+        self.second_resolver_per_min = max(0, int(getattr(
+            dcfg, "second_resolver_per_min", 2) or 0))
+        self._second_resolver_bucket = _SlidingMinuteBucket(
+            self.second_resolver_per_min, SECOND_RESOLVER_WINDOW_S)
+        # mint -> monotonic time of Gecko's 404; insertion order == age
+        self._second_resolver_404: dict[str, float] = {}
         self.refresh_stale_pairs = (self.inbox_enabled and getattr(
             dcfg, "refresh_stale_pairs", False) is True)
         self.refresh_stale_per_epoch = max(0, int(getattr(
@@ -721,6 +763,8 @@ class Scanner:
                     getattr(dcfg, "retry_cap_s", 300.0) or 300.0),
                 receipt_clock=time.time,
             )
+            if self.second_resolver_enabled:
+                self.discovery_work.arm_second_resolver_policy()
             for work in self.discovery_work.snapshot().values():
                 if work.parked:
                     continue            # parked rows never counted (FIX-5)
@@ -1552,25 +1596,58 @@ class Scanner:
         nomination first, ``second_resolver_max_tries`` misses per claim.
         A hit is an ordinary anchored examination through
         ``_examine_pending_row`` (same ack law); a miss leaves the staged
-        ``empty-market-row`` defer exactly as the Dex pass wrote it."""
+        ``empty-market-row`` defer exactly as the Dex pass wrote it.
+
+        Rate-aware (2026-09-01): resolver calls come out of a sliding-
+        minute bucket (``second_resolver_per_min``); the whole epoch
+        yields while the Gecko host is in 429 backoff or the scanner's own
+        source schedule shows gecko-lists failing; a Gecko 404 holds the
+        mint out for ``SECOND_RESOLVER_404_HOLD_S``. Only transport/429/
+        5xx failures and empties are retried up to ``max_tries``."""
         for mint in [m for m in self._second_resolver_tries
                      if self.discovery_work.get(m) is None]:
             del self._second_resolver_tries[mint]   # claim left the inbox
+        monotonic_now = self._discovery_now()
+        self._prune_second_resolver_404(monotonic_now)
         eligible = []
         for work in snapshot:
             if work.mint not in defer_errors:
                 continue
             if work.attempts + 1 < self.second_resolver_after_attempts:
                 continue          # attempts counts failures BEFORE this one
+            if work.mint in self._second_resolver_404:
+                continue          # Gecko said 404 within the hold
             tries = self._second_resolver_tries.get(work.mint, 0)
             if tries >= self.second_resolver_max_tries:
                 continue
             eligible.append((tries, work.first_received_at, work.mint, work))
+        if not eligible:
+            return
         eligible.sort(key=lambda item: item[:3])
-        for tries, _at, mint, work in eligible[:self.second_resolver_per_epoch]:
+        wanted = eligible[:self.second_resolver_per_epoch]
+        yield_reason = self._second_resolver_yield_reason(monotonic_now)
+        if yield_reason:
+            self.discovery_work.note_second_resolver_policy("yielded_backoff")
+            self.audit.write(
+                "radar", "second-resolve", decision="yield",
+                reason=yield_reason,
+                evidence={"eligible": len(eligible), "wanted": len(wanted)})
+            return
+        for tries, _at, mint, work in wanted:
+            if not self._second_resolver_bucket.take(self._discovery_now()):
+                self.discovery_work.note_second_resolver_policy(
+                    "yielded_bucket")
+                self.audit.write(
+                    "radar", "second-resolve", decision="yield",
+                    reason="bucket",
+                    evidence={"eligible": len(eligible),
+                              "wanted": len(wanted),
+                              "per_min": self.second_resolver_per_min})
+                break
             self._second_resolver_tries[mint] = tries + 1
             fields: dict = {}
             error = ""
+            not_found = False
             try:
                 answer = await asyncio.wait_for(
                     S.gecko_token_pools_result(mint),
@@ -1579,6 +1656,12 @@ class Scanner:
                     raise ValueError("pool resolver returned a non-result")
                 if type(answer.value) is dict:
                     fields = answer.value
+                not_found = (answer.outcome is SourceOutcome.EMPTY
+                             and answer.error_code == "not-found")
+                if not answer.ok:
+                    # transient/invalid/rejected: the provider never
+                    # decided — audit it as a failure, not as an empty
+                    error = (answer.error_code or answer.outcome.value)[:160]
             except asyncio.CancelledError:
                 raise
             except asyncio.TimeoutError:
@@ -1598,11 +1681,18 @@ class Scanner:
                                        1)}
             if error:
                 evidence["error"] = error
+            if not_found and not hit:
+                self._note_second_resolver_404(mint,
+                                               now=self._discovery_now())
+                self.discovery_work.note_second_resolver_policy(
+                    "terminal_404")
+                evidence["hold_s"] = SECOND_RESOLVER_404_HOLD_S
             self.audit.write(
                 "radar", "second-resolve", mint=mint,
                 decision="hit" if hit else "miss",
                 reason=("gecko-hit" if hit else
-                        "gecko-failure" if error else "gecko-empty"),
+                        "gecko-failure" if error else
+                        "gecko-not-found" if not_found else "gecko-empty"),
                 evidence=evidence)
             if not hit:
                 continue          # the staged defer stands: normal path
@@ -1615,6 +1705,36 @@ class Scanner:
                 work, current, observation, received_at,
                 examined=examined, changed=changed,
                 settle_rows=settle_rows, ack_rows=ack_rows)
+
+    def _second_resolver_yield_reason(self, now: float) -> str:
+        """Why the resolver must not touch Gecko this epoch, or ''."""
+        if S.gecko_backoff_active(now):
+            return "gecko-backoff"
+        schedule = self._source_schedule
+        if schedule is not None:
+            clock = schedule.clocks.get(GECKO_LISTS_SOURCE)
+            if clock is not None and clock.failures >= 1:
+                return "gecko-lists-failing"
+        return ""
+
+    def _note_second_resolver_404(self, mint: str, *, now: float) -> None:
+        """Hold ``mint`` out of the resolver for the 404 window. The map
+        is insertion-ordered by time (a repeat moves the entry to the
+        young end) and bounded: past ``SECOND_RESOLVER_404_MAX`` the
+        oldest holds are dropped, never the newest."""
+        held = self._second_resolver_404
+        held.pop(mint, None)
+        held[mint] = now
+        while len(held) > SECOND_RESOLVER_404_MAX:
+            del held[next(iter(held))]
+
+    def _prune_second_resolver_404(self, now: float) -> None:
+        held = self._second_resolver_404
+        while held:
+            mint, at = next(iter(held.items()))
+            if now - at < SECOND_RESOLVER_404_HOLD_S:
+                break
+            del held[mint]
 
     async def _refresh_stale_pairs(self, now: float,
                                    result: IncrementalResult, *,

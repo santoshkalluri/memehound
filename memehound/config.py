@@ -1043,6 +1043,11 @@ DEFAULTS = {
         "second_resolver_per_epoch": 5,    # GeckoTerminal token->pools
                                 # lookups per incremental epoch, oldest
                                 # nomination first (0.45 rps host pacer)
+        "second_resolver_per_min": 2,      # rate-aware (2026-09-01 21:47
+                                # arming starved gecko-lists): resolver
+                                # calls per sliding minute, RAM bucket;
+                                # measured Gecko tolerance ~4-5 calls/min
+                                # for the WHOLE host, lists+tape included
         "second_resolver_after_attempts": 2,  # Dex empty-market-row
                                 # failures before Gecko is asked
         "second_resolver_max_tries": 3,    # Gecko misses per claim before

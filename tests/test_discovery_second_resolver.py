@@ -63,6 +63,11 @@ def empty():
     return SourceResult(SourceOutcome.EMPTY, {}, 100.0, 100.0)
 
 
+# rate-aware resolver (2026-09-01): the armed block carries three more
+# counters from zero; the dark block keeps the three keys exactly
+ZERO_POLICY = {"yielded_backoff": 0, "yielded_bucket": 0, "terminal_404": 0}
+
+
 @pytest.fixture
 def armed_cfg(cfg):
     cfg._d["discovery"]["inbox_enabled"] = True
@@ -91,8 +96,11 @@ def offline_scanner(cfg, monkeypatch, pairs, gecko, audit=None):
     monkeypatch.setattr(scanner_module.S, "gmgn_market_tokens", empty_dict)
     monkeypatch.setattr(scanner_module.S, "dex_token_pairs", pairs)
     monkeypatch.setattr(scanner_module.S, "gecko_token_pools_result", gecko)
+    monkeypatch.setattr(scanner_module.S, "gecko_backoff_active",
+                        lambda now=None: False)
     scanner = Scanner(cfg, rpc=object(), audit=audit or AuditSpy())
     scanner._test_clock = clock
+    scanner._discovery_now = lambda: clock["now"]
     return scanner
 
 
@@ -167,7 +175,7 @@ def test_claim_failing_dex_twice_is_offered_to_gecko_once_and_acks(
     assert [row["reason"] for row in resolves] == ["gecko-hit"]
     health = scanner.discovery_work.health(now=200.0)
     assert health["second_resolver"] == {
-        "attempts": 1, "hits": 1, "misses": 0}
+        "attempts": 1, "hits": 1, "misses": 0, **ZERO_POLICY}
 
 
 def test_gecko_empty_keeps_the_normal_defer_path(armed_cfg, monkeypatch):
@@ -192,7 +200,7 @@ def test_gecko_empty_keeps_the_normal_defer_path(armed_cfg, monkeypatch):
     assert mint not in scanner.tokens          # no market row, no token
     health = scanner.discovery_work.health(now=200.0)
     assert health["second_resolver"] == {
-        "attempts": 1, "hits": 0, "misses": 1}
+        "attempts": 1, "hits": 0, "misses": 1, **ZERO_POLICY}
 
 
 def test_identity_only_gecko_row_never_acks(armed_cfg, monkeypatch):
@@ -240,7 +248,7 @@ def test_gecko_failure_is_a_miss_that_defers(armed_cfg, monkeypatch,
     assert scanner.discovery_work.get(mint).attempts == 2
     health = scanner.discovery_work.health(now=200.0)
     assert health["second_resolver"] == {
-        "attempts": 1, "hits": 0, "misses": 1}
+        "attempts": 1, "hits": 0, "misses": 1, **ZERO_POLICY}
     reasons = [row["reason"] for row in audit.rows
                if row["action"] == "second-resolve"]
     assert reasons == ["gecko-failure"]
@@ -252,7 +260,10 @@ def test_per_epoch_bound_holds_under_fifty_pending_oldest_first(
         armed_cfg, monkeypatch):
     """50 claims all past the attempt threshold: exactly
     ``second_resolver_per_epoch`` Gecko calls per epoch, the oldest
-    nominations first; the remaining claims defer as before."""
+    nominations first; the remaining claims defer as before. The
+    per-minute bucket (2026-09-01) is opened wide here so this test
+    keeps measuring the per-epoch bound alone."""
+    armed_cfg._d["discovery"]["second_resolver_per_min"] = 1000
     pairs, _requested = _dex_empty()
     gecko, calls = _gecko(lambda _m: empty())
     scanner = offline_scanner(armed_cfg, monkeypatch, pairs, gecko)
@@ -269,7 +280,7 @@ def test_per_epoch_bound_holds_under_fifty_pending_oldest_first(
     assert len(result.deferred) == 50
     health = scanner.discovery_work.health(now=300.0)
     assert health["second_resolver"] == {
-        "attempts": 5, "hits": 0, "misses": 5}
+        "attempts": 5, "hits": 0, "misses": 5, **ZERO_POLICY}
     # next epoch: the five already tried rotate behind the untried
     epoch(scanner, 400.0, 100)
     assert calls[5:] == mints[5:10]
@@ -348,6 +359,7 @@ def test_defaults_are_dark(cfg):
     assert dcfg.second_resolver_per_epoch == 5
     assert dcfg.second_resolver_after_attempts == 2
     assert dcfg.second_resolver_max_tries == 3
+    assert dcfg.second_resolver_per_min == 2
 
 
 # ------------------------------------------------------- sources adapter ---
