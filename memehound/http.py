@@ -33,8 +33,25 @@ FAST_FAIL_429 = {
     "api.mainnet-beta.solana.com": 2.5,
     "lite-api.jup.ag": 1.0,
     "api.jup.ag": 1.0,
-    "api.geckoterminal.com": 0.5,
+    "api.geckoterminal.com": 0.5,       # unreachable while Gecko is in
+                                       # RATE_LIMIT_SINGLE_TRY_HOSTS; kept
+                                       # as the fallback policy
 }
+
+# hosts whose 429 means "this process is over its trailing-minute budget".
+# A retry inside the same logical call is one more physical attempt in the
+# minute that is already over budget, so it mostly 429s again and makes the
+# next minute worse. Measured 2026-09-03 (6h, events stage='api'): Gecko
+# tolerates ~5 attempts/min; 824 of 3,868 physical attempts were in-call
+# retries fired 2.2s (the pacer interval) after a 429 on the same url, 695
+# of them 429 again, 128 recovered. Fast-fail above only breaks when
+# Retry-After > cap; Gecko's header is <= 0.5s, so the sleep+retry branch
+# ran. For these hosts one 429 ends the logical call at once: no sleep, no
+# second attempt, typed `rate_limited` outcome. A numeric Retry-After is fed
+# into the host pacer so EVERY caller waits it out; the 60s host hold armed
+# through `on_rate_limit` (sources._gecko_note_rate_limit) is the backstop
+# when the header is absent or unparsable. 5xx/transport keep their retries.
+RATE_LIMIT_SINGLE_TRY_HOSTS = {"api.geckoterminal.com"}
 
 # Jupiter (and most DEX aggregators) answer a genuine "this token cannot be
 # swapped" with HTTP 400 + one of these errorCodes. That is a DEFINITIVE
@@ -64,6 +81,21 @@ class _Pacer:
             self.next_at = max(now, self.next_at) + self.interval
         if delay > 0:
             await asyncio.sleep(delay)
+
+    def hold(self, seconds: float) -> None:
+        """Push the next slot out to at least `seconds` from now (server
+        Retry-After): every caller on this host waits, not just the one
+        that saw the 429. Never pulls an already later slot earlier."""
+        self.next_at = max(self.next_at, time.monotonic() + seconds)
+
+
+def _retry_after_seconds(value) -> float | None:
+    """Retry-After as seconds, or None when absent / an HTTP-date / junk."""
+    try:
+        secs = float(value)
+    except (TypeError, ValueError):
+        return None
+    return secs if secs >= 0 else None
 
 
 class Http:
@@ -132,6 +164,13 @@ class Http:
                     if outcome is not None:
                         outcome["kind"] = "rate_limited"
                         outcome["status"] = 429
+                    if host in RATE_LIMIT_SINGLE_TRY_HOSTS:
+                        # one physical attempt per logical call; the host
+                        # hold (on_rate_limit) and the pacer carry the wait
+                        ra = _retry_after_seconds(r.headers.get("retry-after"))
+                        if ra is not None:
+                            self._pacer(url).hold(ra)
+                        break
                     cap = FAST_FAIL_429.get(host, 20.0)
                     retry = float(r.headers.get("retry-after") or 2 ** attempt)
                     if retry > cap and host in FAST_FAIL_429:
