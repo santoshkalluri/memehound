@@ -63,6 +63,15 @@ NO_ROUTE_ERROR_CODES = {
     "TOKEN_NOT_TRADABLE",
     "COULD_NOT_FIND_ANY_ROUTE",
     "NO_ROUTES_FOUND",
+    # Jupiter cannot derive a minimum-out for the sale: the route returns
+    # nothing to threshold. Measured 2026-09-03 (events stage='api', 72h):
+    # 12 mints answered it on 917 quote attempts and NOT ONE of the 12
+    # ever returned an ok quote afterwards (5 had quoted ok earlier in the
+    # window and then died into this code). Untyped it was the immortal
+    # class — three live positions pending on it at 612 / 369 / 23
+    # attempts. The exit ladder still steps down four rungs and checks the
+    # SOL->USDC control before any $0 booking.
+    "CANNOT_COMPUTE_OTHER_AMOUNT_THRESHOLD",
 }
 
 

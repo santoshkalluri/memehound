@@ -184,6 +184,18 @@ HOLD_EXEMPT_REASONS = {"rug-risk", "liquidity-rug", "warden-rug",
 # warden-rug and rug-risk exits were keeping 12% bags of rugging coins).
 RUG_EXIT_REASONS = frozenset({"rug-risk", "liquidity-rug", "warden-rug",
                               "dead-token", "dev-sold", "route-stop"})
+# MAX-AGE sweep (owner rule 2026-09-03: max hold 20 days). Age closes keep
+# no bag: the point is to clear the seat, not to trail a remainder of a
+# coin that sat for three weeks.
+MAX_AGE_EXIT_REASONS = frozenset({"max-age", "max-age-unquotable"})
+# A pending paper exit may only be RETIRED as unquotable when every attempt
+# was Jupiter's failure to answer (typed by http.py / _paper_exit_quote).
+# Our own failures (intent fsync, bag eviction) are not the coin's.
+UNQUOTABLE_PENDING_DETAILS = frozenset({
+    "client_error", "transport", "rate_limited", "server_error",
+    "bad_json", "not_found", "quote-unavailable",
+    "control-unhealthy-or-invalid"})
+UNQUOTABLE_PRICE_SRC = "unquotable"
 
 # LIVE full-close partial fills: a remainder below this share of the
 # pre-sell stack is dust rounding and closes as before; above it, the
@@ -3707,6 +3719,7 @@ class Trader:
                           fraction: float) -> tuple[float, str] | None:
         """Choose a retained bag without mutating the position."""
         if (fraction < 1.0 or why in RUG_EXIT_REASONS
+                or why in MAX_AGE_EXIT_REASONS
                 or pos.mint in self.micro_bags or pos.qty <= 0):
             return None
         ecfg = self.cfg.exits
@@ -5048,7 +5061,8 @@ class Trader:
     async def close(self, mint: str, price: float | None, why: str,
                     sol_price: float, fraction: float = 1.0,
                     force: bool = False, price_src: str = "",
-                    _pending_retry: bool = False) -> bool:
+                    _pending_retry: bool = False,
+                    _unquotable_retirement: bool = False) -> bool:
         try:
             fraction = float(fraction)
         except (TypeError, ValueError, OverflowError):
@@ -5089,15 +5103,17 @@ class Trader:
             return False
         self._inflight.add(mint)
         try:
-            return await self._close(mint, price, why, sol_price, fraction,
-                                     force, price_src)
+            return await self._close(
+                mint, price, why, sol_price, fraction, force, price_src,
+                _unquotable_retirement=_unquotable_retirement)
         finally:
             self._inflight.discard(mint)
 
     async def _close(self, mint: str, price: float | None, why: str,
                      sol_price: float, fraction: float = 1.0,
                      force: bool = False, price_src: str = "",
-                     _recovery_operation: dict | None = None) -> bool:
+                     _recovery_operation: dict | None = None,
+                     _unquotable_retirement: bool = False) -> bool:
         pos = self.positions.get(mint)
         if not pos:
             return False
@@ -5205,10 +5221,18 @@ class Trader:
                     paper_remaining_raw = paper_pre_raw - paper_sold_raw
                 sold_qty = (paper_sold_raw / (10 ** decimals)
                             if paper_sold_raw > 0 else 0.0)
-                paper_exit = await self._paper_exit_quote(
-                    mint, sold_qty, decimals, sol_price,
-                    requested_raw=paper_sold_raw,
-                    trigger_price=trigger_price)
+                if _unquotable_retirement:
+                    # max-age RETIREMENT: no quote is asked — the pending
+                    # already proved Jupiter would not answer for
+                    # unquotable_after_h and the sweep's control quote
+                    # proved Jupiter is up. The stack is written off.
+                    paper_exit = self._unquotable_retirement_quote(
+                        paper_sold_raw, decimals, pos.evidence)
+                else:
+                    paper_exit = await self._paper_exit_quote(
+                        mint, sold_qty, decimals, sol_price,
+                        requested_raw=paper_sold_raw,
+                        trigger_price=trigger_price)
                 if (paper_exit.kind is PaperExitKind.QUOTE
                         and paper_exit.requested_raw != paper_sold_raw):
                     # Jupiter proved a smaller rung. Sell exactly that rung and
@@ -5561,6 +5585,9 @@ class Trader:
                     "jupiter-exact-quote"
                     if paper_exit is not None
                     and paper_exit.kind is PaperExitKind.QUOTE
+                    else UNQUOTABLE_PRICE_SRC
+                    if paper_exit is not None
+                    and paper_exit.reason == UNQUOTABLE_PRICE_SRC
                     else "jupiter-verified-no-route"
                     if paper_exit is not None else price_src)}
                    if (paper_exit is not None or price_src) else {}),
@@ -6825,6 +6852,281 @@ class Trader:
             return 0.0
         return budget_s
 
+    # ------------------------------------------------------ max-age sweep
+    # Owner rule 2026-09-03: "max hold time is 20 days — no reason in having
+    # dead bags more than 40 days". The ladder's max-hold rung only runs on
+    # a FRESH mark, so a coin with no price (14 of 40 on 09-03) or a frozen
+    # one (19 of 40) never reaches a clock exit; and a paper exit pending on
+    # a Jupiter answer we could not type was retried forever (612 attempts
+    # on one mint) while blocking every other close on it. This sweep runs
+    # once per maintenance epoch, oldest first, through the normal paper
+    # exit truth, bounded per epoch so Jupiter is not flooded. Dark unless
+    # exits.max_age_days / bag_max_age_days is set.
+
+    def _max_age_rules(self) -> tuple[float, float, int, float]:
+        """(position cap s, bag cap s, per-epoch bound, unquotable s).
+        0 = off for each cap; garbage / negative / non-finite = off."""
+        e = self.cfg.exits
+
+        def _secs(name: str, scale: float) -> float:
+            try:
+                value = float(getattr(e, name, 0) or 0)
+            except (TypeError, ValueError):
+                return 0.0
+            return value * scale if (math.isfinite(value)
+                                     and value > 0) else 0.0
+
+        try:
+            per_epoch = int(getattr(e, "max_age_per_epoch", 5))
+        except (TypeError, ValueError):
+            per_epoch = 5
+        return (_secs("max_age_days", 86400.0),
+                _secs("bag_max_age_days", 86400.0),
+                max(0, per_epoch),
+                _secs("unquotable_after_h", 3600.0))
+
+    def _max_age_armed(self) -> bool:
+        pos_s, bag_s, _n, _u = self._max_age_rules()
+        return pos_s > 0 or bag_s > 0
+
+    def _max_age_candidates(self, now: float) -> list[tuple[str, str, float]]:
+        """(kind, mint, age_s) for every holding past its cap: positions
+        first (they hold seats), then bags, each oldest first. A bag's age
+        runs from the moment it was kept (`t`), the only clock it has."""
+        pos_s, bag_s, _n, _u = self._max_age_rules()
+        positions: list[tuple[float, str]] = []
+        bags: list[tuple[float, str]] = []
+        if pos_s > 0:
+            for mint, pos in self.positions.items():
+                try:
+                    age = now - float(pos.opened or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if age > pos_s:
+                    positions.append((age, mint))
+        if bag_s > 0:
+            for mint, b in self.micro_bags.items():
+                try:
+                    kept = float(b.get("t") or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if kept > 0 and now - kept > bag_s:
+                    bags.append((now - kept, mint))
+        positions.sort(reverse=True)
+        bags.sort(reverse=True)
+        return ([("position", m, a) for a, m in positions]
+                + [("bag", m, a) for a, m in bags])
+
+    def _max_age_skipped_counts(self, now: float) -> dict:
+        """The phase was shed by the epoch soft deadline: nothing served,
+        every eligible holding reported as deferred to next epoch."""
+        return {"age_served": 0,
+                "age_deferred": len(self._max_age_candidates(now)),
+                "age_unquotable": 0, "age_pending": 0}
+
+    @staticmethod
+    def _pending_unquotable(pending: dict, now: float,
+                            unquotable_s: float) -> bool:
+        """Has this pending exit sat on JUPITER-side UNKNOWN answers
+        (client_error / transport / 429 / 5xx — typed by http.py and
+        `_paper_exit_quote`) for longer than the knob? A surviving pending
+        record has never seen a quote or a no-route (either would have
+        booked and removed it), so its last outcome speaks for all of
+        them. Our own failures (intent fsync, bag eviction) never count."""
+        if unquotable_s <= 0 or not isinstance(pending, dict):
+            return False
+        if str(pending.get("outcome") or "") != PaperExitKind.UNKNOWN.value:
+            return False
+        detail = str(pending.get("detail") or "")
+        if (detail not in UNQUOTABLE_PENDING_DETAILS
+                and not detail.startswith("quote-exception:")):
+            return False
+        try:
+            first_at = float(pending.get("first_at") or 0.0)
+        except (TypeError, ValueError):
+            return False
+        return first_at > 0 and now - first_at > unquotable_s
+
+    async def _max_age_control_healthy(self) -> bool:
+        """One strict SOL->USDC quote, the same control `_paper_exit_quote`
+        uses before a $0 booking: Jupiter is up and pricing the most liquid
+        pair RIGHT NOW. Under maintenance admission; a timeout, an
+        exception or a malformed answer is 'not proven', never 'healthy'
+        — a Jupiter outage is not a dead coin."""
+        control_raw = 10 ** 9
+        outcome: dict = {}
+        try:
+            admitted, control = await self._admit(S.jup_quote(
+                SOL_MINT, USDC_MINT, control_raw,
+                self.cfg.copy.slippage_bps, lane=DEVELOPER,
+                priority="actual_trade", outcome=outcome))
+        except Exception:
+            return False
+        if not admitted or not isinstance(control, dict):
+            return False
+        return (_strict_positive_u64(control.get("inAmount")) == control_raw
+                and _strict_positive_u64(control.get("outAmount"))
+                is not None)
+
+    @staticmethod
+    def _unquotable_retirement_quote(raw: int, decimals: int,
+                                     holder: dict) -> PaperExitQuote:
+        """The exit truth of a RETIREMENT: no sale, no fee, the whole stack
+        written off at $0. Nothing was quoted for it — the row says so
+        (`price_src` "unquotable") and carries the pending it retires."""
+        pending = (holder.get("paper_exit_pending")
+                   if isinstance(holder, dict) else None)
+        pending = dict(pending) if isinstance(pending, dict) else {}
+        return PaperExitQuote(
+            PaperExitKind.NO_ROUTE, requested_raw=raw,
+            sold_qty=raw / (10 ** decimals), reason=UNQUOTABLE_PRICE_SRC,
+            evidence={"source": "max-age-unquotable",
+                      "quoted_at": round(time.time(), 3),
+                      "requested_raw": raw, "decimals": decimals,
+                      "proof": "pending-unknown-beyond-unquotable_after_h-"
+                               "control-ok",
+                      "pending_reason": str(pending.get("reason") or ""),
+                      "pending_outcome": str(pending.get("outcome") or ""),
+                      "pending_detail": str(pending.get("detail") or ""),
+                      "pending_attempts": pending.get("attempts"),
+                      "pending_first_at": pending.get("first_at")})
+
+    def _max_age_hold_audit(self, mint: str, pos: Position, age_s: float,
+                            why: str) -> None:
+        """Decision (2026-09-03): max-age IGNORES operator HOLD. HOLD
+        exists so a judgment exit stands down on a coin the operator
+        believes in; the owner's age rule is about seats held by coins
+        nobody can price, and it is absolute. Written down, never silent."""
+        self.audit.write(
+            "trade", "max-age-hold-overridden", mint=mint,
+            symbol=pos.symbol, decision="close", reason=why,
+            evidence={"hold": True, "age_d": round(age_s / 86400.0, 2),
+                      "policy": "owner rule 2026-09-03: max hold 20 days; "
+                                "max-age ignores operator HOLD"})
+
+    async def _retire_unquotable(self, kind: str, mint: str, pending: dict,
+                                 sol_price: float, age_s: float) -> bool:
+        """Write one immortal holding off the book. Books a TOTAL LOSS on a
+        coin Jupiter would not price for unquotable_after_h while pricing
+        SOL->USDC fine — the honest value of a stack nobody will buy."""
+        if kind == "position":
+            pos = self.positions.get(mint)
+            if pos is None:
+                return False
+            why, symbol = "max-age-unquotable", pos.symbol
+            if getattr(pos, "hold", False):
+                self._max_age_hold_audit(mint, pos, age_s, why)
+            admitted, booked = await self._admit(self.close(
+                mint, 0.0, why, sol_price, 1.0, force=True,
+                price_src=UNQUOTABLE_PRICE_SRC, _pending_retry=True,
+                _unquotable_retirement=True))
+        else:
+            b = self.micro_bags.get(mint)
+            if b is None:
+                return False
+            why, symbol = "micro-bag-unquotable", str(b.get("symbol") or "")
+            admitted, booked = await self._admit(self.close_micro_bag_fraction(
+                mint, 0.0, why, 1.0, sol_price=sol_price,
+                _pending_retry=True, _unquotable_retirement=True))
+        if not (admitted and booked):
+            return False
+        try:
+            first_at = float(pending.get("first_at") or 0.0)
+        except (TypeError, ValueError):
+            first_at = 0.0
+        self.log(f"🪦 {symbol} retired unquotable — {why}: Jupiter answered "
+                 f"{pending.get('detail')} x{pending.get('attempts')} "
+                 f"since {time.strftime('%m-%d %H:%M', time.localtime(first_at)) if first_at else '?'}"
+                 f" ({pending.get('reason')}); written off at $0")
+        self.audit.write(
+            "trade", "max-age-unquotable", mint=mint, symbol=symbol,
+            decision="retire", reason=why,
+            evidence={"attempts": pending.get("attempts"),
+                      "last_error": str(pending.get("detail") or ""),
+                      "last_outcome": str(pending.get("outcome") or ""),
+                      "pending_reason": str(pending.get("reason") or ""),
+                      "pending_age_h": (round((time.time() - first_at)
+                                              / 3600.0, 1)
+                                        if first_at else None),
+                      "age_d": round(age_s / 86400.0, 2),
+                      "control": "sol-usdc-quote-ok",
+                      "note": "total loss booked on a coin Jupiter cannot "
+                              "price; the seat is cleared"})
+        return True
+
+    async def _max_age_sweep(self, sol_price: float, now: float,
+                             soft_deadline: float | None) -> dict:
+        """One epoch of age closes. Returns the remainder counters:
+        age_served (closes attempted through the paper exit truth, booked
+        or deferred to a pending), age_unquotable (retirements booked),
+        age_pending (a pending of equal/higher urgency owns the mint —
+        its own retry path runs it, no quote spent here), age_deferred
+        (eligible but not touched: per-epoch bound, in-flight, soft
+        deadline, or control quote unhealthy).
+
+        Every touched holding costs one slot of `max_age_per_epoch`; the
+        control quote for retirements is asked at most once per epoch."""
+        _pos_s, _bag_s, per_epoch, unquotable_s = self._max_age_rules()
+        counts = {"age_served": 0, "age_deferred": 0,
+                  "age_unquotable": 0, "age_pending": 0}
+        control_ok: bool | None = None
+        slots = per_epoch
+        for kind, mint, age_s in self._max_age_candidates(now):
+            if (slots <= 0 or mint in self._inflight
+                    or (soft_deadline is not None
+                        and time.monotonic() >= soft_deadline)):
+                counts["age_deferred"] += 1
+                continue
+            if kind == "position":
+                pos = self.positions.get(mint)
+                if pos is None:
+                    continue
+                if not isinstance(pos.evidence, dict):
+                    pos.evidence = {}
+                holder, why = pos.evidence, "max-age"
+            else:
+                b = self.micro_bags.get(mint)
+                if b is None:
+                    continue
+                holder, why = b, "micro-bag-max-age"
+            pending = holder.get("paper_exit_pending")
+            if isinstance(pending, dict):
+                if self._pending_unquotable(pending, now, unquotable_s):
+                    if control_ok is None:
+                        self._note_phase(label="max-age-control")
+                        control_ok = await self._max_age_control_healthy()
+                    if not control_ok:
+                        counts["age_deferred"] += 1   # outage != dead coin
+                        continue
+                    slots -= 1
+                    self._note_phase(label=f"max-age-retire:{mint[:8]}")
+                    if await self._retire_unquotable(
+                            kind, mint, pending, sol_price, age_s):
+                        counts["age_unquotable"] += 1
+                    else:
+                        counts["age_deferred"] += 1
+                    continue
+                if not _paper_exit_supersedes(pending, why, 1.0):
+                    counts["age_pending"] += 1       # its own retry owns it
+                    continue
+            slots -= 1
+            counts["age_served"] += 1
+            self._note_phase(label=f"max-age:{mint[:8]}")
+            if kind == "position":
+                if getattr(pos, "hold", False):
+                    self._max_age_hold_audit(mint, pos, age_s, why)
+                # the trigger is display context only: the close re-prices
+                # from an exact quote; never invent a mark here
+                last = pos.path[-1][1] if pos.path else 0.0
+                await self._admit(self.close(
+                    mint, float(last or 0.0), why, sol_price, 1.0,
+                    force=True, price_src="path-print" if last else ""))
+            else:
+                await self._admit(self.close_micro_bag_fraction(
+                    mint, float(b.get("last_px") or 0.0), why, 1.0,
+                    sol_price=sol_price))
+        return counts
+
     async def _admit(self, coro):
         """Maintenance-context bounded admission (no-op elsewhere)."""
         from .maintenance import admit_maintenance
@@ -6960,7 +7262,8 @@ class Trader:
     async def close_micro_bag_fraction(
             self, mint: str, px: float, why: str, fraction: float, *,
             sol_price: float,
-            _pending_retry: bool = False) -> bool:
+            _pending_retry: bool = False,
+            _unquotable_retirement: bool = False) -> bool:
         """Serialize every bag sale from lookup through durable mutation."""
         bag = self.micro_bags.get(mint)
         if (isinstance(bag, dict)
@@ -6974,13 +7277,14 @@ class Trader:
         self._inflight.add(mint)
         try:
             return await self._close_micro_bag_fraction(
-                mint, px, why, fraction, sol_price=sol_price)
+                mint, px, why, fraction, sol_price=sol_price,
+                _unquotable_retirement=_unquotable_retirement)
         finally:
             self._inflight.discard(mint)
 
     async def _close_micro_bag_fraction(
             self, mint: str, px: float, why: str, fraction: float, *,
-            sol_price: float) -> bool:
+            sol_price: float, _unquotable_retirement: bool = False) -> bool:
         """Book a manual or automatic sale of a riding bag.
 
         `fraction` is of the quantity held immediately before this sale. A
@@ -7024,9 +7328,13 @@ class Trader:
         sold_raw = (pre_raw if fraction >= 1.0 else
                     int(Decimal(pre_raw) * Decimal(str(fraction))))
         sold_qty = sold_raw / (10 ** decimals) if sold_raw > 0 else 0.0
-        result = await self._paper_exit_quote(
-            mint, sold_qty, decimals, sol_price, requested_raw=sold_raw,
-            trigger_price=px)
+        if _unquotable_retirement:
+            # max-age RETIREMENT (see _close): written off, never quoted
+            result = self._unquotable_retirement_quote(sold_raw, decimals, b)
+        else:
+            result = await self._paper_exit_quote(
+                mint, sold_qty, decimals, sol_price, requested_raw=sold_raw,
+                trigger_price=px)
         if result.kind not in (PaperExitKind.QUOTE, PaperExitKind.NO_ROUTE):
             self._record_paper_exit_pending(
                 b, why=why, fraction=fraction, trigger_price=px,
@@ -7034,6 +7342,12 @@ class Trader:
                 mint=mint, symbol=str(b.get("symbol") or ""))
             return False
         if result.kind is PaperExitKind.NO_ROUTE:
+            if why == "micro-bag-max-age":
+                # the age sweep asked for a sale and Jupiter proved there
+                # is none at any rung: the bag is EXPIRED at $0 now, not
+                # after the 24h dead clock (which needs a probe history a
+                # legacy bag may never get)
+                why = "micro-bag-expired"
             evidence = dict(result.evidence or {})
             evidence["probe_requested_raw"] = result.requested_raw
             evidence["dead_holding_raw"] = pre_raw
@@ -7136,6 +7450,8 @@ class Trader:
                      trigger_price_src="bag-trigger",
                      price_src=("jupiter-exact-quote"
                                 if result.kind is PaperExitKind.QUOTE
+                                else UNQUOTABLE_PRICE_SRC
+                                if result.reason == UNQUOTABLE_PRICE_SRC
                                 else "jupiter-verified-no-route"),
                      exit_quote=dict(result.evidence or {}),
                      bag_kind=kind,
@@ -7339,6 +7655,20 @@ class Trader:
             self._exit_pass_served[mint] = time.monotonic()
             exit_served += 1
 
+        # max-age sweep (owner rule 2026-09-03; knob-gated, dark by
+        # default: the flag-off epoch is byte-identical — no phase mark,
+        # no soft-deadline entry, no remainder key). Runs AFTER the
+        # exit sweep so it never eats the exit budget, and is shed by
+        # name past the epoch soft deadline like the pre-sweep phases.
+        age_counts = None
+        if self._max_age_armed():
+            self._note_phase("max-age")
+            if soft_over("max-age"):
+                age_counts = self._max_age_skipped_counts(now)
+            else:
+                age_counts = await self._max_age_sweep(
+                    sol_price, now, soft_deadline)
+
         # position-exit skips land after the remainder snapshot above —
         # refresh the map so the done row carries the WHOLE epoch's skips
         if isinstance(self.last_maintenance_remainder, dict):
@@ -7346,6 +7676,8 @@ class Trader:
                 getattr(self.maintenance_phase, "skips", None) or {})
             self.last_maintenance_remainder["exit_served"] = exit_served
             self.last_maintenance_remainder["exit_deferred"] = exit_deferred
+            if age_counts is not None:
+                self.last_maintenance_remainder.update(age_counts)
             # epoch soft-deadline governor verdict: which phases this
             # refresh shed, and whether the deadline was crossed at any
             # of its decision points (the app merges its own on top)

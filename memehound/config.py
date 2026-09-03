@@ -678,6 +678,25 @@ DEFAULTS = {
         "trail_pct": 30,
         "stop_loss_pct": -35,
         "max_hold_min": 360,
+        # MAX-AGE sweep (owner rule 2026-09-03: "max hold time is 20 days —
+        # no reason in having dead bags more than 40 days"). max_hold_min
+        # above only runs on a FRESH mark inside the exit ladder, so a coin
+        # with no price never reaches it (18 of 39 positions and all 330
+        # legacy bags were past 20 days on 09-03). The sweep runs in the
+        # maintenance epoch, oldest first, through the normal paper exit
+        # truth (exact quote; verified no-route books $0). 0 = off
+        # (deploy 20 / 20).
+        "max_age_days": 0,
+        "bag_max_age_days": 0,
+        "max_age_per_epoch": 5,       # age closes attempted per epoch, so
+                                      # Jupiter is not flooded (shared by
+                                      # positions and bags; positions first)
+        "unquotable_after_h": 24,     # a holding past its age whose exit
+                                      # has been pending on Jupiter-side
+                                      # UNKNOWN answers (client_error /
+                                      # transport / 429 / 5xx) this long,
+                                      # while SOL->USDC still quotes, is
+                                      # RETIRED at $0 (pnl = -basis)
         # revival-lane stop (re-look AND second-look entries), GRADUATED
         # 2026-08-12 from the re-look exit A/B (armed 2026-08-04, verdict
         # read 2026-08-11 READABLE-WITH-CAVEATS): arm A died at the tight
