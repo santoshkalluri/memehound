@@ -529,3 +529,37 @@ def test_format_batch_reads_positions_from_state(tmp_path):
     assert embeds[0]["title"].startswith("🟩 BUY csdn")
     assert any(f["name"] == "⚠ flags" and "quorum 1/2" in f["value"]
                for f in embeds[0]["fields"])
+
+
+def test_crosschain_attention_embed_says_record_only():
+    # 2026-09-05 PONS lesson: a loud non-Solana name the hands can't act on
+    row = {"t": 1785882655.0, "kind": "crosschain-attention",
+           "chain": "robinhood", "symbol": "PONS",
+           "mint": "0x39dbed3a2bd333467115de45665cc57f813c4571",
+           "mcap": 24949025.0, "mcap_min": 24373267.0,
+           "mcap_max": 26533403.0, "mentions": 4, "handles": 3,
+           "handle_list": ["dev0xx_", "gotrillagorilla", "ssjcurrency"],
+           "first_seen": 1785881430.4, "first_handle": "dev0xx_",
+           "first_tweet_id": "2084763929473954111",
+           "first_text": "$stonk on solana very similar to $pons",
+           "window_min": 180.0, "record_only": True, "discord": True}
+    e = embed_alert(row)
+    assert e["title"].startswith("👀 ATTENTION on robinhood")
+    assert "PONS" in e["title"]
+    assert "RECORD-ONLY" in e["description"]
+    assert "cannot trade `robinhood`" in e["description"]
+    assert "$24,949,025" in e["description"]
+    assert "$24,373,267" in e["description"]
+    assert "$26,533,403" in e["description"]
+    assert "2026-08-04 22:10 UTC" in e["description"]
+    assert "@dev0xx_" in e["description"]
+    assert "$stonk on solana" in e["description"]
+    names = [f["name"] for f in e["fields"]]
+    assert names == ["chain", "CA", "handles"]
+    assert "0x39dbed3a2bd333467115de45665cc57f813c4571" in e["fields"][1]["value"]
+    assert "@gotrillagorilla" in e["fields"][2]["value"]
+    # no CA and no mcap: still renders, no CA field, no crash
+    thin = embed_alert({"kind": "crosschain-attention", "chain": "eth",
+                        "symbol": "X", "handles": 3, "mentions": 3})
+    assert thin["title"] == "👀 ATTENTION on eth — X"
+    assert [f["name"] for f in thin["fields"]] == ["chain"]

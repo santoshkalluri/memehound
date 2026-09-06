@@ -625,6 +625,25 @@ DEFAULTS = {
     "moonernet": {
         "catch_window_min": 15,
     },
+    # cross-chain attention (2026-09-05, the PONS lesson): record-only
+    # Discord alert when >= min_handles DISTINCT X handles name the same
+    # non-Solana token inside window_min. The bot cannot trade these
+    # chains; the alert exists so the human sees what the feed saw (PONS:
+    # $26.5M on 08-04 with 9 handles in 80 min, then ~20x, and nobody was
+    # told). Off by default = kolbook's Solana path byte for byte.
+    "attention": {
+        "crosschain_enabled": False,   # deploy true
+        "min_handles": 3,              # distinct screen_names in the window
+        "window_min": 180,
+        "per_hour": 4,                 # Discord pings/h; overflow stays in
+                                       # audit + data/crosschain-attention.json
+        "cooldown_h": 24,              # per (chain, CA-or-symbol)
+        "chains": ["robinhood", "eth", "bsc", "base"],   # never "sol"
+        "min_mcap": 0,                 # rows under this mcap never count
+                                       # (0 = off). Archive sweep 09-05:
+                                       # 3 handles/0 floor = ~300/day; 8
+                                       # handles/$5M = ~12/day, PONS kept
+    },
     "exits": {
         "take_profit_pct": 100,
         # micro-bag (2026-07-24 backtest: +28% book, red ~flat): a micro-cap

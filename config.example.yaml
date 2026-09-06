@@ -552,6 +552,25 @@ moonernet:                 # brief's mooner-net census (audit re-base 2026-08-14
                            # of the first mark over the mooner bar; later buys
                            # render as "(+N late)" and never inflate the %
 
+attention:                 # cross-chain attention (2026-09-05, the PONS lesson):
+                           # record-only Discord ping when the X feed gets loud on
+                           # a chain the bot cannot trade. PONS (Robinhood Chain)
+                           # showed 9 handles in 80 min at $26.5M on 08-04, then
+                           # went ~20x — recorded, never surfaced.
+  crosschain_enabled: false  # off = kolbook's Solana path byte for byte
+  min_handles: 3           # distinct X screen_names naming one (chain, CA)
+  window_min: 180          # ...inside this rolling window
+  per_hour: 4              # Discord pings per hour; overflow still lands in
+                           # the audit + data/crosschain-attention.json
+  cooldown_h: 24           # one ping per (chain, CA-or-symbol) per day
+  chains: [robinhood, eth, bsc, base]   # non-Solana only; "sol" stays on
+                           # the trading path and never pings here
+  min_mcap: 0              # rows under this mcap never enter the window
+                           # (0 = off). Measured on the Aug 4 - Sep 6 archive:
+                           # 3 handles + no floor = ~300 detections/day (the
+                           # 4/h Discord cap saturates); 8 handles + $5M floor
+                           # = ~12/day and PONS still pings on 08-04 at $22.8M.
+
 exits:
   take_profit_pct: 100     # at +100%: sell half, trail the rest (moonbag)
   micro_bag_liq_max: 0     # micro-cap full exits keep a trailed remainder.

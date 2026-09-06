@@ -351,6 +351,54 @@ def embed_alert(row: dict) -> dict | None:
                 "color": 0x9B59B6,
                 "description": _clip("\n".join(desc), EMBED_DESC),
                 "fields": []}
+    if row.get("kind") == "crosschain-attention":
+        # record-only (2026-09-05, the PONS lesson): the X feed got loud on
+        # a chain the bot cannot trade. Human eyes only — no position, no
+        # shadow mark, no follow-up from the daemon.
+        chain = str(row.get("chain") or "?")
+        sym = row.get("symbol") or (row.get("mint") or "?")[:8]
+        mint = row.get("mint") or ""
+        mc = row.get("mcap")
+        lo, hi = row.get("mcap_min"), row.get("mcap_max")
+        desc = [f"**RECORD-ONLY — memehound cannot trade `{chain}`. "
+                f"This is for your eyes; nothing was bought.**",
+                f"distinct X handles: **{row.get('handles') or 0}** · "
+                f"posts: **{row.get('mentions') or 0}** in "
+                f"{row.get('window_min') or '?'}m"]
+        if mc:
+            line = f"mcap now: **${float(mc):,.0f}**"
+            if lo and hi and (lo != hi):
+                line += f" (window ${float(lo):,.0f} – ${float(hi):,.0f})"
+            desc.append(line)
+        if row.get("first_seen"):
+            try:
+                first = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(
+                    float(row["first_seen"])))
+            except (TypeError, ValueError, OverflowError, OSError):
+                first = "?"
+            desc.append(f"first seen: {first}"
+                        + (f" by `@{row['first_handle']}`"
+                           if row.get("first_handle") else ""))
+        if row.get("first_text"):
+            desc.append("first post: " + _clip(
+                str(row["first_text"]).replace("\n", " "), 160))
+        fields = [{"name": "chain", "value": _clip(chain, EMBED_FIELD),
+                   "inline": True}]
+        if mint:
+            fields.append({"name": "CA", "value": _clip(f"`{mint}`",
+                                                        EMBED_FIELD),
+                           "inline": False})
+        hl = row.get("handle_list") or []
+        if hl:
+            fields.append({"name": "handles",
+                           "value": _clip(" ".join(f"@{h}" for h in hl),
+                                          EMBED_FIELD),
+                           "inline": False})
+        return {"title": _clip(f"👀 ATTENTION on {chain} — {sym}",
+                               EMBED_TITLE),
+                "color": 0xE67E22,
+                "description": _clip("\n".join(desc), EMBED_DESC),
+                "fields": fields[:EMBED_MAX_FIELDS]}
     if row.get("kind") != "insider-flow":
         return None
     sym = row.get("symbol") or (row.get("mint") or "?")[:8]

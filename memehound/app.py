@@ -1671,6 +1671,19 @@ class App:
         self.moonerflag = MoonerFlag(cfg, self.log, self.audit,
                                      shadow=self.trader.shadow)
         self.kolbook.on_call = self.moonerflag.note_handle
+        # cross-chain attention (2026-09-05, the PONS lesson): record-only
+        # Discord alert when >= N distinct handles name one non-Solana
+        # token. Flag absent/false = kolbook.attention stays None = the
+        # Solana path byte for byte. A viewer/CLI (persist=False) never
+        # arms it — two engines must never ping Discord for one feed. An
+        # arming failure is one log line, never a dead daemon.
+        if persist and bool(getattr(getattr(cfg, "attention", None),
+                                    "crosschain_enabled", False)):
+            try:
+                self.kolbook.arm_attention(cfg, self.log, self.audit)
+            except Exception as e:
+                self.kolbook.attention = None
+                self.log(f"crosschain attention not armed: {e!r}")
         # x_heat evidence field (record-only, no experiment clock): the
         # book's parse feeds the mention window; a dark feed stamps nothing
         self.kolbook.on_mention = self.trader.xheat.note
@@ -1993,6 +2006,7 @@ class App:
         if db is not None:
             db.enforce_retention = False
         self.moonerflag.force_disabled = True   # viewer never pings/refires
+        self.kolbook.attention = None           # viewer never pings cross-chain
         self.log("👓 daemon owns the book — running read-only")
 
 

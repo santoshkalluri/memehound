@@ -21,6 +21,7 @@ import re
 import sqlite3
 import statistics
 import time
+from collections import deque
 
 from .shadow_outcomes import DEAD, PRICED, valid_dead_provenance, valid_price
 
@@ -37,6 +38,15 @@ XFIRST_SPENT = "x-first-spent.json"  # restart-proof day-cap counter
 XFIRST_WINDOW_S = 24 * 3600          # a nomination stamps entries this long
 XFIRST_VERDICT_DAYS = 3              # rebuild clock (v2): 3-day readout
 XFIRST_REBUILD = 2                   # clock generation; bump = restart clock
+# cross-chain attention (2026-09-05, the PONS lesson): record-only alert
+# for loud non-Solana names the hands cannot act on. State = cooldown map.
+ATTENTION_STATE = "crosschain-attention.json"
+ATTENTION_CHAINS = ("robinhood", "eth", "bsc", "base")
+ATTENTION_MAX_KEYS = 5000            # RAM map bound: (chain, ca) keys
+ATTENTION_PER_KEY = 500              # per-key deque bound (a spam storm)
+ATTENTION_TEXT = 140                 # first-post excerpt length
+ATTENTION_MCAP_SANE = 1e12           # GMGN emits 1e60 "mcaps" for some
+                                     # EVM junk; above this = unknown
 TOP_K = 20                   # the "free pass" budget
 MIN_CALLS = 5                # below this a handle has no record, just luck
 FREE_PASS_LIFT = 1.5         # free pass: hit60 >= lift x the measured base
@@ -83,6 +93,245 @@ def honest_x60(mark: dict) -> float | None:
     return p60 / p0
 
 
+class CrossChainAttention:
+    """Record-only "the eyes saw it, the hands can't act" alert.
+
+    PONS (Robinhood Chain) hit the GMGN X feed 2026-08-04 22:10 UTC at
+    $26.5M with 9 distinct handles in the first 80 minutes, then went
+    ~20x. 757 rows were recorded and ignored: kolbook.poll drops every
+    non-base58 address on its "not our chain" line. This detector sits
+    on exactly that line — Solana rows never reach it — and keeps a
+    bounded RAM window per (chain, CA-or-symbol). When >= min_handles
+    DISTINCT screen_names name the same key inside window_min and the key
+    is not on cooldown, it appends a discord row (kind
+    "crosschain-attention", per-hour capped), writes an audit row (stage
+    "market") and persists the cooldown map atomically so a restart never
+    re-pings. It never trades, never marks, never raises.
+
+    Time is the caller's: note(row, t, now) — the live poll passes the
+    wall clock, a replay passes the row's own t, so the same code backtests
+    the archive byte-for-byte (tests/test_crosschain_attention.py).
+    """
+
+    def __init__(self, data_dir: str, *, enabled: bool = False,
+                 min_handles: int = 3, window_min: float = 180,
+                 per_hour: int = 4, cooldown_h: float = 24,
+                 chains=None, min_mcap: float = 0, log=None, audit=None):
+        self.data_dir = data_dir
+        self.enabled = bool(enabled)
+        self.min_handles = max(1, int(min_handles))
+        self.min_mcap = float(min_mcap or 0)   # 0 = every row counts
+        self.window_s = float(window_min) * 60.0
+        self.per_hour = int(per_hour)
+        self.cooldown_s = float(cooldown_h) * 3600.0
+        self.chains = {str(c).strip().lower()
+                       for c in (chains if chains is not None
+                                 else ATTENTION_CHAINS) if str(c).strip()}
+        self.log = log
+        self.audit = audit
+        self.max_keys = ATTENTION_MAX_KEYS
+        self.per_key_cap = ATTENTION_PER_KEY
+        # key -> deque of (t, handle, mcap|None, tweet_id, text[:140])
+        self.keys: dict[str, deque] = {}
+        self.fired: dict[str, float] = {}      # key -> t (cooldown map)
+        self.recent: list[dict] = []
+        self._discord_hour = 0
+        self._discord_sent = 0
+        if self.enabled:
+            self._load()
+
+    @classmethod
+    def from_cfg(cls, cfg, data_dir: str | None = None, log=None,
+                 audit=None) -> "CrossChainAttention":
+        a = getattr(cfg, "attention", None)
+
+        def g(k, d):
+            return getattr(a, k, d) if a is not None else d
+        return cls(data_dir or getattr(cfg, "data_dir", "data"),
+                   enabled=g("crosschain_enabled", False),
+                   min_handles=g("min_handles", 3),
+                   window_min=g("window_min", 180),
+                   per_hour=g("per_hour", 4),
+                   cooldown_h=g("cooldown_h", 24),
+                   chains=g("chains", None), min_mcap=g("min_mcap", 0),
+                   log=log, audit=audit)
+
+    # ------------------------------------------------------------ state
+
+    def _path(self) -> str:
+        return os.path.join(self.data_dir, ATTENTION_STATE)
+
+    def _load(self, now: float | None = None) -> None:
+        try:
+            with open(self._path(), encoding="utf-8") as f:
+                st = json.load(f)
+        except (OSError, ValueError):
+            return
+        now = time.time() if now is None else now
+        cut = now - self.cooldown_s
+        try:
+            self.fired = {str(k): float(t)
+                          for k, t in (st.get("fired") or {}).items()
+                          if float(t) > cut}
+            self.recent = list(st.get("recent") or [])[-40:]
+            self._discord_hour = int(st.get("hour") or 0)
+            self._discord_sent = int(st.get("sent") or 0)
+        except (TypeError, ValueError):
+            self.fired, self.recent = {}, []
+
+    def _save(self) -> None:
+        path = self._path()
+        tmp = path + ".tmp"
+        try:
+            os.makedirs(self.data_dir, exist_ok=True)
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"fired": self.fired, "recent": self.recent[-40:],
+                           "hour": self._discord_hour,
+                           "sent": self._discord_sent}, f)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+    # ------------------------------------------------------------ intake
+
+    @staticmethod
+    def _key(chain: str, mint: str, sym: str) -> str | None:
+        if mint:
+            return f"{chain}:{mint.lower()}"
+        if sym:
+            return f"{chain}:${sym.upper()}"
+        return None
+
+    @staticmethod
+    def _mcap(v) -> float | None:
+        try:
+            x = float(v)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return x if 0 < x < ATTENTION_MCAP_SANE else None
+
+    def note(self, row, t: float, now: float | None = None,
+             audit=None) -> dict | None:
+        """One non-Solana X row. Returns the alert row when it fires,
+        else None. Never raises (an alert must never break the book)."""
+        if not self.enabled:
+            return None
+        try:
+            return self._note(row, float(t),
+                              float(t) if now is None else float(now),
+                              audit if audit is not None else self.audit)
+        except Exception:
+            return None
+
+    def _note(self, row, t: float, now: float, audit) -> dict | None:
+        if not isinstance(row, dict):
+            return None
+        chain = str(row.get("token_chain") or "").strip().lower()
+        if chain not in self.chains:
+            return None                     # the chain filter: sol etc.
+        handle = str(row.get("screen_name") or "").strip().lstrip("@")
+        if not handle:
+            return None
+        handle = handle.lower()
+        mint = str(row.get("token_address") or row.get("mint") or "").strip()
+        sym = str(row.get("symbol") or "").strip()
+        key = self._key(chain, mint, sym)
+        if key is None:
+            return None
+        mcap = self._mcap(row.get("token_market_cap"))
+        if self.min_mcap > 0 and (mcap is None or mcap < self.min_mcap):
+            return None                     # the dust floor (sweep 09-05)
+        q = self.keys.get(key)
+        if q is None:
+            if len(self.keys) >= self.max_keys:
+                self._evict(now)
+            q = self.keys[key] = deque(maxlen=self.per_key_cap)
+        text = str(row.get("content_text") or "")[:ATTENTION_TEXT]
+        q.append((t, handle, mcap, str(row.get("tweet_id") or ""), text))
+        cutoff = now - self.window_s
+        while q and q[0][0] < cutoff:
+            q.popleft()
+        live = list(q)
+        handles = sorted({h for _, h, _, _, _ in live})
+        if len(handles) < self.min_handles:
+            return None                     # the distinct-handle law
+        if now - self.fired.get(key, 0.0) < self.cooldown_s:
+            return None                     # the cooldown law
+        return self._fire(key, chain, mint, sym, live, handles, now, audit)
+
+    def _evict(self, now: float) -> None:
+        """Drop keys whose newest row is outside the window, then the
+        oldest fifth if still over the bound — never balloons."""
+        cutoff = now - self.window_s
+        for k in [k for k, q in self.keys.items()
+                  if not q or q[-1][0] < cutoff]:
+            del self.keys[k]
+        if len(self.keys) >= self.max_keys:
+            for k in sorted(self.keys,
+                            key=lambda k: self.keys[k][-1][0]
+                            )[:max(1, self.max_keys // 5)]:
+                del self.keys[k]
+
+    # ------------------------------------------------------------ output
+
+    def _fire(self, key, chain, mint, sym, live, handles, now, audit):
+        self.fired[key] = now
+        mcaps = [m for _, _, m, _, _ in live if m is not None]
+        cur = next((m for _, _, m, _, _ in reversed(live) if m is not None),
+                   None)
+        first = live[0]
+        row = {"t": round(now, 1), "kind": "crosschain-attention",
+               "chain": chain, "symbol": sym or key.split(":", 1)[1][:12],
+               "mint": mint, "mcap": cur,
+               "mcap_min": min(mcaps) if mcaps else None,
+               "mcap_max": max(mcaps) if mcaps else None,
+               "mentions": len(live), "handles": len(handles),
+               "handle_list": handles[:8],
+               "first_seen": round(first[0], 1), "first_handle": first[1],
+               "first_tweet_id": first[3], "first_text": first[4],
+               "window_min": round(self.window_s / 60.0, 1),
+               "record_only": True}
+        row["discord"] = self._discord(row, now)
+        self.recent.append(row)
+        self.recent = self.recent[-40:]
+        if self.log is not None:
+            try:
+                mc = f"${cur:,.0f}" if cur else "?"
+                self.log(f"👀 ATTENTION on {chain} {row['symbol']}  "
+                         f"{len(handles)} handles/{len(live)} posts in "
+                         f"{row['window_min']:.0f}m  mcap {mc}  "
+                         f"{mint or '(no CA)'}  record-only")
+            except Exception:
+                pass
+        if audit is not None:
+            try:
+                audit.write("market", "crosschain-attention",
+                            mint=mint or None, decision="alert",
+                            reason=chain, evidence=row)
+            except Exception:
+                pass
+        self._save()
+        return row
+
+    def _discord(self, row: dict, now: float) -> bool:
+        """Append to the discord alert tail, capped per hour so a loud
+        chain can't bury the phone (overflow stays in audit + state)."""
+        hour = int(now // 3600)
+        if hour != self._discord_hour:
+            self._discord_hour, self._discord_sent = hour, 0
+        if self.per_hour > 0 and self._discord_sent >= self.per_hour:
+            return False
+        self._discord_sent += 1
+        path = os.path.join(self.data_dir, "discord-alerts.jsonl")
+        try:
+            os.makedirs(self.data_dir, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(row) + "\n")
+        except OSError:
+            return False
+        return True
+
+
 class KolBook:
     def __init__(self, db_path: str, data_dir: str):
         self.db_path = db_path
@@ -112,6 +361,9 @@ class KolBook:
         self.on_mention = None    # app wires XHeat.note — the x_heat
                                   # evidence field rides this book's parse
                                   # (one reader of the gmgn_x rows)
+        # cross-chain attention (2026-09-05): None = dark = today's path
+        # byte for byte. app arms it via arm_attention(cfg, log, audit).
+        self.attention: CrossChainAttention | None = None
         # x-first (experiment 5 REBUILD 2026-08-14, verdict = start + 3d):
         # ONE fresh call on a mint no tracked wallet has printed and the
         # radar doesn't hold yet forces ONE full look — CATE's X layer led
@@ -406,6 +658,15 @@ class KolBook:
         return {"x_first": True, "handle": meta["handle"],
                 "min_ago": round((now - meta["t"]) / 60, 1)}
 
+    def arm_attention(self, cfg, log=None, audit=None) -> bool:
+        """Build the cross-chain attention detector from cfg.attention.
+        Returns True when armed; flag off leaves self.attention None."""
+        det = CrossChainAttention.from_cfg(
+            cfg, data_dir=os.path.dirname(self.out_path), log=log,
+            audit=audit)
+        self.attention = det if det.enabled else None
+        return self.attention is not None
+
     def _db(self) -> sqlite3.Connection | None:
         if self._con is None:
             try:
@@ -447,6 +708,11 @@ class KolBook:
             mint = row.get("token_address") or ""
             handle = (row.get("screen_name") or "").strip().lstrip("@")
             if not handle or not BASE58_RE.match(mint):
+                if handle and self.attention is not None:
+                    try:                # the eyes saw a chain the hands
+                        self.attention.note(row, float(t), now, audit=audit)
+                    except Exception:   # can't act on: tell the human
+                        pass            # (record-only; never breaks the book)
                 continue                # EVM addresses etc: not our chain
             self.calls_seen += 1
             if self.on_mention is not None:
