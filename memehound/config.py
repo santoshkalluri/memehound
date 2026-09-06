@@ -631,6 +631,26 @@ DEFAULTS = {
     # chains; the alert exists so the human sees what the feed saw (PONS:
     # $26.5M on 08-04 with 9 handles in 80 min, then ~20x, and nobody was
     # told). Off by default = kolbook's Solana path byte for byte.
+    # GMGN X bridge token enrichment (2026-09-05). The direct collector's
+    # rows carry chain / CA / mcap only when GMGN attached a token object
+    # to the tweet (~15% of rows, measured every hour of the last 48h);
+    # the rest arrive with all three None even when the text names a CA.
+    # With this on the bridge reads CAs out of the tweet text and resolves
+    # them through DexScreener's free multi-chain token endpoint (chainId
+    # "robinhood" confirmed for Robinhood Chain, probe 2026-09-05), then
+    # stamps token_chain / token_address / symbol / token_market_cap +
+    # enrich_src on the row. Collector-provided fields are never
+    # overwritten. Off = the bridge rows byte for byte as today.
+    "gmgn_x": {
+        "enrich_enabled": False,       # deploy true
+        "enrich_per_min": 30,          # DexScreener calls/min cap; over it
+                                       # rows ride through un-enriched
+                                       # (never blocks the bridge)
+        "enrich_cache_file": "x-token-cache.json",   # under data/
+        "enrich_mcap_ttl_s": 600,      # mcap refresh window
+        "enrich_meta_ttl_s": 86400,    # chain/symbol + miss memory
+        "enrich_cache_max": 20000,     # entries kept (oldest evicted)
+    },
     "attention": {
         "crosschain_enabled": False,   # deploy true
         "min_handles": 3,              # distinct screen_names in the window
@@ -1263,6 +1283,27 @@ DEFAULTS = {
         "jup_day_call_budget": 60_000,    # data/tape-jup-spent.json
         "curve_day_call_budget": 8_000,   # data/tape-curve-spent.json
         "retention_days": 14,       # tape.sqlite prune horizon
+    },
+    "narrative": {              # narrative digest (narrative_digest.py,
+                                # memehound-narrative-digest.timer, opt-in).
+                                # 2026-09-05: the X bridge archives ~17k
+                                # posts/36h into data/x-permanent and nobody
+                                # read them; the coordinator found the whole
+                                # meta by hand in 10 minutes. This job
+                                # aggregates the last window_h of the archive
+                                # per symbol, makes ONE pinned `claude -p`
+                                # call, and records the result (data/
+                                # narrative/*.md + latest.json + a record-only
+                                # Discord card). Off the trading path: nothing
+                                # reads its output. OFF until flipped.
+        "enabled": False,           # the CLI refuses unless true or --dry-run
+        "window_h": 6,              # hours of archive per digest
+        "runs_per_day": 4,          # UTC-day budget, counted from
+                                    # data/agents/llm-journal.jsonl
+        "model": "haiku",           # pinned small model — the same id as
+                                    # agents.wave_call_model; never the CLI
+                                    # default
+        "top_n": 25,                # coins in the packet / the table
     },
     "live_trading": False,
     "tracked_wallets": [],

@@ -31,6 +31,8 @@ FIELDS = (
     "content_text", "source_content_text",
     "tweet_id", "x_created_at_ms", "gmgn_tw_timestamp_ms",
     "token_market_cap", "mode",
+    "enrich_src",   # 2026-09-05: where chain/CA/mcap came from
+                    # (dex | prefix | none); absent on pre-enrichment rows
 )
 
 

@@ -552,6 +552,27 @@ moonernet:                 # brief's mooner-net census (audit re-base 2026-08-14
                            # of the first mark over the mooner bar; later buys
                            # render as "(+N late)" and never inflate the %
 
+gmgn_x:                    # GMGN X bridge token enrichment (2026-09-05): the
+                           # direct collector gives chain / CA / mcap only when
+                           # GMGN attached a token object to the tweet (~15% of
+                           # rows); the rest arrive with all three None even
+                           # when the text names a CA. On = the bridge reads
+                           # CAs out of the text (0x.., base58, solana:/
+                           # ethereum:/bsc:/robinhood: prefixed) and resolves
+                           # them via DexScreener's free token endpoint (chainId
+                           # "robinhood" confirmed), stamping token_chain,
+                           # token_address, symbol, token_market_cap and
+                           # enrich_src (dex | prefix | none). Collector fields
+                           # are never overwritten. Off = rows byte for byte
+                           # as today.
+  enrich_enabled: false    # deploy true
+  enrich_per_min: 30       # DexScreener calls per minute; over the cap rows
+                           # ride through un-enriched (never blocks the bridge)
+  enrich_cache_file: x-token-cache.json   # RAM+disk cache under data/
+  enrich_mcap_ttl_s: 600   # mcap refreshed after this
+  enrich_meta_ttl_s: 86400 # chain/symbol and "not a token" misses kept this long
+  enrich_cache_max: 20000  # entries kept; oldest-seen evicted past this
+
 attention:                 # cross-chain attention (2026-09-05, the PONS lesson):
                            # record-only Discord ping when the X feed gets loud on
                            # a chain the bot cannot trade. PONS (Robinhood Chain)
@@ -846,6 +867,27 @@ pumpportal:                # extra subscriptions on the ONE allowed socket
 #   memory_max_gb: 6              # RSS of each memory_services main pid
 #   memory_services: [memehound.service, memehound-v2-bridge.service]
 #   failed_unit_patterns: ["memehound*", "gmgn*"]
+
+# narrative:               # narrative digest (narrative_digest.py, memehound-
+#                          # narrative-digest.timer — opt-in, every 6h at :20).
+#                          # The X bridge archives ~17k posts/36h into
+#                          # data/x-permanent and nobody read them (2026-09-05).
+#                          # This job aggregates the last window_h per symbol
+#                          # (distinct handles, posts, chain mix, mcap range,
+#                          # sample posts; majors go to a macro line), makes
+#                          # ONE pinned `claude -p` call with a <=10 KB packet,
+#                          # validates the reply strictly (bad reply = the raw
+#                          # table, never the model's words), and records it:
+#                          # data/narrative/<utc>.md + latest.json + one
+#                          # record-only Discord card (kind narrative-digest).
+#                          # Off the trading path: nothing reads its output.
+#                          # Every run is journaled in data/agents/llm-journal
+#                          # .jsonl — that file is the budget counter.
+#   enabled: false          # the CLI refuses unless true (or --dry-run)
+#   window_h: 6
+#   runs_per_day: 4         # UTC-day budget; the 5th run is refused
+#   model: haiku            # pinned small model, same id as agents.wave_call_model
+#   top_n: 25               # coins in the packet and the table
 
 # discovery:                # category 1E discovery capacity & fairness. The
 #                           # selector sits ABOVE the durable inbox and only
