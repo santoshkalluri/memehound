@@ -1,0 +1,9 @@
+[Unit]
+Description=Narrative digest every 6h at :20 (opt-in; the runner refuses while narrative.enabled is false and past narrative.runs_per_day)
+
+[Timer]
+OnCalendar=*-*-* 00/6:20:00
+Persistent=false
+
+[Install]
+WantedBy=timers.target

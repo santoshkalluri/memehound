@@ -399,6 +399,96 @@ def embed_alert(row: dict) -> dict | None:
                 "color": 0xE67E22,
                 "description": _clip("\n".join(desc), EMBED_DESC),
                 "fields": fields[:EMBED_MAX_FIELDS]}
+    if row.get("kind") == "narrative-digest":
+        # record-only (2026-09-05): a routine reading of the X archive by
+        # narrative_digest.py — what the feed is talking about, one pinned
+        # model call, validated strictly. `ok` false = the model's reply
+        # was unusable and only the raw handle table is shown.
+        try:
+            hours = float(row.get("window_h") or 6)
+        except (TypeError, ValueError):
+            hours = 6.0
+        ok = bool(row.get("ok"))
+        desc = ["**RECORD-ONLY — a reading of the X archive; nothing was "
+                "bought, nothing reads this.**"]
+        mix = row.get("chain_mix") or {}
+        stat = (f"{row.get('rows') or 0} posts · "
+                f"{row.get('handles') or 0} distinct handles")
+        if isinstance(mix, dict) and mix:
+            stat += " · " + ", ".join(f"{k} {v}" for k, v in
+                                      list(mix.items())[:4])
+        desc.append(stat)
+        if ok and row.get("meta"):
+            desc.append(f"**{row['meta']}**")
+        elif not ok:
+            desc.append("**model reply unusable — raw table only, no "
+                        "model text**")
+        fields = []
+
+        def _mc(x):
+            try:
+                x = float(x)
+            except (TypeError, ValueError):
+                return "?"
+            if x >= 1e9:
+                return f"${x / 1e9:.2f}B"
+            if x >= 1e6:
+                return f"${x / 1e6:.1f}M"
+            if x >= 1e3:
+                return f"${x / 1e3:.0f}k"
+            return f"${x:.0f}"
+
+        if ok:
+            for i, s in enumerate((row.get("stories") or [])[:8], 1):
+                if not isinstance(s, dict):
+                    continue
+                name = (f"{i}. {s.get('symbol') or '?'} "
+                        f"({s.get('chain') or '?'}, "
+                        f"{_mc(s.get('mcap_now_usd'))})")
+                val = (f"{s.get('story') or ''} — {s.get('why_now') or ''} "
+                       f"[{s.get('stage') or '?'}]")
+                if s.get("crew_pushed"):
+                    val += " · ⚠ crew-pushed"
+                fields.append({"name": _clip(name, 256),
+                               "value": _clip(val, EMBED_FIELD),
+                               "inline": False})
+        else:
+            for i, c in enumerate((row.get("table") or [])[:8], 1):
+                if not isinstance(c, dict):
+                    continue
+                name = (f"{i}. {c.get('symbol') or '?'} "
+                        f"({c.get('chain') or '?'}, "
+                        f"{_mc(c.get('mcap_last'))})")
+                try:
+                    first = time.strftime("%H:%M UTC", time.gmtime(
+                        float(c.get("first_seen") or 0)))
+                except (TypeError, ValueError, OverflowError, OSError):
+                    first = "?"
+                val = (f"handles {c.get('handles') or 0} · posts "
+                       f"{c.get('posts') or 0} · first {first}")
+                fields.append({"name": _clip(name, 256),
+                               "value": _clip(val, EMBED_FIELD),
+                               "inline": False})
+        if ok and row.get("solana_angle"):
+            fields.append({"name": "Solana angle",
+                           "value": _clip(str(row["solana_angle"]),
+                                          EMBED_FIELD),
+                           "inline": False})
+        warns = [str(w) for w in (row.get("warnings") or []) if w]
+        if ok and warns:
+            fields.append({"name": "warnings",
+                           "value": _clip("\n".join(f"• {w}" for w in warns),
+                                          EMBED_FIELD),
+                           "inline": False})
+        if row.get("macro_line"):
+            fields.append({"name": "majors (handles/posts)",
+                           "value": _clip(str(row["macro_line"]), EMBED_FIELD),
+                           "inline": False})
+        return {"title": _clip(f"🗞 WHAT THE FEED IS SAYING — last {hours:g}h",
+                               EMBED_TITLE),
+                "color": 0x1ABC9C,
+                "description": _clip("\n".join(desc), EMBED_DESC),
+                "fields": fields[:EMBED_MAX_FIELDS]}
     if row.get("kind") != "insider-flow":
         return None
     sym = row.get("symbol") or (row.get("mint") or "?")[:8]

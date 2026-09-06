@@ -1,0 +1,9 @@
+[Unit]
+Description=memehound narrative digest — read the last 6h of the X archive, one pinned model call, record-only outputs (data/narrative + a Discord card)
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/user/f2/memehound
+ExecStart=/home/user/f2/memehound/.venv/bin/python -m memehound.narrative_digest --once
+TimeoutStartSec=420
+SyslogIdentifier=memehound-narrative-digest

@@ -24,6 +24,8 @@
     {"name": "memehound-lane-tuner.timer", "source": "systemd/memehound-lane-tuner.timer", "expected_state": "enabled"},
     {"name": "memehound-mooner-handles.service", "source": "systemd/memehound-mooner-handles.service", "expected_state": "static"},
     {"name": "memehound-mooner-handles.timer", "source": "systemd/memehound-mooner-handles.timer", "expected_state": "enabled"},
+    {"name": "memehound-narrative-digest.service", "source": "systemd/memehound-narrative-digest.service", "expected_state": "opt-in"},
+    {"name": "memehound-narrative-digest.timer", "source": "systemd/memehound-narrative-digest.timer", "expected_state": "opt-in"},
     {"name": "memehound-pulse.service", "source": "systemd/memehound-pulse.service", "expected_state": "static"},
     {"name": "memehound-pulse.timer", "source": "systemd/memehound-pulse.timer", "expected_state": "enabled"},
     {"name": "memehound-refined-signals.service", "source": "systemd/memehound-refined-signals.service", "expected_state": "static"},

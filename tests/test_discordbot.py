@@ -563,3 +563,49 @@ def test_crosschain_attention_embed_says_record_only():
                         "symbol": "X", "handles": 3, "mentions": 3})
     assert thin["title"] == "👀 ATTENTION on eth — X"
     assert [f["name"] for f in thin["fields"]] == ["chain"]
+
+
+def test_narrative_digest_embed_renders_stories_and_table_fallback():
+    # 2026-09-05: routine reading of the X archive, record-only
+    row = {"t": 1788640000.0, "kind": "narrative-digest", "window_h": 6,
+           "model": "haiku", "ok": True,
+           "meta": "Tokenized stocks on Robinhood Chain dominate the feed.",
+           "stories": [
+               {"symbol": "PONS", "chain": "robinhood",
+                "mcap_now_usd": 24949025.0, "story": "The stock-meme flagship.",
+                "why_now": "Nine handles in 82 minutes.", "stage": "crowded",
+                "crew_pushed": False},
+               {"symbol": "ZCAT", "chain": "sol", "mcap_now_usd": None,
+                "story": "A cat on Solana.", "why_now": "Two handles.",
+                "stage": "birth", "crew_pushed": True}],
+           "solana_angle": "ZCAT is the only Solana name with two handles.",
+           "warnings": ["Crew handles push ZCAT."],
+           "table": [{"symbol": "PONS", "chain": "robinhood", "handles": 9,
+                      "posts": 10, "first_seen": 1788637000.0,
+                      "mcap_last": 24949025.0}],
+           "rows": 2532, "handles": 900,
+           "chain_mix": {"robinhood": 1591, "sol": 302},
+           "macro_line": "BTC 12h/30p · ETH 4h/6p", "error": None,
+           "record_only": True}
+    e = embed_alert(row)
+    assert e["title"] == "🗞 WHAT THE FEED IS SAYING — last 6h"
+    assert "RECORD-ONLY" in e["description"]
+    assert "Tokenized stocks" in e["description"]
+    assert "2532 posts" in e["description"] and "robinhood 1591" in e["description"]
+    names = [f["name"] for f in e["fields"]]
+    assert names == ["1. PONS (robinhood, $24.9M)", "2. ZCAT (sol, ?)",
+                     "Solana angle", "warnings", "majors (handles/posts)"]
+    assert e["fields"][0]["value"] == (
+        "The stock-meme flagship. — Nine handles in 82 minutes. [crowded]")
+    assert e["fields"][1]["value"].endswith("[birth] · ⚠ crew-pushed")
+    assert "• Crew handles push ZCAT." in e["fields"][3]["value"]
+    assert "BTC 12h/30p" in e["fields"][4]["value"]
+    # fallback: the model's reply was unusable -> the raw table, no prose
+    fb = dict(row, ok=False, meta="", stories=[], solana_angle="",
+              warnings=[], error="invalid model reply (table only)")
+    e = embed_alert(fb)
+    assert "raw table only" in e["description"]
+    assert "Tokenized" not in e["description"]
+    names = [f["name"] for f in e["fields"]]
+    assert names == ["1. PONS (robinhood, $24.9M)", "majors (handles/posts)"]
+    assert e["fields"][0]["value"] == "handles 9 · posts 10 · first 19:36 UTC"
