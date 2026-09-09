@@ -1580,6 +1580,9 @@ class Trader:
             "route": route,
             "no_route_since": no_route_since,
         }
+        from .route_evidence import BAG_PROBE_FIELD
+        if BAG_PROBE_FIELD in bag:
+            row[BAG_PROBE_FIELD] = bag[BAG_PROBE_FIELD]
         os.makedirs(self.data_dir, exist_ok=True)
         path = self._bag_probe_checkpoint_path()
         encoded = (json.dumps(row, separators=(",", ":")) + "\n").encode()
@@ -1647,13 +1650,21 @@ class Trader:
                 return None
         elif route == "dead":
             return None
-        return {
+        row = {
             "mint": mint,
             "probe_t": probe_t,
             "route": route,
             "no_route_since": (None if no_route_since is None
                                else no_route_since),
         }
+        from .route_evidence import BAG_PROBE_FIELD, bag_probe_observation
+        probe = value.get(BAG_PROBE_FIELD)
+        if isinstance(probe, dict):
+            normalized = bag_probe_observation(
+                route, probe.get("price_usd"), probe_t)
+            if probe == normalized and normalized["status"] == route:
+                row[BAG_PROBE_FIELD] = normalized
+        return row
 
     def _apply_bag_probe_checkpoint(self, row: dict) -> bool:
         bag = self.micro_bags.get(row["mint"])
@@ -1672,6 +1683,9 @@ class Trader:
             bag.pop("no_route_since", None)
         else:
             bag["no_route_since"] = row["no_route_since"]
+        from .route_evidence import BAG_PROBE_FIELD
+        if BAG_PROBE_FIELD in row:
+            bag[BAG_PROBE_FIELD] = dict(row[BAG_PROBE_FIELD])
         return True
 
     def _clear_bag_probe_checkpoints(self) -> None:
@@ -2948,6 +2962,17 @@ class Trader:
         # method runs exactly as before). A stale event is OLD information:
         # it may only update what is true regardless of when it arrived.
         stale = bool(getattr(ev, "stale", False))
+        # 2026-09-09 (1C hole): blockTime missing = age unknown. Belt and
+        # braces on top of the tracker's mark: while the age gate is armed
+        # and tracker.missing_blocktime_is_stale holds, an unmarked ts=0
+        # event is still refused here — an unknown age never opens.
+        age_unknown = not ev.ts
+        if (age_unknown and not stale
+                and float(getattr(self.cfg.tracker, "max_event_age_s", 0)
+                          or 0) > 0
+                and bool(getattr(self.cfg.tracker,
+                                 "missing_blocktime_is_stale", True))):
+            stale = True
         if not stale:
             if ev.mint in self.positions:
                 # every tracked wallet's move in a held mint feeds conviction —
@@ -2993,9 +3018,11 @@ class Trader:
             # leader-sold / leader-exit, never copies solo, never open()s.
             self.audit.write(
                 "copy", "skip", wallet=ev.wallet, mint=ev.mint, side=ev.side,
-                decision="skip", reason="stale-event",
+                decision="skip",
+                reason="age-unknown" if age_unknown else "stale-event",
                 evidence={"age_s": (round(time.time() - ev_ts, 1)
                                     if ev_ts else None),
+                          "age": "unknown" if age_unknown else "known",
                           "sig": ev.sig, "source": ev.source,
                           "sol_amount": ev.sol_amount,
                           "token_amount": ev.token_amount},
@@ -6366,6 +6393,11 @@ class Trader:
             return "quoted", 0.0
         return "unknown", 0.0
 
+    def route_evidence(self, mint: str, now: float) -> dict:
+        """Read existing route history without fetching or changing exits."""
+        from .route_evidence import route_snapshot
+        return route_snapshot(self, mint, now)
+
     def prime_route_quote(self, pos: Position, amount_raw: int,
                           quote: dict | None, sol_price: float,
                           observed_at: float) -> None:
@@ -6781,14 +6813,20 @@ class Trader:
         """Record one completed route verdict only after its journal lands."""
         prior_bag = dict(b)
         self._record_route_verdict(b, verdict, px)
+        from .route_evidence import BAG_PROBE_FIELD, bag_probe_observation
+        probe = bag_probe_observation(verdict, px, b["probe_t"])
+        # Journal the complete observation without publishing it before fsync.
+        checkpoint = dict(b)
+        checkpoint[BAG_PROBE_FIELD] = probe
         try:
-            self._append_bag_probe_checkpoint(b)
+            self._append_bag_probe_checkpoint(checkpoint)
         except BagProbeCheckpointUncertain:
             raise
         except Exception:
             b.clear()
             b.update(prior_bag)
             raise
+        b[BAG_PROBE_FIELD] = probe
 
     async def bag_route_price(self, mint: str, sol_price: float,
                               min_interval_s: float) -> float:

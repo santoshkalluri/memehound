@@ -171,8 +171,14 @@ def _snapshot_wall_time(
 
 def write_discovery_health_snapshot(
         cfg, scanner, *, now: float | None = None,
-        monotonic_now: float | None = None) -> None:
-    """Publish a bounded, secret-free daemon view for passive readers."""
+        monotonic_now: float | None = None,
+        wallet_ws: dict | None = None) -> None:
+    """Publish a bounded, secret-free daemon view for passive readers.
+
+    wallet_ws (2026-09-09, 1E): the wallet feed's liveness block
+    (WsFeed.liveness(): connected, notifications, generation, bytes_in,
+    last_message_age_s) so pulsecheck can see an open-but-silent socket.
+    Absent when the app has no wallet feed — never invented."""
     discovery_cfg = getattr(cfg, "discovery", None)
     if getattr(discovery_cfg, "inbox_enabled", False) is not True:
         return
@@ -235,12 +241,20 @@ def write_discovery_health_snapshot(
     # never comes from a parsed file, only from our own counters.
     if "second_resolver" in health:
         inbox["second_resolver"] = health["second_resolver"]
-    payload = (json.dumps({
+    doc = {
         "version": 1,
         "generated_at": wall_now,
         "sources": sources,
         "inbox": inbox,
-    }, separators=(",", ":"), sort_keys=True, allow_nan=False) + "\n").encode(
+    }
+    if isinstance(wallet_ws, dict):
+        doc["wallet_ws"] = {
+            k: v for k, v in wallet_ws.items()
+            if k in ("connected", "notifications", "generation", "bytes_in",
+                     "last_message_age_s")
+            and (v is None or isinstance(v, (bool, int, float)))}
+    payload = (json.dumps(
+        doc, separators=(",", ":"), sort_keys=True, allow_nan=False) + "\n").encode(
         "utf-8")
     if len(payload) > DISCOVERY_HEALTH_MAX_BYTES:
         raise ValueError("discovery health snapshot exceeds size limit")

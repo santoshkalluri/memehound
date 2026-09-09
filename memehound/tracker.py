@@ -82,6 +82,9 @@ class Tracker:
         self.cursor_max_age_s = 6 * 3600.0   # older durable gaps are marked
                                              # irrecoverable, never replayed
         self.catchup_max = 25                # wallets per urgent slice
+        self.catchup_max_per_epoch = 25      # catch-up wallets per poll
+                                             # slice (2026-09-09); the rest
+                                             # of the queue waits its turn
         self._catchup_pending: deque[str] = deque()
         self.cursor_restore_skipped: list[tuple[str, float]] = []
         self._poll_duration_total = 0.0
@@ -483,7 +486,28 @@ class Tracker:
         refuses to act on it. ts 0/None = unknown = NOT stale (never
         guessed). Knob 0 = off: returns before touching the event."""
         limit = self.max_event_age_s
-        if limit <= 0 or not ev.ts:
+        if limit <= 0:
+            return
+        if not ev.ts:
+            # 2026-09-09 (1C hole): blockTime missing. The age is UNKNOWN —
+            # never guessed as 0. Under tracker.missing_blocktime_is_stale
+            # (default true) the event is stale (holdings bookkeeping only,
+            # never an entry) and the audit row says so in a typed way.
+            if not bool(getattr(self.cfg.tracker,
+                                "missing_blocktime_is_stale", True)):
+                return
+            ev.stale = True
+            self.audit.write(
+                "ingest", "stale-event",
+                wallet=ev.wallet,
+                mint=ev.mint,
+                side=ev.side,
+                decision="mark",
+                reason="age-unknown",
+                evidence={"age_s": None, "age": "unknown",
+                          "max_age_s": limit, "sig": ev.sig,
+                          "source": origin},
+            )
             return
         age = time.time() - float(ev.ts)
         if age <= limit:
@@ -793,7 +817,12 @@ class Tracker:
         # are unchanged, so the interval bound and the reported full-sweep
         # bound both still hold; only the rotation order moves.
         selected = []
-        while self._catchup_pending and len(selected) < budget:
+        # 2026-09-09: per-slice cap too — several gaps (primary + mirror
+        # legs each report one; a flapping socket reports many) can queue
+        # more than one gap's cap, and the whole queue used to ride one
+        # slice, starving the rotation for that slice
+        urgent_cap = min(budget, max(0, int(self.catchup_max_per_epoch)))
+        while self._catchup_pending and len(selected) < urgent_cap:
             wallet = self._catchup_pending.popleft()
             if wallet in active and wallet not in selected:
                 selected.append(wallet)

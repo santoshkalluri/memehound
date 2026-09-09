@@ -436,17 +436,22 @@ def test_health_inbox_pressure_numbers(tmp_path, monkeypatch):
                             state=state, opts=_healthy_opts())
     msg = out["findings"]["discovery-inbox-pressure"]
     assert "13.0h" in msg and "4100/5000" in msg
-    assert "lost" not in msg                 # first tick: no baseline
+    assert "lost +" not in msg               # first tick: no baseline
+    assert "lost_total 384" in msg           # ...but the total stays visible
 
+    # 2026-09-09: +6 lost in 5 min is the normal trickle, not pressure —
+    # the delta rule (inbox_lost_delta_alert over inbox_lost_window_min)
+    # replaced "grew since last tick", which was a standing alert
     _health_files(tmp_path, NOW + 300, inbox={"lost_total": 390})
     out = run_health_checks(str(tmp_path), now=NOW + 300, runner=_HRunner(),
                             state=state, opts=_healthy_opts())
-    assert "lost_total 384->390" in out["findings"]["discovery-inbox-pressure"]
+    assert "discovery-inbox-pressure" not in out["findings"]
 
-    _health_files(tmp_path, NOW + 600, inbox={"lost_total": 390})
+    _health_files(tmp_path, NOW + 600, inbox={"lost_total": 390 + 200})
     out = run_health_checks(str(tmp_path), now=NOW + 600, runner=_HRunner(),
                             state=state, opts=_healthy_opts())
-    assert "discovery-inbox-pressure" not in out["findings"]
+    msg = out["findings"]["discovery-inbox-pressure"]
+    assert "lost +206" in msg and "lost_total 590" in msg
 
 
 def test_health_feed_gap_growth(tmp_path, monkeypatch):
@@ -672,3 +677,166 @@ def test_health_preview_writes_nothing(tmp_path, monkeypatch):
 
     assert "disk-low" in out["findings"]
     assert sorted(os.listdir(tmp_path)) == before
+
+
+# ---------------------------------------------------------------------------
+# 2026-09-09 re-verification gaps (research/category-1-2-reverify-2026-09-09.md)
+# 1E: future stamps read as healthy; wallet WS open-but-silent invisible;
+# inbox-pressure fires on a monotonic total. Attack first, then the fix.
+# ---------------------------------------------------------------------------
+
+def test_health_future_stamped_health_file_is_clock_skew_not_healthy(
+        tmp_path, monkeypatch):
+    """A snapshot written 'an hour from now' is a lie: it must never read
+    as fresh, and the alert must name the skew (diagnostics.py already
+    rejects the same file)."""
+    _quiet_probes(monkeypatch)
+    # every source in it would count as healthy if the file were believed
+    _health_files(tmp_path, NOW, generated_age=-HOUR,
+                  sources={"dex-lists": _source(NOW + HOUR)})
+    out = run_health_checks(str(tmp_path), now=NOW, runner=_HRunner(),
+                            state={}, opts=_healthy_opts())
+    assert "discovery-health-clock-skew" in out["findings"]
+    msg = out["findings"]["discovery-health-clock-skew"]
+    assert "future" in msg and "60" in msg          # names the skew + limit
+    assert "discovery-source-stale" not in out["findings"]
+
+
+def test_health_future_source_stamp_is_clock_skew(tmp_path, monkeypatch):
+    """The file is honest but one source's last_success_at leads the wall
+    clock by an hour: that source is NOT fresh, and the alert names it."""
+    _quiet_probes(monkeypatch)
+    src = _source(NOW)
+    src["last_success_at"] = NOW + HOUR
+    _health_files(tmp_path, NOW, sources={"gmgn": src,
+                                          "dex-lists": _source(NOW)})
+    out = run_health_checks(str(tmp_path), now=NOW, runner=_HRunner(),
+                            state={}, opts=_healthy_opts())
+    msg = out["findings"]["discovery-health-clock-skew"]
+    assert "gmgn" in msg and "dex-lists" not in msg
+
+
+def test_health_small_clock_lead_is_tolerated(tmp_path, monkeypatch):
+    """+30s is inside the 60s tolerance (the writer's wall clock and the
+    pulse timer's need not agree to the second)."""
+    _quiet_probes(monkeypatch)
+    src = _source(NOW)
+    src["last_success_at"] = NOW + 30
+    _health_files(tmp_path, NOW, generated_age=-30.0, sources={"gmgn": src})
+    out = run_health_checks(str(tmp_path), now=NOW, runner=_HRunner(),
+                            state={}, opts=_healthy_opts())
+    assert "discovery-health-clock-skew" not in out["findings"]
+    assert out["errors"] == {}
+
+
+def _wallet_ws_file(tmp_path, now, block, generated_age=5.0):
+    _health_files(tmp_path, now, generated_age=generated_age)
+    path = tmp_path / "discovery-health.json"
+    doc = json.loads(path.read_text())
+    if block is not None:
+        doc["wallet_ws"] = block
+    path.write_text(json.dumps(doc))
+
+
+def test_health_wallet_ws_open_but_silent_alerts(tmp_path, monkeypatch):
+    """connected=True with no frame for 15 minutes is a dead stream the
+    gap ledger cannot see (no disconnect ever fires). Must alert."""
+    _quiet_probes(monkeypatch)
+    _wallet_ws_file(tmp_path, NOW, {"connected": True, "notifications": 12,
+                                    "generation": 3,
+                                    "last_message_age_s": 900.0},
+                    generated_age=0.0)
+    out = run_health_checks(str(tmp_path), now=NOW, runner=_HRunner(),
+                            state={}, opts=_healthy_opts())
+    msg = out["findings"]["wallet-ws-silent"]
+    assert "15.0m" in msg and "generation 3" in msg and "limit 10m" in msg
+
+
+def test_health_wallet_ws_silent_counts_the_file_age_too(tmp_path,
+                                                          monkeypatch):
+    """The age in the file is as-of its stamp: 500s silent in a file
+    written 200s ago is 700s silent now."""
+    _quiet_probes(monkeypatch)
+    _wallet_ws_file(tmp_path, NOW, {"connected": True, "notifications": 1,
+                                    "generation": 1,
+                                    "last_message_age_s": 500.0},
+                    generated_age=200.0)
+    out = run_health_checks(str(tmp_path), now=NOW, runner=_HRunner(),
+                            state={}, opts=_healthy_opts())
+    assert "wallet-ws-silent" in out["findings"]
+
+
+@pytest.mark.parametrize("block", [
+    None,                                                   # older daemon
+    {"connected": False, "notifications": 0, "generation": 0,
+     "last_message_age_s": 5000.0},                          # gap path's job
+    {"connected": True, "notifications": 5, "generation": 1,
+     "last_message_age_s": 120.0},                           # chatty
+    {"connected": True, "notifications": 0, "generation": 1,
+     "last_message_age_s": None},                            # just connected
+])
+def test_health_wallet_ws_quiet_cases_do_not_alert(tmp_path, monkeypatch,
+                                                   block):
+    _quiet_probes(monkeypatch)
+    _wallet_ws_file(tmp_path, NOW, block)
+    out = run_health_checks(str(tmp_path), now=NOW, runner=_HRunner(),
+                            state={}, opts=_healthy_opts())
+    assert "wallet-ws-silent" not in out["findings"]
+    assert out["errors"] == {}
+
+
+def test_health_inbox_lost_delta_not_monotonic_total(tmp_path, monkeypatch):
+    """lost_total only ever grows (3,009 live, +~10 per tick): the old rule
+    'grew since last tick' was a standing alert every 5 minutes. The alert
+    must be about the RATE (lost inside the window) and saturation."""
+    _quiet_probes(monkeypatch)
+    state = {}
+    lost = 3000
+    for tick in range(12):                         # an hour of slow growth
+        now = NOW + tick * 300
+        lost += 10
+        _health_files(tmp_path, now, inbox={"lost_total": lost})
+        out = run_health_checks(str(tmp_path), now=now, runner=_HRunner(),
+                                state=state, opts=_healthy_opts())
+        assert "discovery-inbox-pressure" not in out["findings"], tick
+    # a burst: +250 on top of the trickle (+50 across the 30m window,
+    # oldest sample at now-30m) -> alert, lost_total stays visible
+    now = NOW + 12 * 300
+    _health_files(tmp_path, now, inbox={"lost_total": lost + 250})
+    out = run_health_checks(str(tmp_path), now=now, runner=_HRunner(),
+                            state=state, opts=_healthy_opts())
+    msg = out["findings"]["discovery-inbox-pressure"]
+    assert "lost +300" in msg and f"lost_total {lost + 250}" in msg
+    assert "30m" in msg and "limit 200" in msg
+    # samples outside the window fall away: the same total, 40 min later,
+    # is no longer a burst
+    now = NOW + 12 * 300 + 40 * 60
+    _health_files(tmp_path, now, inbox={"lost_total": lost + 250})
+    out = run_health_checks(str(tmp_path), now=now, runner=_HRunner(),
+                            state=state, opts=_healthy_opts())
+    assert "discovery-inbox-pressure" not in out["findings"]
+    # the ring is bounded: never more than the window's worth of samples
+    assert len(state["health"]["baseline"]["lost_samples"]) <= 8
+
+
+def test_health_inbox_saturation_alerts(tmp_path, monkeypatch):
+    _quiet_probes(monkeypatch)
+    _health_files(tmp_path, NOW, inbox={"saturated": True, "lost_total": 7})
+    out = run_health_checks(str(tmp_path), now=NOW, runner=_HRunner(),
+                            state={}, opts=_healthy_opts())
+    msg = out["findings"]["discovery-inbox-pressure"]
+    assert "saturated" in msg and "lost_total 7" in msg
+
+
+def test_health_2026_09_09_knobs_wired_in_config():
+    from memehound.config import DEFAULTS
+    pc = DEFAULTS["pulsecheck"]
+    assert pc["clock_skew_s"] == 60
+    assert pc["wallet_ws_silent_s"] == 600
+    assert pc["inbox_lost_delta_alert"] == 200
+    assert pc["inbox_lost_window_min"] == 30
+    opts = health_options()
+    assert opts["clock_skew_s"] == 60.0
+    assert opts["wallet_ws_silent_s"] == 600.0
+    assert opts["inbox_lost_delta"] == 200
+    assert opts["inbox_lost_window_s"] == 1800.0

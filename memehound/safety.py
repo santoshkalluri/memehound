@@ -12,6 +12,7 @@ import time
 
 from . import gmgn_cache, marketstructure, sources as S, tape
 from .discovery_contract import PAIR_MARKET_FIELDS, MarketObservation
+from .field_provenance import write_fields, write_union
 from .jupiter_priority import FREE_CANDIDATES
 from .models import Token
 from .rpc import Rpc
@@ -33,12 +34,14 @@ def _rug_cache_fallback(tok, cfg, may_fetch_gmgn: bool, gmgn) -> None:
         return
     if not getattr(getattr(cfg, "gmgn", object()), "enabled", False):
         return                              # feed off: keep legacy behavior
-    hit = gmgn_cache.lookup_bad(tok.mint)
+    now = time.time()
+    hit = gmgn_cache.lookup_bad(tok.mint, now=now)
     if hit is not None:
         ratio, age_h = hit
-        tok.gmgn_rug_ratio = ratio
-        tok.gmgn_rug_src = "cache"
-        tok.gmgn_rug_age_h = round(age_h, 1)
+        write_fields(tok, {"gmgn_rug_ratio": ratio, "gmgn_rug_src": "cache",
+                          "gmgn_rug_age_h": round(age_h, 1)},
+                     source="gmgn-cache", received_at=now - age_h * 3600,
+                     now=now, allow_zero=("gmgn_rug_age_h",))
         return
     # AG drain history (paid feed, harvested by agbook): the independent
     # second source of the SAME creator-rug idea, gap-fill only — it can
@@ -46,13 +49,15 @@ def _rug_cache_fallback(tok, cfg, may_fetch_gmgn: bool, gmgn) -> None:
     # and it refuses on its own conservative bar inside lookup_bad_ag.
     # The src stamp keeps every such refusal diagnosable on the evidence
     # sheet, never mistakable for a GMGN reading.
-    ag = gmgn_cache.lookup_bad_ag(tok.mint)
+    ag = gmgn_cache.lookup_bad_ag(tok.mint, now=now)
     if ag is None:
         return
     frac, n_launches, age_h = ag
-    tok.gmgn_rug_ratio = frac
-    tok.gmgn_rug_src = f"cache-ag-drain:n{n_launches}"
-    tok.gmgn_rug_age_h = round(age_h, 1)
+    write_fields(tok, {"gmgn_rug_ratio": frac,
+                      "gmgn_rug_src": f"cache-ag-drain:n{n_launches}",
+                      "gmgn_rug_age_h": round(age_h, 1)},
+                 source="social:ag-drain", received_at=now - age_h * 3600,
+                 now=now, allow_zero=("gmgn_rug_age_h",))
 
 RUG_TTL = 600
 TRIP_TTL = 300
@@ -68,8 +73,7 @@ GMGN_MARKET_FIELDS = PAIR_MARKET_FIELDS
 # Identity/supporting metadata a deep row may FILL but never use to
 # displace a canonical-pair-source value (2A matrix rows symbol/name/
 # socials/websites: dexscreener primary, gmgn last fallback, no expiry —
-# may_overwrite refuses gmgn over a held canonical value; checked locally
-# against the canonical trust stamp so the Phase A matrix stays dark).
+# checked locally against the canonical trust stamp before the field writer).
 _GMGN_DEEP_IDENTITY = frozenset({"symbol", "name", "socials", "websites"})
 # Hard verdict vetoes score() consumes — these land with src/age stamps.
 _GMGN_DEEP_VETO = frozenset({
@@ -121,7 +125,7 @@ def _apply_gmgn_deep(tok: Token, gmgn: dict | None, fetched_at: float,
                      now: float) -> None:
     """The ONE apply path for a gmgn_token_deep payload (2B hole 3).
 
-    Every raw ``setattr`` here is reachable only through the
+    Every non-market write here is reachable only through the
     ``GMGN_DEEP_ALLOWED`` gate above — the pre-fix loop let ANY payload
     key land (no authority, no whitelist), hard verdict vetoes included.
     Market-bearing keys still route through the merge authority, the
@@ -134,7 +138,7 @@ def _apply_gmgn_deep(tok: Token, gmgn: dict | None, fetched_at: float,
     # supporting metadata at least once and now holds those slots
     canonical_held = pair_market_at > 0.0
     market_bearing: dict = {}
-    veto_landed = False
+    supporting = {}
     for key, value in (gmgn or {}).items():
         if value is None:
             continue
@@ -151,20 +155,23 @@ def _apply_gmgn_deep(tok: Token, gmgn: dict | None, fetched_at: float,
             # enrich reads the mint account itself for every token
             continue
         if key == "gmgn_signal_types":
-            tok.gmgn_signal_types |= set(value)
+            write_union(tok, key, value, source="gmgn-deep",
+                        received_at=fetched_at, now=now)
         elif value or isinstance(value, bool):
             if (key in _GMGN_DEEP_IDENTITY and canonical_held
                     and not _identity_slot_open(tok, key)):
                 continue     # canonical-pair-held: fill-only, never displace
-            setattr(tok, key, value)
-            if key in _GMGN_DEEP_VETO:
-                veto_landed = True
-    if veto_landed:
+            supporting[key] = value
+    accepted = write_fields(tok, supporting, source="gmgn-deep",
+                            received_at=fetched_at, now=now)
+    if accepted & _GMGN_DEEP_VETO:
         # who/when for the verdict vetoes, the rug ladder's stamp shape:
         # age counts from the deep FETCH so a cached row re-applied later
         # can never look freshly observed
-        tok.gmgn_risk_src = "gmgn-deep"
-        tok.gmgn_risk_age_h = round(max(0.0, now - fetched_at) / 3600, 2)
+        write_fields(tok, {"gmgn_risk_src": "gmgn-deep",
+                          "gmgn_risk_age_h": round(max(0.0, now - fetched_at) / 3600, 2)},
+                     source="gmgn-deep", received_at=fetched_at, now=now,
+                     allow_zero=("gmgn_risk_age_h",))
     if market_bearing:
         # Market-bearing deep fields go through the ONE merge
         # authority (1C validator WARN-1): a deep row naming a
@@ -181,11 +188,12 @@ def _apply_gmgn_deep(tok: Token, gmgn: dict | None, fetched_at: float,
             MarketObservation.build(
                 source="gmgn-deep", received_at=fetched_at,
                 fields=market_bearing),
-            now=fetched_at)
+            now=now)
 
 
 def combine(tok: Token):
-    tok.score = round(W_SAFETY * tok.safety + W_MOMENTUM * tok.momentum, 1)
+    write_fields(tok, {"score": round(W_SAFETY * tok.safety + W_MOMENTUM * tok.momentum, 1)},
+                 source="local", received_at=time.time(), allow_zero=("score",))
 
 
 class Enricher:
@@ -215,6 +223,7 @@ class Enricher:
         self._trip: dict[str, tuple[float, float | None]] = {}
         self._top10: dict[str, tuple[float, float | None]] = {}
         self._tape: dict[str, tuple[float, tuple | None]] = {}
+        self._tape_sources: dict[str, str] = {}
         self._gmgn: dict[str, tuple[float, dict]] = {}
         self.traderdb = None                      # set by the app after Store loads
         self.clusters = None                      # set by the app (whale dedup)
@@ -228,7 +237,7 @@ class Enricher:
     def prune(self, alive: set):
         """Drop cache rows for mints the scanner no longer tracks."""
         for cache in (self._mint, self._rug, self._trip, self._top10,
-                      self._tape, self._gmgn):
+                      self._tape, self._tape_sources, self._gmgn):
             for mint in [m for m in cache if m not in alive]:
                 del cache[mint]
 
@@ -252,31 +261,32 @@ class Enricher:
                     # 2H ts:mint_config — the cache row is immutable, so
                     # the fetch time rides INSIDE it: every later re-land
                     # carries this first read's stamp, never "now"
-                    info["_fetched_at"] = now
+                    info["_fetched_at"] = time.time()
                     self._mint[tok.mint] = info
             if info:
-                tok.mint_renounced = info["mint_renounced"]
-                tok.freeze_renounced = info["freeze_renounced"]
-                tok.decimals = info["decimals"]
-                tok.supply = info["supply"]
-                tok.token2022 = info.get("token2022")
-                tok.t22_traps = info.get("t22_traps") or []
-                tok.xfer_fee_bps = info.get("xfer_fee_bps") or 0
-                tok.mint_config_at = info.get("_fetched_at")
+                write_fields(tok, {
+                    "mint_renounced": info["mint_renounced"],
+                    "freeze_renounced": info["freeze_renounced"],
+                    "decimals": info["decimals"], "supply": info["supply"],
+                    "token2022": info.get("token2022"),
+                    "t22_traps": info.get("t22_traps") or [],
+                    "xfer_fee_bps": info.get("xfer_fee_bps") or 0,
+                    "mint_config_at": info.get("_fetched_at"),
+                }, source="rpc", received_at=info.get("_fetched_at"))
 
             at, rug = self._rug.get(tok.mint, (0.0, None))
             if now - at > RUG_TTL:
                 rug = await S.rug_summary(tok.mint)
-                at = now
+                at = time.time()
                 self._rug[tok.mint] = (at, rug)
             if rug:
-                tok.rug_score = rug["score"]
-                tok.rug_risks = rug["risks"]
                 # 2H ts:rug_score — the FETCH time the cache records: a
                 # cache-hit re-land keeps the old stamp, and a failed
                 # refresh (rug None keeps the old value above) cannot
                 # refresh the stamp either
-                tok.rug_score_at = at
+                write_fields(tok, {"rug_score": rug["score"],
+                                  "rug_risks": rug["risks"], "rug_score_at": at},
+                             source="rugcheck", received_at=at)
 
             ttl = float(getattr(self.cfg.gmgn, "deep_ttl_s", 600))
             fetched_at, gmgn = self._gmgn.get(tok.mint, (0.0, {}))
@@ -286,12 +296,13 @@ class Enricher:
                 gmgn = await S.gmgn_token_deep(tok.mint, self.cfg.gmgn)
                 fetched_at = time.time()
                 self._gmgn[tok.mint] = (fetched_at, gmgn or {})
-            _apply_gmgn_deep(tok, gmgn, fetched_at, now)
+            _apply_gmgn_deep(tok, gmgn, fetched_at, time.time())
             if (gmgn or {}).get("gmgn_rug_ratio") is not None:
                 # a live number arrived (possibly over an earlier cache fill):
                 # live always wins and clears the cache stamp
-                tok.gmgn_rug_src = ""
-                tok.gmgn_rug_age_h = None
+                write_fields(tok, {"gmgn_rug_src": "", "gmgn_rug_age_h": None},
+                             source="gmgn-deep", received_at=fetched_at,
+                             allow_zero=("gmgn_rug_src",), clear_unknown=True)
             _rug_cache_fallback(tok, self.cfg, may_fetch_gmgn, gmgn)
 
             at, pct = self._top10.get(tok.mint, (0.0, None))
@@ -299,28 +310,49 @@ class Enricher:
             if (now - at > HOLDER_TTL and tok.supply
                     and not hrpc.unavailable("getTokenLargestAccounts")):
                 pct = await hrpc.top10_pct(tok.mint, tok.supply)
-                self._top10[tok.mint] = (now, pct)
+                at = time.time()
+                self._top10[tok.mint] = (at, pct)
             # 2H src:top10_pct (scout hotspot 5): provenance follows the
             # value exactly at BOTH writers — rpc holder read here, the
             # gmgn-deep rate fallback below. Value math unchanged.
-            tok.top10_pct = pct
-            tok.top10_src = "rpc" if pct is not None else ""
+            write_fields(tok, {"top10_pct": pct,
+                              "top10_src": "rpc" if pct is not None else ""},
+                         source="rpc", received_at=at or time.time(),
+                         allow_zero=("top10_src",), clear_unknown=True)
             if tok.top10_pct is None and tok.gmgn_top10_holder_rate is not None:
-                tok.top10_pct = round(tok.gmgn_top10_holder_rate * 100, 2)
-                tok.top10_src = "gmgn-deep"
+                rate_provenance = getattr(tok, "_field_provenance", {}).get(
+                    "gmgn_top10_holder_rate")
+                rate_at = (rate_provenance.receipt_ts if rate_provenance is not None
+                           and rate_provenance.value == tok.gmgn_top10_holder_rate
+                           else None)
+                fallback_pct = round(tok.gmgn_top10_holder_rate * 100, 2)
+                if rate_at is None:
+                    # Preserve the legacy fallback without borrowing a newer
+                    # fetch stamp. The unmatched field value has unknown lineage.
+                    book = getattr(tok, "_field_provenance", {})
+                    book.pop("top10_pct", None)
+                    book.pop("top10_src", None)
+                    tok.top10_pct = fallback_pct
+                    tok.top10_src = "gmgn-deep"
+                else:
+                    write_fields(tok, {"top10_pct": fallback_pct,
+                                      "top10_src": "gmgn-deep"},
+                                 source="gmgn-deep", received_at=rate_at)
 
             at, trip = self._trip.get(tok.mint, (0.0, None))
             if now - at > TRIP_TTL:
                 trip = await S.roundtrip_pct(
                     tok.mint, self.cfg.honeypot.probe_sol,
                     lane=FREE_CANDIDATES, priority="candidate_enrichment")
-                at = now
+                at = time.time()
                 self._trip[tok.mint] = (at, trip)
-            tok.roundtrip_pct = trip
             # 2H ts:roundtrip_pct — the probe's fetch time from the cache
             # (same law as rug), following the value to unknown: a wiped
             # probe result must not keep a stamp vouching for it
-            tok.roundtrip_at = at if trip is not None else None
+            write_fields(tok, {"roundtrip_pct": trip,
+                              "roundtrip_at": at if trip is not None else None},
+                         source="jupiter", received_at=at or time.time(),
+                         clear_unknown=True)
 
             at, cached = self._tape.get(tok.mint, (0.0, None))
             # the streamed window is free local math -> rescore every scan
@@ -329,19 +361,21 @@ class Enricher:
             # the transport changes, the fingerprint math never does.
             stream = None
             if self.tape_window is not None and tok.mint:
+                sol_price = await S.sol_price() or 0.0
                 stream = self.tape_window.snapshot(
-                    tok.mint, await S.sol_price() or 0.0, now)
+                    tok.mint, sol_price, time.time())
             if stream is not None or (tok.pair_address
                                       and now - at > TAPE_TTL):
                 trades = stream
                 if trades is not None:
-                    tok.tape_src = "stream"
+                    tape_source = "stream"
                 elif tok.pair_address and (
                         self.gecko_tape_allowed is None
                         or tok.mint in self.gecko_tape_allowed):
                     trades = await S.gecko_trades(tok.pair_address)
-                    tok.tape_src = "gecko"
+                    tape_source = "gecko"
                 if trades is not None:
+                    at = time.time()
                     fp = tape.analyze(trades)
                     flow = (self.traderdb.inflow(trades)
                             if self.traderdb else None)
@@ -353,26 +387,35 @@ class Enricher:
                         trades, await S.sol_price() or 0.0, same_entity=same)
                     ms["_thick"] = fp is not None
                     cached = (fp["organic"] if fp else None, flow, whale, ms)
-                    self._tape[tok.mint] = (now, cached)
+                    self._tape[tok.mint] = (at, cached)
+                    self._tape_sources[tok.mint] = tape_source
             organic, flow, whale, ms = (
                 (*cached, None) if cached and len(cached) == 3
                 else cached if cached and len(cached) == 4
                 else (None, None, 0.0, None))
-            tok.tape_organic = organic
-            tok.whale_buy = round(whale, 2)
+            tape_source = self._tape_sources.get(tok.mint, tok.tape_src)
+            provider = "gecko" if tape_source == "gecko" else "tape"
+            write_fields(tok, {"tape_organic": organic}, source=provider,
+                         received_at=at or time.time(), clear_unknown=True)
+            flow_fields = {"whale_buy": round(whale, 2)}
+            if not at:
+                tok.whale_buy = flow_fields.pop("whale_buy")
+                getattr(tok, "_field_provenance", {}).pop("whale_buy", None)
+            if tape_source:
+                flow_fields["tape_src"] = tape_source
             if ms is not None:
-                tok.whale_net_sol = ms["whale_net_sol"]
-                tok.dolphin_net_sol = ms["dolphin_net_sol"]
-                tok.large_buyers = ms["large_buyers"]
-                tok.flow_breadth = ms["flow_breadth"]
-                tok.phase = marketstructure.classify_phase(
+                flow_fields.update({field: ms[field] for field in (
+                    "whale_net_sol", "dolphin_net_sol", "large_buyers", "flow_breadth")})
+                flow_fields["phase"] = marketstructure.classify_phase(
                     ms, tok.chg_h1, tok.vol_m5, tok.vol_h1,
                     min_trades_met=bool(ms.get("_thick")))
             if flow:
-                tok.inflow_proven = flow["proven"]
-                tok.inflow_promising = flow["promising"]
-                tok.inflow_dumb = flow["dumb"]
-                tok.smart_buyers |= set(flow["proven"])
+                flow_fields.update({"inflow_proven": flow["proven"],
+                                    "inflow_promising": flow["promising"],
+                                    "inflow_dumb": flow["dumb"]})
+                write_union(tok, "smart_buyers", flow["proven"],
+                            source=provider, received_at=at)
+            write_fields(tok, flow_fields, source=provider, received_at=at)
 
 
 def _pick(value, table, unknown):
@@ -481,27 +524,29 @@ def score(tok: Token, cfg) -> None:
             and tok.price_usd >= 10.0 * tok.first_seen_price):
         m -= 8.0
 
-    tok.safety = round(max(0.0, min(100.0, s)), 1)
-    tok.momentum = round(max(0.0, min(100.0, m)), 1)
+    write_fields(tok, {"safety": round(max(0.0, min(100.0, s)), 1),
+                      "momentum": round(max(0.0, min(100.0, m)), 1)},
+                 source="local", received_at=time.time(),
+                 allow_zero=("safety", "momentum"))
     combine(tok)
 
     # hard vetoes trump points
     if tok.t22_traps:
-        tok.verdict = "🔴"      # seizure/hook/soulbound: honeypot on a timer
+        verdict = "🔴"      # seizure/hook/soulbound: honeypot on a timer
     elif tok.freeze_renounced is False:
-        tok.verdict = "🔴"      # they can freeze your tokens. never.
+        verdict = "🔴"      # they can freeze your tokens. never.
     elif tok.mint_renounced is False:
-        tok.verdict = "🔴"      # they can print infinite supply. never.
+        verdict = "🔴"      # they can print infinite supply. never.
     elif tok.roundtrip_pct is not None and tok.roundtrip_pct < trip_min:
-        tok.verdict = "🔴"      # you can buy but not leave
+        verdict = "🔴"      # you can buy but not leave
     elif tok.rug_score is not None and tok.rug_score >= 70:
-        tok.verdict = "🔴"
+        verdict = "🔴"
     elif tok.gmgn_is_honeypot is True:
-        tok.verdict = "🔴"
+        verdict = "🔴"
     elif tok.gmgn_is_wash_trading is True:
-        tok.verdict = "🔴"
+        verdict = "🔴"
     elif tok.gmgn_rug_ratio is not None and tok.gmgn_rug_ratio > 0.3:
-        tok.verdict = "🔴"
+        verdict = "🔴"
     elif (tok.safety >= cfg.score.green_safety
           and tok.momentum >= cfg.score.green_momentum
           # green demands AFFIRMATIVE proof on the on-chain axes: authorities
@@ -515,8 +560,9 @@ def score(tok: Token, cfg) -> None:
           # is volunteering to be their exit liquidity. Unknown stays allowed.
           and (tok.tape_organic is None
                or tok.tape_organic >= cfg.score.min_organic_green)):
-        tok.verdict = "🟢"
+        verdict = "🟢"
     elif tok.safety >= cfg.score.yellow_safety:
-        tok.verdict = "🟡"
+        verdict = "🟡"
     else:
-        tok.verdict = "🔴"
+        verdict = "🔴"
+    write_fields(tok, {"verdict": verdict}, source="local", received_at=time.time())

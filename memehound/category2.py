@@ -256,6 +256,10 @@ class Category2Runtime:
             lane: {"last_cycle_at": None, "last_cycle_s": None, "served": 0}
             for lane in LANES}
         self._secrets = _secret_values(cfg)
+        self.defer_shadow_context = False
+        self._context_entries = None
+        self.context_stats = dict(cycles=0, errors=0, batches_replaced=0,
+                                  last_prepared_at=None)
         # phase C (2D): the fomo attach rides THIS runtime's lifecycle on
         # its own slow cadence — flag off builds nothing, and the attacher
         # inherits the runtime's credential scrub for its error strings
@@ -272,7 +276,14 @@ class Category2Runtime:
         self.shadow = None
         if bool(getattr(c2cfg, "evidence_shadow", False)):
             from .evidence_shadow import EvidenceShadow
-            self.shadow = EvidenceShadow(cfg, scanner, err_fn=self._err)
+            self.shadow = EvidenceShadow(cfg, scanner, err_fn=self._err,
+                routes_fn=getattr(trader, "route_evidence", None))
+        self.monitor = None
+        if bool(getattr(c2cfg, "opportunity_monitor", False)):
+            from .opportunity_runtime import OpportunityMonitor
+            self.monitor = OpportunityMonitor(cfg, scanner,
+                positions_fn=positions_fn, trader=trader, kolbook=kolbook,
+                fomo=self.fomo)
 
     # ------------------------------------------------------------ admission
 
@@ -307,7 +318,28 @@ class Category2Runtime:
         discovery clock, so it must never raise — enqueue is pure."""
         if self.shadow is None:
             return "off"
+        if self.defer_shadow_context:
+            if self._context_entries is not None:
+                self.context_stats["batches_replaced"] += 1
+            self._context_entries = tuple(entries)
+            return "staged"
         return self.shadow.enqueue(entries)
+
+    def prepare_context(self):
+        """Same full-pass cadence, before strategies; no new provider work."""
+        from .evidence_context import prepare_social_context
+        self.context_stats["errors"] += prepare_social_context(
+            self.scanner, self.trader, self.kolbook,
+            getattr(self.scanner, "audit", None), self.log)
+        self.context_stats["cycles"] += 1
+        self.context_stats["last_prepared_at"] = time.time()
+        entries, self._context_entries = self._context_entries, None
+        if self.shadow is not None and entries is not None:
+            try:
+                self.shadow.enqueue(self.shadow.capture_context(entries))
+            except Exception as exc:
+                self.context_stats["errors"] += 1
+                self.last_error = self._err(exc)
 
     # ------------------------------------------------------------ producers
 
@@ -601,6 +633,30 @@ class Category2Runtime:
             except asyncio.TimeoutError:
                 pass
 
+    async def _monitor_loop(self, stop: asyncio.Event) -> None:
+        interval = float(getattr(self.cfg.category2, "monitor_interval_s", 1))
+        try:
+            while not stop.is_set():
+                started = time.monotonic()
+                try:
+                    self.monitor.cycle()
+                    stats = self.lane_stats["fast"]
+                    stats["last_cycle_at"] = time.time()
+                    stats["last_cycle_s"] = round(time.monotonic() - started, 4)
+                    stats["served"] += len(self.monitor.views)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self.crashes += 1
+                    self.last_error = self._err(exc)
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=max(
+                        .05, interval - (time.monotonic() - started)))
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            self.monitor.close()
+
     async def _shadow_loop(self, stop: asyncio.Event) -> None:
         """2G shadow assembly on THIS runtime's task, woken by the scan
         seam's enqueue. Every cycle is guarded: a counter-code bug can
@@ -624,6 +680,8 @@ class Category2Runtime:
         loops = [self._worker_loop(stop), self._health_loop(stop)]
         if self.fomo is not None:
             loops.append(self._fomo_loop(stop))
+        if self.monitor is not None:
+            loops.append(self._monitor_loop(stop))
         if self.shadow is not None:
             loops.append(self._shadow_loop(stop))
         await asyncio.gather(*loops)
@@ -677,6 +735,7 @@ class Category2Runtime:
                 "last_error": self.last_error,
                 "health_write_errors": self.health_write_errors,
             },
+            "context": dict(self.context_stats),
         }
         conflict_sink = getattr(self.scanner, "conflict_sink", None)
         if conflict_sink is not None:
@@ -691,6 +750,8 @@ class Category2Runtime:
         if self.shadow is not None:
             # 2G shadow parity metrics — absent entirely while dark
             payload["evidence"] = self.shadow.health_fragment(now=wall)
+        if self.monitor is not None:
+            payload["opportunity"] = self.monitor.health(now=wall)
         return payload
 
     def write_health(self, *, now: float | None = None) -> None:

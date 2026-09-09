@@ -5,12 +5,12 @@ exactly one of these per mint per generation; Category 3 consumes it and
 decides reject / watch / attempt entry. Snapshot sections stay Mappings
 on purpose: their keys are governed by the 2A matrix
 (source_contract.FIELD_CONTRACTS), not re-declared here where they could
-drift. No production caller yet (pinned by tripwire).
+drift. EvidenceShadow produces these records; strategy consumption is separate.
 """
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 def _plain(value):
@@ -36,6 +36,7 @@ class EvidenceRecord:
     rank: int
     reasons: tuple
     generation: int
+    provenance: Mapping = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return {
@@ -52,4 +53,5 @@ class EvidenceRecord:
             "rank": self.rank,
             "reasons": list(self.reasons),
             "generation": self.generation,
+            "provenance": dict(self.provenance),
         }

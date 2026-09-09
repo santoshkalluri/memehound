@@ -153,7 +153,7 @@ def test_v4_positions_remain_highest_priority_over_100_requested(
     """Spec check 4 (B2 class-1 guarantee) at the spec's own scale: a
     120-mint trending flood against a 100-bound queue. Positions always
     admit, serve first and are NEVER the shed victim. Plus the units
-    pin: the deployed feed profile is one process, ``--limit 100``.
+    pin: the deployed feed profile is one process with two 100-topic sockets.
     PRODUCERS round: the same guarantee re-proven with the REAL
     producers running (positions/pending/mentions/watch/trending + the
     scan-seam candidate flood) — no synthetic queue entries."""
@@ -190,10 +190,12 @@ def test_v4_positions_remain_highest_priority_over_100_requested(
         unit = fh.read()
     exec_lines = [line for line in unit.splitlines()
                   if line.startswith("ExecStart=")]
-    assert len(exec_lines) == 1              # one process, one socket
+    assert len(exec_lines) == 1              # one process, two sockets
+    assert "--sockets 2" in exec_lines[0]
     assert "--limit 100" in exec_lines[0]
+    assert "--pace-ms 20" in exec_lines[0]
     assert "fomo_memehound_feed.py" in exec_lines[0]
-    assert "exactly ONE websocket" in unit   # the bounded profile is law
+    assert "exactly TWO websocket" in unit   # the bounded profile is law
 
 
 # identifier fragments that would mean the daemon-side attach layer grew
@@ -249,7 +251,9 @@ def test_v5_collector_gap_tolerated_and_no_auth_path_in_the_daemon(
         path = os.path.join(REPO_ROOT, "systemd", unit_name)
         with open(path, encoding="utf-8") as fh:
             unit = fh.read()
-        assert "interactive login disabled" in unit, unit_name
+        comments = " ".join(line.lstrip("# ").strip()
+                            for line in unit.splitlines() if line.startswith("#"))
+        assert "interactive login disabled" in comments, unit_name
         exec_line = next(line for line in unit.splitlines()
                          if line.startswith("ExecStart="))
         assert "login" not in exec_line and "auth" not in exec_line

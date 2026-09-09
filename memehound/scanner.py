@@ -18,15 +18,16 @@ from .discovery_contract import (
     ConflictLedger,
     ConflictRing,
     FieldConflict,
-    FieldProvenance,
     FieldState,
     MarketAuthority,
     MarketObservation,
     MergeResult,
     SourceOutcome,
     SourceResult,
+    has_market_anchor,
     source_authority_ceiling,
 )
+from .field_provenance import MAX_FIELDS, commit_field, prepare_field, write_fields, write_union
 from .discovery_schedule import SourceSchedule
 from .discovery_work import (
     DiscoveryNomination,
@@ -210,7 +211,8 @@ def note_price_sample(price_hist: dict[str, deque], tok: Token,
     ph = price_hist.setdefault(tok.mint, deque(maxlen=120))
     ph.append((ts, tok.price_usd))
     chg_m30 = window_change_pct(ph, 30)
-    tok.chg_m30 = round(chg_m30, 1) if chg_m30 is not None else None
+    write_fields(tok, {'chg_m30': round(chg_m30, 1) if chg_m30 is not None else None},
+                 source='local', received_at=time.time(), clear_unknown=True)
 
 
 def _far_apart(a, b, max_ratio: float) -> bool:
@@ -241,7 +243,8 @@ def _implausible_pair_switch(tok: Token, fields: dict) -> bool:
 
 
 def merge_pair_fields(tok: Token, fields: dict,
-                      protect_downgrade: bool = True) -> bool:
+                      protect_downgrade: bool = True, *,
+                      apply_fields=None) -> bool:
     """Merge feed fields onto a token, refusing a pair DOWNGRADE.
 
     Hot mints attract parasite pools (observed: 10 pools on one mint, nine
@@ -264,7 +267,7 @@ def merge_pair_fields(tok: Token, fields: dict,
     same = bool(new_pair) and new_pair == tok.pair_address
     prev_dex = tok.dex
     prev_created_ms = tok.pair_created_ms
-    applied = False
+    selected = {}
     for k, v in fields.items():
         if (k == "liquidity_usd" and not v and same
                 and is_curve_dex(fields.get("dex") or tok.dex)):
@@ -284,8 +287,13 @@ def merge_pair_fields(tok: Token, fields: dict,
                   and k in ("chg_m5", "chg_m30", "chg_h1", "chg_h24"))
                 or (same and k in ("liquidity_usd", "price_usd",
                                    "vol_m5", "vol_h1"))):
-            setattr(tok, k, v)      # a same-pair zero IS the rug signal
-            applied = True
+            selected[k] = v
+    if apply_fields is None:
+        for key, value in selected.items():
+            setattr(tok, key, value)
+        applied = bool(selected)
+    else:
+        applied = bool(apply_fields(selected))
     if (applied and is_curve_dex(prev_dex) and tok.dex
             and not is_curve_dex(tok.dex) and not tok.graduated_at):
         # curve → real pool observed live: this is the moment the coin
@@ -294,8 +302,8 @@ def merge_pair_fields(tok: Token, fields: dict,
         now = time.time()
         created = (fields.get("pair_created_ms") or 0) / 1000
         prev_created = (prev_created_ms or 0) / 1000
-        tok.graduated_at = (created if prev_created < created <= now + 60
-                            else now)
+        write_fields(tok, {'graduated_at': created if prev_created < created <= now + 60
+                           else now}, source='local', received_at=now, now=now)
     return applied
 
 
@@ -346,26 +354,28 @@ def _finite_reading(value) -> bool:
         and not isinstance(value, bool) and math.isfinite(value)
 
 
+def _field_receipt(field, received_at, field_received_at):
+    if field_received_at is None:
+        return received_at
+    if not isinstance(field_received_at, dict):
+        return None
+    return field_received_at.get(field, received_at)
+
+
 def _note_refused_market_conflicts(sink: ConflictSink, tok: Token,
                                    obs: MarketObservation,
-                                   now: float) -> None:
+                                   now: float, field_received_at=None) -> None:
     """Record fresh-vs-fresh material disagreements from ONE refused
     observation. Non-conflicts never record: a stale challenger (age from
     the provider's own stamp — a slow pipe must not launder old data into
     a disagreement), a stale/unknown incumbent, definitional zeros (B1),
     None, identity fields, and sub-threshold deltas."""
-    anchor = obs.provider_at if obs.provider_at is not None \
-        else obs.received_at
-    if now - anchor > CONFLICT_FRESH_WINDOW_S:
-        return
-    incumbent_seen = max(
-        float(getattr(tok, "_pair_market_seen_at", 0.0) or 0.0),
-        float(getattr(tok, "seen_at", 0.0) or 0.0))
-    if not incumbent_seen or now - incumbent_seen > CONFLICT_FRESH_WINDOW_S:
-        return
-    incumbent_src = str(getattr(tok, "market_src", "") or "")
     for field in sorted(obs.market_fields):
         if field in _CONFLICT_IDENTITY_FIELDS:
+            continue
+        received_at = _field_receipt(field, obs.received_at, field_received_at)
+        anchor = obs.provider_at if obs.provider_at is not None else received_at
+        if not _finite_reading(anchor) or now - anchor > CONFLICT_FRESH_WINDOW_S:
             continue
         challenger_value = obs.market_fields[field]
         if not _finite_reading(challenger_value) or challenger_value == 0:
@@ -377,31 +387,18 @@ def _note_refused_market_conflicts(sink: ConflictSink, tok: Token,
         if abs(incumbent_value - challenger_value) / base \
                 <= CONFLICT_MATERIAL_REL_DELTA:
             continue
-        sink.note(tok.mint, FieldConflict(
-            field=field,
-            incumbent=FieldProvenance(
-                value=incumbent_value,
-                provider=incumbent_src or "?",
-                provider_ts=None,       # the snapshot stamp is a receipt;
-                                        # a provider stamp it never had is
-                                        # not invented (2H)
-                receipt_ts=incumbent_seen,
-                state=FieldState.FRESH,
-                authority=source_authority_ceiling(incumbent_src)),
-            challenger=FieldProvenance(
-                value=challenger_value,
-                provider=str(obs.source),
-                provider_ts=obs.provider_at,
-                receipt_ts=obs.received_at,
-                state=FieldState.FRESH,
-                authority=obs.authority),
-            noted_at=now))
+        decision = prepare_field(tok, field, challenger_value,
+            source=obs.source, received_at=received_at,
+            provider_at=obs.provider_at, authority=obs.authority, now=now)
+        if decision.conflict is not None:
+            sink.note(tok.mint, decision.conflict)
 
 
 def apply_market_observation(tok: Token, obs: MarketObservation, *,
                              now: float | None = None,
                              price_hist: dict | None = None,
-                             conflicts: ConflictSink | None = None
+                             conflicts: ConflictSink | None = None,
+                             field_received_at: dict | None = None
                              ) -> MergeResult:
     """The single authority through which market fields reach a token.
 
@@ -427,12 +424,51 @@ def apply_market_observation(tok: Token, obs: MarketObservation, *,
     supporting_applied = False
     market_applied = False
     rejected = ""
+    accepted = set()
+    fresh_market = {}
+    fresh_receipts = {}
+    provenance_refused = False
+    generation = int(getattr(tok, '_field_generation', 0)) + 1
+
+    def apply_fields(fields):
+        nonlocal provenance_refused
+        decisions = {key: prepare_field(
+            tok, key, value, source=obs.source,
+            received_at=_field_receipt(key, obs.received_at, field_received_at),
+            provider_at=obs.provider_at, authority=obs.authority, now=now,
+            # The legacy field selector above already admitted contextual
+            # same-pair and percentage zeros, including curve exclusions.
+            allow_zero=value == 0, generation=generation)
+            for key, value in fields.items()}
+        switching = bool(obs.pair_address and obs.pair_address != prev_pair)
+        book = getattr(tok, '_field_provenance', {})
+        capacity = len(book) + sum(key not in book and decision.accepted
+                                  for key, decision in decisions.items())
+        if switching and (capacity > MAX_FIELDS or any(
+                not decision.accepted for key, decision in decisions.items()
+                if key in obs.market_fields)):
+            provenance_refused = True
+            return set()
+        committed = set()
+        for key, decision in decisions.items():
+            if not decision.accepted:
+                if key in obs.market_fields:
+                    provenance_refused = True
+                continue
+            if commit_field(tok, key, decision, conflicts=conflicts):
+                committed.add(key)
+                if (key in obs.market_fields
+                        and decision.merged.state is FieldState.FRESH):
+                    fresh_market[key] = decision.merged.value
+                    fresh_receipts[key] = decision.merged.receipt_ts
+        accepted.update(committed)
+        return committed
 
     if obs.authority is MarketAuthority.CANONICAL_PAIR:
         fields = {**obs.supporting_fields, **obs.market_fields}
         applied = merge_pair_fields(tok, fields,
-                                    protect_downgrade=trusted_pair)
-        supporting_applied = market_applied = applied
+                                    protect_downgrade=trusted_pair,
+                                    apply_fields=apply_fields)
         if (not applied and trusted_pair and obs.pair_address
                 and obs.pair_address != prev_pair):
             rejected = "rejected-pair-downgrade"
@@ -458,7 +494,8 @@ def apply_market_observation(tok: Token, obs: MarketObservation, *,
                     or _supporting_slot_open(tok, key)}
             if supporting:
                 supporting_applied = merge_pair_fields(
-                    tok, supporting, protect_downgrade=False)
+                    tok, supporting, protect_downgrade=False,
+                    apply_fields=apply_fields)
         if not obs.market_fields:
             pass
         elif obs.authority is MarketAuthority.MARKET_EVIDENCE:
@@ -467,13 +504,19 @@ def apply_market_observation(tok: Token, obs: MarketObservation, *,
             if market_allowed:
                 market_applied = merge_pair_fields(
                     tok, dict(obs.market_fields),
-                    protect_downgrade=trusted_pair)
+                    protect_downgrade=trusted_pair,
+                    apply_fields=apply_fields)
                 if not market_applied and trusted_pair:
                     rejected = "rejected-pair-downgrade"
             else:
                 rejected = "untrusted-pair-source"
         else:
             rejected = "evidence-only-source"
+
+    supporting_applied = bool(accepted.intersection(obs.supporting_fields))
+    market_applied = bool(accepted.intersection(obs.market_fields))
+    if provenance_refused and not market_applied:
+        rejected = 'rejected-field-provenance'
 
     if market_applied:
         # 2H src:market — whole-snapshot provenance, written ONLY here in
@@ -484,13 +527,15 @@ def apply_market_observation(tok: Token, obs: MarketObservation, *,
 
     if conflicts is not None and rejected in _CONFLICT_REFUSALS:
         try:
-            _note_refused_market_conflicts(conflicts, tok, obs, now)
+            _note_refused_market_conflicts(conflicts, tok, obs, now, field_received_at)
         except Exception:
             pass                # diagnosis must never break the merge
 
     observed_at = None
-    if market_applied and obs.has_market_anchor:
-        observed_at = now
+    if market_applied and has_market_anchor(fresh_market):
+        observed_at = min(now, max(fresh_receipts[key] for key, value
+                                  in fresh_market.items()
+                                  if has_market_anchor({key: value})))
         if obs.authority is MarketAuthority.CANONICAL_PAIR:
             prev_seen = float(getattr(tok, "_pair_market_seen_at", 0.0)
                               or 0.0)
@@ -547,6 +592,8 @@ class PairObservation:
     sources: frozenset
     fields: dict
     lane: str
+    received_at: float | None = None
+    field_received_at: dict | None = None
 
 
 def _nomination_kind(source: str) -> str:
@@ -1851,11 +1898,11 @@ class Scanner:
             raise ValueError("Dex discovery response was not parsed")
         out: list[PairObservation] = [
             PairObservation(mint=mint, sources=frozenset({"profile"}),
-                            fields={}, lane="tag")
+                            fields={}, lane="tag", received_at=profiles.received_at)
             for mint in profiles.value or []]
         out.extend(PairObservation(
             mint=mint, sources=frozenset({"boost"}),
-            fields={"boosts": amount}, lane="boost")
+            fields={"boosts": amount}, lane="boost", received_at=boosts.received_at)
             for mint, amount in (boosts.value or {}).items())
         return tuple(out)
 
@@ -1875,7 +1922,9 @@ class Scanner:
             mint=mint,
             sources=frozenset({
                 "gecko-new" if mint in newp else "gecko-trend"}),
-            fields=dict(fields), lane="gecko")
+            fields=dict(fields), lane="gecko",
+            received_at=(trending.received_at if mint in (trending.value or {})
+                         else new_pools.received_at))
             for mint, fields in combined.items())
 
     async def _poll_gmgn_lists(self, *, flow: bool,
@@ -1890,14 +1939,20 @@ class Scanner:
         results = await asyncio.gather(*calls) if calls else ()
         if not all(result.ok for result in results):
             raise ValueError("GMGN discovery response was not parsed")
+        field_receipts = {}
         merged = S.merge_gmgn_parts(
-            [result.value or {} for result in results])
+            [result.value or {} for result in results],
+            part_receipts=[result.received_at for result in results],
+            field_receipts=field_receipts)
         return tuple(PairObservation(
             mint=mint,
             sources=frozenset(fields.get("_sources") or {"gmgn"}),
             fields={key: value for key, value in fields.items()
                     if key != "_sources"},
             lane="gmgn",
+            received_at=min(result.received_at for result in results
+                            if mint in (result.value or {})),
+            field_received_at=field_receipts[mint],
         ) for mint, fields in merged.items())
 
     @staticmethod
@@ -1905,16 +1960,26 @@ class Scanner:
             observations) -> tuple[PairObservation, ...]:
         """Re-merge separately collected GMGN lanes so one freshness
         mutation sees the union, exactly like the combined legacy poll."""
+        observations = tuple(observations)
         parts = [{observation.mint: {
             "_sources": set(observation.sources), **observation.fields,
         }} for observation in observations]
-        merged = S.merge_gmgn_parts(parts)
+        field_receipts = {}
+        merged = S.merge_gmgn_parts(parts,
+            part_receipts=[{observation.mint: {
+                key: _field_receipt(key, observation.received_at, observation.field_received_at)
+                for key in observation.fields}} for observation in observations],
+            field_receipts=field_receipts)
         return tuple(PairObservation(
             mint=mint,
             sources=frozenset(fields.get("_sources") or {"gmgn"}),
             fields={key: value for key, value in fields.items()
                     if key != "_sources"},
             lane="gmgn",
+            received_at=min((observation.received_at for observation in observations
+                            if observation.mint == mint
+                            and observation.received_at is not None), default=None),
+            field_received_at=field_receipts[mint],
         ) for mint, fields in merged.items())
 
     def _evaluate_discovery(
@@ -1928,19 +1993,26 @@ class Scanner:
             if type(item) is not PairObservation:
                 raise TypeError("unknown discovery collection value")
             mint = item.mint
+            received_at = item.received_at
             found.setdefault(mint, set()).update(item.sources)
             if item.lane == "tag":
                 continue
             if item.lane == "boost":
                 if mint in self.tokens:
-                    self.tokens[mint].boosts = max(
-                        self.tokens[mint].boosts, item.fields["boosts"])
+                    tok = self.tokens[mint]
+                    if item.fields['boosts'] >= tok.boosts:
+                        write_fields(tok, {'boosts': item.fields['boosts']},
+                            source='dex-boosts', received_at=_field_receipt(
+                                'boosts', received_at, item.field_received_at),
+                            conflicts=self.conflict_sink)
                 continue
             if item.lane == "gecko":
                 tok = self.tokens.get(mint) or Token(mint=mint)
                 apply_market_observation(tok, MarketObservation.build(
-                    source=min(item.sources), received_at=time.time(),
-                    fields=item.fields), conflicts=self.conflict_sink)
+                    source=min(item.sources), received_at=received_at if received_at is not None else time.time(),
+                    fields=item.fields), conflicts=self.conflict_sink,
+                    field_received_at={key: _field_receipt(key, received_at, item.field_received_at)
+                                       for key in item.fields})
                 self.tokens[mint] = tok
                 continue
             if item.lane != "gmgn":
@@ -1951,7 +2023,9 @@ class Scanner:
             tok.sources |= set(item.sources)
             sigs = fields.get("gmgn_signal_types") or set()
             if sigs:
-                tok.gmgn_signal_types |= set(sigs)
+                write_union(tok, 'gmgn_signal_types', sigs,
+                    source=min(item.sources), received_at=_field_receipt(
+                        'gmgn_signal_types', received_at, item.field_received_at))
             all_fields = {
                 k: v for k, v in fields.items()
                 if k != "gmgn_signal_types"
@@ -1961,10 +2035,12 @@ class Scanner:
             apply_market_observation(
                 tok,
                 MarketObservation.build(
-                    source=min(item.sources), received_at=time.time(),
+                    source=min(item.sources), received_at=received_at if received_at is not None else time.time(),
                     fields=all_fields),
                 price_hist=self.price_hist,
-                conflicts=self.conflict_sink)
+                conflicts=self.conflict_sink,
+                field_received_at={key: _field_receipt(key, received_at, item.field_received_at)
+                                   for key in all_fields})
             self.tokens[mint] = tok
             self.audit.write(
                 "gmgn", "nomination", mint=mint, decision="nominate",
@@ -2161,11 +2237,20 @@ class Scanner:
             return await self._discover_source_aware()
         # pump.fun's HTTP list is Cloudflare-dead (1,909 errors/day, 0 mints
         # measured 07-21) — creates arrive via the PumpPortal WS instead
-        profiles, boosts, newp, trend, gmgn = await asyncio.gather(
-            S.dex_profile_mints(), S.dex_boosted_mints(),
-            S.gecko_pools("new_pools"), S.gecko_pools("trending_pools"),
-            S.gmgn_market_tokens(getattr(self.cfg, "gmgn", None)),
+        async def receive(call):
+            value = await call
+            return value, time.time()
+
+        profile_result, boost_result, new_result, trend_result, gmgn_result = await asyncio.gather(
+            receive(S.dex_profile_mints()), receive(S.dex_boosted_mints()),
+            receive(S.gecko_pools("new_pools")), receive(S.gecko_pools("trending_pools")),
+            receive(S.gmgn_market_tokens(getattr(self.cfg, "gmgn", None))),
         )
+        profiles, _profiles_at = profile_result
+        boosts, boosts_at = boost_result
+        newp, newp_at = new_result
+        trend, trend_at = trend_result
+        gmgn, gmgn_at = gmgn_result
         found: dict[str, set[str]] = {}
 
         def add(mint, src):
@@ -2263,8 +2348,9 @@ class Scanner:
             add(m, "profile")
         for m, amt in boosts.items():
             add(m, "boost")
-            if m in self.tokens:
-                self.tokens[m].boosts = max(self.tokens[m].boosts, amt)
+            if m in self.tokens and amt >= self.tokens[m].boosts:
+                write_fields(self.tokens[m], {'boosts': amt}, source='dex-boosts',
+                    received_at=boosts_at, conflicts=self.conflict_sink)
         for m, fields in {**newp, **trend}.items():
             # a mint on BOTH gecko pages resolves by one documented rule:
             # the trending row is merged last and wins; the earlier new-pools
@@ -2273,7 +2359,7 @@ class Scanner:
             tok = self.tokens.get(m) or Token(mint=m)
             apply_market_observation(tok, MarketObservation.build(
                 source="gecko-new" if m in newp else "gecko-trend",
-                received_at=time.time(), fields=fields),
+                received_at=trend_at if m in trend else newp_at, fields=fields),
                 conflicts=self.conflict_sink)
             self.tokens[m] = tok
         # seam #2: Token Book ignitions (CTO/KOL/FDV/overlap re-promotions)
@@ -2350,7 +2436,8 @@ class Scanner:
             tok.sources |= srcs
             sigs = fields.get("gmgn_signal_types") or set()
             if sigs:
-                tok.gmgn_signal_types |= set(sigs)
+                write_union(tok, 'gmgn_signal_types', sigs,
+                    source=min(srcs), received_at=gmgn_at)
             all_fields = {
                 k: v for k, v in fields.items()
                 if k not in ("_sources", "gmgn_signal_types")
@@ -2363,7 +2450,7 @@ class Scanner:
             apply_market_observation(
                 tok,
                 MarketObservation.build(
-                    source=min(srcs), received_at=time.time(),
+                    source=min(srcs), received_at=gmgn_at,
                     fields=all_fields),
                 price_hist=self.price_hist,
                 conflicts=self.conflict_sink)
@@ -2517,7 +2604,8 @@ class Scanner:
             now = time.time()
             created = tok.pair_created_ms / 1000
             if 0 < now - created < GRAD_FIRST_SIGHT_MAX_S:
-                tok.graduated_at = created
+                write_fields(tok, {'graduated_at': created},
+                             source='local', received_at=now, now=now)
                 self.graduations[tok.mint] = created
                 self._grad_dirty = True
 
@@ -2945,19 +3033,23 @@ class Scanner:
                 self.meta.note_winner(tok)
         for tok in candidates:
             ph = self.price_hist.get(tok.mint, ())
-            tok.shakeout = shakeout_state(price_values(ph))
-            tok.meta_heat = self.meta.heat(tok)
+            write_fields(tok, {'shakeout': shakeout_state(price_values(ph)),
+                               'meta_heat': self.meta.heat(tok)},
+                         source='local', received_at=time.time())
 
         # score velocity: reward tokens whose composite is climbing scan-over-scan
         for tok in candidates:
             hist = self.history.setdefault(tok.mint, deque(maxlen=30))
             hist.append(tok.score)
             base = hist[-4] if len(hist) >= 4 else hist[0]
-            tok.trend = round(tok.score - base, 1)
+            write_fields(tok, {'trend': round(tok.score - base, 1)},
+                         source='local', received_at=time.time())
             if tok.trend > 0:
-                tok.momentum = min(100.0, tok.momentum + min(5.0, tok.trend))
+                write_fields(tok, {'momentum': min(100.0, tok.momentum + min(5.0, tok.trend))},
+                             source='local', received_at=time.time())
                 safety.combine(tok)
-            tok.spark = sparkline(hist)
+            write_fields(tok, {'spark': sparkline(hist)},
+                         source='local', received_at=time.time())
         candidates.sort(key=lambda t: t.score, reverse=True)
         ranks = {t.mint: i + 1 for i, t in enumerate(candidates)}
 

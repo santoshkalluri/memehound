@@ -7,22 +7,21 @@ encodes the code and the spec target sits in a comment — an aspirational
 row here would launder a plan into a fact.
 
 Not rows, by construction:
-- computed fields (safety/momentum/score/verdict/trend/spark, chg_m30,
-  meta_heat, shakeout) — earned in-process, no provider may deliver them;
+- computed fields cannot be delivered by providers; their local-only rows
+  below document the observations produced by the existing calculations;
 - reserved bookkeeping (mint, sources, seen_at, first_seen, graduated_at,
   first_seen_price) — quarantined by the 1C contract already;
-- fomo and pumpportal fields — both are nomination/evidence lanes today
-  and write nothing onto Token. Spec target for fomo: transaction-flow
-  evidence + the Token mapping in
-  ~/private_feeds/FOMO_LIVE_DATA_MEMEHOUND_MAP.md ("Exact Data Placement").
+- pumpportal fields: nomination only. Fomo's attacher writes the eight
+  namespaced evidence fields below, never canonical or executable prices.
 
 Provider labels here are 2A canon, NOT 1C source roots ("dexscreener"
 vs "dex", "geckoterminal" vs "gecko") and never strategy-lane names —
 the parked ``whale_fomo`` lane shares a word with the ``fomo`` provider
 and must never share a symbol.
 
-Pure data + two pure helpers. Stdlib imports only, no I/O; nothing hot
-may import this module in Phase A (pinned by test tripwires).
+Pure data + two pure helpers. Stdlib imports only, no I/O. Production
+field provenance uses these units/TTL rules; scanner row-level permissions
+still govern canonical peers, same-pair refresh and evidence-only fills.
 """
 from __future__ import annotations
 
@@ -40,10 +39,11 @@ TAPE = "tape"                # local transaction tape (streamed window)
 PUMPPORTAL = "pumpportal"
 SOCIAL = "social"            # wallet/KOL/X/AG feed family
 FOMO = "fomo"                # HTTP + WebSocket; provider labels fomo:*
+LOCAL = "local"              # in-process derived values, not provider input
 
 PROVIDERS = frozenset({
     DEXSCREENER, GECKOTERMINAL, RPC, JUPITER, RUGCHECK, GMGN, TAPE,
-    PUMPPORTAL, SOCIAL, FOMO,
+    PUMPPORTAL, SOCIAL, FOMO, LOCAL,
 })
 
 # ---------------------------------------------------------------- consumers
@@ -82,6 +82,7 @@ HOLDER_FRESH_S = 600.0        # safety.HOLDER_TTL
 TAPE_FRESH_S = 240.0          # safety.TAPE_TTL
 GMGN_FRESH_S = 600.0          # gmgn.deep_ttl_s default; list lanes refresh
                               # faster but 600 is the bound enrich honors
+FOMO_FRESH_S = 300.0          # attacher default; category2.fomo_freshness_s overrides
 
 
 @dataclass(frozen=True)
@@ -150,6 +151,24 @@ def _social(field, units, zero_valid, consumers):
 
 
 FIELD_CONTRACTS: dict[str, FieldContract] = {c.field: c for c in (
+    # Fomo evidence only. Linkage stamps do not expire; a retained stamp
+    # does not itself claim that the associated observation is fresh.
+    FieldContract("fomo_price_usd", "usd/token", FOMO, (), FOMO_FRESH_S,
+                  False, OVERWRITE_PRIMARY_ONLY, (EVIDENCE_CARD,)),
+    FieldContract("fomo_market_cap_usd", "usd", FOMO, (), FOMO_FRESH_S,
+                  False, OVERWRITE_PRIMARY_ONLY, (EVIDENCE_CARD,)),
+    FieldContract("fomo_liquidity_usd", "usd", FOMO, (), FOMO_FRESH_S,
+                  False, OVERWRITE_PRIMARY_ONLY, (EVIDENCE_CARD,)),
+    FieldContract("fomo_source", "text", FOMO, (), None,
+                  False, OVERWRITE_PRIMARY_ONLY, (EVIDENCE_CARD,)),
+    FieldContract("fomo_generation", "generation", FOMO, (), None,
+                  False, OVERWRITE_PRIMARY_ONLY, (EVIDENCE_CARD,)),
+    FieldContract("fomo_received_at", "s-epoch", FOMO, (), None,
+                  False, OVERWRITE_PRIMARY_ONLY, (EVIDENCE_CARD,)),
+    FieldContract("fomo_source_at", "s-epoch", FOMO, (), None,
+                  False, OVERWRITE_PRIMARY_ONLY, (EVIDENCE_CARD,)),
+    FieldContract("fomo_block_number", "block", FOMO, (), None,
+                  True, OVERWRITE_PRIMARY_ONLY, (EVIDENCE_CARD,)),
     # -------- canonical pair market (merged via apply_market_observation;
     # zero_valid=False rows still admit the SAME-PAIR zero: merge_pair_
     # fields treats a same-pool zero liquidity/price as the rug signal)
@@ -232,7 +251,7 @@ FIELD_CONTRACTS: dict[str, FieldContract] = {c.field: c for c in (
     _social("in_roster", "count", True, (DISPLAY,)),
     _social("in_watch", "count", True, (DISPLAY,)),
     _social("confluence", "count", True, (ENTRY_SCORING, EVIDENCE_CARD)),
-    _social("confl", "text", False, (ENTRY_SCORING, EVIDENCE_CARD)),
+    _social("confl", "text", True, (ENTRY_SCORING, EVIDENCE_CARD)),
     # -------- gmgn evidence (normalized signals only; counts merge
     # monotonically across lanes inside one scan via _merge_gmgn)
     _gmgn("gmgn_rank", "rank-1-best", False, (DISPLAY,),
@@ -268,7 +287,7 @@ FIELD_CONTRACTS: dict[str, FieldContract] = {c.field: c for c in (
     _gmgn("gmgn_last_signal_at", "s-epoch", False, (DISPLAY,)),
     # rug_ratio 0 = clean is a real reading; None = unknown
     _gmgn("gmgn_rug_ratio", "fraction-0-1", True, (SAFETY_GATES,)),
-    _gmgn("gmgn_rug_src", "text", False, (EVIDENCE_CARD,)),
+    _gmgn("gmgn_rug_src", "text", True, (EVIDENCE_CARD,)),
     _gmgn("gmgn_rug_age_h", "hours", True, (EVIDENCE_CARD,)),
     _gmgn("gmgn_top10_holder_rate", "fraction-0-1", True,
           (SAFETY_GATES,)),
@@ -284,6 +303,36 @@ FIELD_CONTRACTS: dict[str, FieldContract] = {c.field: c for c in (
     _gmgn("gmgn_kline_volume_usd", "usd", True, (ENTRY_SCORING,)),
     _gmgn("gmgn_kline_volatility_pct", "pct", True, (ENTRY_SCORING,)),
 )}
+
+# Linkage is recorded where values are actually written. These stamps do not
+# expire independently of the observations they describe.
+for _field, _provider, _fallbacks, _units in (
+    ('mint_config_at', RPC, (), 's-epoch'),
+    ('rug_score_at', RUGCHECK, (), 's-epoch'),
+    ('top10_src', RPC, (GMGN,), 'text'),
+    ('roundtrip_at', JUPITER, (), 's-epoch'),
+    ('gmgn_risk_src', GMGN, (), 'text'),
+    ('gmgn_risk_age_h', GMGN, (), 'hours'),
+):
+    FIELD_CONTRACTS[_field] = FieldContract(_field, _units, _provider,
+        _fallbacks, None, True, OVERWRITE_PRIMARY_ONLY, (EVIDENCE_CARD,))
+
+# AG's existing cache can fill a missing creator-risk refusal, never displace
+# a live or GMGN-cached result. The safety writer owns that contextual rule.
+for _field in ('gmgn_rug_ratio', 'gmgn_rug_src', 'gmgn_rug_age_h'):
+    _row = FIELD_CONTRACTS[_field]
+    FIELD_CONTRACTS[_field] = FieldContract(_row.field, _row.units, GMGN,
+        (SOCIAL,), _row.freshness_limit_s, _row.zero_valid,
+        _row.overwrite, _row.consumers)
+
+for _field, _units in (
+    ('score', 'score-0-100'), ('safety', 'score-0-100'),
+    ('momentum', 'score-0-100'), ('verdict', 'enum'), ('trend', 'score'),
+    ('spark', 'text'), ('meta_heat', 'count'), ('shakeout', 'state'),
+    ('chg_m30', 'pct'), ('graduated_at', 's-epoch'),
+):
+    FIELD_CONTRACTS[_field] = FieldContract(_field, _units, LOCAL, (),
+        PAIR_MARKET_FRESH_S, True, OVERWRITE_PRIMARY_ONLY, (EVIDENCE_CARD,))
 
 
 def contract_for(field: str) -> FieldContract:

@@ -396,7 +396,9 @@ def test_acceptance_timestamp_regression_blocked():
         provider_at=now - 4_000)
     result = apply_market_observation(tok, observation, now=now - 3_600)
 
-    assert result.market_applied
+    assert not result.market_applied
+    assert result.observed_at is None
+    assert tok.price_usd == 1.0
     assert tok._pair_market_seen_at == now - 5      # never moved backward
     assert tok.seen_at == now - 5
 
@@ -409,8 +411,10 @@ def test_future_provider_stamp_gains_no_future_freshness():
         provider_at=now + 9_999)
     result = apply_market_observation(tok, observation, now=now)
 
-    assert result.observed_at == now
-    assert tok._pair_market_seen_at == now          # receipt-clamped
+    assert not result.market_applied
+    assert result.observed_at is None
+    assert tok.price_usd == 0.0
+    assert getattr(tok, '_pair_market_seen_at', 0.0) == 0.0
 
 
 def test_nan_and_negative_market_values_gain_no_freshness():

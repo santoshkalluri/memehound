@@ -136,6 +136,13 @@ def test_generation_never_decreases():
 # ------------------------------------------------- conflict retention bounds
 
 
+def test_same_provider_refresh_is_not_a_conflict():
+    result = merge_provenance("price_usd", prov(1.0), prov(100.0), now=T0)
+    assert result.accepted
+    assert result.merged.value == 100.0
+    assert result.conflict is None
+
+
 def test_fresh_conflict_is_retained_and_bounded():
     ring = ConflictRing()
     incumbent = prov(1.0)
@@ -224,7 +231,7 @@ def test_evidence_record_shape_is_typed_and_serializable():
     assert set(payload) == {
         "mint", "market", "security", "sellability", "flow", "social",
         "conflicts", "freshness", "score", "verdict", "rank", "reasons",
-        "generation",
+        "generation", "provenance",
     }
     json.dumps(payload)
     with pytest.raises(Exception):
@@ -301,19 +308,15 @@ def test_apply_market_observation_remains_the_sole_merge_caller():
     assert not offenders, offenders
 
 
-def test_phase_a_provenance_path_has_no_production_caller_yet():
-    """Phase A is dark by construction: the new contract/provenance/record
-    names may not be imported or referenced anywhere in production, and
-    every later consumer must break this pin DELIBERATELY. Two have:
-    Phase D's 2G shadow assembler (evidence_shadow.py: EvidenceRecord +
-    ConflictLedger) and the PRODUCERS round's refusal-conflict writer
-    (scanner.py: the conflict vocabulary only). merge_provenance and the
-    2A matrix names stay dark everywhere — the phase that wires
-    apply_market_observation onto merge_provenance breaks this pin next,
-    consciously."""
+def test_provenance_policy_is_centralized_in_the_production_adapter():
+    """Write sites use one adapter; pair authority and strategy policy stay put."""
     offenders = []
     consumers = {_SHADOW_CONSUMER: _SHADOW_ALLOWED_NAMES,
-                 _CONFLICT_WRITER: _CONFLICT_WRITER_ALLOWED_NAMES}
+                 _CONFLICT_WRITER: _CONFLICT_WRITER_ALLOWED_NAMES,
+                 'opportunity_history.py': frozenset({'ConflictLedger'}),
+                 'field_provenance.py': frozenset({
+                     'FieldProvenance', 'FieldState', 'ProvenanceMerge',
+                     'merge_provenance', 'provenance_state', 'FIELD_CONTRACTS'})}
     for path in _production_modules():
         allowed = consumers.get(path.name, frozenset())
         forbidden = _NEW_NAMES - allowed

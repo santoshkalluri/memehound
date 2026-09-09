@@ -1,6 +1,7 @@
 """Config loading: config.yaml deep-merged over safe defaults + env overrides."""
 from __future__ import annotations
 
+import math
 import os
 from copy import deepcopy
 
@@ -224,6 +225,15 @@ DEFAULTS = {
                                     # (a 7-day-old poll-sweep BUY was booked
                                     # as a live copy 2026-08-24); deploy
                                     # intent ~180 (= fallback_poll_s)
+        "missing_blocktime_is_stale": True,  # 2026-09-09 (1C hole): an event
+                                    # whose blockTime is missing (ts 0) was
+                                    # read as FRESH and could open. True: the
+                                    # age is never guessed — marked stale,
+                                    # audited "age-unknown", holdings only.
+                                    # Only acts while max_event_age_s > 0.
+                                    # Measured 09-09: 0 of 317,012 parsed
+                                    # events (7d) and 0 of 376 live cursors
+                                    # lacked a blockTime.
     },
     "grade": {
         "cache_enabled": True,      # wallet event cache: never fetch immutable
@@ -994,6 +1004,12 @@ DEFAULTS = {
         "wallet_reconnect_catchup": False,  # wallets behind a WS gap ride
                                 # the front of the next poll slices
         "wallet_catchup_max": 25,        # urgent wallets per gap
+        "wallet_reconnect_catchup_max_per_epoch": 25,  # 2026-09-09: at most
+                                # this many catch-up wallets per poll slice
+                                # (several gaps — primary + mirror legs each
+                                # report one — can queue more than one gap's
+                                # cap); the slice budget is unchanged, the
+                                # rotation keeps the rest of the slice
         "wallet_max_gap_age_s": 21600,   # older wallet spans are marked
                                 # irrecoverable, never blindly replayed
         "tape_migration": False,         # critical tape subs leave a dead
@@ -1147,6 +1163,21 @@ DEFAULTS = {
                                 # two disk crises this summer, the cap is law
         "fomo_attach_interval_s": 60,   # attach cadence (slow lane)
         "fomo_freshness_s": 300,    # rows older than this never attach
+        "opportunity_monitor": False,  # local four-group fast observation;
+                                # requires enabled + fomo_evidence, no trades
+        "monitor_targets": {"trending": 60, "early": 60,
+                            "recovery": 50, "quiet": 30},
+        "monitor_interval_s": 1,
+        "monitor_roster_interval_s": 15,
+        "monitor_min_dwell_s": 600,
+        "monitor_early_age_s": 3600,
+        "monitor_recovery_keep_s": 21600,
+        "monitor_quiet_keep_s": 86400,
+        "monitor_fresh_s": 10,
+        "monitor_trend_move_pct": 10,
+        "monitor_recovery_drawdown_pct": 20,
+        "monitor_attention_move_pct": 5,
+        "monitor_history_max_bytes": 128_000_000,  # total across two segments
         "queue_bound": 64,          # priority-set bound; positions/pending
                                 # (classes 1-2) always admit — sheds start
                                 # at the lowest class
@@ -1254,6 +1285,21 @@ DEFAULTS = {
         "health_file_stale_min": 30,    # discovery-health.json itself unwritten
         "inbox_oldest_h": 12,       # oldest pending inbox item
         "inbox_pending_frac": 0.8,  # pending >= 0.8 x max_items
+        "inbox_lost_delta_alert": 200,  # 2026-09-09: lost_total is monotonic
+                                    # (was a standing alert every 5 min);
+                                    # alert when more than this many were
+                                    # lost inside inbox_lost_window_min, or
+                                    # the inbox reports saturated
+        "inbox_lost_window_min": 30,
+        "clock_skew_s": 60,         # 2026-09-09: a health stamp (file or a
+                                    # source's last success/attempt) more
+                                    # than this far in the FUTURE is clock
+                                    # skew -> alert, never "fresh"
+        "wallet_ws_silent_s": 600,  # 2026-09-09: wallet WS connected but no
+                                    # frame for this long -> wallet-ws-silent
+                                    # alert; the daemon opens a wallet-ws
+                                    # gap at the same threshold so the ledger
+                                    # and the alert agree (0 = off)
         "disk_min_free_gb": 100,    # free GB on the data/ filesystem
         "memory_max_gb": 6,         # main-pid RSS of each memory_services unit
         "memory_services": ["memehound.service",
@@ -1365,7 +1411,7 @@ def load(path: str = "config.yaml") -> Section:
     # loudly at load, mirroring the discovery ladder above.
     category2_cfg = cfg["category2"]
     for flag in ("enabled", "enrichment_offloaded", "fomo_evidence",
-                 "evidence_shadow"):
+                 "evidence_shadow", "opportunity_monitor"):
         if type(category2_cfg.get(flag)) is not bool:
             raise ValueError(f"category2.{flag} must be boolean")
     if category2_cfg["enrichment_offloaded"] and not category2_cfg["enabled"]:
@@ -1380,6 +1426,31 @@ def load(path: str = "config.yaml") -> Section:
         raise ValueError(
             "category2.evidence_shadow requires category2.enabled "
             "(the category 2 runtime arms in stages)")
+    if category2_cfg["opportunity_monitor"]:
+        if not (category2_cfg["enabled"] and category2_cfg["fomo_evidence"]):
+            raise ValueError("category2.opportunity_monitor requires enabled and fomo_evidence")
+        targets = category2_cfg["monitor_targets"]
+        if (not isinstance(targets, dict)
+                or set(targets) != {"trending", "early", "recovery", "quiet"}
+                or any(type(n) is not int or n < 0 for n in targets.values())
+                or sum(targets.values()) != 200):
+            raise ValueError("category2.monitor_targets must allocate exactly 200 seats")
+        for key in ("monitor_interval_s", "monitor_roster_interval_s",
+                    "monitor_min_dwell_s", "monitor_early_age_s",
+                    "monitor_recovery_keep_s", "monitor_quiet_keep_s",
+                    "monitor_fresh_s", "monitor_trend_move_pct",
+                    "monitor_recovery_drawdown_pct", "monitor_attention_move_pct"):
+            value = category2_cfg[key]
+            if (type(value) not in (int, float) or not math.isfinite(value)
+                    or value <= 0):
+                raise ValueError(f"category2.{key} must be positive and finite")
+        if (not .2 <= category2_cfg["monitor_interval_s"] <= 10
+                or not 1 <= category2_cfg["monitor_roster_interval_s"] <= 60
+                or category2_cfg["monitor_recovery_drawdown_pct"] >= 100):
+            raise ValueError("category2 monitor cadence or drawdown outside bounds")
+        size = category2_cfg["monitor_history_max_bytes"]
+        if type(size) is not int or not 8192 <= size <= 1_000_000_000:
+            raise ValueError("category2.monitor_history_max_bytes must be 8192..1000000000")
     # env overrides
     if os.environ.get("MEMEHOUND_RPC_URL"):
         cfg["rpc_url"] = os.environ["MEMEHOUND_RPC_URL"]

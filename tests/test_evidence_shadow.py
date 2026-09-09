@@ -360,7 +360,9 @@ def test_late_cycle_is_replaced_and_counted_never_queued(cfg, monkeypatch):
 
 def test_flooded_artifact_stays_under_cap_plus_one_rotation(
         cfg, monkeypatch):
-    scanner, runtime = rigged(cfg, monkeypatch, max_bytes=8_000)
+    # Full per-field lineage makes each record larger than the old 8KB fixture.
+    cap = 64_000
+    scanner, runtime = rigged(cfg, monkeypatch, max_bytes=cap)
     run(scanner.scan())
     runtime.shadow.assemble_pending()
     first_rows = artifact_rows(cfg)
@@ -374,8 +376,8 @@ def test_flooded_artifact_stays_under_cap_plus_one_rotation(
         shadow.assemble_pending()
 
     path = artifact_path(cfg)
-    assert os.path.getsize(path) <= 8_000
-    assert os.path.getsize(path + ".1") <= 8_000
+    assert os.path.getsize(path) <= cap
+    assert os.path.getsize(path + ".1") <= cap
     assert not os.path.exists(path + ".2")      # one generation, ever
     rows = artifact_rows(cfg)
     generations = [row["generation"] for row in rows

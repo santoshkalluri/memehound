@@ -76,7 +76,8 @@ def annotate(tokens: dict, shadow_marks: list, hot_mints: dict,
     hot = 0
     for tok in tokens.values():
         fams = families(tok, kol, hot_mints, now)
-        tok.confluence = len(fams)
-        tok.confl = "+".join(fams)
+        from .field_provenance import write_fields
+        write_fields(tok, {'confluence': len(fams), 'confl': '+'.join(fams)},
+                     source='social', received_at=now, now=now)
         hot += len(fams) >= 2
     return hot

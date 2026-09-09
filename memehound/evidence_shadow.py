@@ -5,10 +5,11 @@ completed scan cycle the scanner's post-rank hook hands this module the
 cycle's OUTPUTS (mint, score, verdict, rank, reasons, generation — scalars
 captured at the seam, so they are the scan's own numbers, not a later
 recomputation), and one ``EvidenceRecord`` per ranked token is assembled
-BESIDE the old path from state that already exists on the token. Nothing
-moves: every Inventory-A construction site stays where it is, and the
-record is CONSUMED BY NOTHING — Category 3 wiring (evidence_serving) is a
-later phase, after live soak of this shadow's parity meter.
+BESIDE the old path from state that already exists on the token. The app
+now stages this batch until its pre-strategy Category2 social preparation
+finishes; a detached full-field snapshot travels with the scalar capture.
+Standalone scanner users retain the original enqueue-only path. The record
+is still not consumed by strategies; Category3 cutover remains separate.
 
 Laws this module enforces at its boundary:
 
@@ -44,12 +45,14 @@ Laws this module enforces at its boundary:
 from __future__ import annotations
 
 import asyncio
+import copy
 import os
 import time
 from dataclasses import dataclass
 
 from .discovery_contract import ConflictLedger
 from .evidence_record import EvidenceRecord
+from .field_provenance import snapshot_fields, age_snapshot
 
 EVIDENCE_SHADOW_FILE = "evidence-shadow.jsonl"
 DEFAULT_SHADOW_MAX_BYTES = 4_000_000
@@ -114,6 +117,13 @@ _FOMO_STAMPS = (
     ("block_number", "fomo_block_number"),
 )
 
+_SNAPSHOT_FIELDS = tuple(dict.fromkeys(
+    _MARKET_FIELDS + _SECURITY_FIELDS + _FLOW_FIELDS
+    + tuple(attr for _, attr in _FOMO_STAMPS)
+    + ("seen_at", "_pair_market_seen_at", "sources", "graduated_at",
+       "first_seen", "first_seen_price", "market_src", "roundtrip_pct",
+       "roundtrip_at")))
+
 
 @dataclass(frozen=True)
 class _Batch:
@@ -134,9 +144,15 @@ def _num(value) -> float:
 class EvidenceShadow:
     """Beside-the-path assembler of the 2G record, wired to nothing."""
 
-    def __init__(self, cfg, scanner, *, err_fn=None):
+    def __init__(self, cfg, scanner, *, err_fn=None, routes_fn=None):
         self.cfg = cfg
         self.scanner = scanner
+        self.routes_fn = routes_fn
+        self.context_capture_errors = 0
+        self.context_stale = 0
+        self.context_records = 0
+        self.frozen_records = 0
+        self.route_records = 0
         c2cfg = getattr(cfg, "category2", None)
         max_bytes = int(
             getattr(c2cfg, "evidence_shadow_max_bytes",
@@ -167,6 +183,61 @@ class EvidenceShadow:
         self.last_error = ""
 
     # ------------------------------------------------------- scan-side hook
+
+    @staticmethod
+    def _social_snapshot(tok):
+        social = {name: getattr(tok, name, None) for name in _SOCIAL_FIELDS}
+        social["smart_buyers"] = len(getattr(tok, "smart_buyers", None) or ())
+        social["inflow_proven"] = len(getattr(tok, "inflow_proven", None) or ())
+        sources = set(getattr(tok, "sources", None) or ())
+        social["x_first"] = "x-first" in sources
+        social["ag_alert"] = "ag-alert" in sources
+        return copy.deepcopy(social)
+
+    def capture_context(self, entries):
+        """Freeze record inputs in one no-await pre-strategy capture.
+
+        Provider observations retain their own ages; this is a coherent
+        snapshot of local state, not a claim of simultaneous provider updates.
+        """
+        now = time.time()
+        captured = []
+        for entry in entries:
+            tok = self.scanner.tokens.get(entry[0])
+            if tok is None:
+                continue
+            try:
+                generation = getattr(self.scanner, "observation_generation", None)
+                if (_num(tok.score) != _num(entry[1])
+                        or str(tok.verdict) != str(entry[2])
+                        or (callable(generation)
+                            and int(generation(tok.mint)) != int(entry[5]))):
+                    self.context_stale += 1
+                    continue
+                routes = self.routes_fn(tok.mint, now) if self.routes_fn else {}
+                context = dict(social=self._social_snapshot(tok),
+                               routes=copy.deepcopy(routes), prepared_at=now,
+                               fields=copy.deepcopy({
+                                   name: getattr(tok, name, None)
+                                   for name in _SNAPSHOT_FIELDS}),
+                               provenance=snapshot_fields(tok, set(
+                                   _SNAPSHOT_FIELDS + _SOCIAL_FIELDS
+                                   + ('score', 'verdict', 'safety', 'momentum'))
+                                   | set(getattr(tok, '_field_provenance', {})), now=now),
+                               conflicts=self._conflict_snapshot(tok.mint))
+                captured.append(tuple(entry[:6]) + (context,))
+            except Exception as exc:
+                self.context_capture_errors += 1
+                self.last_error = self._err(exc)
+        return tuple(captured)
+
+    def _conflict_snapshot(self, mint):
+        ring = getattr(self.scanner, "conflict_ring", None)
+        if ring is None:
+            return ()
+        return copy.deepcopy(tuple(
+            conflict.to_dict() if hasattr(conflict, "to_dict") else conflict
+            for conflict in ring.conflicts(mint)))
 
     def enqueue(self, entries) -> str:
         """Bounded scan-side work: ONE tuple store + one event set. The
@@ -254,7 +325,10 @@ class EvidenceShadow:
                       captured_at: float | None = None) -> EvidenceRecord:
         _mint, score, verdict, rank, reasons, generation = entry[:6]
         missing: list[str] = []
-        get = lambda name, default=None: getattr(tok, name, default)  # noqa: E731
+        context = entry[6] if len(entry) > 6 else None
+        frozen = context is not None and "fields" in context
+        get = (context["fields"].get if frozen else
+               lambda name, default=None: getattr(tok, name, default))
 
         market = {name: get(name) for name in _MARKET_FIELDS}
         seen_at = _num(get("seen_at"))
@@ -315,37 +389,29 @@ class EvidenceShadow:
         if sellability["roundtrip_pct"] is not None \
                 and sellability["roundtrip_at"] is None:
             missing.append("ts:roundtrip_pct")
-        route = get("route")
-        if route is not None:
-            # route knowledge lives on bag dicts today, not tokens — carry
-            # it only if a later phase stamps it; absent stays absent
-            sellability["route"] = route
+        if context is not None:
+            sellability["routes"] = copy.deepcopy(context["routes"])
+            self.context_records += 1
+            self.route_records += bool(context["routes"])
+            self.frozen_records += frozen
 
         flow = {name: get(name) for name in _FLOW_FIELDS}
         if flow.get("tape_organic") is not None \
                 and not flow.get("tape_src"):
             missing.append("src:tape_organic")
 
-        social = {name: get(name) for name in _SOCIAL_FIELDS}
-        social["smart_buyers"] = len(get("smart_buyers") or ())
-        social["inflow_proven"] = len(get("inflow_proven") or ())
-        source_set = set(market["sources"])
-        social["x_first"] = "x-first" in source_set
-        social["ag_alert"] = "ag-alert" in source_set
+        social = (copy.deepcopy(context["social"]) if context is not None
+                  else self._social_snapshot(tok))
 
-        # Phase A's ConflictRing has no production writer yet; when the 2B
-        # merge integration wires one onto the scanner, its retained
-        # disagreements ride here without another code change
-        ring = getattr(self.scanner, "conflict_ring", None)
-        conflicts: tuple = ()
-        if ring is not None:
-            conflicts = tuple(
-                conflict.to_dict() if hasattr(conflict, "to_dict")
-                else conflict
-                for conflict in ring.conflicts(tok.mint))
+        # The scanner's merge-conflict sink supplies retained disagreements.
+        conflicts = (copy.deepcopy(context["conflicts"]) if frozen
+                     else self._conflict_snapshot(str(_mint)))
 
         freshness = {
             "assembled_at": now,
+            "snapshot_scope": ("prepared_full_record" if frozen
+                               else "assembly_live_diagnostic"),
+            "context_prepared_at": context["prepared_at"] if context is not None else None,
             "capture_age_s": (round(now - captured_at, 3)
                               if captured_at is not None else None),
             "seen_age_s": round(now - seen_at, 3) if seen_at else None,
@@ -363,7 +429,7 @@ class EvidenceShadow:
                                                      3)
         self.stamps_missing += len(missing)
         return EvidenceRecord(
-            mint=str(tok.mint),
+            mint=str(_mint),
             market=market,
             security=security,
             sellability=sellability,
@@ -376,6 +442,8 @@ class EvidenceShadow:
             rank=int(rank),
             reasons=tuple(str(reason) for reason in (reasons or ())),
             generation=int(generation),
+            provenance=(age_snapshot(context['provenance'], now=now) if frozen
+                        else snapshot_fields(tok, now=now)),
         )
 
     # ------------------------------------------------------------- health
@@ -396,6 +464,11 @@ class EvidenceShadow:
             "cycles_skipped": self.cycles_skipped,
             "records_built": self.records_built,
             "build_failures": self.build_failures,
+            "context_capture_errors": self.context_capture_errors,
+            "context_stale": self.context_stale,
+            "context_records": self.context_records,
+            "frozen_records": self.frozen_records,
+            "route_records": self.route_records,
             "expired": self.expired,
             "mismatch": dict(self.mismatch),
             "stamps_missing": self.stamps_missing,

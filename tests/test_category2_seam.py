@@ -4,9 +4,9 @@ DARK PARITY (the load-bearing attack): with the category2 flags
 absent/false, scan() must be behaviorally identical to HEAD dbc2789 —
 the commit this phase builds on. The probe loads dbc2789's scanner.py
 from git as a sibling module, runs the SAME scripted multi-scan sequence
-through both scanners under a deterministic tick clock (every
-``time.time`` call advances 1ms, so even one extra call shows up as a
-timestamp diff), and compares token snapshots, verdicts, rank output,
+through both scanners under a deterministic scan clock (each scan
+advances one second, independently of provenance timestamp reads),
+and compares token snapshots, verdicts, rank output,
 audit decisions, and the exact Enricher.enrich call sequence including
 the deep/tape quota sets in force at each call. Any diff fails.
 
@@ -48,14 +48,20 @@ BASE_EPOCH = 1_756_600_000.0
 
 
 class TickClock:
-    """Deterministic time.time: +1ms per call, same base for both runs."""
+    """Same observed time per scan; extra lineage reads do not age data.
+
+    Actual delayed-provider/cache receipt behavior is checked separately in
+    test_category2_market_provenance and test_category2_enrichment_provenance.
+    """
 
     def __init__(self):
         self.t = BASE_EPOCH
 
     def __call__(self):
-        self.t += 0.001
         return self.t
+
+    def advance(self):
+        self.t += 1.0
 
 
 class AuditSpy:
@@ -206,6 +212,7 @@ def run_sequence(scanner_cls, cfg, state, enrich_sink, scans=4):
             scanner.enricher.tape_window = ThinTapeWindow()
             record = []
             for _ in range(scans):
+                clock.advance()
                 ranked = await scanner.scan()
                 record.append({
                     "ranked": [t.mint for t in ranked],

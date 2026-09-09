@@ -268,7 +268,7 @@ STAMP_WRITE_SITES = {
 
 def test_each_stamp_has_exactly_one_write_site_in_the_package():
     """AST tripwire (the truth-hole suite's pattern): every attribute
-    STORE of a stamp name across memehound/ must sit inside its one
+    STORE or write_fields dictionary entry across memehound/ must sit inside its one
     owning function — a second writer is how provenance forks from
     value. Dataclass field declarations are AnnAssign, not stores, so
     models.py stays invisible here by construction."""
@@ -297,6 +297,17 @@ def test_each_stamp_has_exactly_one_write_site_in_the_package():
                     found[node.attr].add(
                         (filename[:-3],
                          stack[-1] if stack else "<module>"))
+                self.generic_visit(node)
+
+            def visit_Call(self, node):
+                if isinstance(node.func, ast.Name) and node.func.id == "write_fields":
+                    values = node.args[1] if len(node.args) > 1 else next(
+                        (kw.value for kw in node.keywords if kw.arg == "values"), None)
+                    if isinstance(values, ast.Dict):
+                        for key in values.keys:
+                            if isinstance(key, ast.Constant) and key.value in found:
+                                found[key.value].add(
+                                    (filename[:-3], stack[-1] if stack else "<module>"))
                 self.generic_visit(node)
 
         Visitor().visit(tree)

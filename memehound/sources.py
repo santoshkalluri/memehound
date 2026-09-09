@@ -882,7 +882,7 @@ def _update_present(dst: dict, src: dict) -> None:
 
 
 def _merge_gmgn(out: dict[str, dict], mint: str, fields: dict,
-                source: str) -> None:
+                source: str, *, received_at=None, field_receipts=None) -> None:
     if not mint or mint == SOL_MINT:
         return
     gmgn_cache.note(mint, fields.get("gmgn_rug_ratio"))
@@ -891,8 +891,13 @@ def _merge_gmgn(out: dict[str, dict], mint: str, fields: dict,
     for k, v in fields.items():
         if v in (None, "", set()):
             continue
+        claimed = False
+        composite = False
         if k == "gmgn_signal_types":
+            previous = set(cur.get(k) or ())
             cur.setdefault(k, set()).update(v)
+            claimed = True
+            composite = bool(previous - set(v))
         elif k in {
             "gmgn_hot_level", "gmgn_visiting_count",
             "gmgn_smart_degen_count", "gmgn_renowned_count",
@@ -904,17 +909,36 @@ def _merge_gmgn(out: dict[str, dict], mint: str, fields: dict,
             "boosts", "socials", "websites", "vol_m5", "vol_h1", "vol_h24",
             "buys_m5", "sells_m5", "buys_h1", "sells_h1",
         }:
+            previous = cur.get(k)
             _set_max(cur, k, v)
+            if v not in (None, "", 0):
+                claimed = (v >= _f(previous) if isinstance(v, (int, float))
+                           else not previous)
         elif k == "gmgn_rank":
             old = int(_f(cur.get(k)))
             cur[k] = int(v) if not old else min(old, int(v))
+            claimed = not old or int(v) <= old
         elif k in ("price_usd", "liquidity_usd", "fdv", "market_cap_usd"):
             if _f(v) > 0:
                 cur[k] = v
+                claimed = True
         elif k in ("chg_m5", "chg_m30", "chg_h1", "chg_h24"):
             cur[k] = v
+            claimed = True
         elif not cur.get(k):
             cur[k] = v
+            claimed = True
+        if claimed and field_receipts is not None:
+            stamp = received_at.get(k) if isinstance(received_at, dict) else received_at
+            if (not isinstance(stamp, (int, float)) or isinstance(stamp, bool)
+                    or not math.isfinite(stamp) or stamp <= 0):
+                stamp = None
+            previous_stamp = field_receipts.get(k)
+            # A set assembled from distinct observations has no single
+            # winning row. Retain its oldest contributing field receipt.
+            field_receipts[k] = (min(previous_stamp, stamp)
+                if composite and previous_stamp is not None and stamp is not None
+                else None if composite else stamp)
 
 
 def _gmgn_virtual_curve(row: dict) -> bool:
@@ -1246,15 +1270,25 @@ async def _gmgn_track_tokens(gcfg, outcomes: list | None = None
     return out
 
 
-def merge_gmgn_parts(parts) -> dict[str, dict]:
-    """Merge already-normalized GMGN part maps in their collection order."""
+def merge_gmgn_parts(parts, *, part_receipts=None,
+                     field_receipts=None) -> dict[str, dict]:
+    """Merge normalized maps; optionally retain receipts at the actual writes.
+
+    ``part_receipts`` parallels parts: each item is one collection receipt
+    or a mint -> field -> receipt map when re-merging collected observations.
+    ``field_receipts`` is an optional output map; return values stay unchanged.
+    """
     out: dict[str, dict] = {}
-    for part in parts:
+    for index, part in enumerate(parts):
+        stamps = part_receipts[index] if part_receipts is not None else None
         for mint, fields in part.items():
+            receipt = stamps.get(mint, {}) if isinstance(stamps, dict) else stamps
+            lineage = field_receipts.setdefault(mint, {}) if field_receipts is not None else None
             srcs = fields.get("_sources") or set()
             for src in srcs:
                 _merge_gmgn(out, mint, {k: v for k, v in fields.items()
-                                        if k != "_sources"}, src)
+                                        if k != "_sources"}, src,
+                            received_at=receipt, field_receipts=lineage)
     return out
 
 

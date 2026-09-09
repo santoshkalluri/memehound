@@ -522,10 +522,10 @@ def test_material_fresh_fresh_refusal_records_both_sides(cfg, monkeypatch):
     row = ring_rows[0].to_dict()
     assert row["field"] == "price_usd"
     assert row["incumbent"]["value"] == 1.0
-    assert row["incumbent"]["provider"] == "dex-pairs"
+    assert row["incumbent"]["provider"] == "dexscreener"
     assert row["incumbent"]["receipt_ts"] > 0
     assert row["challenger"]["value"] == 2.0
-    assert row["challenger"]["provider"] == "fomo:trending"
+    assert row["challenger"]["provider"] == "fomo"
     assert row["challenger"]["provider_ts"] == pytest.approx(now - 2)
     assert scanner.conflict_sink.recorded == 1
 
@@ -556,9 +556,7 @@ def test_non_conflict_refusals_record_nothing(cfg, monkeypatch):
     scanner.tokens["NOVAL"] = unknown
     challenge(scanner, unknown, now, price=2.0, source="fomo:trending")
 
-    stale_inc = fresh_incumbent(scanner, "STALEINC", now)
-    stale_inc.seen_at = now - 4000
-    stale_inc._pair_market_seen_at = now - 4000
+    stale_inc = fresh_incumbent(scanner, "STALEINC", now - 4000)
     challenge(scanner, stale_inc, now, price=2.0, source="fomo:trending")
 
     identity = fresh_incumbent(scanner, "IDENT", now)
@@ -602,6 +600,11 @@ def test_conflict_recorded_through_real_fomo_attach(cfg, monkeypatch):
     scanner = fomo.offline_scanner(cfg, monkeypatch)
     now = time.time()
     tok = fomo.seed_token(scanner, fomo.MINT_TRACKED)
+    from memehound.scanner import apply_market_observation
+    apply_market_observation(tok, MarketObservation.build(
+        source="dex-pairs", received_at=now - 5,
+        fields={"pair_address": tok.pair_address, "price_usd": 1.0}),
+        now=now)
     # row equals the incumbent on every field except price (2.0 vs 1.0):
     # exactly one material fresh-fresh disagreement
     row = fomo.ranked_row(fomo.MINT_TRACKED, price=2.0, mcap="400000",
@@ -637,8 +640,8 @@ def test_shadow_record_carries_conflicts_end_to_end(cfg, monkeypatch):
     assert record.conflicts
     conflict = record.conflicts[0]
     assert conflict["field"] == "price_usd"
-    assert conflict["incumbent"]["provider"] == "dex-pairs"
-    assert conflict["challenger"]["provider"] == "fomo:trending"
+    assert conflict["incumbent"]["provider"] == "dexscreener"
+    assert conflict["challenger"]["provider"] == "fomo"
     json.dumps(record.to_dict())        # ships through the capped ledger
 
 
@@ -649,7 +652,7 @@ NEW_FEED_FIELDS = {
     "reconnects": 3, "subscribe_acks": 7, "acks_pending": 2,
     "resubscriptions": 1, "active_topics": 4, "silent_topics": 6,
     "last_retry_delay_s": 2.5, "next_retry_at": 1_756_700_000.25,
-    "rate_limited": None,
+    "rate_limited": None, "socket_count": 2, "connected_sockets": 2,
 }
 
 
@@ -672,7 +675,7 @@ def test_feed_meta_relays_verbatim_when_present(cfg, monkeypatch):
     feed = runtime.fomo.health_fragment(now=now)["feed"]
     assert json.dumps(feed, sort_keys=True) == \
         json.dumps(NEW_FEED_FIELDS, sort_keys=True)     # byte-exact
-    assert "accepted" not in feed       # only the nine relay fields ride
+    assert "accepted" not in feed       # only allowlisted relay fields ride
 
     runtime.write_health(now=now)
     with open(f"{cfg.data_dir}/category2-health.json",

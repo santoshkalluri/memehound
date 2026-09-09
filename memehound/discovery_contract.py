@@ -426,8 +426,8 @@ class SourceLedger:
 
 # --------------------------------------------------------------------------
 # Category 2B: per-field provenance on this same lineage. Pure carriers and
-# merge rules only; ``apply_market_observation`` stays the sole merge entry
-# and will CALL these in a later phase — nothing wires them up yet.
+# merge rules; the production field_provenance adapter calls these from
+# existing write sites. apply_market_observation remains the market authority.
 
 
 class FieldState(Enum):
@@ -578,6 +578,7 @@ def merge_provenance(field: str, incumbent: FieldProvenance | None,
     conflict = None
     if (incumbent is not None and incumbent.state is FieldState.FRESH
             and challenger.state is FieldState.FRESH
+            and incumbent.provider != challenger.provider
             and _materially_different(incumbent.value, challenger.value)):
         conflict = FieldConflict(field=field, incumbent=incumbent,
                                  challenger=challenger, noted_at=now)

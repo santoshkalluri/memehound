@@ -125,8 +125,34 @@ def test_tracker_boundary_just_inside_knob_is_fresh(cfg, monkeypatch):
     assert not a.find("ingest", "stale-event")
 
 
-def test_tracker_unknown_ts_is_not_stale(cfg, monkeypatch):
+def test_tracker_unknown_ts_is_stale_with_age_unknown(cfg, monkeypatch):
+    """2026-09-09 (1C hole): blockTime missing (ts=0) was read as FRESH and
+    could open a position. Default tracker.missing_blocktime_is_stale=true:
+    the age is never guessed, the event is marked stale, and the audit row
+    says the age is UNKNOWN — never 0."""
+    assert cfg.tracker.missing_blocktime_is_stale is True
     tr, a, got = make_tracker(cfg, monkeypatch, 180, [swap(ts=0.0)])
+    evs = run(tr.process_sig("W1", "s1", origin="ws"))
+    assert evs[0].stale is True
+    rows = a.find("ingest", "stale-event", "age-unknown")
+    assert len(rows) == 1
+    ev = rows[0][2]["evidence"]
+    assert ev["age_s"] is None and ev["age"] == "unknown"
+    assert ev["sig"] == "s1" and ev["source"] == "ws"
+    assert not a.find("ingest", "stale-event", "event-older-than-max-age")
+
+
+def test_tracker_unknown_ts_knob_off_is_legacy_not_stale(cfg, monkeypatch):
+    cfg.tracker._d["missing_blocktime_is_stale"] = False
+    tr, a, got = make_tracker(cfg, monkeypatch, 180, [swap(ts=0.0)])
+    evs = run(tr.process_sig("W1", "s1"))
+    assert evs[0].stale is False
+    assert not a.find("ingest", "stale-event")
+
+
+def test_tracker_unknown_ts_with_age_gate_off_is_not_stale(cfg, monkeypatch):
+    # max_event_age_s 0 = the whole age gate is off (legacy byte-identical)
+    tr, a, got = make_tracker(cfg, monkeypatch, 0, [swap(ts=0.0)])
     evs = run(tr.process_sig("W1", "s1"))
     assert evs[0].stale is False
     assert not a.find("ingest", "stale-event")
@@ -247,14 +273,56 @@ def test_trader_stale_pre_entry_flow_is_not_leader_flow(cfg):
     assert t._hold_flow["AGED"]["W1"][1] == -900.0
 
 
-def test_trader_unknown_ts_is_not_stale_and_opens(cfg):
+def test_trader_unknown_ts_stale_event_is_refused_as_age_unknown(cfg):
+    """The tracker marks a ts=0 event stale; the trader must refuse it with
+    the typed reason and report the age as unknown, never 0."""
+    t = make_trader(cfg)
+    run(t.on_wallet_event(ev_(ts=0.0, stale=True), 80.0, copy_allowed=True))
+    assert "AGED" not in t.positions
+    rows = t.audit.find("copy", "skip", "age-unknown")
+    assert len(rows) == 1
+    assert rows[0][2]["evidence"]["age_s"] is None
+    assert rows[0][2]["evidence"]["age"] == "unknown"
+    assert not t.audit.find("copy", "skip", "stale-event")
+
+
+def test_trader_unknown_ts_never_opens_even_if_unmarked(cfg):
+    """Belt and braces: an event that reaches the trader with ts=0 and the
+    stale flag NOT set (a path that bypassed the tracker) still cannot
+    open while the knob is on and the age gate is armed."""
+    cfg.tracker._d["max_event_age_s"] = 180
+    t = make_trader(cfg)
+    run(t.on_wallet_event(ev_(ts=0.0), 80.0, copy_allowed=True))
+    assert "AGED" not in t.positions
+    assert t.audit.find("copy", "skip", "age-unknown")
+
+
+def test_trader_unknown_ts_legacy_paths_still_open(cfg):
+    # knob off -> exactly the pre-09-09 behavior (ts unknown = not stale)
+    cfg.tracker._d["missing_blocktime_is_stale"] = False
     t = make_trader(cfg)
     run(t.on_wallet_event(ev_(ts=0.0), 80.0, copy_allowed=True))
     assert "AGED" in t.positions
-    t2 = make_trader(cfg)
+    # age gate off (default max_event_age_s 0) -> legacy too
+    cfg.tracker._d["missing_blocktime_is_stale"] = True
+    assert cfg.tracker.max_event_age_s == 0
+    t2 = make_trader(cfg, mint="AGED2")
     t2.positions.clear()
-    ev = ev_(mint="AGED2", ts=None)
+    ev = ev_(mint="AGED2", ts=0.0)
     run(t2.on_wallet_event(ev, 80.0, copy_allowed=True))
+    assert "AGED2" in t2.positions
+
+
+def test_end_to_end_missing_blocktime_is_refused(cfg, monkeypatch):
+    t = make_trader(cfg)
+    tr, a, got = make_tracker(cfg, monkeypatch, 180, [swap(ts=0.0)])
+    tr.listeners.append(lambda ev: t.on_wallet_event(ev, 80.0, copy_allowed=True))
+    run(tr.process_sig("W1", "s1", origin="poll"))
+    assert "AGED" not in t.positions
+    assert a.find("ingest", "stale-event", "age-unknown")
+    assert t.audit.find("copy", "skip", "age-unknown")
+    # holdings bookkeeping still moved: net tokens are net tokens
+    assert t._hold_flow["AGED"]["W1"][1] == 160.0
 
 
 def test_trader_knob_zero_old_event_still_opens(cfg):

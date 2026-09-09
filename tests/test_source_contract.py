@@ -101,7 +101,7 @@ def test_matrix_reflects_current_writers_not_the_spec():
     assert contract_for("rug_score").providers == (RUGCHECK,)
     assert contract_for("roundtrip_pct").providers == (JUPITER,)
     assert contract_for("tape_organic").providers == (TAPE, GECKOTERMINAL)
-    assert contract_for("gmgn_rug_ratio").providers == (GMGN,)
+    assert contract_for("gmgn_rug_ratio").providers == (GMGN, SOCIAL)
     assert contract_for("in_roster").primary == SOCIAL
     assert contract_for("supply").providers == (RPC,)
 
@@ -119,13 +119,22 @@ def test_zero_semantics_match_the_merge_code():
     assert contract_for("mint_renounced").zero_valid is True
 
 
-def test_fomo_and_pumpportal_write_no_fields_today():
-    """Current code truth: both are nomination/evidence lanes only.
+def test_fomo_writes_namespaced_evidence_not_canonical_or_executable_fields():
+    from memehound.fomo_evidence import DEFAULT_FRESHNESS_S
 
-    The later phase that lets Fomo write a field must consciously break
-    this pin, not slide in through a matrix row nobody argued for."""
+    fields = {'fomo_price_usd', 'fomo_market_cap_usd', 'fomo_liquidity_usd',
+              'fomo_source', 'fomo_generation', 'fomo_received_at',
+              'fomo_source_at', 'fomo_block_number'}
+    assert {row.field for row in FIELD_CONTRACTS.values()
+            if FOMO in row.providers} == fields
+    for field in fields:
+        row = contract_for(field)
+        assert row.providers == (FOMO,)
+        assert row.consumers == ('evidence-card',)
+        if field.endswith('_usd'):
+            assert row.freshness_limit_s == DEFAULT_FRESHNESS_S
+            assert not row.zero_valid
     for row in FIELD_CONTRACTS.values():
-        assert FOMO not in row.providers, row.field
         assert PUMPPORTAL not in row.providers, row.field
 
 

@@ -45,6 +45,19 @@ class WsFeed:
         self.on_gap_open = None      # cb(feed, shard, generation, boundary)
         self.on_gap_reconnected = None
         self._gap_open = False
+        # -- liveness (category 1E, 2026-09-09): every received frame is
+        # stamped so an OPEN but silent socket is visible. silent_gap_s > 0
+        # makes connected-but-silent past that threshold open one gap via
+        # the same callbacks as a disconnect (the next frame reconnects
+        # it); 0 keeps the watch off. The app sets it from
+        # pulsecheck.wallet_ws_silent_s so the ledger and the pulse alert
+        # agree on one number.
+        self.last_message_mono = 0.0
+        self.last_message_at = 0.0
+        self.connected_mono = 0.0
+        self.connected_at = 0.0
+        self.silent_gap_s = 0.0
+        self._silent_gap = False
 
     def want(self, wallet: str, priority: int = 100,
              generation: int | None = None):
@@ -79,6 +92,9 @@ class WsFeed:
         ledger keeps owing the missed span)."""
         self.connected = True
         self.generation += 1
+        self.connected_mono = time.monotonic()
+        self.connected_at = time.time()
+        self._silent_gap = False
         if self._gap_open:
             self._gap_open = False
             self._emit_gap(self.on_gap_reconnected, {
@@ -96,6 +112,60 @@ class WsFeed:
                 "disconnected_mono": time.monotonic(),
                 "generation": self.generation})
         self.connected = False
+        self._silent_gap = False     # a silent gap stays open as the SAME
+                                     # outage; the next connect heals it
+
+    # ------------------------------------------------------------ liveness
+
+    def liveness(self, now_mono: float | None = None) -> dict:
+        """Secret-free liveness for the health snapshot. last_message_age_s
+        is seconds since the last received frame (any frame, not only a
+        push), since the connect when nothing has arrived yet, None when
+        the socket was never up."""
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        anchor = max(self.last_message_mono, self.connected_mono)
+        age = (max(0.0, now - anchor) if anchor > 0
+               and (self.connected or self.last_message_mono > 0) else None)
+        return {"connected": bool(self.connected),
+                "notifications": int(self.notifications),
+                "generation": int(self.generation),
+                "bytes_in": int(self.bytes_in),
+                "last_message_age_s": age}
+
+    def _note_message(self) -> None:
+        self.last_message_mono = time.monotonic()
+        self.last_message_at = time.time()
+        if self._silent_gap:
+            # the stream speaks again: transport recovery for the silent
+            # gap — the consumer's ledger still owes the silent span
+            self._silent_gap = False
+            self._gap_open = False
+            self._emit_gap(self.on_gap_reconnected, {
+                "reconnected_at": self.last_message_at,
+                "reconnected_mono": self.last_message_mono,
+                "silent": True})
+
+    def check_silence(self, now_mono: float | None = None) -> bool:
+        """Connected but no frame for silent_gap_s: open ONE gap whose
+        boundary is the last frame (the span we may have missed starts
+        there). Returns True only when a gap was opened by this call."""
+        if (self.silent_gap_s <= 0 or not self.connected
+                or self._gap_open):
+            return False
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        anchor = max(self.last_message_mono, self.connected_mono)
+        if anchor <= 0 or now - anchor <= self.silent_gap_s:
+            return False
+        self._gap_open = True
+        self._silent_gap = True
+        self._emit_gap(self.on_gap_open, {
+            "disconnected_at": (self.last_message_at
+                                if self.last_message_mono >= self.connected_mono
+                                else self.connected_at),
+            "disconnected_mono": anchor,
+            "generation": self.generation,
+            "silent": True})
+        return True
 
     async def _subscribe(self, ws, wallet: str):
         self._req_id += 1
@@ -129,6 +199,7 @@ class WsFeed:
             room = self.max_subs - len(self.subscribed) - len(self.req_wallet)
             for w in self._ordered(todo)[: max(0, min(room, 5))]:
                 await self._subscribe(ws, w)
+            self.check_silence()         # open-but-silent watch (1E)
             await asyncio.sleep(3)
 
     async def _recv(self, ws, stop: asyncio.Event):
@@ -136,6 +207,7 @@ class WsFeed:
             if stop.is_set():
                 return
             self.bytes_in += len(raw)
+            self._note_message()
             try:
                 msg = json.loads(raw)
             except ValueError:

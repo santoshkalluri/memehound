@@ -144,6 +144,12 @@ tracker:
   #     tx_per_day: 10000
   max_tx_per_poll: 6
   min_sol_amount: 0.1      # ignore trades smaller than this (dust/noise)
+  missing_blocktime_is_stale: true  # 2026-09-09 (1C): an event whose blockTime is
+                           # missing has an UNKNOWN age — never guessed as fresh.
+                           # true: marked stale (holdings bookkeeping only, entry
+                           # refused, audit reason "age-unknown"). Acts only while
+                           # max_event_age_s > 0. Measured 09-09: 0 of 317,012 parsed
+                           # events (7d) and 0 of 376 live cursors lacked one.
   max_event_age_s: 0       # event-age gate: a wallet BUY/SELL whose chain time
                            # (blockTime) is older than this is marked STALE: it
                            # still updates holdings bookkeeping but never opens,
@@ -833,6 +839,9 @@ pumpportal:                # extra subscriptions on the ONE allowed socket
 #                                   # downtime span exactly (data/wallet-cursors.json)
 #   wallet_reconnect_catchup: true  # wallets behind a WS gap ride the next slices
 #   wallet_catchup_max: 25          # urgent wallets per gap
+#   wallet_reconnect_catchup_max_per_epoch: 25  # ...and per poll slice (2026-09-09):
+#                                   # several gaps can queue more than one gap's cap;
+#                                   # the slice budget itself never grows
 #   wallet_max_gap_age_s: 21600     # older spans: marked irrecoverable, not replayed
 #   tape_migration: true            # critical tape subs leave a dead shard (sticky)
 #   pump_reconcile: true            # outage-only Pump birth/migration replay
@@ -863,6 +872,17 @@ pumpportal:                # extra subscriptions on the ONE allowed socket
 #   health_file_stale_min: 30     # discovery-health.json not rewritten
 #   inbox_oldest_h: 12            # oldest pending inbox item
 #   inbox_pending_frac: 0.8       # pending >= 0.8 x max_items
+#   inbox_lost_delta_alert: 200   # 2026-09-09: alert when more than this many inbox
+#   inbox_lost_window_min: 30     # items were lost inside the window (or the inbox
+#                                 # says saturated) — lost_total is monotonic, so
+#                                 # "grew since last tick" was a standing alert
+#   clock_skew_s: 60              # 2026-09-09: a health stamp (file or a source's
+#                                 # last success/attempt) further than this in the
+#                                 # FUTURE alerts discovery-health-clock-skew — never
+#                                 # counted as fresh
+#   wallet_ws_silent_s: 600       # 2026-09-09: wallet WS connected but no frame for
+#                                 # this long -> wallet-ws-silent alert; the daemon
+#                                 # opens a wallet-ws gap at the same threshold (0=off)
 #   disk_min_free_gb: 100         # free GB on the data/ filesystem
 #   memory_max_gb: 6              # RSS of each memory_services main pid
 #   memory_services: [memehound.service, memehound-v2-bridge.service]

@@ -144,6 +144,7 @@ def dump_radar(path: str, ranked: list[Token], scans: int, scan_s: float,
                top_series=None, ws_mb: float = 0.0):
     """Publish the board so `top` can render it without running an engine."""
     rows = []
+    from .field_provenance import snapshot_fields
     for t in ranked:
         row = {k: getattr(t, k) for k in RADAR_KEYS}
         row["gmgn_signal_types"] = sorted(t.gmgn_signal_types)
@@ -154,6 +155,7 @@ def dump_radar(path: str, ranked: list[Token], scans: int, scan_s: float,
         # a bare count made that split impossible: every tracked buyer
         # rendered as watch-only in `top` (the operator's "brain" complaint)
         row["smart_wallets"] = sorted(str(w) for w in t.smart_buyers)
+        row['field_provenance'] = snapshot_fields(t)
         rows.append(row)
     try:
         tmp = path + ".tmp"
@@ -167,6 +169,7 @@ def dump_radar(path: str, ranked: list[Token], scans: int, scan_s: float,
 
 
 def load_radar(path: str) -> tuple[list[Token], dict]:
+    from .field_provenance import restore_fields
     try:
         with open(path, encoding="utf-8") as f:
             blob = json.load(f)
@@ -185,6 +188,7 @@ def load_radar(path: str) -> tuple[list[Token], dict]:
         # 🧠-vs-👀 roster split); count-only placeholder for old snapshots
         tok.smart_buyers = (set(smart_wallets) if smart_wallets is not None
                             else set(range(smart)))
+        restore_fields(tok, row.get('field_provenance'))
         toks.append(tok)
     return toks, blob
 
@@ -1632,6 +1636,10 @@ class App:
         _rcfg = getattr(cfg, "recovery", None)
         self.tracker.catchup_max = int(
             getattr(_rcfg, "wallet_catchup_max", 25) or 25)
+        # 2026-09-09 (1D rung 2 budget): at most this many catch-up wallets
+        # per poll slice — several gaps can queue more than one gap's cap
+        self.tracker.catchup_max_per_epoch = int(
+            getattr(_rcfg, "wallet_reconnect_catchup_max_per_epoch", 25))
         self.tracker.cursor_max_age_s = float(
             getattr(_rcfg, "wallet_max_gap_age_s", 21600) or 21600)
         if bool(getattr(_rcfg, "wallet_cursor_persist", False)):
@@ -1704,6 +1712,7 @@ class App:
                 kolbook=self.kolbook,   # X mention sightings (read-only)
                 log=self.log)
             self.scanner.category2 = self.category2
+            self.category2.defer_shadow_context = True
         # priority-fee calibration (fees.priority_estimate): the recommended
         # Helius fee rides every paper fill's ledger row — live fills will
         # inherit a measured fee policy instead of a guess
@@ -2697,7 +2706,10 @@ class App:
         stamp += [t for m in self.trader.positions
                   if (t := self.scanner.tokens.get(m)) is not None]
         for t in stamp:
-            t.in_roster, t.in_watch = self.coin_wallet_split(t)
+            from .field_provenance import write_fields
+            roster, watch = self.coin_wallet_split(t)
+            write_fields(t, {'in_roster': roster, 'in_watch': watch},
+                         source='social', received_at=time.time())
         dump_radar(os.path.join(self.cfg.data_dir, RADAR_FILE),
                    self.ranked, self.scanner.scans,
                    self.scanner.last_scan_s, top_series,
@@ -4024,8 +4036,19 @@ class App:
                 pass
         writer = getattr(diag_mod, "write_discovery_health_snapshot", None)
         if writer is not None:
+            # 1E (2026-09-09): the wallet feed's liveness rides the same
+            # snapshot so pulsecheck can see an open-but-silent socket
+            # (MirrorFeed reads from the primary leg, like every other
+            # attribute). None when there is no feed — never invented.
+            wallet_ws = None
+            liveness = getattr(getattr(self, "ws", None), "liveness", None)
+            if liveness is not None:
+                try:
+                    wallet_ws = liveness()
+                except Exception:
+                    wallet_ws = None
             try:
-                writer(self.cfg, self.scanner)
+                writer(self.cfg, self.scanner, wallet_ws=wallet_ws)
             except Exception:
                 pass
 
@@ -4451,6 +4474,7 @@ class App:
         self._publish_radar()
         stage_t = self._scan_stage_start("strategy")
         targets = self._strategy_targets()
+        self._prepare_ranked_evidence()
         failed_strategies = await self._run_ranked_strategies(
             targets, solp, second_look=True)
         # W3: generations are consumed only now — after the whole pass
@@ -4462,34 +4486,23 @@ class App:
         await self._offer_maintenance(snapshot)
         self._publish_radar()
 
+    def _prepare_ranked_evidence(self):
+        runtime = getattr(self, "category2", None)
+        if runtime is not None:
+            runtime.prepare_context()
+        else:
+            from .evidence_context import prepare_social_context
+            prepare_social_context(self.scanner, self.trader,
+                getattr(self, "kolbook", None), self.audit, self.log)
+
     async def _run_ranked_strategies(self, targets, solp, *,
                                      second_look: bool) -> set[str]:
-        """The ranked strategy pass, extracted verbatim from scan_cycle
-        so the incremental discovery epoch (1B wake owner) can run it for
-        a changed subset. ``second_look`` keeps the once-per-full-scan
-        work (KOL book, confluence stamping, the trader's second look)
-        out of incremental epochs. Returns the failed-strategy mints for
-        `_mark_strategies_evaluated` (validator W3)."""
+        """Consume prepared token evidence; return failed strategy mints.
+
+        Incremental epochs skip the full-pass second-look action. Neither
+        path polls or constructs KOL/confluence evidence here.
+        """
         failed_strategies: set[str] = set()
-        if second_look:
-            try:
-                # KOL call-book: fresh X-feed calls -> outcome-scored marks
-                self.kolbook.poll(self.scanner.tokens, self.trader.shadow,
-                                  self.audit)
-            except Exception:
-                pass                    # the book must never break the scan
-            try:
-                # "sure-shot moment" reading (confluence.py): stamped BEFORE
-                # the phase/entry marks below so every mark this cycle
-                # carries it
-                n = confluence.annotate(self.scanner.tokens,
-                                        self.trader.shadow.marks,
-                                        self.scanner.v2hot.mints())
-                if n:
-                    self.log(f"🔥 confluence: {n} token(s) with 2+ signal "
-                             f"families active")
-            except Exception:
-                pass                    # recorded feature, never breaks a scan
         for tok in targets:
             # market-structure phase 1: RECORD accumulation/ignition sightings
             # (spec 2026-07-08) — the shadow ledger scores whether entering on
@@ -4847,8 +4860,16 @@ class App:
             return [primary, feed._mirror] if primary is not None else [feed]
 
         if self.ws is not None:
+            # 2026-09-09 (1E): an open-but-silent wallet socket opens a
+            # wallet-ws gap at the same threshold the pulse alert uses
+            # (pulsecheck.wallet_ws_silent_s, 0 = off), so a dead stream
+            # gets the same catch-up accounting as a disconnect
+            silent_s = float(getattr(
+                getattr(self.cfg, "pulsecheck", None),
+                "wallet_ws_silent_s", 0) or 0)
             for leg in _feed_legs(self.ws):
                 _wire_gap(leg, "wallet-ws", leg.name)
+                leg.silent_gap_s = silent_s
         if self.poolfeed is not None:
             for leg in _feed_legs(self.poolfeed):
                 _wire_gap(leg, "pool", leg.name)

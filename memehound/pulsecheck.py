@@ -20,8 +20,21 @@ being done?". This one checks the job by its artifacts:
                                consecutive failures, or last success older
                                than 3x the source interval
     - discovery-health-stale   that file itself not rewritten (daemon side)
-    - discovery-inbox-pressure inbox lost_total grew since last tick, oldest
-                               pending > 12h, pending >= 0.8 x max_items
+    - discovery-health-clock-skew  the file's stamp, or a source's last
+                               success/attempt, is > clock_skew_s (60s) in
+                               the FUTURE: never read as fresh (2026-09-09;
+                               diagnostics.py already rejects such a file)
+    - discovery-inbox-pressure inbox lost more than inbox_lost_delta_alert
+                               items inside inbox_lost_window_min (the total
+                               only ever grows, so "grew since last tick"
+                               was a standing alert), inbox saturated,
+                               oldest pending > 12h, pending >= 0.8 x
+                               max_items — lost_total stays in the message
+    - wallet-ws-silent         discovery-health.json wallet_ws block says
+                               connected but no frame received for more
+                               than wallet_ws_silent_s (600s): an open but
+                               dead stream never fires a disconnect, so the
+                               gap ledger alone cannot see it (2026-09-09)
     - feed-gap                 data/feed-gaps.json unrecovered gap count or
                                irrecoverable_total grew since last tick
     - unit-failed              `systemctl --user list-units --state=failed`
@@ -83,6 +96,10 @@ HEALTH_DEFAULTS = {
     "health_file_stale_s": 1800.0,    # pulsecheck.health_file_stale_min
     "inbox_oldest_s": 12 * 3600.0,    # pulsecheck.inbox_oldest_h
     "inbox_pending_frac": 0.8,        # pulsecheck.inbox_pending_frac
+    "inbox_lost_delta": 200,          # pulsecheck.inbox_lost_delta_alert
+    "inbox_lost_window_s": 1800.0,    # pulsecheck.inbox_lost_window_min
+    "clock_skew_s": 60.0,             # pulsecheck.clock_skew_s
+    "wallet_ws_silent_s": 600.0,      # pulsecheck.wallet_ws_silent_s
     "disk_min_free_gb": 100.0,        # pulsecheck.disk_min_free_gb
     "memory_max_gb": 6.0,             # pulsecheck.memory_max_gb
     "memory_services": ("memehound.service",
@@ -236,6 +253,10 @@ def health_options_from_config(pc) -> dict:
         health_file_stale_s=float(pc.health_file_stale_min) * 60,
         inbox_oldest_s=float(pc.inbox_oldest_h) * 3600,
         inbox_pending_frac=float(pc.inbox_pending_frac),
+        inbox_lost_delta=int(pc.inbox_lost_delta_alert),
+        inbox_lost_window_s=float(pc.inbox_lost_window_min) * 60,
+        clock_skew_s=float(pc.clock_skew_s),
+        wallet_ws_silent_s=float(pc.wallet_ws_silent_s),
         disk_min_free_gb=float(pc.disk_min_free_gb),
         memory_max_gb=float(pc.memory_max_gb),
         memory_services=tuple(str(x) for x in pc.memory_services),
@@ -287,6 +308,17 @@ def check_discovery_sources(ctx: dict) -> dict:
         return {}                        # inbox not enabled: nothing to judge
     generated = _num(doc.get("generated_at"))
     limit = float(opts["health_file_stale_s"])
+    skew = float(opts["clock_skew_s"])
+    if generated is not None and generated > now + skew:
+        # a snapshot stamped in the future is a lie about freshness: every
+        # age computed from it would come out negative (= "healthy"), so
+        # nothing in it is judged at all (diagnostics.py rejects the same
+        # file for the same reason)
+        return {"discovery-health-clock-skew":
+                f"{HEALTH_FILE} stamped {(generated - now) / 60:.1f}m in "
+                f"the future (tolerance {skew:.0f}s) — clock skew between "
+                "the daemon and this timer, or a corrupt stamp; nothing in "
+                "the file is trusted as fresh"}
     if generated is not None and now - generated > limit:
         return {"discovery-health-stale":
                 f"{HEALTH_FILE} {(now - generated) / 60:.1f}m old "
@@ -296,6 +328,7 @@ def check_discovery_sources(ctx: dict) -> dict:
     stale_x = float(opts["source_stale_x"])
     floor = float(opts["source_stale_floor_s"])
     bad = []
+    skewed = []
     sources = doc.get("sources") or {}
     for name in sorted(sources):
         src = sources[name] or {}
@@ -304,9 +337,17 @@ def check_discovery_sources(ctx: dict) -> dict:
             bad.append(f"{name}: {failures} failures in a row")
             continue
         last_ok = _num(src.get("last_success_at"))
+        attempt = _num(src.get("last_attempt_at"))
+        lead = max((t - now for t in (last_ok, attempt) if t is not None),
+                   default=0.0)
+        if lead > skew:
+            # a completed observation cannot lie in the future: this
+            # source is NOT fresh — its age is unknowable, not zero
+            skewed.append(f"{name}: last success/attempt stamped "
+                          f"{lead / 60:.1f}m in the future")
+            continue
         if last_ok is None:
             continue                     # never succeeded yet: young source
-        attempt = _num(src.get("last_attempt_at"))
         due = _num(src.get("next_due_at"))
         interval = (due - attempt if attempt is not None and due is not None
                     and due > attempt else 0.0)
@@ -315,7 +356,14 @@ def check_discovery_sources(ctx: dict) -> dict:
         if age > allowed:
             bad.append(f"{name}: last success {age / 60:.1f}m ago "
                        f"(limit {allowed / 60:.0f}m)")
-    return {"discovery-source-stale": "; ".join(bad)} if bad else {}
+    out = {}
+    if skewed:
+        out["discovery-health-clock-skew"] = (
+            "; ".join(skewed) + f" (tolerance {skew:.0f}s) — clock skew, "
+            "not fresh")
+    if bad:
+        out["discovery-source-stale"] = "; ".join(bad)
+    return out
 
 
 def check_inbox(ctx: dict) -> dict:
@@ -335,12 +383,33 @@ def check_inbox(ctx: dict) -> dict:
     if (pending is not None and max_items and max_items > 0
             and pending >= float(opts["inbox_pending_frac"]) * max_items):
         parts.append(f"pending {int(pending)}/{int(max_items)}")
+    if inbox.get("saturated") is True:
+        parts.append("saturated")
     lost = _num(inbox.get("lost_total"))
     if lost is not None:
-        prev = _num(baseline.get("lost_total"))
-        if prev is not None and lost > prev:
-            parts.append(f"lost_total {int(prev)}->{int(lost)}")
+        # 2026-09-09: lost_total is monotonic (3,009 live, ~+10 per tick),
+        # so "grew since last tick" fired every 5 minutes forever. Judge
+        # the RATE: items lost inside the window, from a bounded ring of
+        # (t, lost_total) samples kept in the pulse state.
+        window = float(opts["inbox_lost_window_s"])
+        threshold = float(opts["inbox_lost_delta"])
+        samples = baseline.get("lost_samples")
+        if not isinstance(samples, list):
+            samples = []
+        samples = [s for s in samples
+                   if isinstance(s, list) and len(s) == 2
+                   and _num(s[0]) is not None and _num(s[1]) is not None
+                   and now - float(s[0]) <= window]
+        oldest = min(samples, key=lambda s: float(s[0])) if samples else None
+        delta = (lost - float(oldest[1])) if oldest is not None else 0.0
+        if delta >= threshold and threshold > 0:
+            parts.append(f"lost +{int(delta)} in {window / 60:.0f}m "
+                         f"(limit {threshold:.0f})")
+        samples.append([now, lost])
+        baseline["lost_samples"] = samples[-max(2, int(window // 240) + 1):]
         baseline["lost_total"] = lost
+        if parts:
+            parts.append(f"lost_total {int(lost)}")
     return {"discovery-inbox-pressure": ", ".join(parts)} if parts else {}
 
 
@@ -409,9 +478,41 @@ def check_memory(ctx: dict) -> dict:
     return {"memory-high": f"RSS over {limit:.0f} GB: " + ", ".join(over)}
 
 
+def check_wallet_ws(ctx: dict) -> dict:
+    """An OPEN wallet socket that pushes nothing (2026-09-09, 1E): the
+    daemon writes its liveness into the health snapshot; connected with
+    no frame past wallet_ws_silent_s is a dead stream the gap ledger
+    cannot see (no disconnect ever fires). The age in the file is as-of
+    its stamp, so the file's own age is added."""
+    opts, now = ctx["opts"], ctx["now"]
+    doc = _read_json(os.path.join(ctx["data_dir"], HEALTH_FILE))
+    if doc is None:
+        return {}
+    block = doc.get("wallet_ws")
+    if not isinstance(block, dict) or block.get("connected") is not True:
+        return {}                        # absent (older daemon / ws off) or
+                                         # disconnected: the gap path's job
+    age = _num(block.get("last_message_age_s"))
+    if age is None:
+        return {}                        # just connected, nothing to age yet
+    generated = _num(doc.get("generated_at"))
+    if generated is not None and now > generated:
+        age += now - generated
+    limit = float(opts["wallet_ws_silent_s"])
+    if limit <= 0 or age <= limit:
+        return {}
+    return {"wallet-ws-silent":
+            f"wallet WS connected (generation "
+            f"{int(_num(block.get('generation')) or 0)}, "
+            f"{int(_num(block.get('notifications')) or 0)} pushes) but no "
+            f"frame for {age / 60:.1f}m (limit {limit / 60:.0f}m) — an open "
+            "but silent stream; polling is the only wallet coverage"}
+
+
 HEALTH_CHECKS = {
     "discovery-sources": check_discovery_sources,
     "inbox": check_inbox,
+    "wallet-ws": check_wallet_ws,
     "feed-gaps": check_feed_gaps,
     "units": check_failed_units,
     "disk": check_disk,
