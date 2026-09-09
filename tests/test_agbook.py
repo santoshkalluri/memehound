@@ -491,3 +491,46 @@ def test_repair_pass_flags_history_and_book_excludes_suspects(book):
     assert kind["n"] == 2 and kind["suspect"] == 1
     assert kind["med_x60"] == 1.6              # suspect excluded from stats
     assert kind["win1.5_x60"] == 1.0
+
+
+# ------------------------------- durable read cursor (1B, 2026-09-09)
+# A replacement nominator armed at EOF discarded an age-zero alert appended
+# between the last poll and the restart. The byte cursor is now checkpointed
+# after every poll and resumed when the file is provably the same one.
+
+def test_nominator_restart_replays_unread_fresh_alert(tmp_path):
+    now = time.time()
+    p = tmp_path / "ag.jsonl"
+    p.write_text("")
+    first = agbook.AgNominator(p)
+    assert first.mints() == []                 # armed at EOF, checkpointed
+    with open(p, "a") as f:
+        f.write(json.dumps(row(key="live", t=now,
+                               alert_type="kyc_freshy_buy")) + "\n")
+    again = agbook.AgNominator(p)              # the restart
+    assert again.mints() == [MINT]             # the unread alert survives
+    assert again.mints() == []                 # once (cooldown), no flood
+    assert again.tail.offset == p.stat().st_size
+
+
+def test_nominator_restart_replay_is_age_bounded_and_rewrite_safe(tmp_path):
+    """Downtime that outlives NOMINATE_MAX_AGE_S replays nothing (history is
+    not a nomination); a file rewritten under the checkpoint (different
+    bytes before the saved offset) arms at EOF exactly as before."""
+    now = time.time()
+    p = tmp_path / "ag.jsonl"
+    p.write_text("")
+    agbook.AgNominator(p).mints()
+    with open(p, "a") as f:
+        f.write(json.dumps(row(key="old", mint=MINT2, t=now - 7200,
+                               alert_type="kyc_freshy_buy")) + "\n")
+        f.write(json.dumps(row(key="fresh", mint=MINT, t=now,
+                               alert_type="kyc_freshy_buy")) + "\n")
+    again = agbook.AgNominator(p)
+    assert again.mints() == [MINT]             # 2h-old row never replays
+    p.write_text("".join(json.dumps(row(key=f"rewrite{i}", t=now,
+                                        alert_type="kyc_freshy_buy")) + "\n"
+                         for i in range(4)))   # bigger AND different
+    third = agbook.AgNominator(p)
+    assert third.mints() == []                 # fingerprint mismatch -> EOF
+    assert third.tail.offset == p.stat().st_size

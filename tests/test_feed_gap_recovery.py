@@ -1870,3 +1870,48 @@ def test_roster_change_mid_catchup_cannot_deliver_stale_work(cfg):
     selected = tracker.next_poll_slice(["B"], ws_live=True)
     assert "A" not in selected
     assert "B" in selected
+
+
+def test_wallet_gap_recovered_requires_complete_cursor_replay(cfg, tmp_path):
+    """1D (2026-09-09): Tracker.run stamps a wallet polled even when
+    poll_wallet loaded only a partial signature page (old cursor not yet
+    found, continuation owed) or still holds unfetched in-gap rows. Neither
+    is recovered evidence: the ledger stays RECOVERY_PENDING and one
+    bounded audit row says what is still owed."""
+    import time as time_mod
+    from collections import OrderedDict
+
+    from memehound.app import App
+
+    cfg._d["data_dir"] = str(tmp_path / "data")
+    app = App(cfg)
+    app.audit = _AuditSpy()
+    app.gapstore = store_at(tmp_path)
+    now_mono = time_mod.monotonic()
+    app.tracker.wallets["W"] = "manual"
+    app.tracker._wallet_polled_at["W"] = now_mono           # "polled" ...
+    gap = app.gapstore.open_gap("wallet-ws", "primary", at=1000.0)
+    app.gapstore.close_transport(gap.id, at=1060.0)
+    app._wallet_gap_watch[gap.id] = {
+        "since_mono": now_mono - 10, "behind": 1, "wallets": ("W",)}
+
+    app.tracker._poll_gap_before["W"] = "N7"     # ... but page 1 only
+    app._sweep_wallet_gap_watch(0.0)
+    assert app.gapstore.get(gap.id).state is GapState.RECOVERY_PENDING
+    rows = [r for r in app.audit.rows if r["action"] == "gap-watch"]
+    assert len(rows) == 1 and rows[0]["reason"] == "replay-incomplete"
+    assert rows[0]["evidence"]["pending"]["W"] == {"continuation": "N7",
+                                                   "backlog": 0}
+    app._sweep_wallet_gap_watch(0.0)             # the 2s sweep: no new row
+    assert len([r for r in app.audit.rows if r["action"] == "gap-watch"]) == 1
+
+    app.tracker._poll_gap_before.pop("W")
+    app.tracker._poll_gap_rows["W"] = OrderedDict([("N8", None)])  # unfetched
+    app._sweep_wallet_gap_watch(0.0)
+    assert app.gapstore.get(gap.id).state is GapState.RECOVERY_PENDING
+
+    app.tracker._poll_gap_rows.pop("W")
+    app._sweep_wallet_gap_watch(0.0)
+    row = app.gapstore.get(gap.id)
+    assert row.state is GapState.RECOVERED
+    assert gap.id not in app._wallet_gap_watch

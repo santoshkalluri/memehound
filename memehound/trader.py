@@ -2895,6 +2895,61 @@ class Trader:
     async def run_second_look(self, sol_price: float) -> None:
         await self._second_look_sweep(sol_price)
 
+    # ------------------------------------------ event-age gate (1C)
+
+    def _event_age_verdict(self, ev: WalletEvent) -> tuple[bool, bool]:
+        """(stale, age_unknown): the ONE event-age contract every lane
+        reads (2026-09-09: the slow lane used to bypass it). The tracker
+        marks an event stale when its chain time is older than
+        tracker.max_event_age_s (0 = off: never marked, legacy byte for
+        byte). blockTime missing = age unknown; while the gate is armed
+        and tracker.missing_blocktime_is_stale holds, an unmarked ts=0
+        event is refused here too — an unknown age never opens."""
+        stale = bool(getattr(ev, "stale", False))
+        age_unknown = not ev.ts
+        if (age_unknown and not stale
+                and float(getattr(self.cfg.tracker, "max_event_age_s", 0)
+                          or 0) > 0
+                and bool(getattr(self.cfg.tracker,
+                                 "missing_blocktime_is_stale", True))):
+            stale = True
+        return stale, age_unknown
+
+    def _note_stale_leader_flow(self, ev: WalletEvent) -> None:
+        """Stale: leader flow is "since OUR entry" — a late event that
+        happened AFTER we opened is real post-entry flow (a leader sell
+        the WS missed and the poll net caught; leader-keep must not hold
+        blind), one that predates the entry is not. No close fires from
+        here either way — the kept clock simply resumes on the next
+        ladder pass once _leader_exited reads true."""
+        ev_ts = float(ev.ts or 0.0)
+        pos = self.positions.get(ev.mint)
+        if pos and ev_ts >= float(pos.opened or 0.0):
+            self._note_leader_flow(ev.mint, ev.wallet, ev.side,
+                                   ev.token_amount)
+        gp = (getattr(self.ghost, "pos", None) or {}).get(ev.mint)
+        if gp and ev_ts >= float(gp.get("opened") or 0.0):
+            self.ghost.on_leader_event(ev.mint, ev.wallet, ev.side,
+                                       ev.token_amount, ev.ts)
+
+    def _audit_stale_skip(self, ev: WalletEvent, age_unknown: bool,
+                          lane: str = "copy") -> None:
+        """The typed refusal row (watch: copy/skip reason=stale-event or
+        age-unknown; evidence.lane names the lane that refused)."""
+        ev_ts = float(ev.ts or 0.0)
+        self.audit.write(
+            "copy", "skip", wallet=ev.wallet, mint=ev.mint, side=ev.side,
+            decision="skip",
+            reason="age-unknown" if age_unknown else "stale-event",
+            evidence={"age_s": (round(time.time() - ev_ts, 1)
+                                if ev_ts else None),
+                      "age": "unknown" if age_unknown else "known",
+                      "lane": lane,
+                      "sig": ev.sig, "source": ev.source,
+                      "sol_amount": ev.sol_amount,
+                      "token_amount": ev.token_amount},
+        )
+
     async def on_wallet_event(self, ev: WalletEvent, sol_price: float,
                               copy_allowed: bool = True,
                               observed_role: str | None = None):
@@ -2961,18 +3016,7 @@ class Trader:
         # tracker.max_event_age_s (0 = off: stale is never set and this
         # method runs exactly as before). A stale event is OLD information:
         # it may only update what is true regardless of when it arrived.
-        stale = bool(getattr(ev, "stale", False))
-        # 2026-09-09 (1C hole): blockTime missing = age unknown. Belt and
-        # braces on top of the tracker's mark: while the age gate is armed
-        # and tracker.missing_blocktime_is_stale holds, an unmarked ts=0
-        # event is still refused here — an unknown age never opens.
-        age_unknown = not ev.ts
-        if (age_unknown and not stale
-                and float(getattr(self.cfg.tracker, "max_event_age_s", 0)
-                          or 0) > 0
-                and bool(getattr(self.cfg.tracker,
-                                 "missing_blocktime_is_stale", True))):
-            stale = True
+        stale, age_unknown = self._event_age_verdict(ev)
         if not stale:
             if ev.mint in self.positions:
                 # every tracked wallet's move in a held mint feeds conviction —
@@ -2989,21 +3033,7 @@ class Trader:
             # held position so a >=50% sell releases a kept clock (_exit_ladder).
             self._note_leader_flow(ev.mint, ev.wallet, ev.side, ev.token_amount)
         else:
-            # stale: leader flow is "since OUR entry" — a late event that
-            # happened AFTER we opened is real post-entry flow (a leader sell
-            # the WS missed and the poll net caught; leader-keep must not hold
-            # blind), one that predates the entry is not. No close fires
-            # from here either way — the kept clock simply resumes on the
-            # next ladder pass once _leader_exited reads true.
-            ev_ts = float(ev.ts or 0.0)
-            pos = self.positions.get(ev.mint)
-            if pos and ev_ts >= float(pos.opened or 0.0):
-                self._note_leader_flow(ev.mint, ev.wallet, ev.side,
-                                       ev.token_amount)
-            gp = (getattr(self.ghost, "pos", None) or {}).get(ev.mint)
-            if gp and ev_ts >= float(gp.get("opened") or 0.0):
-                self.ghost.on_leader_event(ev.mint, ev.wallet, ev.side,
-                                           ev.token_amount, ev.ts)
+            self._note_stale_leader_flow(ev)
         # hold-share map (audit 2026-07-24): per-mint {wallet: net tokens} —
         # BUYS add, SELLS SUBTRACT (tok.smart_buyers only ever grew).
         # "smart wallets still HOLDING" lifted moon10 precision 15% -> 21%
@@ -3016,17 +3046,7 @@ class Trader:
             # a stale event never seeds a trigger size, never votes in a
             # quorum/convergence window, never trips pile-in, never fires
             # leader-sold / leader-exit, never copies solo, never open()s.
-            self.audit.write(
-                "copy", "skip", wallet=ev.wallet, mint=ev.mint, side=ev.side,
-                decision="skip",
-                reason="age-unknown" if age_unknown else "stale-event",
-                evidence={"age_s": (round(time.time() - ev_ts, 1)
-                                    if ev_ts else None),
-                          "age": "unknown" if age_unknown else "known",
-                          "sig": ev.sig, "source": ev.source,
-                          "sol_amount": ev.sol_amount,
-                          "token_amount": ev.token_amount},
-            )
+            self._audit_stale_skip(ev, age_unknown)
             return
         if ev.side == "BUY" and ev.token_amount:
             self._leader_buy_tokens[(ev.mint, ev.wallet)] = (
@@ -3601,18 +3621,28 @@ class Trader:
             decision="evaluate", reason="slow-leader",
             evidence={"sol_amount": ev.sol_amount, "sig": ev.sig},
         )
+        # event-age gate (1C parity, 2026-09-09): App routes slow-roster
+        # events here, never through on_wallet_event, so the 09-01 gate
+        # did not cover this lane — a day-old BUY booked a paper copy.
+        # Same verdict, same bookkeeping split, same typed refusal row.
+        stale, age_unknown = self._event_age_verdict(ev)
         pos = self.positions.get(ev.mint)
-        if pos is not None:
-            self.conviction.note_event(ev.mint, ev.wallet, ev.side,
-                                       ev.sol_amount, ev.ts)
-        # same leader-flow bookkeeping as the fast path: the ghost mirrors
-        # slow copies too, and its leader-keep view must survive our exit
-        self.ghost.on_leader_event(ev.mint, ev.wallet, ev.side,
-                                   ev.token_amount, ev.ts)
-        self._note_leader_flow(ev.mint, ev.wallet, ev.side, ev.token_amount)
-        if ev.side == "BUY" and ev.token_amount:
-            self._leader_buy_tokens[(ev.mint, ev.wallet)] = (
-                ev.token_amount, ev.ts or time.time())
+        if stale:
+            self._note_stale_leader_flow(ev)
+        else:
+            if pos is not None:
+                self.conviction.note_event(ev.mint, ev.wallet, ev.side,
+                                           ev.sol_amount, ev.ts)
+            # same leader-flow bookkeeping as the fast path: the ghost
+            # mirrors slow copies too, and its leader-keep view must
+            # survive our exit
+            self.ghost.on_leader_event(ev.mint, ev.wallet, ev.side,
+                                       ev.token_amount, ev.ts)
+            self._note_leader_flow(ev.mint, ev.wallet, ev.side,
+                                   ev.token_amount)
+            if ev.side == "BUY" and ev.token_amount:
+                self._leader_buy_tokens[(ev.mint, ev.wallet)] = (
+                    ev.token_amount, ev.ts or time.time())
         if ev.side == "SELL":
             if (pos is not None and pos.reason.startswith("slow-copy")
                     and pos.leader == ev.wallet):
@@ -3624,6 +3654,13 @@ class Trader:
                 self.log(f"🐢 slow leader {ev.wallet[:6]}… sold "
                          f"{pos.symbol} — following out")
                 await self.close(ev.mint, price, "slow-leader-sold", sol_price)
+            return
+        if stale:
+            # never an entry: refused before the ban/cooldown/token/regime
+            # gates so nothing downstream sees it. A stale leader SELL
+            # above still follows out on purpose — this lane has no
+            # leader-keep fallback, and the leader IS the thesis.
+            self._audit_stale_skip(ev, age_unknown, lane="slow-copy")
             return
         if self._leader_banned(ev.wallet):
             # owner 2026-08-14: banned leaders never book — the slow lane

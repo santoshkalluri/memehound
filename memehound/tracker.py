@@ -272,6 +272,21 @@ class Tracker:
                 count += len(rows)
         return count
 
+    def replay_pending(self, wallets) -> dict[str, dict]:
+        """Cursor replay still owed for these wallets (1D, 2026-09-09).
+        A signature page that never reached the old cursor leaves a
+        continuation (the `before` of the next page); a found cursor with
+        rows not yet fetched leaves a backlog. Tracker.run stamps the
+        wallet polled either way — that stamp is rotation bookkeeping,
+        not recovery evidence, so the gap sweep asks here as well."""
+        out: dict[str, dict] = {}
+        for wallet in wallets or ():
+            before = self._poll_gap_before.get(wallet)
+            backlog = len(self._poll_gap_rows.get(wallet) or ())
+            if before is not None or backlog:
+                out[wallet] = {"continuation": before, "backlog": backlog}
+        return out
+
     # ------------------------------------------------------------ pipeline
 
     def _mark_seen(self, wallet: str, sig: str) -> bool:

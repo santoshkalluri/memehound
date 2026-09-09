@@ -255,26 +255,74 @@ class AgNominator:
     """Feeds AG's curated picks into radar discovery (scanner.ag_nominate).
 
     Starts at the file's END on first arm — the backlog is history, not a
-    nomination; only alerts that arrive while the bot runs count. Fail-safe:
-    any problem returns [] and the scan proceeds untouched.
+    nomination; only alerts that arrive while the bot runs count. The byte
+    cursor is checkpointed after every poll (1B, 2026-09-09) and resumed on
+    the next boot when the file is provably the same one (inode, size,
+    fingerprint): an alert appended between the last poll and a restart is
+    unread work, not history. Replay is bounded by the age guard and the
+    per-scan cap; anything else (no checkpoint, rotation, shrink, rewrite)
+    arms at EOF exactly as before. Fail-safe: any problem returns [] and
+    the scan proceeds untouched.
     """
 
-    def __init__(self, path: Path | None = None):
+    def __init__(self, path: Path | None = None,
+                 state_path: Path | None = None):
         # clamp (not reset) on shrink: for the nominator a radar flood from
         # replaying history is far worse than dropping a few picks after a
         # rare in-place repair. Every other Tail consumer keeps the default
         # "reset" (loss-averse) — see Tail docs.
         self.tail = Tail(path or ALERTS, on_shrink="clamp")
+        self.state_path = Path(state_path
+                               or (str(self.tail.path) + ".cursor.json"))
         self._armed = False
+        self._checkpointed: tuple | None = None
         self._last: dict[str, float] = {}   # mint -> last nomination t
+
+    def _arm(self) -> None:
+        """First poll: resume the checkpointed cursor when the file is the
+        one it was taken on; otherwise arm at EOF (history is never
+        replayed)."""
+        try:
+            with open(self.state_path, encoding="utf-8") as fh:
+                saved = json.load(fh)
+            st = os.stat(self.tail.path)
+            offset = int(saved["offset"])
+            fp = bytes.fromhex(str(saved["fp"]))
+            if (int(saved["inode"]) == st.st_ino
+                    and 0 <= offset <= st.st_size
+                    and self.tail._window(offset) == fp):
+                self.tail.offset = offset
+                self.tail.inode = st.st_ino
+                self.tail._fp = fp
+                return
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        self.tail.arm_to_eof()
+
+    def _checkpoint(self) -> None:
+        """Durable read cursor, written only when it moved (atomic)."""
+        if self.tail.inode is None:
+            return
+        cur = (self.tail.inode, self.tail.offset, self.tail._fp or b"")
+        if cur == self._checkpointed:
+            return
+        try:
+            tmp = str(self.state_path) + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"inode": cur[0], "offset": cur[1],
+                           "fp": cur[2].hex()}, fh)
+            os.replace(tmp, self.state_path)
+            self._checkpointed = cur
+        except OSError:
+            pass                        # next poll retries; never the scan
 
     def mints(self) -> list[str]:
         try:
             if not self._armed:
-                # skip everything already on disk; seed the rewrite fingerprint
-                self.tail.arm_to_eof()
+                # resume the checkpoint or skip everything already on disk;
+                # either way the rewrite fingerprint is seeded
+                self._arm()
                 self._armed = True
-                return []
             now = time.time()
             out: list[str] = []
             for row in self.tail.read():
@@ -300,6 +348,7 @@ class AgNominator:
                 cutoff = now - NOMINATE_COOLDOWN_S
                 self._last = {m: t for m, t in self._last.items()
                               if t > cutoff}
+            self._checkpoint()
             return out
         except Exception:
             return []

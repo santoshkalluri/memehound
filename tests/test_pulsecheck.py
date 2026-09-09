@@ -840,3 +840,67 @@ def test_health_2026_09_09_knobs_wired_in_config():
     assert opts["wallet_ws_silent_s"] == 600.0
     assert opts["inbox_lost_delta"] == 200
     assert opts["inbox_lost_window_s"] == 1800.0
+
+
+# ------------------------ unevidenced clears (1E, 2026-09-09)
+# A corrupt/stale health file made every discovery finding vanish from the
+# probe's output, and the transition step read "absent" as "recovered".
+
+def test_health_corrupt_health_file_is_its_own_finding_and_clears_nothing(
+        tmp_path, monkeypatch):
+    _quiet_probes(monkeypatch)
+    _health_files(tmp_path, NOW,
+                  sources={"dex-lists": _source(NOW, failures=9)})
+    state = {}
+    r1 = run_health_checks(str(tmp_path), now=NOW, runner=_HRunner(),
+                           state=state, opts=_healthy_opts())
+    assert "discovery-source-stale" in r1["findings"]
+    (tmp_path / "discovery-health.json").write_text("{corrupt")
+    r2 = run_health_checks(str(tmp_path), now=NOW + 60, runner=_HRunner(),
+                           state=state, opts=_healthy_opts())
+    assert "discovery-health-unreadable" in r2["findings"]
+    assert "discovery-source-stale" in r2["findings"]     # carried
+    assert r2["cleared"] == []
+    assert r2["new"] == ["discovery-health-unreadable"]
+    assert state["health"]["active"]["discovery-source-stale"]["since"] == NOW
+    _health_files(tmp_path, NOW + 120)                    # valid + healthy
+    r3 = run_health_checks(str(tmp_path), now=NOW + 120, runner=_HRunner(),
+                           state=state, opts=_healthy_opts())
+    assert r3["cleared"] == ["discovery-health-unreadable",
+                             "discovery-source-stale"]
+    assert r3["findings"] == {}
+
+
+def test_health_stale_health_file_does_not_clear_source_finding(
+        tmp_path, monkeypatch):
+    _quiet_probes(monkeypatch)
+    _health_files(tmp_path, NOW,
+                  sources={"dex-lists": _source(NOW, failures=9)})
+    state = {}
+    run_health_checks(str(tmp_path), now=NOW, runner=_HRunner(),
+                      state=state, opts=_healthy_opts())
+    later = NOW + 3 * HOUR                         # daemon stopped publishing
+    r2 = run_health_checks(str(tmp_path), now=later, runner=_HRunner(),
+                           state=state, opts=_healthy_opts())
+    assert "discovery-health-stale" in r2["findings"]
+    assert "discovery-source-stale" in r2["findings"]     # carried
+    assert r2["cleared"] == []
+
+
+def test_health_probe_exception_does_not_clear_its_findings(
+        tmp_path, monkeypatch):
+    _health_files(tmp_path, NOW)
+    _quiet_probes(monkeypatch, free_gb=20.0)
+    state = {}
+    r1 = run_health_checks(str(tmp_path), now=NOW, runner=_HRunner(),
+                           state=state, opts=_healthy_opts())
+    assert "disk-low" in r1["findings"]
+
+    def boom(*_a, **_k):
+        raise RuntimeError("probe exploded")
+    monkeypatch.setitem(pc_mod.HEALTH_CHECKS, "disk", boom)
+    r2 = run_health_checks(str(tmp_path), now=NOW + 60, runner=_HRunner(),
+                           state=state, opts=_healthy_opts())
+    assert "disk" in r2["errors"]
+    assert "disk-low" in r2["findings"]                   # carried
+    assert r2["cleared"] == []

@@ -272,6 +272,33 @@ def _read_json(path: str) -> dict | None:
         return None
 
 
+def _read_json_status(path: str) -> tuple[dict | None, str]:
+    """(doc, status): "ok", "missing" (no file: the feature is off, nothing
+    to judge) or "unreadable" (present but not a JSON object: a torn write,
+    a corrupt stamp, a half-rotated file). The two Nones are different
+    evidence (1E, 2026-09-09): missing judges nothing; unreadable is a
+    finding of its own and clears nothing."""
+    if not os.path.exists(path):
+        return None, "missing"
+    doc = _read_json(path)
+    return (doc, "ok") if doc is not None else (None, "unreadable")
+
+
+def _carry(ctx: dict, *keys: str) -> dict:
+    """Prior findings re-asserted (same wording, same `since`) when the
+    evidence that could clear them is unavailable: clearing requires a
+    valid, fresh snapshot — never its absence."""
+    active = ctx.get("active") or {}
+    return {k: str((active.get(k) or {}).get("detail") or "carried")
+            for k in keys if k in active}
+
+
+# findings that only a valid, fresh discovery-health.json may clear
+_DISCOVERY_FILE_FINDINGS = ("discovery-source-stale",
+                            "discovery-health-clock-skew",
+                            "discovery-health-stale")
+
+
 def _num(value) -> float | None:
     try:
         out = float(value)
@@ -303,9 +330,16 @@ def _rss_gb(pid: int) -> float | None:
 
 def check_discovery_sources(ctx: dict) -> dict:
     opts, now = ctx["opts"], ctx["now"]
-    doc = _read_json(os.path.join(ctx["data_dir"], HEALTH_FILE))
+    doc, status = _read_json_status(
+        os.path.join(ctx["data_dir"], HEALTH_FILE))
     if doc is None:
-        return {}                        # inbox not enabled: nothing to judge
+        if status == "missing":
+            return {}                    # inbox not enabled: nothing to judge
+        return {"discovery-health-unreadable":
+                f"{HEALTH_FILE} is present but not readable as a JSON "
+                "object (torn write or corrupt file) — discovery health is "
+                "unknown; nothing is cleared until a valid snapshot lands",
+                **_carry(ctx, *_DISCOVERY_FILE_FINDINGS)}
     generated = _num(doc.get("generated_at"))
     limit = float(opts["health_file_stale_s"])
     skew = float(opts["clock_skew_s"])
@@ -318,12 +352,14 @@ def check_discovery_sources(ctx: dict) -> dict:
                 f"{HEALTH_FILE} stamped {(generated - now) / 60:.1f}m in "
                 f"the future (tolerance {skew:.0f}s) — clock skew between "
                 "the daemon and this timer, or a corrupt stamp; nothing in "
-                "the file is trusted as fresh"}
+                "the file is trusted as fresh",
+                **_carry(ctx, "discovery-source-stale")}
     if generated is not None and now - generated > limit:
         return {"discovery-health-stale":
                 f"{HEALTH_FILE} {(now - generated) / 60:.1f}m old "
                 f"(limit {limit / 60:.0f}m) — the daemon stopped "
-                "publishing discovery health"}
+                "publishing discovery health",
+                **_carry(ctx, "discovery-source-stale")}
     fail_n = int(opts["source_fail_n"])
     stale_x = float(opts["source_stale_x"])
     floor = float(opts["source_stale_floor_s"])
@@ -368,9 +404,11 @@ def check_discovery_sources(ctx: dict) -> dict:
 
 def check_inbox(ctx: dict) -> dict:
     opts, now, baseline = ctx["opts"], ctx["now"], ctx["baseline"]
-    doc = _read_json(os.path.join(ctx["data_dir"], HEALTH_FILE))
+    doc, status = _read_json_status(
+        os.path.join(ctx["data_dir"], HEALTH_FILE))
     if doc is None:
-        return {}
+        return (_carry(ctx, "discovery-inbox-pressure")
+                if status == "unreadable" else {})
     inbox = doc.get("inbox") or {}
     parts = []
     oldest = _num(inbox.get("oldest_age_s"))
@@ -415,9 +453,10 @@ def check_inbox(ctx: dict) -> dict:
 
 def check_feed_gaps(ctx: dict) -> dict:
     baseline = ctx["baseline"]
-    doc = _read_json(os.path.join(ctx["data_dir"], GAPS_FILE))
+    doc, status = _read_json_status(
+        os.path.join(ctx["data_dir"], GAPS_FILE))
     if doc is None:
-        return {}
+        return _carry(ctx, "feed-gap") if status == "unreadable" else {}
     gaps = doc.get("gaps") or []
     unrecovered = sum(1 for g in gaps if isinstance(g, dict)
                       and str(g.get("state")) not in GAP_DONE_STATES)
@@ -485,9 +524,11 @@ def check_wallet_ws(ctx: dict) -> dict:
     cannot see (no disconnect ever fires). The age in the file is as-of
     its stamp, so the file's own age is added."""
     opts, now = ctx["opts"], ctx["now"]
-    doc = _read_json(os.path.join(ctx["data_dir"], HEALTH_FILE))
+    doc, status = _read_json_status(
+        os.path.join(ctx["data_dir"], HEALTH_FILE))
     if doc is None:
-        return {}
+        return (_carry(ctx, "wallet-ws-silent")
+                if status == "unreadable" else {})
     block = doc.get("wallet_ws")
     if not isinstance(block, dict) or block.get("connected") is not True:
         return {}                        # absent (older daemon / ws off) or
@@ -538,14 +579,23 @@ def run_health_checks(data_dir: str, *, now: float, runner, state: dict,
     if not isinstance(active, dict):
         active = {}
     ctx = {"data_dir": data_dir, "now": now, "runner": runner, "opts": opts,
-           "baseline": baseline}
+           "baseline": baseline, "active": active}
     findings: dict[str, str] = {}
     errors: dict[str, str] = {}
+    owner: dict[str, str] = {}
     for name, probe in HEALTH_CHECKS.items():
         try:
-            findings.update(probe(ctx) or {})
+            out = probe(ctx) or {}
         except Exception as e:           # one broken probe, not the stage
             errors[name] = f"{type(e).__name__}: {e}"
+            # 1E (2026-09-09): a probe that could not run is missing
+            # evidence, not recovery — its own prior findings stand
+            out = {k: str((v or {}).get("detail") or "carried")
+                   for k, v in active.items()
+                   if (v or {}).get("probe") == name}
+        for k in out:
+            owner.setdefault(k, name)
+        findings.update(out)
 
     realert_s = float(opts["realert_s"])
     new = [k for k in findings if k not in active]
@@ -573,7 +623,8 @@ def run_health_checks(data_dir: str, *, now: float, runner, state: dict,
             "since": prev.get("since", now),
             "last_alert_at": (now if k in alert_kinds
                               else prev.get("last_alert_at", now)),
-            "detail": msg}
+            "detail": msg,
+            "probe": owner.get(k, prev.get("probe"))}
     hstate["active"] = next_active
     hstate["last_run_at"] = now
     return {"findings": findings, "errors": errors, "rows": rows,

@@ -16,6 +16,7 @@ is rank-and-budget, same doctrine as the wave ranker.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sqlite3
@@ -32,6 +33,7 @@ POLL_LIMIT = 500             # rows per poll — bounded reads, always
 WAVE_WINDOW_S = 30 * 60      # x-wave: distinct handles inside this window
 WAVE_MIN_HANDLES = 2         # nominate when this many name an unknown mint
 WAVE_EMIT_DEDUP_S = 6 * 3600  # one nomination per mint per 6h
+WAVE_QUEUE = "x-wave-queue.json"     # undrained waves survive a restart
 EXPORT_EVERY_S = 600.0
 XFIRST_LOG = "x-first-log.jsonl"     # durable nominations: the once-ever set
 XFIRST_SPENT = "x-first-spent.json"  # restart-proof day-cap counter
@@ -355,6 +357,13 @@ class KolBook:
         self._x_mentions: dict[str, int] = {}     # raw count (evidence only)
         self._wave_emitted: dict[str, float] = {}
         self._wave_ready: list[str] = []
+        # 1B (2026-09-09): a qualified wave is producer work the durable
+        # inbox has not seen yet; a restart between qualifying and the
+        # scanner's drain used to lose it (and the now-cursor never re-saw
+        # the tweets). The queue is snapshotted (mint -> queued_at) and
+        # replayed at boot inside WAVE_WINDOW_S only.
+        self._wave_queued_at: dict[str, float] = {}
+        self.wave_queue_path = os.path.join(data_dir, WAVE_QUEUE)
         self.blocked = None       # app wires v2gate.reason (rug lineage)
         self.waves_blocked = 0
         self.on_call = None       # app wires MoonerFlag.note_handle
@@ -387,6 +396,53 @@ class KolBook:
         self._xfirst_day = ""
         self._xfirst_today = 0
         self._load_x_first()
+        self._load_wave_queue()
+
+    def _load_wave_queue(self) -> None:
+        """Replay undrained x-wave nominations from the last run, bounded
+        by WAVE_WINDOW_S: an older wave is history, not a nomination. The
+        6h emit dedupe is restored with it so a re-qualification after
+        the restart cannot queue the same mint twice."""
+        try:
+            with open(self.wave_queue_path, encoding="utf-8") as fh:
+                doc = json.load(fh)
+        except (OSError, ValueError):
+            return
+        rows = doc.get("queued") if isinstance(doc, dict) else None
+        if not isinstance(rows, list):
+            # Valid JSON, wrong shape. App.__init__ builds KolBook
+            # unguarded, so a raise here would stop the daemon booting:
+            # the snapshot is an empty queue, said once.
+            print(f"kolbook: x-wave-queue snapshot ignored, wrong shape "
+                  f"({type(rows if isinstance(doc, dict) else doc).__name__})",
+                  flush=True)
+            return
+        now = time.time()
+        for item in rows:
+            try:
+                mint, t = item[0], float(item[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            # inf is younger than any window (now - inf < 0) and would pin
+            # the 6h dedupe forever; nan compares False everywhere.
+            if (not isinstance(mint, str) or not mint
+                    or not math.isfinite(t) or mint in self._wave_queued_at
+                    or now - t > WAVE_WINDOW_S):
+                continue
+            self._wave_ready.append(mint)
+            self._wave_queued_at[mint] = t
+            self._wave_emitted[mint] = max(self._wave_emitted.get(mint, 0.0),
+                                           t)
+
+    def _save_wave_queue(self) -> None:
+        try:
+            tmp = self.wave_queue_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"queued": [[m, self._wave_queued_at.get(m, 0.0)]
+                                      for m in self._wave_ready]}, fh)
+            os.replace(tmp, self.wave_queue_path)
+        except OSError:
+            pass                        # never break the scan loop
 
     def _note_wave(self, mint: str, handle: str, now: float,
                    known: bool = False, audit=None) -> None:
@@ -422,6 +478,8 @@ class KolBook:
                 return
             self._wave_emitted[mint] = now
             self._wave_ready.append(mint)
+            self._wave_queued_at[mint] = now
+            self._save_wave_queue()
             if audit is not None:
                 audit.write("market", "x-wave", mint=mint,
                             decision="nominate",
@@ -435,6 +493,10 @@ class KolBook:
         """Drain x-wave nominations for scanner._discover (source x-wave)."""
         out, self._wave_ready = (self._wave_ready[:max(1, limit)],
                                  self._wave_ready[max(1, limit):])
+        if out:
+            for m in out:
+                self._wave_queued_at.pop(m, None)
+            self._save_wave_queue()
         return out
 
     # ------------------------------------------------- x-first (exp 5)

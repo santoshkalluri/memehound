@@ -291,3 +291,84 @@ def test_tg_ear_passers_ride_the_import_adoption_path(cfg, tmp_path):
                                     "net_sol": 12.0, "median_hold_min": 3.0}
     adopted = scout.adopt_import_passers(store, cfg.scout)
     assert adopted == 1 and ("E" + "9" * 40) in store.wallets
+
+
+# ------------------------------------- event-age gate parity (1C, 2026-09-09)
+# The 2026-09-01 gate lived in on_wallet_event only; App routes slow-roster
+# events to on_slow_event, so a day-old (or time-less) BUY marked stale by
+# the tracker still booked a paper slow-copy. Same contract, same helper.
+
+class _Aud:
+    def __init__(self):
+        self.rows = []
+
+    def write(self, stage, action, **fields):
+        self.rows.append((stage, action, fields))
+
+    def find(self, stage, action, reason=None):
+        return [r for r in self.rows if r[0] == stage and r[1] == action
+                and (reason is None or r[2].get("reason") == reason)]
+
+
+def _aged_buy(ts, stale=True):
+    return WalletEvent(wallet="WSLOW", side="BUY", mint="SMINT",
+                       token_amount=1000.0, sol_amount=2.0, sig="s",
+                       ts=ts, stale=stale)
+
+
+def test_slow_lane_stale_buy_never_opens(cfg):
+    cfg.tracker._d["max_event_age_s"] = 180
+    t = make_trader(cfg)
+    t.audit = _Aud()
+    seed_slow_regime(t)
+    run(t.on_slow_event(_aged_buy(time.time() - 86400), 80.0))
+    assert "SMINT" not in t.positions
+    assert ("SMINT", "WSLOW") not in t._leader_buy_tokens
+    rows = t.audit.find("copy", "skip", "stale-event")
+    assert len(rows) == 1
+    assert rows[0][2]["evidence"]["lane"] == "slow-copy"
+    assert rows[0][2]["evidence"]["age_s"] > 86_000
+    assert not [r for r in t.audit.find("strategy", "slow-copy")
+                if r[2].get("decision") in ("enter", "blocked")]
+
+
+def test_slow_lane_unknown_age_refused_even_if_unmarked(cfg):
+    """ts=0 with the stale flag NOT set (a path that bypassed the tracker's
+    mark) is still refused while the gate is armed: unknown never opens."""
+    cfg.tracker._d["max_event_age_s"] = 180
+    t = make_trader(cfg)
+    t.audit = _Aud()
+    seed_slow_regime(t)
+    run(t.on_slow_event(_aged_buy(0.0, stale=False), 80.0))
+    assert "SMINT" not in t.positions
+    rows = t.audit.find("copy", "skip", "age-unknown")
+    assert len(rows) == 1
+    assert rows[0][2]["evidence"]["age"] == "unknown"
+    assert rows[0][2]["evidence"]["age_s"] is None
+    assert rows[0][2]["evidence"]["lane"] == "slow-copy"
+
+
+def test_slow_lane_knob_zero_old_buy_still_opens(cfg):
+    """Knob 0 = off = legacy byte for byte (no stale mark, no refusal)."""
+    assert float(cfg.tracker.max_event_age_s) == 0
+    t = make_trader(cfg)
+    seed_slow_regime(t)
+    run(t.on_slow_event(_aged_buy(time.time() - 86400, stale=False), 80.0))
+    assert "SMINT" in t.positions
+
+
+def test_slow_lane_stale_leader_sell_still_follows_out(cfg):
+    """Deliberate asymmetry: the fast lane parks a stale leader SELL on the
+    leader-keep clock (_leader_exited); the slow ladder has no such fallback,
+    so refusing a late leader SELL would orphan a day-scale copy. The leader
+    IS the thesis — their exit closes ours whenever the news arrives."""
+    cfg.tracker._d["max_event_age_s"] = 180
+    t = make_trader(cfg)
+    seed_slow_regime(t)
+    run(t.on_slow_event(buy_ev(), 80.0))
+    assert "SMINT" in t.positions
+    sell = WalletEvent(wallet="WSLOW", side="SELL", mint="SMINT",
+                       token_amount=1000.0, sol_amount=2.0, sig="s2",
+                       ts=time.time() - 600, stale=True)
+    run(t.on_slow_event(sell, 80.0))
+    assert "SMINT" not in t.positions

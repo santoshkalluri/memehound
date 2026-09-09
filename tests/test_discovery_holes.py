@@ -150,3 +150,68 @@ def test_recovered_nomination_drain_matches_the_one_shot_hook_shape():
         ("M1", "pumpportal-backfill:create"),
         ("M2", "pumpportal-backfill:migration")]
     assert scanner.recovered_nominations() == []      # drained once
+
+
+# ---------------------------- x-wave queue across restart (1B, 2026-09-09)
+# A qualified wave sat only in RAM until scanner._discover drained it; a
+# restart in between lost it and a fresh now-cursor never re-saw the tweets.
+
+def test_x_wave_queue_survives_restart(tmp_path):
+    now = time.time()
+    kb = KolBook(str(tmp_path / "none.db"), str(tmp_path))
+    kb._note_wave("MINTQ", "alpha", now)
+    kb._note_wave("MINTQ", "beta", now + 1)
+    assert kb._wave_ready == ["MINTQ"]                  # qualified, undrained
+    again = KolBook(str(tmp_path / "none.db"), str(tmp_path))
+    assert again.wave_mints() == ["MINTQ"]              # replayed once
+    assert again.wave_mints() == []
+    third = KolBook(str(tmp_path / "none.db"), str(tmp_path))
+    assert third.wave_mints() == []                     # drained = gone
+    again._note_wave("MINTQ", "gamma", now + 2)         # 6h dedupe survived
+    again._note_wave("MINTQ", "delta", now + 3)
+    assert again.wave_mints() == []
+
+
+def test_x_wave_queue_replay_is_age_bounded(tmp_path):
+    """A wave queued longer than WAVE_WINDOW_S ago is history, not a
+    nomination: the deliberate stale exclusion holds across the restart."""
+    now = time.time()
+    kb = KolBook(str(tmp_path / "none.db"), str(tmp_path))
+    kb._note_wave("MINTO", "alpha", now - 40 * 60)
+    kb._note_wave("MINTO", "beta", now - 31 * 60)       # queued 31 min ago
+    assert kb._wave_ready == ["MINTO"]
+    assert KolBook(str(tmp_path / "none.db"),
+                   str(tmp_path)).wave_mints() == []
+
+
+def test_x_wave_queue_non_list_snapshot_boots_empty(tmp_path, capsys):
+    """Valid JSON with the wrong shape must not raise out of KolBook
+    (App.__init__ calls it unguarded: a TypeError there stops the boot).
+    Non-list `queued` and a non-dict top level both mean an empty queue."""
+    path = tmp_path / "x-wave-queue.json"
+    for body in ('{"queued": 5}', '[["M", 1]]', '{"queued": "M"}',
+                 '{"queued": {"M": 1}}'):
+        path.write_text(body, encoding="utf-8")
+        kb = KolBook(str(tmp_path / "none.db"), str(tmp_path))
+        assert kb.wave_mints() == [], body
+        assert "x-wave-queue" in capsys.readouterr().out, body
+
+
+def test_x_wave_queue_non_finite_timestamp_skipped(tmp_path):
+    """inf passes `now - t > WAVE_WINDOW_S` (it is -inf) and would pin the
+    6h emit dedupe forever; nan compares False everywhere. Neither is a
+    nomination, and neither may touch the dedupe. A bad mint is skipped
+    too, and a good row next to them still replays."""
+    now = time.time()
+    path = tmp_path / "x-wave-queue.json"
+    path.write_text('{"queued": [["INF", 1e400], ["NAN", NaN], '
+                    '["NEG", -1e400], ["", %r], [null, %r], [7, %r], '
+                    '["GOOD", %r]]}' % (now, now, now, now),
+                    encoding="utf-8")
+    kb = KolBook(str(tmp_path / "none.db"), str(tmp_path))
+    assert set(kb._wave_queued_at) == {"GOOD"}           # before the drain
+    assert set(kb._wave_emitted) == {"GOOD"}
+    assert kb.wave_mints() == ["GOOD"]
+    kb._note_wave("INF", "alpha", now)                   # dedupe untouched:
+    kb._note_wave("INF", "beta", now + 1)                # a real wave queues
+    assert kb.wave_mints() == ["INF"]
