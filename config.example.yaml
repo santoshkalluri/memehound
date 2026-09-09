@@ -1035,6 +1035,15 @@ jupiter:
   candidate_batch_size: 50
   dust_batch_size: 50
 
+category2:                 # Category 2 worker (evidence runtime); defaults in
+                           # memehound/config.py DEFAULTS["category2"], all
+                           # flags off. Round-2 knobs (2026-09-09):
+  evidence_shadow_rotations: 12   # rotated data/evidence-shadow.jsonl
+                           # generations kept (.1 .. .12) — disk bound is
+                           # (rotations+1) x evidence_shadow_max_bytes = 52 MB
+  class_idle_alert_s: 600  # an armed producer class idle longer than this
+                           # is listed in category2-health.json starved_classes
+
 # LIVE TRADING stays off unless ALL THREE: this flag + --live on the CLI +
 # MEMEHOUND_PRIVATE_KEY in the environment. Paper mode needs none of them.
 live_trading: false

@@ -56,6 +56,8 @@ from .field_provenance import snapshot_fields, age_snapshot
 
 EVIDENCE_SHADOW_FILE = "evidence-shadow.jsonl"
 DEFAULT_SHADOW_MAX_BYTES = 4_000_000
+DEFAULT_SHADOW_ROTATIONS = 12
+
 
 # canonical market fields carried verbatim on the record's market block —
 # the 2A matrix's pair-market set, read from the token, never renamed
@@ -157,10 +159,19 @@ class EvidenceShadow:
         max_bytes = int(
             getattr(c2cfg, "evidence_shadow_max_bytes",
                     DEFAULT_SHADOW_MAX_BYTES) or DEFAULT_SHADOW_MAX_BYTES)
+        # Round-2 repair 2026-09-09: one rotation kept ~90 s-2 min of
+        # records at the live rate (~20 KB/record x ~2/s). N rotations
+        # bound disk at (N+1) x max_bytes — 13 x 4 MB = 52 MB by default,
+        # ~22 min of trace — instead of an hourly gzip archive whose size
+        # would follow the record rate (~420 MB for 48 h at 16x gzip).
+        rotations = int(
+            getattr(c2cfg, "evidence_shadow_rotations",
+                    DEFAULT_SHADOW_ROTATIONS) or DEFAULT_SHADOW_ROTATIONS)
         data_dir = getattr(cfg, "data_dir", "data")
         self._artifact_path = os.path.join(data_dir, EVIDENCE_SHADOW_FILE)
         self.ledger = ConflictLedger(self._artifact_path,
-                                     max_bytes=max_bytes)
+                                     max_bytes=max_bytes,
+                                     rotations=rotations)
         self._err = err_fn or (
             lambda exc: f"{type(exc).__name__}: {exc}"[:200])
         # the runtime's shadow loop sleeps on this; enqueue() sets it so
@@ -448,14 +459,20 @@ class EvidenceShadow:
 
     # ------------------------------------------------------------- health
 
-    def _artifact_bytes(self) -> int:
-        total = 0
-        for suffix in ("", ".1"):
+    def _artifact_suffixes(self) -> tuple:
+        return ("",) + tuple(f".{n}" for n in range(1, self.ledger.rotations + 1))
+
+    def _artifact_files(self) -> list:
+        sizes = []
+        for suffix in self._artifact_suffixes():
             try:
-                total += os.path.getsize(self._artifact_path + suffix)
+                sizes.append(os.path.getsize(self._artifact_path + suffix))
             except OSError:
                 pass
-        return total
+        return sizes
+
+    def _artifact_bytes(self) -> int:
+        return sum(self._artifact_files())
 
     def health_fragment(self, *, now: float | None = None) -> dict:
         return {
@@ -474,6 +491,8 @@ class EvidenceShadow:
             "stamps_missing": self.stamps_missing,
             "last_cycle_ms": self.last_cycle_ms,
             "artifact_bytes": self._artifact_bytes(),
+            "artifact_files": len(self._artifact_files()),
+            "artifact_rotations": self.ledger.rotations,
             "artifact_refused": self.artifact_refused,
             "artifact_errors": self.artifact_errors,
             "latest_mints": len(self.latest),
@@ -488,6 +507,7 @@ class EvidenceShadow:
 
 __all__ = [
     "DEFAULT_SHADOW_MAX_BYTES",
+    "DEFAULT_SHADOW_ROTATIONS",
     "EVIDENCE_SHADOW_FILE",
     "EvidenceShadow",
 ]

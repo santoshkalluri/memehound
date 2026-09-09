@@ -46,10 +46,43 @@ def _state(field, prov, now):
                             row.freshness_limit_s, now)
 
 
+# Round-2 repair 2026-09-09: every typed refusal from the field writer is
+# counted by reason (bounded key set), so category2-health.json can show
+# "older-receipt" refusals as an outcome instead of burying them as
+# conflicts. In-process counters, same lifetime as the conflict sink.
+REFUSAL_REASONS = (
+    'older-receipt', 'stale-never-replaces-fresh', 'canonical-pair-held',
+    'zero-means-unknown', 'unknown-never-merges', 'cross-field',
+    'invalid-field-stamp', 'non-finite-field', 'field-capacity', 'other')
+_REFUSALS = {reason: 0 for reason in REFUSAL_REASONS}
+
+
+def refusal_counts() -> dict:
+    """Refusals decided by prepare_field since process start, by reason."""
+    return dict(_REFUSALS)
+
+
+def _note_refusal(reason) -> None:
+    key = reason if reason in _REFUSALS else 'other'
+    _REFUSALS[key] += 1
+
+
 def prepare_field(tok, field, value, *, source, received_at, provider_at=None,
                   authority=None, now=None, allow_zero=False,
                   clear_unknown=False, generation=None):
     """Decide without writing; batch callers can reject pair switches atomically."""
+    decision = _decide_field(tok, field, value, source=source,
+        received_at=received_at, provider_at=provider_at, authority=authority,
+        now=now, allow_zero=allow_zero, clear_unknown=clear_unknown,
+        generation=generation)
+    if not decision.accepted:
+        _note_refusal(decision.reason)
+    return decision
+
+
+def _decide_field(tok, field, value, *, source, received_at, provider_at=None,
+                  authority=None, now=None, allow_zero=False,
+                  clear_unknown=False, generation=None):
     now = time.time() if now is None else float(now)
     book = getattr(tok, '_field_provenance', {})
     old = book.get(field)

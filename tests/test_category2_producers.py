@@ -606,11 +606,13 @@ def test_conflict_recorded_through_real_fomo_attach(cfg, monkeypatch):
         fields={"pair_address": tok.pair_address, "price_usd": 1.0}),
         now=now)
     # row equals the incumbent on every field except price (2.0 vs 1.0):
-    # exactly one material fresh-fresh disagreement
+    # exactly one material fresh-fresh disagreement. Received AFTER the
+    # dex row: since round 2 (2026-09-09) an older receipt is refused as
+    # "older-receipt", never recorded as a conflict
     row = fomo.ranked_row(fomo.MINT_TRACKED, price=2.0, mcap="400000",
                           liq="50000", vol5m=5_000, chg5m=0.03)
     fomo.ingest(cfg, "trending", [row], source_at=now - 30,
-                received_at=now - 20)
+                received_at=now - 2)
     attacher = fomo.make_attacher(cfg, scanner)
 
     attacher.attach_cycle(now=now)

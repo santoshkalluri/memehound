@@ -1159,8 +1159,15 @@ DEFAULTS = {
                                 # category 3 wiring (evidence_serving) is a
                                 # later phase, after live soak.
         "evidence_shadow_max_bytes": 4_000_000,  # artifact byte cap; disk
-                                # exposure bounded at 2x (one rotation) —
+                                # exposure bounded at (rotations+1)x —
                                 # two disk crises this summer, the cap is law
+        "evidence_shadow_rotations": 12,  # rotated generations kept
+                                # (.1 .. .12): 13 x 4 MB = 52 MB, ~22 min
+                                # of trace at the live ~2 records/s
+                                # (round-2 repair 2026-09-09; was 1)
+        "class_idle_alert_s": 600,  # an armed producer class idle longer
+                                # than this is listed in health's
+                                # starved_classes (round 2)
         "fomo_attach_interval_s": 60,   # attach cadence (slow lane)
         "fomo_freshness_s": 300,    # rows older than this never attach
         "opportunity_monitor": False,  # local four-group fast observation;
@@ -1414,6 +1421,11 @@ def load(path: str = "config.yaml") -> Section:
                  "evidence_shadow", "opportunity_monitor"):
         if type(category2_cfg.get(flag)) is not bool:
             raise ValueError(f"category2.{flag} must be boolean")
+    for key in ("evidence_shadow_rotations", "class_idle_alert_s"):
+        value = category2_cfg.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                or not value > 0 or value != value or value == float("inf"):
+            raise ValueError(f"category2.{key} must be positive and finite")
     if category2_cfg["enrichment_offloaded"] and not category2_cfg["enabled"]:
         raise ValueError(
             "category2.enrichment_offloaded requires category2.enabled "

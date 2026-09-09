@@ -575,6 +575,25 @@ def merge_provenance(field: str, incumbent: FieldProvenance | None,
     if (incumbent is not None and incumbent.state is FieldState.FRESH
             and challenger.state is not FieldState.FRESH):
         return refused("stale-never-replaces-fresh")
+    # Round-2 repair 2026-09-09: receipts never go backwards. A response
+    # received EARLIER than the one that filled the slot cannot replace
+    # it (same provider or another) — live, a cached GMGN deep row
+    # re-applied with its original fetch time rewound fields a newer
+    # batch had refreshed, and one older stale GMGN value displaced a
+    # newer Dex vol_h24. An unknown/absent incumbent still admits any
+    # receipt; an equal receipt (the same cached row again) still applies.
+    # An empty-text incumbent ("" — the src-stamp "no source" marker that
+    # top10_src/gmgn_rug_src write beside a cleared value) is unknown for
+    # this rule too, or provenance would fork from value at the gmgn-deep
+    # top10 fallback (rpc "" lands at now, the fallback's receipt is the
+    # earlier deep fetch).
+    if (incumbent is not None and incumbent.value is not None
+            and incumbent.value != ""
+            and incumbent.state is not FieldState.UNKNOWN
+            and incumbent.receipt_ts is not None
+            and challenger.receipt_ts is not None
+            and challenger.receipt_ts < incumbent.receipt_ts):
+        return refused("older-receipt")
     conflict = None
     if (incumbent is not None and incumbent.state is FieldState.FRESH
             and challenger.state is FieldState.FRESH
@@ -618,14 +637,25 @@ class ConflictRing:
 class ConflictLedger:
     """Capped JSONL appender for conflict records. Wired to NOTHING yet.
 
-    One rotation generation only (``<path>.1``), so disk exposure is
-    bounded at 2×``max_bytes`` forever; a single record larger than the
-    cap is refused outright — it must never rotate its way in."""
+    ``rotations`` generations (``<path>.1`` .. ``<path>.N``, default one),
+    so disk exposure is bounded at (N+1)×``max_bytes`` forever; a single
+    record larger than the cap is refused outright — it must never
+    rotate its way in. Rotation shifts ``.N-1`` -> ``.N`` down to
+    ``path`` -> ``.1``; the oldest generation falls off the end."""
 
-    def __init__(self, path, max_bytes: int = 4_000_000):
+    def __init__(self, path, max_bytes: int = 4_000_000, rotations: int = 1):
         self._path = str(path)
         self._max_bytes = max(1, int(max_bytes))
+        self.rotations = max(1, int(rotations))
         self._size: int | None = None    # measured lazily on first append
+
+    def _rotate(self) -> None:
+        for n in range(self.rotations, 0, -1):
+            src = self._path if n == 1 else f"{self._path}.{n - 1}"
+            try:
+                os.replace(src, f"{self._path}.{n}")
+            except OSError:
+                pass                     # that generation not on disk yet
 
     def append(self, record: Mapping) -> bool:
         line = (json.dumps(record, default=str, separators=(",", ":"))
@@ -638,10 +668,7 @@ class ConflictLedger:
             except OSError:
                 self._size = 0
         if self._size + len(line) > self._max_bytes:
-            try:
-                os.replace(self._path, self._path + ".1")
-            except OSError:
-                pass                     # nothing on disk yet to rotate
+            self._rotate()
             self._size = 0
         directory = os.path.dirname(self._path)
         if directory:

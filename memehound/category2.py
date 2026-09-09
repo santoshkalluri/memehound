@@ -25,7 +25,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 
-from . import safety
+from . import field_provenance, safety
 
 # 2E priority classes, strict order.
 CLASS_POSITION = 1
@@ -73,6 +73,11 @@ SERVE_TIMEOUT_S = 150.0
 CRASH_BACKOFF_CAP_S = 300.0
 HEALTH_INTERVAL_S = 10.0
 CATEGORY2_HEALTH_FILE = "category2-health.json"
+# Round-2 repair 2026-09-09: an ARMED producer class that has produced
+# nothing for longer than this is listed in health's starved_classes
+# (fomo-trending produced 7 items in 20 min under the idle-half rule and
+# nothing showed it). category2.class_idle_alert_s overrides.
+DEFAULT_CLASS_IDLE_ALERT_S = 600.0
 CATEGORY2_HEALTH_MAX_BYTES = 64 * 1024
 
 
@@ -235,6 +240,15 @@ class Category2Runtime:
         self.produced_by_class = {klass: 0 for klass in PRODUCER_CLASSES}
         self.producer_errors = 0
         self._produced_at: dict[str, float] = {}
+        # per-class idle visibility (round 2): when each producer last
+        # RAN and when it last produced >= 1 item; None = never since boot
+        self.started_at = time.time()
+        self.class_last_run_at = {klass: None for klass in PRODUCER_CLASSES}
+        self.class_last_produced_at = {
+            klass: None for klass in PRODUCER_CLASSES}
+        self.class_idle_alert_s = max(1.0, float(
+            getattr(c2cfg, "class_idle_alert_s", DEFAULT_CLASS_IDLE_ALERT_S)
+            or DEFAULT_CLASS_IDLE_ALERT_S))
         self.positions_refresh_per_cycle = max(1, int(
             getattr(c2cfg, "positions_refresh_per_cycle",
                     DEFAULT_POSITIONS_REFRESH_PER_CYCLE)
@@ -480,14 +494,22 @@ class Category2Runtime:
             return 0
         now = time.time() if now is None else float(now)
         produced = 0
-        for producer in (self._produce_positions, self._produce_pending,
-                         self._produce_mentions, self._produce_watchlist,
-                         self._produce_trending):
+        for klass, producer in (
+                (CLASS_POSITION, self._produce_positions),
+                (CLASS_PENDING, self._produce_pending),
+                (CLASS_MENTION, self._produce_mentions),
+                (CLASS_WATCHLIST, self._produce_watchlist),
+                (CLASS_FOMO_TREND, self._produce_trending)):
+            self.class_last_run_at[klass] = now
             try:
-                produced += producer(now)
+                count = int(producer(now) or 0)
             except Exception as exc:
                 self.producer_errors += 1
                 self.last_error = self._err(exc)
+                continue
+            produced += count
+            if count > 0:
+                self.class_last_produced_at[klass] = now
         horizon = 2.0 * max(self.position_refresh_min_s, MENTION_RECENT_S)
         for mint in [m for m, stamp in self._produced_at.items()
                      if now - stamp > horizon]:
@@ -688,9 +710,46 @@ class Category2Runtime:
 
     # --------------------------------------------------- health surface (2I)
 
+    def _class_armed(self, klass: int) -> bool:
+        """A class with no source wired cannot produce: idle is not
+        starvation. Mention/watchlist read RAM stores through getattr and
+        are always armed."""
+        if klass == CLASS_POSITION:
+            return self.positions_fn is not None
+        if klass == CLASS_PENDING:
+            return self.pending_fn is not None
+        if klass == CLASS_FOMO_TREND:
+            return self.fomo is not None
+        return True
+
+    def _class_health(self, wall: float) -> tuple[dict, list]:
+        classes, starved = {}, []
+        armed_at_all = self._producers_armed
+        for klass in PRODUCER_CLASSES:
+            name = CLASS_NAMES[klass]
+            last_run = self.class_last_run_at.get(klass)
+            last_prod = self.class_last_produced_at.get(klass)
+            armed = armed_at_all and self._class_armed(klass)
+            classes[name] = {
+                "armed": armed,
+                "produced": self.produced_by_class.get(klass, 0),
+                "last_run_age_s": (None if last_run is None
+                                   else max(0.0, wall - last_run)),
+                "last_produced_age_s": (None if last_prod is None
+                                        else max(0.0, wall - last_prod)),
+            }
+            # idle counts from the last item produced, or from boot when
+            # the class has never produced — a class that never runs
+            # must show up, not hide behind a null age
+            anchor = last_prod if last_prod is not None else self.started_at
+            if armed and wall - anchor > self.class_idle_alert_s:
+                starved.append(name)
+        return classes, starved
+
     def health_payload(self, *, now: float | None = None) -> dict:
         wall = time.time() if now is None else float(now)
         c2cfg = getattr(self.cfg, "category2", None)
+        classes, starved = self._class_health(wall)
         payload = {
             "version": 1,
             "generated_at": wall,
@@ -736,7 +795,14 @@ class Category2Runtime:
                 "health_write_errors": self.health_write_errors,
             },
             "context": dict(self.context_stats),
+            "classes": classes,
+            "starved_classes": starved,
+            "class_idle_alert_s": self.class_idle_alert_s,
         }
+        # round 2: field-writer refusals by typed reason (older-receipt
+        # is an outcome, never a conflict) — process-wide counters
+        payload["counters"]["provenance_refusals"] = \
+            field_provenance.refusal_counts()
         conflict_sink = getattr(self.scanner, "conflict_sink", None)
         if conflict_sink is not None:
             # scanner-held refusal-conflict counter; absent when the

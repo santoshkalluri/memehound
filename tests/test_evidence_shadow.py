@@ -176,22 +176,24 @@ def scripted_enrich(monkeypatch):
     monkeypatch.setattr(S_mod, "sol_price", sol_price)
 
 
-def shadow_cfg(cfg, *, on=True, max_bytes=None):
+def shadow_cfg(cfg, *, on=True, max_bytes=None, rotations=None):
     section = {"enabled": True, "evidence_shadow": bool(on),
                "queue_bound": 64}
     if max_bytes is not None:
         section["evidence_shadow_max_bytes"] = max_bytes
+    if rotations is not None:
+        section["evidence_shadow_rotations"] = rotations
     cfg._d["category2"] = section
     cfg._d["enrich_top_n"] = 4
     return cfg
 
 
-def rigged(cfg, monkeypatch, *, on=True, max_bytes=None):
+def rigged(cfg, monkeypatch, *, on=True, max_bytes=None, rotations=None):
     """Scanner + wired Category2Runtime, scripted offline providers."""
     state = {"i": -1}
     scripted_sources(monkeypatch, state)
     scripted_enrich(monkeypatch)
-    shadow_cfg(cfg, on=on, max_bytes=max_bytes)
+    shadow_cfg(cfg, on=on, max_bytes=max_bytes, rotations=rotations)
     from memehound.category2 import Category2Runtime
     from memehound.scanner import Scanner
     scanner = Scanner(cfg, rpc=FakeRpc(), audit=AuditSpy())
@@ -362,7 +364,9 @@ def test_flooded_artifact_stays_under_cap_plus_one_rotation(
         cfg, monkeypatch):
     # Full per-field lineage makes each record larger than the old 8KB fixture.
     cap = 64_000
-    scanner, runtime = rigged(cfg, monkeypatch, max_bytes=cap)
+    # rotations=1 pins the original single-generation law; the round-2
+    # N-rotation retention has its own test in test_category2_round2_repairs
+    scanner, runtime = rigged(cfg, monkeypatch, max_bytes=cap, rotations=1)
     run(scanner.scan())
     runtime.shadow.assemble_pending()
     first_rows = artifact_rows(cfg)
@@ -378,7 +382,7 @@ def test_flooded_artifact_stays_under_cap_plus_one_rotation(
     path = artifact_path(cfg)
     assert os.path.getsize(path) <= cap
     assert os.path.getsize(path + ".1") <= cap
-    assert not os.path.exists(path + ".2")      # one generation, ever
+    assert not os.path.exists(path + ".2")      # one generation at rotations=1
     rows = artifact_rows(cfg)
     generations = [row["generation"] for row in rows
                    if row["mint"] == MINTS[0]]

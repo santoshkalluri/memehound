@@ -135,11 +135,13 @@ def test_rug_score_stamp_is_the_cache_fetch_time_not_the_land_time(
     assert tok.rug_score == 5
     assert t0 <= tok.rug_score_at <= time.time()
 
-    # rewind the cache's recorded fetch time (still inside RUG_TTL): the
-    # cache-hit re-land must carry the cache's OWN stamp, never "now"
-    at, rug = enricher._rug[tok.mint]
-    aged = at - 120.0
-    enricher._rug[tok.mint] = (aged, rug)
+    # the clock moves on (still inside RUG_TTL): the cache-hit re-land
+    # must carry the cache's OWN fetch stamp, never "now". (Round 2
+    # 2026-09-09: a receipt can no longer be rewound, so the test advances
+    # the clock instead of ageing the cache stamp backwards.)
+    aged, rug = enricher._rug[tok.mint]
+    later = aged + 120.0
+    monkeypatch.setattr(safety.time, "time", lambda: later)
     run(enricher.enrich(tok))
     assert tok.rug_score == 5
     assert tok.rug_score_at == aged
@@ -147,7 +149,7 @@ def test_rug_score_stamp_is_the_cache_fetch_time_not_the_land_time(
     # a failed refresh keeps the old value (unchanged behavior) — and the
     # stamp must keep testifying the OLD fetch, not the failed attempt
     holder["rug"] = None
-    enricher._rug[tok.mint] = (time.time() - safety.RUG_TTL - 10.0, rug)
+    enricher._rug[tok.mint] = (later - safety.RUG_TTL - 10.0, rug)
     run(enricher.enrich(tok))
     assert tok.rug_score == 5
     assert tok.rug_score_at == aged
@@ -166,16 +168,16 @@ def test_roundtrip_stamp_rides_the_probe_cache_and_follows_the_value(
     assert tok.roundtrip_pct == 96.0
     assert t0 <= tok.roundtrip_at <= time.time()
 
-    at, trip = enricher._trip[tok.mint]
-    aged = at - 60.0
-    enricher._trip[tok.mint] = (aged, trip)
+    aged, trip = enricher._trip[tok.mint]
+    later = aged + 60.0                         # clock moves, cache does not
+    monkeypatch.setattr(safety.time, "time", lambda: later)
     run(enricher.enrich(tok))
     assert tok.roundtrip_at == aged             # cache-respecting
 
     # a failed probe wipes the value (unchanged behavior): the stamp
     # follows it to unknown instead of vouching for a value that is gone
     holder["trip"] = None
-    enricher._trip[tok.mint] = (time.time() - safety.TRIP_TTL - 10.0, trip)
+    enricher._trip[tok.mint] = (later - safety.TRIP_TTL - 10.0, trip)
     run(enricher.enrich(tok))
     assert tok.roundtrip_pct is None
     assert tok.roundtrip_at is None
