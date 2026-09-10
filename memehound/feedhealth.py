@@ -52,33 +52,58 @@ _FILE_SOURCES = (
 STATES = ("off", "ok", "stale", "down")
 LAUNCH_OK_S, LAUNCH_WARN_S = 120, 600
 GMGN_OK_S, GMGN_WARN_S = 180, 600
+# K7 (2026-09-10): a heartbeat stamped further than this in the FUTURE
+# is clock skew, never "fresh" — the same number as pulsecheck.clock_skew_s
+# (a future mtime used to clamp to age 0 and read ok).
+CLOCK_SKEW_S = 60.0
 
 
 def _launch_tape_age(data_dir: str, now: float) -> float | None:
     """Age of the last 🚀 line in the watch.log tail (the launch feed's
-    true arrival heartbeat; lines carry local HH:MM:SS, midnight-safe)."""
+    true arrival heartbeat). Lines carry local HH:MM:SS only, so the
+    DATE is reconstructed (P7, 2026-09-10 — the age used to wrap modulo
+    24 h: a 24.1 h-old line read 400 s): the last stamped line was
+    written no later than the file's mtime, which anchors its calendar
+    day (one day earlier when its clock reading leads the mtime's by
+    more than the skew tolerance); walking back, every line whose clock
+    reading leads its successor's by more than an hour belongs to the
+    previous day. A file whose mtime lies in the future is unknowable
+    (None, reported down), never fresh."""
     path = os.path.join(data_dir, "watch.log")
     try:
-        size = os.path.getsize(path)
+        stat = os.stat(path)
+        size, mtime = stat.st_size, stat.st_mtime
         with open(path, "rb") as fh:
             fh.seek(max(0, size - 64 * 1024))
             lines = fh.read().decode("utf-8", "replace").splitlines()
     except OSError:
         return None
+    if mtime - now > CLOCK_SKEW_S:
+        return None
+    lt = time.localtime(mtime)
+    midnight = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0,
+                            0, 0, -1))
+    day_offset = 0
+    successor: float | None = None          # clock reading of the later line
     for line in reversed(lines):
-        if "🚀" not in line or len(line) < 8:
+        if len(line) < 8:
             continue
         try:
             h, m, s = (int(x) for x in line[:8].split(":"))
         except ValueError:
             continue
-        lt = time.localtime(now)
-        stamp = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, h, m, s,
-                             0, 0, -1))
-        age = now - stamp
-        if age < -60:                  # stamped "later than now": yesterday
-            age += 86400
-        return max(0.0, age)
+        if not (0 <= h < 24 and 0 <= m < 60 and 0 <= s < 60):
+            continue
+        reading = h * 3600 + m * 60 + s
+        if successor is None:
+            if reading > (mtime - midnight) + CLOCK_SKEW_S:
+                day_offset -= 1             # written before the mtime's day
+        elif reading > successor + 3600:
+            day_offset -= 1                 # a midnight lies between them
+        successor = reading
+        if "🚀" in line:
+            stamp = midnight + day_offset * 86400 + reading
+            return max(0.0, now - stamp)
     return None
 
 
@@ -116,6 +141,8 @@ def gmgn_direct_row(data_dir: str, *, enabled: bool,
             stamp = float(stamp or 0.0)
         except (TypeError, ValueError):
             return None
+        if stamp - now > CLOCK_SKEW_S:
+            return None                # K7: a future stamp is age-unknown
         return max(0.0, now - stamp) if stamp > 0 else None
 
     age = attempt_age = invalid_age = None
@@ -146,8 +173,11 @@ def gmgn_direct_row(data_dir: str, *, enabled: bool,
 
 
 def source_rows(data_dir: str, now: float | None = None, *,
-                gmgn_enabled: bool = True) -> list[dict]:
-    """One row per source: name, age_s (None = missing), state."""
+                gmgn_enabled: bool = True,
+                clock_skew_s: float = CLOCK_SKEW_S) -> list[dict]:
+    """One row per source: name, age_s (None = missing), state. A file
+    whose mtime leads ``now`` by more than ``clock_skew_s`` is reported
+    down with ``skew_s`` (K7): its age is unknowable, not zero."""
     now = now or time.time()
     rows = []
 
@@ -162,9 +192,14 @@ def source_rows(data_dir: str, now: float | None = None, *,
     for name, path, ok_s, warn_s in _FILE_SOURCES:
         full = path if os.path.isabs(path) else os.path.join(data_dir, path)
         try:
-            age = max(0.0, now - os.stat(full).st_mtime)
+            mtime = os.stat(full).st_mtime
         except OSError:
-            age = None
+            mtime = None
+        if mtime is not None and mtime - now > clock_skew_s:
+            rows.append({"name": name, "age_s": None, "state": "down",
+                         "skew_s": mtime - now})
+            continue
+        age = None if mtime is None else max(0.0, now - mtime)
         rows.append({"name": name, "age_s": age,
                      "state": state_of(age, ok_s, warn_s)})
     return rows

@@ -40,6 +40,10 @@ class GapState(Enum):
     RECOVERED = "recovered"
     PARTIAL = "partial"
     IRRECOVERABLE = "irrecoverable"
+    # P2 (2026-09-10): a row whose state string this code does not know
+    # (newer/foreign schema) is kept as UNKNOWN — an obligation of
+    # unknown kind, counted, never terminal, never silently dropped
+    UNKNOWN = "unknown"
 
 
 _TERMINAL = frozenset({GapState.RECOVERED, GapState.PARTIAL,
@@ -122,36 +126,140 @@ class FeedGapStore:
         self._rows: dict[str, FeedGap] = {}
         self._irrecoverable_total = 0
         self._seq = 0
+        # P2 (2026-09-10): a corrupt snapshot is quarantined, salvaged and
+        # rebuilt from the WAL mirror — and SAID (health + snapshot marker)
+        self.load_error = ""
+        self.quarantined = ""
+        self.salvaged_rows = 0
+        self.rows_rejected_at_load = 0
+        self._quarantine_marker: dict | None = None
         self._load()
         self._repair_wal()
         self._replay_wal()
+        self._prune()                  # replay may resurrect pruned rows
+        if self._quarantine_marker is not None:
+            self._quarantine_marker["rows"] = len(self._rows)
+            self._save()               # a valid file exists again at once
 
     # ------------------------------------------------------------- loading
 
     def _load(self) -> None:
         try:
-            with open(self.path, encoding="utf-8") as fh:
-                payload = json.load(fh)
-        except (OSError, ValueError):
+            with open(self.path, encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+        except FileNotFoundError:
+            try:
+                if os.path.getsize(self._wal_path) > 0:
+                    # a WAL with no snapshot: the snapshot was lost —
+                    # rebuilt below, and flagged (never a silent fresh boot)
+                    self._flag_corrupt("snapshot-missing", quarantine=False)
+            except OSError:
+                pass
+            return
+        except OSError as exc:
+            self._flag_corrupt(f"read-failed:{type(exc).__name__}",
+                               quarantine=False)
+            return
+        try:
+            payload = json.loads(text)
+        except ValueError:
+            self._flag_corrupt("invalid-json", quarantine=True, text=text)
             return
         if not isinstance(payload, dict):
+            self._flag_corrupt("root-not-an-object", quarantine=True,
+                               text=text)
             return
         try:
             self._irrecoverable_total = max(
                 0, int(payload.get("irrecoverable_total") or 0))
         except (TypeError, ValueError):
             self._irrecoverable_total = 0
-        for row in payload.get("gaps") or []:
+        self._load_rows(payload.get("gaps"))
+
+    def _load_rows(self, rows) -> None:
+        for row in rows if isinstance(rows, list) else []:
             gap = self._row_from(row)
-            if gap is not None:
-                self._rows[gap.id] = gap
+            if gap is None:
+                self.rows_rejected_at_load += 1
+                continue
+            self._rows[gap.id] = gap
+
+    def _flag_corrupt(self, reason: str, *, quarantine: bool,
+                      text: str = "") -> None:
+        """The snapshot cannot be trusted: move it aside (never
+        overwritten — the operator can still diff it), salvage every
+        complete row the tear left, and remember why. The WAL replay that
+        follows restores the rest; the marker rides every later snapshot
+        so the passive pulse can see what happened."""
+        self.load_error = reason
+        moved = ""
+        if quarantine:
+            stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+            target = f"{self.path}.corrupt-{stamp}"
+            serial = 0
+            while os.path.exists(target):
+                serial += 1
+                target = f"{self.path}.corrupt-{stamp}.{serial}"
+            try:
+                os.replace(self.path, target)
+                moved = os.path.basename(target)
+            except OSError as exc:
+                self.load_error = f"{reason}; quarantine failed: " \
+                                  f"{type(exc).__name__}"
+            self._load_rows(self._salvage_rows(text))
+            self.salvaged_rows = len(self._rows)
+        self.quarantined = moved
+        self._quarantine_marker = {
+            "file": moved, "reason": self.load_error,
+            "at": time.time(), "salvaged_rows": self.salvaged_rows,
+            "rows": 0}
+        if self.say is not None:
+            self.say(f"⚠ gap ledger snapshot {reason}: "
+                     f"{'moved to ' + moved if moved else 'kept'}, "
+                     f"{self.salvaged_rows} rows salvaged, rebuilding from "
+                     "the WAL")
+
+    @staticmethod
+    def _salvage_rows(text: str) -> list:
+        """Every complete object inside ``"gaps": [`` of a torn snapshot,
+        decoded one at a time; stops at the first one the tear cut."""
+        decoder = json.JSONDecoder()
+        start = text.find('"gaps"')
+        if start < 0:
+            return []
+        pos = text.find("[", start + len('"gaps"'))
+        if pos < 0:
+            return []
+        pos += 1
+        rows = []
+        length = len(text)
+        while True:
+            while pos < length and text[pos] in " \t\r\n,":
+                pos += 1
+            if pos >= length or text[pos] != "{":
+                break
+            try:
+                value, pos = decoder.raw_decode(text, pos)
+            except ValueError:
+                break
+            rows.append(value)
+        return rows
 
     @staticmethod
     def _row_from(row) -> FeedGap | None:
         if not isinstance(row, dict):
             return None
         try:
-            state = GapState(str(row["state"]))
+            raw_state = row["state"]
+            if not isinstance(raw_state, str):
+                return None
+            unknown_reason = ""
+            try:
+                state = GapState(raw_state)
+            except ValueError:
+                # P2: a state this code does not know is kept, not dropped
+                state = GapState.UNKNOWN
+                unknown_reason = f"unknown-state:{raw_state[:24]}"
             started = float(row["started_at"])
             reconnected = row.get("reconnected_at")
             reconnected = None if reconnected is None else float(reconnected)
@@ -169,7 +277,9 @@ class FeedGapStore:
                     row.get("boundary") or {})),
                 state=state, recovered_rows=int(row.get("recovered_rows", 0)),
                 oldest_recovered_at=oldest,
-                reason=str(row.get("reason") or "")[:_TEXT_MAX],
+                reason=" ".join(part for part in (
+                    unknown_reason, str(row.get("reason") or ""))
+                    if part)[:_TEXT_MAX],
             )
         except (KeyError, TypeError, ValueError):
             return None
@@ -316,6 +426,30 @@ class FeedGapStore:
             self.say("⚠ gap ledger degraded: WAL and snapshot both "
                      "failing — truth is memory-only until a write lands")
 
+    def _wal_compact(self) -> None:
+        """P2 (2026-09-10): after a successful snapshot the WAL is
+        rewritten as a full MIRROR (one line per live row, atomic
+        tmp+rename) instead of truncated to zero bytes. A torn snapshot
+        is therefore always rebuildable from the WAL alone, and pruned
+        rows never resurrect (the mirror holds only live rows). A
+        compaction that fails leaves the old WAL: a superset, harmless."""
+        tmp = self._wal_path + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                for gap in self._rows.values():
+                    fh.write(json.dumps(
+                        {"row": self._row_payload(gap),
+                         "irrecoverable_total": self._irrecoverable_total},
+                        separators=(",", ":")) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, self._wal_path)
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
     def _save(self) -> bool:
         self._prune()
         payload = {
@@ -324,6 +458,8 @@ class FeedGapStore:
             "gaps": [self._row_payload(gap)
                      for gap in self._rows.values()],
         }
+        if self._quarantine_marker is not None:
+            payload["quarantined"] = dict(self._quarantine_marker)
         tmp = self.path + ".tmp"
         try:
             directory = os.path.dirname(self.path) or "."
@@ -335,12 +471,7 @@ class FeedGapStore:
             os.replace(tmp, self.path)
             self._dirty = False
             self.persist_degraded = False   # everything just persisted
-            try:                            # consolidated: truncate the WAL
-                with open(self._wal_path, "w", encoding="utf-8") as fh:
-                    fh.flush()
-                    os.fsync(fh.fileno())
-            except OSError:
-                pass    # stale lines are harmless: replay is idempotent
+            self._wal_compact()             # consolidated: WAL = mirror
             try:
                 dir_fd = os.open(directory, os.O_RDONLY)
             except OSError:
@@ -519,6 +650,7 @@ class FeedGapStore:
             "recovered": counts[GapState.RECOVERED],
             "partial": counts[GapState.PARTIAL],
             "irrecoverable": counts[GapState.IRRECOVERABLE],
+            "unknown": counts[GapState.UNKNOWN],
             "irrecoverable_total": self._irrecoverable_total,
             "oldest_open_age_s": oldest_open,
             "oldest_pending_age_s": oldest_pending,
@@ -526,6 +658,11 @@ class FeedGapStore:
             "failed_saves": self.failed_saves,
             "wal_failures": self.wal_failures,
             "persist_degraded": self.persist_degraded,
+            # P2 (2026-09-10): what the boot found
+            "load_error": self.load_error,
+            "quarantined": self.quarantined,
+            "salvaged_rows": self.salvaged_rows,
+            "rows_rejected_at_load": self.rows_rejected_at_load,
         }
 
 
@@ -868,15 +1005,29 @@ class PumpGapReconciler:
         self.max_gap_age_s = float(max_gap_age_s)
         self.audit = audit
         self._nominated: dict[tuple[str, str], None] = {}
+        self.undurable_total = 0       # P5: sink refused (not durable)
 
     def _nominate_once(self, mint: str, kind: str) -> bool:
+        """P5 (2026-09-10): the sink's verdict is the truth. A sink that
+        returns False did NOT take the nomination durably (spill full,
+        disk fault): the coin is not deduped, not counted as recovered,
+        and gets its own audit row — the gap's terminal reason says so."""
         key = (mint, kind)
         if key in self._nominated:
+            return False
+        src = f"pumpportal-backfill:{kind}"
+        if self.nominate(mint, src) is False:
+            self.undurable_total += 1
+            if self.audit is not None:
+                self.audit.write(
+                    "ingest", "pump-gap-recovery", mint=mint,
+                    decision="drop", reason="nomination-not-durable",
+                    evidence={"source": src,
+                              "undurable_total": self.undurable_total})
             return False
         self._nominated[key] = None
         while len(self._nominated) > 4000:
             self._nominated.pop(next(iter(self._nominated)))
-        self.nominate(mint, f"pumpportal-backfill:{kind}")
         return True
 
     def _decode_tx(self, tx) -> tuple[str, str] | None:
@@ -934,6 +1085,7 @@ class PumpGapReconciler:
         if not reason and not proven:
             reason = "pages-capped"
         events = 0
+        undurable = 0
         oldest: float | None = None
         for sig in reversed(todo):     # oldest-first, like every replay lane
             if events >= self.max_events:
@@ -953,12 +1105,19 @@ class PumpGapReconciler:
             if decoded is None:
                 continue
             mint, kind = decoded
+            undurable_before = self.undurable_total
             if self._nominate_once(mint, kind):
                 events += 1
                 block_time = tx.get("blockTime")
                 if isinstance(block_time, (int, float)):
                     oldest = (block_time if oldest is None
                               else min(oldest, block_time))
+            elif self.undurable_total > undurable_before:
+                undurable += 1
+        if undurable:
+            # P5: a nomination the sink could not hold durably is a loss
+            # this gap must own — its terminal reason, not a footnote
+            reason = "nomination-not-durable"
         if reason == "budget-exhausted":
             # one operator-visible line per gap: the ration stopped the
             # replay — never only a silent PARTIAL row in the ledger
@@ -970,6 +1129,7 @@ class PumpGapReconciler:
                 decision="partial",
                 reason=reason or self.FOREIGN_REASON,
                 evidence={"gap": gap.id, "events": events,
+                          "undurable": undurable,
                           "span_s": round(max(0.0, end - start), 1)},
             )
         # even a full pump replay leaves the socket's foreign-launchpad

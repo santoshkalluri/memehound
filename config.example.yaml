@@ -15,6 +15,12 @@ maintenance_soft_deadline_s: null # epoch soft deadline: past it the epoch
                            # left, so every epoch saves before the axe;
                            # null = 0.75 x maintenance_timeout_s, clamped to
                            # [30, maintenance_timeout_s - 10]
+maintenance_snapshot_max_wait_s: null # K2 (2026-09-10): maintenance's own clock.
+                           # No snapshot offered by discovery within this many
+                           # seconds (a provider hung inside the scan) -> the
+                           # maintenance clock builds one from the last known
+                           # state and offers it. null = scan_interval_s;
+                           # 0 = off. Async mode only.
 maintenance_admission_timeout_s: 10 # max wait at queue admission for any
                            # network call made FROM the maintenance epoch
                            # (2026-08-30 live hang: exit quotes queued
@@ -837,6 +843,13 @@ pumpportal:                # extra subscriptions on the ONE allowed socket
 #                           # unbounded backlog or unexplained RPC increase.
 #   wallet_cursor_persist: true     # durable poll cursors: restarts replay the
 #                                   # downtime span exactly (data/wallet-cursors.json)
+#   wallet_seen_persist_n: 64       # K5 (2026-09-10): last N processed signatures
+#                                   # kept beside each cursor so a restart never
+#                                   # re-emits what was already emitted (0 = off).
+#                                   # P4: sized to the WS burst bound; 0 or >= 25
+#   spill_max_rows: 5000            # P5 (2026-09-10): durable gap-recovery spill
+#                                   # (data/discovery-spill.jsonl) bound; a refused
+#                                   # row is an audited loss, never a silent drop
 #   wallet_reconnect_catchup: true  # wallets behind a WS gap ride the next slices
 #   wallet_catchup_max: 25          # urgent wallets per gap
 #   wallet_reconnect_catchup_max_per_epoch: 25  # ...and per poll slice (2026-09-09):
@@ -1040,7 +1053,18 @@ category2:                 # Category 2 worker (evidence runtime); defaults in
                            # flags off. Round-2 knobs (2026-09-09):
   evidence_shadow_rotations: 12   # rotated data/evidence-shadow.jsonl
                            # generations kept (.1 .. .12) — disk bound is
-                           # (rotations+1) x evidence_shadow_max_bytes = 52 MB
+                           # (rotations+1) x evidence_shadow_max_bytes = 52 MB;
+                           # floored at 4 by the runtime
+  evidence_shadow_min_minutes: 20 # the kept trace must cover at least this
+                           # many minutes (>= 1; a lower value is refused at
+                           # load): the runtime raises the effective
+                           # rotations (max 48, never lowers) when the bytes
+                           # written in the last window, the recent-window
+                           # rate or the boot-average rate would keep less
+                           # (cold re-attack 2026-09-10 S3: a 2.2x spike used
+                           # to shrink the kept trace to 14 min). Health:
+                           # evidence.oldest_record_age_s / effective_rotations
+                           # / artifact_rate_bps / artifact_rate_recent_bps
   class_idle_alert_s: 600  # an armed producer class idle longer than this
                            # is listed in category2-health.json starved_classes
 

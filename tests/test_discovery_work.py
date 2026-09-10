@@ -512,6 +512,9 @@ def test_health_reports_exact_durable_lifecycle_counters(tmp_path):
         "lost_total": 0,
         "shed_total": 0,
         "load_error_total": 0,
+        "quarantined": "",
+        "quarantined_at": 0.0,
+        "salvaged_rows": 0,
         "policy_pending": 2,
         "saturated": True,
         "optional_saturated": True,
@@ -523,6 +526,10 @@ def test_health_reports_exact_durable_lifecycle_counters(tmp_path):
         "persistence_dirty": False,
         "persistence_error": "",
         "load_error": "",
+        # P8 (2026-09-10): rows set aside at load — none here
+        "rows_rejected_at_load": 0,
+        "rejected_rows_file": "",
+        "rejected_at": 0.0,
     }
 
     assert store.complete_evaluation(evaluating[0])
@@ -1200,14 +1207,30 @@ def test_first_policy_nomination_replaces_evidence_only_ttl_clock(tmp_path):
 ])
 def test_corrupt_or_future_schema_fails_closed_without_overwrite(
         tmp_path, payload):
+    """A NEWER schema fails closed and is never touched. CORRUPTION (K3,
+    2026-09-10) is moved aside byte-for-byte as work.json.corrupt-<ts>
+    and the store rebuilds itself writable — never overwritten, never
+    dead until a human edits JSON."""
     path = tmp_path / "work.json"
     path.write_text(payload, encoding="utf-8")
     store = DiscoveryWorkStore(path, max_items=10)
-    original = path.read_bytes()
 
     health = store.health(now=100.0)
-    assert health["load_error"]
     assert health["load_error_total"] == 1
+    if payload.startswith('{"version":2,"items":'):        # torn write
+        corrupt = [p for p in tmp_path.iterdir()
+                   if p.name.startswith("work.json.corrupt-")]
+        assert len(corrupt) == 1
+        assert corrupt[0].read_bytes() == payload.encode("utf-8")
+        assert health["load_error"] == ""
+        assert health["quarantined"] == corrupt[0].name
+        assert health["salvaged_rows"] == 0
+        assert store.nominate(_nomination()) is NominationResult.NEW
+        assert store.get(MINT) is not None
+        return
+    original = path.read_bytes()
+    assert health["load_error"]
+    assert health["quarantined"] == ""
     assert store.nominate(_nomination()) is NominationResult.REJECTED
     assert path.read_bytes() == original
     assert store.get(MINT) is None

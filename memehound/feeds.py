@@ -502,9 +502,13 @@ class PumpPortalCreates:
                  account_trades: bool = False, roster=None,
                  roster_generation=None, enqueue_sig=None,
                  trade_events_per_day: int = 20000,
-                 spent_path: str | None = None, roster_sync_s: float = 60.0):
+                 spent_path: str | None = None, roster_sync_s: float = 60.0,
+                 audit=None):
         self.on_event = on_event
         self.say = say
+        self.audit = audit             # P3: displaced births get a row
+        self.foreign_displaced_total = 0
+        self._displaced_said = 0.0
         self.url = url + (f"?api-key={api_key}" if api_key else "")
         self.has_key = bool(api_key)
         self.connected = False
@@ -819,6 +823,26 @@ class PumpPortalCreates:
             cutoff = now - 6 * 3600
             self._foreign_seen = {m: t for m, t in self._foreign_seen.items()
                                   if t > cutoff}
+        if len(self._foreign_queue) == self._foreign_queue.maxlen:
+            # P3 (2026-09-10): the bounded buffer is about to displace its
+            # oldest birth (the scanner's drain has not kept up — a locked
+            # inbox, a long stall): never in silence — one row per coin
+            # and a counter, so "lost" is always a number with names
+            old_mint, old_venue = self._foreign_queue[0]
+            self.foreign_displaced_total += 1
+            if self.audit is not None:
+                self.audit.write(
+                    "ingest", "foreign-birth", mint=old_mint,
+                    decision="drop", reason="producer-buffer-full",
+                    evidence={"venue": old_venue,
+                              "limit": self._foreign_queue.maxlen,
+                              "displaced_total":
+                                  self.foreign_displaced_total})
+            if now - self._displaced_said >= 3600:
+                self._displaced_said = now
+                self.say(f"⚠ foreign-birth buffer full: "
+                         f"{self.foreign_displaced_total} births displaced "
+                         "so far (drain not keeping up)")
         self._foreign_queue.append((mint, venue))
         if now - self._foreign_said >= 3600:      # 1 count line per hour
             self._foreign_said = now
@@ -839,6 +863,7 @@ class PumpPortalCreates:
         out = {"source": self.name, "bytes_in": self.bytes_in,
                "events": dict(self.events), "odd_shapes": self.odd_shapes,
                "foreign_births": dict(self.foreign_counts),
+               "foreign_displaced_total": self.foreign_displaced_total,
                "last_event_age_s": (round(time.time() - self.last_event, 1)
                                     if self.last_event else None)}
         if self.account_trades:

@@ -52,8 +52,14 @@ class WsFeed:
         # it); 0 keeps the watch off. The app sets it from
         # pulsecheck.wallet_ws_silent_s so the ledger and the pulse alert
         # agree on one number.
-        self.last_message_mono = 0.0
+        self.last_message_mono = 0.0     # last DATA push (logsNotification)
         self.last_message_at = 0.0
+        # K4 (2026-09-10): liveness is DATA. A socket that returns only
+        # acks / error frames is silent, not alive: those stamp
+        # last_frame_* (exposed for the record) and never the anchor
+        # that check_silence and the health block judge.
+        self.last_frame_mono = 0.0
+        self.last_frame_at = 0.0
         self.connected_mono = 0.0
         self.connected_at = 0.0
         self.silent_gap_s = 0.0
@@ -118,21 +124,34 @@ class WsFeed:
     # ------------------------------------------------------------ liveness
 
     def liveness(self, now_mono: float | None = None) -> dict:
-        """Secret-free liveness for the health snapshot. last_message_age_s
-        is seconds since the last received frame (any frame, not only a
-        push), since the connect when nothing has arrived yet, None when
-        the socket was never up."""
+        """Secret-free liveness for the health snapshot. last_push_age_s
+        (= last_message_age_s, kept for older readers) is seconds since
+        the last DATA push, since the connect when none has arrived yet,
+        None when the socket was never up; last_frame_age_s counts any
+        frame (acks, errors) and is evidence only (K4)."""
         now = time.monotonic() if now_mono is None else float(now_mono)
         anchor = max(self.last_message_mono, self.connected_mono)
         age = (max(0.0, now - anchor) if anchor > 0
                and (self.connected or self.last_message_mono > 0) else None)
+        frame_anchor = max(self.last_frame_mono, self.connected_mono)
+        frame_age = (max(0.0, now - frame_anchor) if frame_anchor > 0
+                     and (self.connected or self.last_frame_mono > 0)
+                     else None)
         return {"connected": bool(self.connected),
                 "notifications": int(self.notifications),
                 "generation": int(self.generation),
                 "bytes_in": int(self.bytes_in),
-                "last_message_age_s": age}
+                "last_message_age_s": age,
+                "last_push_age_s": age,
+                "last_frame_age_s": frame_age}
+
+    def _note_frame(self) -> None:
+        self.last_frame_mono = time.monotonic()
+        self.last_frame_at = time.time()
 
     def _note_message(self) -> None:
+        """A DATA push arrived: the liveness stamp (K4)."""
+        self._note_frame()
         self.last_message_mono = time.monotonic()
         self.last_message_at = time.time()
         if self._silent_gap:
@@ -146,9 +165,10 @@ class WsFeed:
                 "silent": True})
 
     def check_silence(self, now_mono: float | None = None) -> bool:
-        """Connected but no frame for silent_gap_s: open ONE gap whose
-        boundary is the last frame (the span we may have missed starts
-        there). Returns True only when a gap was opened by this call."""
+        """Connected but no DATA push for silent_gap_s (K4: acks and
+        error frames do not count): open ONE gap whose boundary is the
+        last push (the span we may have missed starts there). Returns
+        True only when a gap was opened by this call."""
         if (self.silent_gap_s <= 0 or not self.connected
                 or self._gap_open):
             return False
@@ -207,7 +227,7 @@ class WsFeed:
             if stop.is_set():
                 return
             self.bytes_in += len(raw)
-            self._note_message()
+            self._note_frame()
             try:
                 msg = json.loads(raw)
             except ValueError:
@@ -228,6 +248,7 @@ class WsFeed:
                 continue
             if msg.get("method") != "logsNotification":
                 continue
+            self._note_message()         # real data: the liveness stamp
             p = msg.get("params") or {}
             val = ((p.get("result") or {}).get("value") or {})
             wallet = self.sub_wallet.get(p.get("subscription"))

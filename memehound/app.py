@@ -1647,7 +1647,9 @@ class App:
         if bool(getattr(_rcfg, "wallet_cursor_persist", False)):
             from .wallet_cursor_store import WalletCursorStore
             self.tracker.cursor_store = WalletCursorStore(
-                os.path.join(cfg.data_dir, "wallet-cursors.json"))
+                os.path.join(cfg.data_dir, "wallet-cursors.json"),
+                recent_max=int(getattr(
+                    _rcfg, "wallet_seen_persist_n", 64) or 0))   # K5/P4
         self.store = scout_mod.Store(cfg.data_dir)
         # B1 (scout.bench_enabled): the bench rides this store's save/add
         # paths for the whole process lifetime — tier evictions land there
@@ -1753,7 +1755,10 @@ class App:
         self._gap_events: deque = deque(maxlen=200)
         self._gap_snapshots: dict[str, list[str]] = {}
         self._wallet_gap_watch: dict[str, dict] = {}
-        self._recovered_nominations: deque = deque(maxlen=200)
+        # P5 (2026-09-10): gap-recovery nominations go through a DURABLE
+        # spill (data/discovery-spill.jsonl), never a RAM deque — built
+        # in watch() beside the reconcilers; None until then
+        self._recovered_spill = None
         # 1E task 5: last strategy-evaluated observation generation per
         # mint (pruned against the scanner registry; fairness-gated)
         self._evaluated_obs_gen: dict[str, int] = {}
@@ -2168,6 +2173,29 @@ class App:
                 info.get("wallets") or ())
             pending = self.tracker.replay_pending(info.get("wallets") or ())
             if still == 0 and retrying == 0 and not pending:
+                baseline_only = getattr(
+                    self.tracker, "baseline_only", None)
+                unreplayed = (baseline_only(
+                    info.get("wallets") or (), info["since_mono"])
+                    if baseline_only is not None else [])
+                if unreplayed:
+                    # K6 (2026-09-10): a never-polled wallet's first poll
+                    # is a BASELINE — "latest" committed, the span before
+                    # it never fetched. Polled, yes; replayed, no. The
+                    # gap is honestly partial, never recovered.
+                    self.gapstore.mark_partial(
+                        gap_id, reason="baseline-no-cursor",
+                        rows=max(0, info["behind"] - len(unreplayed)))
+                    audit = getattr(self, "audit", None)
+                    if audit is not None:
+                        audit.write(
+                            "ingest", "gap-watch", decision="partial",
+                            reason="baseline-no-cursor",
+                            evidence={"gap": gap_id,
+                                      "wallets": sorted(unreplayed),
+                                      "wallets_behind": info["behind"]})
+                    self._wallet_gap_watch.pop(gap_id, None)
+                    continue
                 self.gapstore.mark_recovered(
                     gap_id, rows=info["behind"],
                     evidence={"wallets": info["behind"],
@@ -3935,12 +3963,78 @@ class App:
 
     async def _offer_maintenance(
             self, snapshot: MaintenanceSnapshot) -> None:
+        self._maintenance_offered_mono = time.monotonic()   # K2 clock
         worker = getattr(self, "_maintenance_worker", None)
         enabled = bool(getattr(self.cfg, "async_maintenance_enabled", False))
         if not enabled or worker is None:
             await self._maintenance_cycle(snapshot)
             return
         worker.offer(snapshot)
+
+    def _maintenance_snapshot_max_wait_s(self) -> float:
+        """Resolved `maintenance_snapshot_max_wait_s` (K2): how long the
+        maintenance clock waits for a discovery-built snapshot before
+        building one itself. None or unparseable derives scan_interval_s
+        (the normal one-per-scan cadence); <= 0 = off."""
+        cfg = getattr(self, "cfg", None)
+        try:
+            interval = float(getattr(cfg, "scan_interval_s", 45) or 45)
+        except (TypeError, ValueError):
+            interval = 45.0
+        raw = getattr(cfg, "maintenance_snapshot_max_wait_s", None)
+        if raw is None:
+            return interval
+        try:
+            wait_s = float(raw)
+        except (TypeError, ValueError):
+            return interval
+        if not math.isfinite(wait_s):
+            return interval
+        return wait_s if wait_s > 0 else 0.0
+
+    async def _maintenance_clock_loop(self, stop: asyncio.Event) -> None:
+        """K2 (2026-09-10): maintenance's OWN clock. Snapshots are offered
+        only at the tail of a discovery epoch (scan_cycle / incremental),
+        so a provider hung inside scanner.scan() held the bags / prune /
+        leader-keep sweeps for up to scan_timeout_s. When no snapshot was
+        offered within maintenance_snapshot_max_wait_s this task builds
+        one from the last known token map and prices and offers it; the
+        worker's latest-wins coalescing and its own timeout bound it
+        exactly like a discovery offer. Async mode only: serial
+        maintenance runs inside discovery by design and must never run
+        beside it."""
+        worker = getattr(self, "_maintenance_worker", None)
+        if worker is None or not bool(
+                getattr(self.cfg, "async_maintenance_enabled", False)):
+            return
+        wait_s = self._maintenance_snapshot_max_wait_s()
+        if wait_s <= 0:
+            return
+        self._maintenance_offered_mono = time.monotonic()
+        while not stop.is_set():
+            last = float(self.__dict__.get("_maintenance_offered_mono", 0.0))
+            due_in = last + wait_s - time.monotonic()
+            if due_in > 0:
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=due_in)
+                except asyncio.TimeoutError:
+                    pass
+                continue
+            solp = float(getattr(self, "sol", 0.0) or 0.0)
+            try:
+                snapshot = self._build_maintenance_snapshot(solp)
+            except Exception as exc:
+                self.log(f"maintenance self-clock: snapshot failed {exc!r}")
+                self._maintenance_offered_mono = time.monotonic()
+                continue
+            self._write_runtime_audit(
+                "maintenance-self-clock", "offered",
+                "no-snapshot-within-max-wait",
+                {"epoch": snapshot.epoch, "max_wait_s": wait_s,
+                 "since_last_offer_s": round(time.monotonic() - last, 1),
+                 "prices": len(snapshot.prices),
+                 "tokens": len(snapshot.tokens)})
+            await self._offer_maintenance(snapshot)
 
     def _category2_pending_mints(self) -> set[str]:
         """2E class 2: exits already ORDERED but not yet booked (the paper
@@ -4807,7 +4901,8 @@ class App:
                     getattr(ppcfg, "trade_events_per_day", 20000)),
                 spent_path=os.path.join(self.cfg.data_dir,
                                         "pumpportal-events.json"),
-                roster_sync_s=float(getattr(ppcfg, "roster_sync_s", 60)))
+                roster_sync_s=float(getattr(ppcfg, "roster_sync_s", 60)),
+                audit=self.audit)          # P3: displaced births are rows
             # foreign-launchpad births -> radar nominations (2026-07-22:
             # EVE/HOOD/poopfart class was invisible — we dropped their
             # free birth notices at the door)
@@ -4926,13 +5021,18 @@ class App:
                 self.log("🩹 tape gap backfill armed (critical mints, "
                          f"{self.tapereconciler.budget.per_day}/day budget)")
             # recovered births/migrations enter the SAME durable discovery
-            # inbox with pumpportal-backfill:* provenance; every gate judges
-            def _drain_recovered_nominations():
-                out = []
-                while self._recovered_nominations:
-                    out.append(self._recovered_nominations.popleft())
-                return out
-            self.scanner.recovered_nominations = _drain_recovered_nominations
+            # inbox with pumpportal-backfill:* provenance; every gate judges.
+            # P5 (2026-09-10): the hand-off is a durable, bounded spill —
+            # appended BEFORE the reconciler marks its gap terminal, acked
+            # by the scanner only after the inbox batch is durable, replayed
+            # after a crash; a refused append is the reconciler's own
+            # audited loss, never a silent displacement
+            from .discovery_work import DiscoverySpill
+            self._recovered_spill = DiscoverySpill(
+                os.path.join(self.cfg.data_dir, "discovery-spill.jsonl"),
+                max_rows=int(getattr(rcfg, "spill_max_rows", 5000) or 5000))
+            self.scanner.recovered_nominations = self._recovered_spill.drain
+            self.scanner.recovered_ack = self._recovered_spill.ack
             if bool(getattr(rcfg, "pump_reconcile", False)):
                 from .feedgap import PumpGapReconciler
                 self.pumpreconciler = PumpGapReconciler(
@@ -4942,8 +5042,7 @@ class App:
                                      "recovery-pump-spent.json"),
                         int(getattr(rcfg, "pump_rpc_per_day", 0) or 0),
                         say=self.log),
-                    lambda mint, src: self._recovered_nominations.append(
-                        (mint, src)),
+                    self._recovered_spill.append,
                     self.log,
                     max_pages=int(getattr(rcfg, "max_pages_per_gap", 3) or 3),
                     max_events=int(getattr(rcfg, "pump_max_events", 40)
@@ -5685,6 +5784,7 @@ class App:
 
         tasks = [asyncio.create_task(scan_loop()),
                  asyncio.create_task(self._maintenance_worker.run(stop)),
+                 asyncio.create_task(self._maintenance_clock_loop(stop)),
                  asyncio.create_task(self.tracker.run(stop)),
                  asyncio.create_task(scout_loop()),
                  asyncio.create_task(ear_grader_loop()),

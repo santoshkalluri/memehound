@@ -78,9 +78,18 @@ def test_corrupt_rows_are_dropped_without_losing_good_ones(tmp_path):
     reloaded = store_at(tmp_path)
     assert reloaded.get(keep.id) is not None
     assert len(reloaded.rows()) == 1
+    # P2 (2026-09-10): structurally invalid rows are COUNTED, not silent
+    assert reloaded.health()["rows_rejected_at_load"] == 3
 
     path.write_text("{corrupt json!!!")
-    assert store_at(tmp_path).rows() == []               # fresh, not a crash
+    # P2 (2026-09-10): a corrupt snapshot is no longer a silent fresh
+    # boot — it is quarantined, flagged, and the open obligation is
+    # rebuilt from the WAL mirror
+    rebuilt = store_at(tmp_path)
+    assert rebuilt.get(keep.id) is not None
+    health = rebuilt.health()
+    assert health["load_error"] and health["quarantined"]
+    assert (tmp_path / health["quarantined"]).exists()
 
 
 def test_clock_regression_cannot_produce_negative_spans(tmp_path):
@@ -987,17 +996,28 @@ def test_matrix_torn_fence_is_still_a_boundary(tmp_path, monkeypatch):
     assert len(rebooted.rows()) == 2
 
 
-def test_matrix_healthy_consolidation_still_truncates_the_wal(tmp_path):
-    """The healthy path is unchanged: a successful snapshot consolidates
-    and truncates the WAL to zero bytes."""
-    import os as os_module
-
+def test_matrix_healthy_consolidation_compacts_the_wal_to_a_mirror(
+        tmp_path):
+    """P2 (2026-09-10): a successful snapshot consolidates the WAL into
+    a full MIRROR (one line per live row) instead of truncating it to
+    zero bytes — so a snapshot torn AFTER a good save is still
+    rebuildable from the WAL alone."""
     store = store_at(tmp_path)
     gap = store.open_gap("tape", "tape1", at=100.0)
     store.close_transport(gap.id, at=110.0)
-    assert os_module.path.getsize(_wal_path(tmp_path)) == 0
+    with open(_wal_path(tmp_path), encoding="utf-8") as fh:
+        lines = [json.loads(line) for line in fh if line.strip()]
+    assert len(lines) == 1
+    assert lines[0]["row"]["state"] == "recovery-pending"
     assert store_at(tmp_path).get(gap.id).state \
         is GapState.RECOVERY_PENDING
+    # pruned rows never resurrect: the mirror holds live rows only
+    small = store_at(tmp_path, name="small.json", max_rows=1)
+    first = small.open_gap("tape", "a", at=100.0)
+    small.mark_partial(first.id, reason="x", at=101.0)
+    second = small.open_gap("tape", "b", at=102.0)
+    small.mark_partial(second.id, reason="x", at=103.0)
+    assert len(store_at(tmp_path, name="small.json", max_rows=1).rows()) == 1
 
 
 def test_matrix_budget_fail_once_refuses_without_counting(
@@ -1829,7 +1849,10 @@ def test_restart_mid_replay_resumes_without_skipping(cfg, tmp_path,
                                                      monkeypatch):
     """Adversarial gate: a crash in the middle of a gap replay loses no
     signature — the durable cursor stays at the boundary until the whole
-    backlog drains, so the restarted walker covers the full span."""
+    backlog drains, so the restarted walker covers the full span. K5
+    (2026-09-10): what the first process already processed and emitted
+    rides the durable seen window and is NOT fetched or emitted twice;
+    the two processes together cover every signature exactly once."""
     from memehound.wallet_cursor_store import WalletCursorStore
 
     path = str(tmp_path / "wallet-cursors.json")
@@ -1853,7 +1876,10 @@ def test_restart_mid_replay_resumes_without_skipping(cfg, tmp_path,
     assert second.cursor["W"] == "OLD"
     for _ in range(6):
         run_coro(second.poll_wallet("W"))
-    assert set(rpc2.fetched) == {f"N{i}" for i in range(12)}   # no skips
+    everything = {f"N{i}" for i in range(12)}
+    assert set(rpc.fetched) and set(rpc.fetched) < everything   # partial
+    assert set(rpc2.fetched) == everything - set(rpc.fetched)   # the rest
+    assert set(rpc.fetched) | set(rpc2.fetched) == everything   # no skips
     assert second.cursor["W"] == "N11"
 
 

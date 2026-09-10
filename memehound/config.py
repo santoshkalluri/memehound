@@ -28,6 +28,15 @@ DEFAULTS = {
     # derives 0.75 x maintenance_timeout_s; explicit-or-derived clamps
     # to [30, maintenance_timeout_s - 10].
     "maintenance_soft_deadline_s": None,
+    # K2 (2026-09-10): maintenance's own clock. Snapshots are offered at
+    # the tail of a discovery epoch, so a provider hung inside
+    # scanner.scan() held the bags/prune/leader-keep sweeps for up to
+    # scan_timeout_s (120s). When no snapshot arrived within this many
+    # seconds the maintenance clock task builds one itself from the last
+    # known token map and prices and offers it. None derives
+    # scan_interval_s (the normal one-epoch-per-scan cadence, so a
+    # healthy loop never sees an extra epoch); 0 = off. Async mode only.
+    "maintenance_snapshot_max_wait_s": None,
     # bounded maintenance admission (2026-08-30 live hang): every
     # scheduler/pacer-queued network call made FROM the maintenance
     # epoch waits at most this long at queue admission; a timed-out item
@@ -1001,6 +1010,21 @@ DEFAULTS = {
         "wallet_cursor_persist": False,  # durable poll cursors: restarts
                                 # replay the downtime span exactly
                                 # (data/wallet-cursors.json)
+        "wallet_seen_persist_n": 64,  # K5 (2026-09-10): with the cursors,
+                                # keep the last N processed signatures per
+                                # wallet beside its cursor so a restart's
+                                # replay never re-emits what the previous
+                                # process already emitted (the seen-set was
+                                # RAM only). 0 = off (cursor only).
+                                # P4: sized to the WS burst bound (12/60s
+                                # x the 180s poll pace = 36; 32 left 8
+                                # duplicates after 40 pushes); must be 0
+                                # or >= the 25-row poll page
+        "spill_max_rows": 5000,      # P5 (2026-09-10): rows the durable
+                                # gap-recovery spill (data/discovery-
+                                # spill.jsonl) holds before refusing —
+                                # a refusal is the reconciler's audited
+                                # loss, never a silent displacement
         "wallet_reconnect_catchup": False,  # wallets behind a WS gap ride
                                 # the front of the next poll slices
         "wallet_catchup_max": 25,        # urgent wallets per gap
@@ -1164,7 +1188,18 @@ DEFAULTS = {
         "evidence_shadow_rotations": 12,  # rotated generations kept
                                 # (.1 .. .12): 13 x 4 MB = 52 MB, ~22 min
                                 # of trace at the live ~2 records/s
-                                # (round-2 repair 2026-09-09; was 1)
+                                # (round-2 repair 2026-09-09; was 1).
+                                # Floored at 4 in the runtime (cold
+                                # review 2026-09-10)
+        "evidence_shadow_min_minutes": 20,  # the kept window must cover
+                                # at least this many minutes (>= 1): the
+                                # runtime raises the EFFECTIVE rotations
+                                # (never lowers; max 48) when the bytes
+                                # written in the last window, the recent-
+                                # window rate or the boot-average rate
+                                # would keep less (cold review 2026-09-10:
+                                # 18 min at 47 KB/s; re-attack S3: 14 min
+                                # after a 2.2x spike)
         "class_idle_alert_s": 600,  # an armed producer class idle longer
                                 # than this is listed in health's
                                 # starved_classes (round 2)
@@ -1385,6 +1420,25 @@ class Section:
         return self._d
 
 
+_WALLET_SEEN_MIN = 25       # tracker.POLL_SIGNATURE_PAGE (not imported:
+                            # config must stay dependency-free)
+
+
+def _validate_recovery(recovery_cfg: dict) -> None:
+    """P4/P5 (2026-09-10): the seen window is 0 (off) or at least one
+    poll page — a window smaller than a page cannot dedupe the page
+    that replays it; the spill bound is a positive integer."""
+    n = recovery_cfg.get("wallet_seen_persist_n")
+    if isinstance(n, bool) or not isinstance(n, int) or n < 0 \
+            or (0 < n < _WALLET_SEEN_MIN):
+        raise ValueError(
+            "recovery.wallet_seen_persist_n must be 0 (off) or an integer "
+            f">= {_WALLET_SEEN_MIN} (the poll page size)")
+    rows = recovery_cfg.get("spill_max_rows")
+    if isinstance(rows, bool) or not isinstance(rows, int) or rows < 1:
+        raise ValueError("recovery.spill_max_rows must be a positive integer")
+
+
 def load(path: str = "config.yaml") -> Section:
     user = {}
     if os.path.exists(path):
@@ -1421,11 +1475,15 @@ def load(path: str = "config.yaml") -> Section:
                  "evidence_shadow", "opportunity_monitor"):
         if type(category2_cfg.get(flag)) is not bool:
             raise ValueError(f"category2.{flag} must be boolean")
-    for key in ("evidence_shadow_rotations", "class_idle_alert_s"):
+    for key in ("evidence_shadow_rotations", "class_idle_alert_s",
+                "evidence_shadow_min_minutes"):
         value = category2_cfg.get(key)
         if isinstance(value, bool) or not isinstance(value, (int, float)) \
                 or not value > 0 or value != value or value == float("inf"):
             raise ValueError(f"category2.{key} must be positive and finite")
+    # cold re-attack 2026-09-10 (S3): a floor under one minute is no floor
+    if category2_cfg["evidence_shadow_min_minutes"] < 1:
+        raise ValueError("category2.evidence_shadow_min_minutes must be >= 1")
     if category2_cfg["enrichment_offloaded"] and not category2_cfg["enabled"]:
         raise ValueError(
             "category2.enrichment_offloaded requires category2.enabled "
@@ -1506,4 +1564,5 @@ def load(path: str = "config.yaml") -> Section:
             "Jupiter role mode requires max_in_flight of at least 3")
     if os.environ.get("MEMEHOUND_DUNE_KEY"):
         cfg["dune"]["api_key"] = os.environ["MEMEHOUND_DUNE_KEY"]
+    _validate_recovery(cfg["recovery"])
     return Section(cfg)

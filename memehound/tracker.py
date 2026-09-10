@@ -26,6 +26,11 @@ OVERFLOW_PER_WALLET_MAX = 25
 POLL_PRIORITY_BURST_MAX = 5
 POLL_BACKGROUND_PRIORITY_MIN = 50
 POLL_GAP_MAX = 5000
+# P6 (2026-09-10): after this many CONSECUTIVE too-large verdicts for one
+# wallet the walk is abandoned as irrecoverable (audited, counted), the
+# cursor is rebaselined to the latest page head (baseline: never counts
+# as replay) and normal polling resumes — it used to freeze forever
+POLL_GAP_RESYNC_AFTER = 3
 HISTORY_MAX_AGE_S = 3 * 24 * 3600  # grading looks at recent form, not ancient glory
 
 
@@ -79,6 +84,13 @@ class Tracker:
         self._poll_gap_latest_bt: dict[str, float | None] = {}
         self._poll_gap_rows: dict[str, OrderedDict[str, None]] = {}
         self._poll_gap_ready: set[str] = set()
+        self._poll_gap_too_large: dict[str, int] = {}   # P6 strikes
+        self.poll_gap_irrecoverable_total = 0           # P6 counter
+        # P4: the seen-window checkpoint at a WS batch boundary lands at
+        # most this often (an fsync'd rewrite of wallet-cursors.json);
+        # a crash therefore loses at most one second of pushes
+        self.seen_checkpoint_min_s = 1.0
+        self._seen_checkpoint_at = 0.0
         # 1D (2026-09-10): wallet -> why its last poll did not complete
         # (rpc-unavailable / rpc-error); cleared by the next real page
         self._poll_incomplete: dict[str, str] = {}
@@ -96,6 +108,13 @@ class Tracker:
                                              # of the queue waits its turn
         self._catchup_pending: deque[str] = deque()
         self.cursor_restore_skipped: list[tuple[str, float]] = []
+        # K5 (2026-09-10): signatures restored from the durable seen
+        # window at track(); released once the cursor moves past them
+        self._seen_restored: dict[str, set[str]] = {}
+        # K6 (2026-09-10): wallet -> monotonic stamp of its last BASELINE
+        # poll (no cursor: committed "latest" without fetching the span);
+        # cleared by a real cursor walk. A baseline is not replay.
+        self._baseline_polled_at: dict[str, float] = {}
         self._poll_duration_total = 0.0
         self._poll_duration_count = 0
         self._poll_priority_burst = 0
@@ -163,6 +182,8 @@ class Tracker:
         self._wallet_polled_at.pop(addr, None)
         self._wallet_tracked_at.pop(addr, None)
         self._wallet_generation.pop(addr, None)
+        self._seen_restored.pop(addr, None)
+        self._baseline_polled_at.pop(addr, None)
         self._fetch_retry_overflow.pop(addr, None)
         self._fetch_retry_gap.pop(addr, None)
         self._poll_gap_before.pop(addr, None)
@@ -171,6 +192,7 @@ class Tracker:
         self._poll_gap_latest_bt.pop(addr, None)
         self._poll_gap_rows.pop(addr, None)
         self._poll_gap_ready.discard(addr)
+        self._poll_gap_too_large.pop(addr, None)
         for key in [key for key in self._fetch_retry if key[0] == addr]:
             self._fetch_retry.pop(key, None)
         try:
@@ -194,6 +216,13 @@ class Tracker:
         row = self.cursor_store.restore(addr)
         if not row:
             return
+        recent = row.get("recent") or []
+        if recent:
+            # K5: what the previous process already emitted must not be
+            # emitted again by the first poll's replay
+            self._seen_restored[addr] = set(recent)
+        if not row.get("sig"):
+            return                  # a seen window without a cursor yet
         age = max(0.0, time.time() - float(row.get("updated_at") or 0.0))
         if age > float(self.cursor_max_age_s or 0.0):
             self.cursor_restore_skipped.append((addr, age))
@@ -214,11 +243,19 @@ class Tracker:
         )
 
     def _commit_cursor(self, addr: str, sig: str,
-                       block_time: float | None = None) -> None:
+                       block_time: float | None = None, *,
+                       baseline: bool = False) -> None:
         """The ONE place a poll-committed cursor advances. Mirrors the
         boundary into the durable store when one is attached; a failed
-        store write freezes durable advancement, never the live sweep."""
+        store write freezes durable advancement, never the live sweep.
+        ``baseline`` marks a cursorless first poll (K6): the span before
+        it was never fetched, so it cannot count as gap replay."""
         self.cursor[addr] = sig
+        self._seen_restored.pop(addr, None)     # K5: window now behind us
+        if baseline:
+            self._baseline_polled_at[addr] = time.monotonic()
+        else:
+            self._baseline_polled_at.pop(addr, None)
         if self.cursor_store is not None:
             self.cursor_store.note(
                 addr, sig, block_time=block_time,
@@ -302,6 +339,15 @@ class Tracker:
                     out[wallet]["incomplete"] = incomplete
         return out
 
+    def baseline_only(self, wallets, since_mono: float) -> list[str]:
+        """K6: wallets whose only poll progress since ``since_mono`` was
+        a BASELINE (no cursor: "latest" committed, the span before it
+        never fetched). Such a wallet is polled, but nothing in the gap
+        was replayed — the gap sweep must not read it as recovered."""
+        return [wallet for wallet in wallets or ()
+                if self._baseline_polled_at.get(wallet, -1.0)
+                >= float(since_mono)]
+
     async def _signatures_page(self, addr: str, **opts) -> list:
         """One signature page for the poller. A provider that can tell a
         failed call from an empty page (Rpc.signatures_page) makes a
@@ -328,10 +374,27 @@ class Tracker:
         key = (wallet, sig)
         if key in self.seen:
             return True
+        restored = self._seen_restored.get(wallet)
+        if restored is not None and sig in restored:
+            # K5: emitted by the previous process; join the live set so
+            # the poll's backlog bookkeeping sees it as done
+            self.seen[key] = None
+            while len(self.seen) > SEEN_MAX:
+                self.seen.popitem(last=False)
+            return True
         self.seen[key] = None
         while len(self.seen) > SEEN_MAX:
             self.seen.popitem(last=False)
         return False
+
+    def _note_processed(self, wallet: str, sig: str) -> None:
+        """K5: a fully processed signature joins the durable seen window
+        beside the wallet's cursor (the store bounds and batches it)."""
+        if self.cursor_store is not None:
+            try:
+                self.cursor_store.note_seen(wallet, sig)
+            except Exception:
+                pass            # bookkeeping never blocks the event path
 
     def _retry_fetch(self, wallet: str, sig: str) -> None:
         key = (wallet, sig)
@@ -528,6 +591,15 @@ class Tracker:
                     if not tasks:
                         self._listener_tasks.pop(ev.wallet, None)
 
+    def _clock_skew_s(self) -> float:
+        """Tolerated clock lead (pulsecheck.clock_skew_s, 60s): the one
+        number the health checks and the event-age gate share."""
+        pulse = getattr(self.cfg, "pulsecheck", None)
+        try:
+            return float(getattr(pulse, "clock_skew_s", 60.0) or 60.0)
+        except (TypeError, ValueError):
+            return 60.0
+
     def _flag_stale(self, ev: WalletEvent, origin: str) -> None:
         """Event-age gate (1C late events, 2026-09-01). Chain time older
         than tracker.max_event_age_s marks the event stale; it is still
@@ -559,6 +631,25 @@ class Tracker:
             )
             return
         age = time.time() - float(ev.ts)
+        if age < -self._clock_skew_s():
+            # K8 (2026-09-10): a chain stamp in the FUTURE is not fresh —
+            # its age is unknowable, exactly like a missing one. Stale,
+            # holdings bookkeeping only, audited by name (unbounded: a
+            # bogus future blockTime should never happen).
+            ev.stale = True
+            self.audit.write(
+                "ingest", "stale-event",
+                wallet=ev.wallet,
+                mint=ev.mint,
+                side=ev.side,
+                decision="mark",
+                reason="future-blocktime",
+                evidence={"lead_s": round(-age, 1),
+                          "skew_s": self._clock_skew_s(),
+                          "max_age_s": limit, "sig": ev.sig,
+                          "source": origin},
+            )
+            return
         if age <= limit:
             return
         ev.stale = True
@@ -688,7 +779,27 @@ class Tracker:
             if not self._membership_current(wallet, generation):
                 self.seen.pop((wallet, sig), None)
                 return []
+        self._note_processed(wallet, sig)
+        if origin == "ws":
+            self._checkpoint_seen()
         return events
+
+    def _checkpoint_seen(self) -> None:
+        """P4 (2026-09-10): the durable seen window lands at every WS
+        batch boundary — when the signature queue is drained — instead of
+        only every 25 changes / 5 s, so a crash costs at most the batch
+        still in flight (the store's own 25-change bound mid-burst)."""
+        store = self.cursor_store
+        if store is None or not self.sigq.empty():
+            return
+        now = time.monotonic()
+        if now - self._seen_checkpoint_at < self.seen_checkpoint_min_s:
+            return
+        try:
+            if store.flush(force=True, only_dirty=True):
+                self._seen_checkpoint_at = now
+        except Exception:
+            pass            # bookkeeping never blocks the event path
 
     async def _worker(self, stop: asyncio.Event):
         while not stop.is_set():
@@ -724,7 +835,7 @@ class Tracker:
                 retries = list(overflow) + [sig for sig in retries
                                              if sig not in overflow]
             if not retries:
-                self._commit_cursor(addr, latest, latest_bt)
+                self._commit_cursor(addr, latest, latest_bt, baseline=True)
                 return []
             events: list[WalletEvent] = []
             for sig in retries[:self.cfg.tracker.max_tx_per_poll]:
@@ -733,7 +844,7 @@ class Tracker:
             if (not any(wallet == addr for wallet, _sig in self._fetch_retry)
                     and addr not in self._fetch_retry_overflow
                     and self._membership_current(addr, generation)):
-                self._commit_cursor(addr, latest, latest_bt)
+                self._commit_cursor(addr, latest, latest_bt, baseline=True)
             return events
 
         boundary = recovery_anchor or last
@@ -765,16 +876,25 @@ class Tracker:
                     backlog.setdefault(signature, None)
                 if len(backlog) > POLL_GAP_MAX:
                     backlog.popitem(last=True)
+                    strikes = self._poll_gap_too_large.get(addr, 0) + 1
+                    self._poll_gap_too_large[addr] = strikes
+                    if strikes >= POLL_GAP_RESYNC_AFTER:
+                        self._resync_irrecoverable_gap(
+                            addr, boundary, strikes, generation)
+                        return []
                     self.audit.write(
                         "ingest", "miss", wallet=addr,
                         decision="defer", reason="poll-gap-too-large",
                         evidence={"limit": POLL_GAP_MAX,
-                                  "boundary": boundary},
+                                  "boundary": boundary,
+                                  "strikes": strikes,
+                                  "resync_after": POLL_GAP_RESYNC_AFTER},
                     )
                     return []
             if cursor_found:
                 self._poll_gap_before.pop(addr, None)
                 self._poll_gap_ready.add(addr)
+                self._poll_gap_too_large.pop(addr, None)
             else:
                 self._poll_gap_before[addr] = sigs[-1]["signature"]
                 return []
@@ -816,6 +936,40 @@ class Tracker:
             self._fetch_retry_gap.pop(addr, None)
             self._commit_cursor(addr, latest, latest_bt)
         return events
+
+    def _resync_irrecoverable_gap(self, addr: str, boundary: str,
+                                  strikes: int, generation) -> None:
+        """P6 (2026-09-10): the span between the stored cursor and the
+        chain head is beyond POLL_GAP_MAX signatures — three polls in a
+        row said so. Honest terminal verdict: one ``irrecoverable`` audit
+        row naming the wallet and the backlog floor, the retry lanes for
+        that span released, the cursor rebaselined to the page head seen
+        at the start of the walk (BASELINE: baseline_only() reports it,
+        so no gap sweep reads it as recovered), and normal polling
+        resumes from there. Nothing here pretends the span was replayed."""
+        backlog = len(self._poll_gap_rows.pop(addr, ()))
+        latest = self._poll_gap_latest.pop(addr, None)
+        latest_bt = self._poll_gap_latest_bt.pop(addr, None)
+        self._poll_gap_before.pop(addr, None)
+        self._poll_gap_ready.discard(addr)
+        self._poll_gap_too_large.pop(addr, None)
+        self._fetch_retry_gap.pop(addr, None)
+        released = len(self._fetch_retry_overflow.pop(addr, ()) or ())
+        for key in [key for key in self._fetch_retry if key[0] == addr]:
+            self._fetch_retry.pop(key, None)
+            released += 1
+        self.poll_gap_irrecoverable_total += 1
+        self.audit.write(
+            "ingest", "miss", wallet=addr,
+            decision="irrecoverable", reason="poll-gap-irrecoverable",
+            evidence={"limit": POLL_GAP_MAX, "boundary": boundary,
+                      "backlog_at_least": max(backlog, POLL_GAP_MAX),
+                      "strikes": strikes, "retries_released": released,
+                      "rebaselined_to": latest,
+                      "total": self.poll_gap_irrecoverable_total},
+        )
+        if latest and self._membership_current(addr, generation):
+            self._commit_cursor(addr, latest, latest_bt, baseline=True)
 
     def poll_pace(self, n_wallets: int, ws_live: bool) -> float:
         """Seconds between sweep polls. The floor binds once the roster is

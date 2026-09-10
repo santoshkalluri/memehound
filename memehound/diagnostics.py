@@ -234,6 +234,16 @@ def write_discovery_health_snapshot(
         "persistence_dirty": health["persistence_dirty"],
         "persistence_error": persistence_error,
         "load_error": load_error,
+        # K3 (2026-09-10): a corrupt file the store quarantined at load
+        "quarantined": str(health.get("quarantined") or "")[:128],
+        "quarantined_at": float(health.get("quarantined_at") or 0.0),
+        "salvaged_rows": int(health.get("salvaged_rows") or 0),
+        # P8 (2026-09-10): rows set aside at load (validation), said once
+        "rows_rejected_at_load": int(
+            health.get("rows_rejected_at_load") or 0),
+        "rejected_at": float(health.get("rejected_at") or 0.0),
+        "rejected_rows_file": str(
+            health.get("rejected_rows_file") or "")[:128],
     }
     # Pure relay of the in-process second-resolver counters
     # (DiscoveryWorkStore.health()["second_resolver"]): copied verbatim,
@@ -251,7 +261,8 @@ def write_discovery_health_snapshot(
         doc["wallet_ws"] = {
             k: v for k, v in wallet_ws.items()
             if k in ("connected", "notifications", "generation", "bytes_in",
-                     "last_message_age_s")
+                     "last_message_age_s", "last_push_age_s",
+                     "last_frame_age_s")
             and (v is None or isinstance(v, (bool, int, float)))}
     payload = (json.dumps(
         doc, separators=(",", ":"), sort_keys=True, allow_nan=False) + "\n").encode(

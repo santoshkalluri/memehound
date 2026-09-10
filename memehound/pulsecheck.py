@@ -37,12 +37,26 @@ being done?". This one checks the job by its artifacts:
                                gap ledger alone cannot see it (2026-09-09)
     - feed-gap                 data/feed-gaps.json unrecovered gap count or
                                irrecoverable_total grew since last tick
+    - feed-gaps-corrupt        the ledger found its snapshot corrupt at
+                               boot, quarantined it and rebuilt itself
+                               from the WAL mirror (P2, 2026-09-10)
+    - discovery-health-block-missing  a valid health file without the
+                               probe's block (or an empty one) while that
+                               probe's findings are active: evidence
+                               unavailable, carried (P1, 2026-09-10)
+    - inbox-rows-rejected      rows the inbox validator set aside at load
+                               (sidecar), said once per load (P8)
     - unit-failed              `systemctl --user list-units --state=failed`
                                non-empty for memehound*/gmgn*
     - disk-low                 free space on the data/ filesystem < 100 GB
                                (disk-full killed the daemon 08-17, 08-24/26)
     - memory-high              main pid RSS of memehound.service or the v2
                                bridge > 6 GB (the bridge sat at 8.7 GB)
+  EVIDENCE RULE (P1, 2026-09-10): every probe that reads
+    discovery-health.json carries its prior findings whenever the file
+    is missing, unreadable, future-dated, stale, or lacks the probe's
+    block — clearing needs a valid, fresh, complete snapshot, never its
+    absence.
   Every HEALTH probe runs inside its own try/except and the whole stage
   inside another, AFTER the hard verdict is settled, so a broken probe can
   neither hide a dead job nor trigger anything. The health code never
@@ -299,6 +313,52 @@ _DISCOVERY_FILE_FINDINGS = ("discovery-source-stale",
                             "discovery-health-stale")
 
 
+def _discovery_evidence(ctx: dict, *carry_keys: str) -> tuple[dict | None,
+                                                               dict]:
+    """P1 (2026-09-10): ONE evidence rule for every probe that reads
+    discovery-health.json. Returns (doc, carried): doc is None whenever
+    nothing in the file may clear a finding — missing, unreadable,
+    future-dated or stale — and ``carried`` re-asserts the caller's
+    prior findings. The named file findings (missing/unreadable/skew/
+    stale) are owned by check_discovery_sources: one row, not four."""
+    opts, now = ctx["opts"], ctx["now"]
+    doc, _status = _read_json_status(
+        os.path.join(ctx["data_dir"], HEALTH_FILE))
+    if doc is None:
+        return None, _carry(ctx, *carry_keys)
+    generated = _num(doc.get("generated_at"))
+    if generated is not None and (
+            generated > now + float(opts["clock_skew_s"])
+            or now - generated > float(opts["health_file_stale_s"])):
+        return None, _carry(ctx, *carry_keys)
+    return doc, {}
+
+
+def _block_or_carry(ctx: dict, doc: dict, name: str, *carry_keys: str,
+                    empty_is_missing: bool = True) -> tuple[dict | None,
+                                                            dict]:
+    """The probe's own block, or (None, carried findings) when a valid
+    file simply lacks it (older daemon, partial doc): its absence is
+    evidence unavailable, never recovery. Silent when nothing was active.
+    An EMPTY block (``sources: {}``, ``inbox: {}``) is missing too: the
+    daemon never writes one, and it cannot clear a finding about a
+    member or a field it no longer lists."""
+    block = doc.get(name)
+    if isinstance(block, dict) and (block or not empty_is_missing):
+        return block, {}
+    carried = _carry(ctx, *carry_keys)
+    if not carried:
+        return None, {}
+    absent = ctx.setdefault("_blocks_missing", [])
+    if name not in absent:
+        absent.append(name)
+    return None, {"discovery-health-block-missing":
+                  f"{HEALTH_FILE} has no {', '.join(absent)} block while "
+                  "findings from it are active — evidence unavailable, "
+                  "nothing is cleared until a complete snapshot lands",
+                  **carried}
+
+
 def _num(value) -> float | None:
     try:
         out = float(value)
@@ -383,12 +443,17 @@ def check_discovery_sources(ctx: dict) -> dict:
                 f"(limit {limit / 60:.0f}m) — the daemon stopped "
                 "publishing discovery health",
                 **_carry(ctx, "discovery-source-stale")}
+    # P1 (2026-09-10): a valid file WITHOUT the sources block is not a
+    # statement that every source is fine
+    sources, missing = _block_or_carry(ctx, doc, "sources",
+                                       *_DISCOVERY_FILE_FINDINGS)
+    if sources is None:
+        return missing
     fail_n = int(opts["source_fail_n"])
     stale_x = float(opts["source_stale_x"])
     floor = float(opts["source_stale_floor_s"])
     bad = []
     skewed = []
-    sources = doc.get("sources") or {}
     for name in sorted(sources):
         src = sources[name] or {}
         failures = int(_num(src.get("failures")) or 0)
@@ -427,12 +492,56 @@ def check_discovery_sources(ctx: dict) -> dict:
 
 def check_inbox(ctx: dict) -> dict:
     opts, now, baseline = ctx["opts"], ctx["now"], ctx["baseline"]
-    doc, status = _read_json_status(
-        os.path.join(ctx["data_dir"], HEALTH_FILE))
+    # P1 (2026-09-10): missing / unreadable / stale / future-dated file,
+    # or a file without the inbox block, clears nothing here (the rule
+    # used to cover the sources probe only: a stale file with a healthy-
+    # looking inbox block cleared a locked-inbox alarm)
+    doc, carried = _discovery_evidence(
+        ctx, "discovery-inbox-pressure", "discovery-inbox-locked")
     if doc is None:
-        return (_carry(ctx, "discovery-inbox-pressure")
-                if status == "unreadable" else {})
-    inbox = doc.get("inbox") or {}
+        return carried
+    inbox, missing = _block_or_carry(
+        ctx, doc, "inbox", "discovery-inbox-pressure",
+        "discovery-inbox-locked")
+    if inbox is None:
+        return missing
+    out = {}
+    # P8 (2026-09-10): rows that failed validation at load were set
+    # aside in a sidecar and counted — said once per load stamp
+    rejected = int(_num(inbox.get("rows_rejected_at_load")) or 0)
+    rejected_at = _num(inbox.get("rejected_at"))
+    if (rejected > 0 and rejected_at
+            and rejected_at != _num(baseline.get("inbox_rejected_at"))):
+        baseline["inbox_rejected_at"] = rejected_at
+        out["inbox-rows-rejected"] = (
+            f"{rejected} inbox row(s) failed validation at load and were "
+            f"set aside in {str(inbox.get('rejected_rows_file') or '?')[:128]}"
+            " — not pending, not silently dropped; inspect the sidecar")
+    # K3 (2026-09-10): a store that cannot load or cannot persist is a
+    # LOCKED inbox — every nomination refused or held in RAM only — and
+    # it was invisible here (the file kept saying pending 0, lost 0).
+    locked = []
+    if inbox.get("load_error"):
+        locked.append(f"load error: {str(inbox['load_error'])[:120]}")
+    if inbox.get("persistence_error"):
+        locked.append(
+            f"persist error: {str(inbox['persistence_error'])[:120]}")
+    if inbox.get("persistence_dirty") is True:
+        locked.append("unsaved rows held in memory (dirty)")
+    if locked:
+        out["discovery-inbox-locked"] = (
+            "; ".join(locked) + " — the durable inbox is mutation-locked: "
+            "nominations are refused or RAM-only until it persists again")
+    # a corrupt file the store quarantined and rebuilt at load: said once
+    quarantined_at = _num(inbox.get("quarantined_at"))
+    if (quarantined_at
+            and quarantined_at != _num(baseline.get("inbox_quarantined_at"))):
+        baseline["inbox_quarantined_at"] = quarantined_at
+        out["discovery-inbox-rebuilt"] = (
+            f"inbox file was corrupt and moved to "
+            f"{str(inbox.get('quarantined') or '?')[:128]}; "
+            f"{int(_num(inbox.get('salvaged_rows')) or 0)} rows salvaged, "
+            "the store rebuilt itself — inspect the quarantined file")
     parts = []
     oldest = _num(inbox.get("oldest_age_s"))
     limit = float(opts["inbox_oldest_s"])
@@ -471,7 +580,9 @@ def check_inbox(ctx: dict) -> dict:
         baseline["lost_total"] = lost
         if parts:
             parts.append(f"lost_total {int(lost)}")
-    return {"discovery-inbox-pressure": ", ".join(parts)} if parts else {}
+    if parts:
+        out["discovery-inbox-pressure"] = ", ".join(parts)
+    return out
 
 
 def check_feed_gaps(ctx: dict) -> dict:
@@ -479,7 +590,35 @@ def check_feed_gaps(ctx: dict) -> dict:
     doc, status = _read_json_status(
         os.path.join(ctx["data_dir"], GAPS_FILE))
     if doc is None:
-        return _carry(ctx, "feed-gap") if status == "unreadable" else {}
+        if status == "unreadable":
+            return _carry(ctx, "feed-gap", "feed-gaps-corrupt")
+        # K9 (2026-09-10): the same rule as the health file — "missing"
+        # is "monitoring off" ONLY when nothing ever proved the ledger
+        # existed; after a prior read (baseline) or a prior finding the
+        # evidence was LOST, and a lost ledger clears nothing.
+        carried = _carry(ctx, "feed-gap", "feed-gaps-corrupt")
+        seen = ("unrecovered_gaps" in baseline
+                or "irrecoverable_total" in baseline)
+        if not carried and not seen:
+            return {}
+        return {"feed-gaps-missing":
+                f"{GAPS_FILE} is gone after it was read before — feed-gap "
+                "evidence is lost, not off; nothing is cleared until a "
+                "valid ledger lands", **carried}
+    out = {}
+    marker = doc.get("quarantined")
+    if isinstance(marker, dict):
+        # P2 (2026-09-10): the ledger found its snapshot corrupt at boot,
+        # moved it aside and rebuilt itself (WAL mirror + salvage); the
+        # marker rides every snapshot this process writes — standing
+        # until a daemon restart on a clean file
+        out["feed-gaps-corrupt"] = (
+            f"{GAPS_FILE} was corrupt at load "
+            f"({str(marker.get('reason') or '?')[:80]}) and moved to "
+            f"{str(marker.get('file') or '(no file)')[:128]}; "
+            f"{int(_num(marker.get('salvaged_rows')) or 0)} rows salvaged "
+            f"from the torn text, {int(_num(marker.get('rows')) or 0)} "
+            "rows live after the WAL replay — inspect the quarantined file")
     gaps = doc.get("gaps") or []
     unrecovered = sum(1 for g in gaps if isinstance(g, dict)
                       and str(g.get("state")) not in GAP_DONE_STATES)
@@ -493,8 +632,10 @@ def check_feed_gaps(ctx: dict) -> dict:
         parts.append(f"irrecoverable {int(prev)}->{irrecoverable}")
     baseline["unrecovered_gaps"] = unrecovered
     baseline["irrecoverable_total"] = irrecoverable
-    return {"feed-gap": ", ".join(parts) + f" (of {len(gaps)} gaps on file)"
-            } if parts else {}
+    if parts:
+        out["feed-gap"] = (", ".join(parts)
+                           + f" (of {len(gaps)} gaps on file)")
+    return out
 
 
 def check_failed_units(ctx: dict) -> dict:
@@ -547,16 +688,23 @@ def check_wallet_ws(ctx: dict) -> dict:
     cannot see (no disconnect ever fires). The age in the file is as-of
     its stamp, so the file's own age is added."""
     opts, now = ctx["opts"], ctx["now"]
-    doc, status = _read_json_status(
-        os.path.join(ctx["data_dir"], HEALTH_FILE))
+    # P1 (2026-09-10): the same evidence rule as every other probe
+    doc, carried = _discovery_evidence(ctx, "wallet-ws-silent")
     if doc is None:
-        return (_carry(ctx, "wallet-ws-silent")
-                if status == "unreadable" else {})
-    block = doc.get("wallet_ws")
-    if not isinstance(block, dict) or block.get("connected") is not True:
-        return {}                        # absent (older daemon / ws off) or
-                                         # disconnected: the gap path's job
-    age = _num(block.get("last_message_age_s"))
+        return carried
+    block, missing = _block_or_carry(ctx, doc, "wallet_ws",
+                                     "wallet-ws-silent")
+    if block is None:
+        return missing                   # absent (older daemon / ws off):
+                                         # carries, never invents
+    if block.get("connected") is not True:
+        return {}                        # disconnected: the gap path's job
+    # K4 (2026-09-10): liveness is DATA (logsNotification pushes); an
+    # ack/error-only stream reads as silent. Older snapshots carry only
+    # last_message_age_s, which the daemon now stamps on pushes too.
+    age = _num(block.get("last_push_age_s"))
+    if age is None:
+        age = _num(block.get("last_message_age_s"))
     if age is None:
         return {}                        # just connected, nothing to age yet
     generated = _num(doc.get("generated_at"))
@@ -569,7 +717,7 @@ def check_wallet_ws(ctx: dict) -> dict:
             f"wallet WS connected (generation "
             f"{int(_num(block.get('generation')) or 0)}, "
             f"{int(_num(block.get('notifications')) or 0)} pushes) but no "
-            f"frame for {age / 60:.1f}m (limit {limit / 60:.0f}m) — an open "
+            f"data push for {age / 60:.1f}m (limit {limit / 60:.0f}m) — an open "
             "but silent stream; polling is the only wallet coverage"}
 
 

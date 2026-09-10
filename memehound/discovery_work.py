@@ -315,6 +315,16 @@ class DiscoveryWorkStore:
         self._persistence_dirty = False
         self._persistence_error = ""
         self._load_error = ""
+        # K3 (2026-09-10): a corrupt file is quarantined and rebuilt at
+        # load; these say so in health() for the rest of the process
+        self._quarantined = ""
+        self._quarantined_at = 0.0
+        self._salvaged_rows = 0
+        # P8 (2026-09-10): rows that failed validation at load are set
+        # aside in a sidecar and COUNTED — never dropped in silence
+        self._rows_rejected_at_load = 0
+        self._rejected_rows_file = ""
+        self._rejected_at = 0.0
         self._load()
 
     def get(self, mint: str) -> DiscoveryWork | None:
@@ -327,6 +337,13 @@ class DiscoveryWorkStore:
     @property
     def pending_count(self) -> int:
         return len(self._items)
+
+    @property
+    def load_locked(self) -> bool:
+        """P3 (2026-09-10): the store could not LOAD (read fault, newer
+        schema, failed quarantine) — every nomination is refused, so a
+        drain would consume a producer's only copy just to drop it."""
+        return bool(self._load_error)
 
     @property
     def mutation_locked(self) -> bool:
@@ -349,7 +366,9 @@ class DiscoveryWorkStore:
         ownership; merges onto an existing row keep its parked state."""
         if self._load_error or not _valid_nomination(nomination):
             return NominationResult.REJECTED
-        self._flush_dirty()
+        # K1 (2026-09-10): a dirty flush failing again never stops this
+        # row from joining memory; the rewrite below carries both
+        self._flush_dirty_retaining()
 
         try:
             received_at = self._receipt_time(nomination)
@@ -411,7 +430,12 @@ class DiscoveryWorkStore:
         parked_mints = frozenset(parked_mints)
         if self._load_error:
             return (NominationResult.REJECTED,) * len(nominations)
-        self._flush_dirty()
+        # K1 (2026-09-10): a dirty flush that fails AGAIN must not stop
+        # this batch from joining memory — it is retained beside the
+        # earlier dirty rows and rewritten with them; the fault is
+        # re-raised only once the batch is held (a sustained EIO used to
+        # raise here, before the loop, and the whole batch vanished)
+        pending_error = self._flush_dirty_retaining()
         updated = dict(self._items)
         previous_generations = dict(self._generations)
         results: list[NominationResult] = []
@@ -475,6 +499,8 @@ class DiscoveryWorkStore:
                 totals["accepted_total"] += accepted
             items_changed = updated != self._items
             if not items_changed:
+                if pending_error is not None:
+                    raise pending_error
                 return tuple(results)
             try:
                 self._persist_replacement(
@@ -486,6 +512,8 @@ class DiscoveryWorkStore:
                 if not items_changed:
                     self._generations = previous_generations
                 raise
+        elif pending_error is not None:
+            raise pending_error
         return tuple(results)
 
     def due(self, *, now: float, limit: int) -> list[DiscoveryWork]:
@@ -880,6 +908,12 @@ class DiscoveryWorkStore:
             "persistence_dirty": self._persistence_dirty,
             "persistence_error": self._persistence_error,
             "load_error": self._load_error,
+            "quarantined": self._quarantined,
+            "quarantined_at": self._quarantined_at,
+            "salvaged_rows": self._salvaged_rows,
+            "rows_rejected_at_load": self._rows_rejected_at_load,
+            "rejected_rows_file": self._rejected_rows_file,
+            "rejected_at": self._rejected_at,
         }
 
     def _flush_dirty(self, *, flush_telemetry: bool = False) -> None:
@@ -905,6 +939,17 @@ class DiscoveryWorkStore:
         self._totals = staged_totals
         self._pending_refusals -= pending_refusals
         self._clear_persistence_error()
+
+    def _flush_dirty_retaining(self) -> OSError | None:
+        """K1: try the pending dirty flush; a failure is RETURNED, not
+        raised, so the caller's own rows still join memory (dirty) and
+        ride the next rewrite. The caller re-raises it when its batch
+        does not get written by itself."""
+        try:
+            self._flush_dirty()
+        except OSError as error:      # DurabilityUncertainError included
+            return error
+        return None
 
     def _persist_current(self, *, totals: dict[str, int] | None = None) -> None:
         previous_totals = self._totals
@@ -1063,15 +1108,15 @@ class DiscoveryWorkStore:
             self._set_load_error(f"read failed: {type(error).__name__}")
             return
         except UnicodeError:
-            self._set_load_error("invalid UTF-8")
+            self._quarantine("invalid UTF-8", self._lenient_text())
             return
         try:
             raw = json.loads(encoded)
         except (TypeError, ValueError):
-            self._set_load_error("invalid JSON")
+            self._quarantine("invalid JSON", encoded)
             return
         if type(raw) is not dict:
-            self._set_load_error("root must be an object")
+            self._quarantine("root must be an object", None)
             return
         if "version" in raw:
             version = raw.get("version")
@@ -1080,7 +1125,7 @@ class DiscoveryWorkStore:
                 return
             rows = raw.get("items")
             if type(rows) is not dict:
-                self._set_load_error("v2 items must be an object")
+                self._quarantine("v2 items must be an object", None)
                 return
             totals = raw.get("totals", {})
             if type(totals) is dict:
@@ -1088,17 +1133,134 @@ class DiscoveryWorkStore:
                     value = totals.get(name, 0)
                     if type(value) is int and value >= 0:
                         self._totals[name] = value
+            rejected: dict[str, object] = {}
             for mint, row in rows.items():
                 work = self._parse_v2_row(mint, row)
                 if work is not None:
                     self._items[mint] = work
                     self._generations[mint] = work._generation
+                else:
+                    rejected[str(mint)[:64]] = row
+            self._set_aside_rejected(rejected)
             return
+        rejected = {}
         for mint, row in raw.items():
             work = self._parse_v1_row(mint, row)
             if work is not None:
                 self._items[mint] = work
                 self._generations[mint] = work._generation
+            else:
+                rejected[str(mint)[:64]] = row
+        self._set_aside_rejected(rejected)
+
+    def _set_aside_rejected(self, rejected: dict[str, object]) -> None:
+        """P8 (2026-09-10): rows the validator refused at load are
+        counted and written beside the inbox as
+        ``<name>.rejected-<utc>.json`` (never re-loaded, never lost); the
+        count and the sidecar name ride health() so the pulse can say it
+        once. A sidecar that cannot be written still leaves the count."""
+        if not rejected:
+            return
+        self._rows_rejected_at_load = len(rejected)
+        self._rejected_at = time.time()
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        target = self.path.with_name(f"{self.path.name}.rejected-{stamp}")
+        serial = 0
+        while target.exists():
+            serial += 1
+            target = self.path.with_name(
+                f"{self.path.name}.rejected-{stamp}.{serial}")
+        try:
+            payload = json.dumps(
+                {"at": self._rejected_at, "reason": "row-validation",
+                 "rows": rejected}, sort_keys=True, default=str)
+            target.write_text(payload, encoding="utf-8")
+            self._rejected_rows_file = target.name
+        except (OSError, TypeError, ValueError):
+            self._rejected_rows_file = ""
+
+    def _lenient_text(self) -> str | None:
+        try:
+            return self.path.read_bytes().decode("utf-8", "replace")
+        except OSError:
+            return None
+
+    def _quarantine(self, message: str, encoded: str | None) -> None:
+        """K3 (2026-09-10): CORRUPTION is moved aside as
+        <name>.corrupt-<utc stamp>, every complete row still parseable in
+        the torn text is salvaged, and the store starts WRITABLE — the
+        durable inbox must not stay dead until a human edits JSON (a
+        torn write used to mutation-lock it forever: every nomination
+        refused, pending 0, nothing said). The move is what makes this
+        safe: nothing is overwritten, the operator can still diff the
+        quarantined file. A read fault or a NEWER schema is not
+        corruption and keeps the lock (that is a human decision); a
+        move that fails keeps it too."""
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        target = self.path.with_name(f"{self.path.name}.corrupt-{stamp}")
+        serial = 0
+        while target.exists():
+            serial += 1
+            target = self.path.with_name(
+                f"{self.path.name}.corrupt-{stamp}.{serial}")
+        try:
+            os.replace(self.path, target)
+        except OSError as error:
+            self._set_load_error(
+                f"{message}; quarantine failed: {type(error).__name__}")
+            return
+        self._totals["load_error_total"] += 1
+        for mint, row in self._salvage_rows(encoded or "").items():
+            work = self._parse_v2_row(mint, row)
+            if work is not None:
+                self._items[mint] = work
+                self._generations[mint] = work._generation
+        self._quarantined = target.name
+        self._quarantined_at = time.time()
+        self._salvaged_rows = len(self._items)
+        try:
+            self._persist_current()   # the rebuilt file exists first
+        except OSError:
+            pass      # dirty + persistence_error: the next mutation retries
+
+    @staticmethod
+    def _salvage_rows(encoded: str) -> dict[str, object]:
+        """Every complete ``"mint": {...}`` pair inside ``"items"`` of a
+        torn v2 payload, parsed one value at a time; stops at the first
+        pair the tear cut through. Best effort, never raises."""
+        decoder = json.JSONDecoder()
+        start = encoded.find('"items"')
+        if start < 0:
+            return {}
+        pos = encoded.find("{", start + len('"items"'))
+        if pos < 0:
+            return {}
+        pos += 1
+        rows: dict[str, object] = {}
+        length = len(encoded)
+        while True:
+            while pos < length and encoded[pos] in " \t\r\n,":
+                pos += 1
+            if pos >= length or encoded[pos] != '"':
+                break
+            try:
+                key, pos = decoder.raw_decode(encoded, pos)
+            except ValueError:
+                break
+            while pos < length and encoded[pos] in " \t\r\n":
+                pos += 1
+            if pos >= length or encoded[pos] != ":":
+                break
+            pos += 1
+            while pos < length and encoded[pos] in " \t\r\n":
+                pos += 1
+            try:
+                value, pos = decoder.raw_decode(encoded, pos)
+            except ValueError:
+                break
+            if type(key) is str:
+                rows[key] = value
+        return rows
 
     def _set_load_error(self, message: str) -> None:
         self._load_error = message[:_MAX_ERROR_LENGTH]
@@ -1273,3 +1435,116 @@ __all__ = [
     "is_policy_nomination",
     "is_solana_mint",
 ]
+
+
+class DiscoverySpill:
+    """P5 (2026-09-10): the durable hand-off for producers that hold no
+    replayable copy of their nominations (the pump gap reconciler used a
+    ``deque(maxlen=200)`` drained ≥5 s later: a crash lost them, a flood
+    displaced them, and the gap was already marked terminal).
+
+    Append-only JSONL, fsynced per row, bounded by ``max_rows``: a
+    refused append returns False so the producer can own the loss (its
+    own audit row) instead of a silent drop. ``drain`` hands the oldest
+    rows to the scanner's event drain; ``ack`` removes exactly the rows
+    the last drain handed over, and only the scanner calls it — after
+    the inbox batch is durable — so a crash between the two replays them
+    (the inbox merges duplicates by mint). Rows appended between drain
+    and ack are kept."""
+
+    def __init__(self, path: str, max_rows: int = 5000):
+        self.path = str(path)
+        self.max_rows = max(1, int(max_rows))
+        self.appended_total = 0
+        self.refused_total = 0
+        self.failed_total = 0
+        self.drained_total = 0
+        self.acked_total = 0
+        self._taken = 0
+        self._rows = self._count_rows()
+
+    def _count_rows(self) -> int:
+        try:
+            with open(self.path, "rb") as fh:
+                return sum(1 for line in fh if line.strip())
+        except OSError:
+            return 0
+
+    def append(self, mint: str, src: str, at: float | None = None) -> bool:
+        if not isinstance(mint, str) or not mint or not isinstance(src, str):
+            return False
+        if self._rows >= self.max_rows:
+            self.refused_total += 1
+            return False
+        row = json.dumps({"mint": mint, "src": src[:_MAX_SOURCE_LENGTH],
+                          "at": time.time() if at is None else float(at)},
+                         separators=(",", ":"))
+        try:
+            os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+            with open(self.path, "ab") as fh:
+                fh.write(row.encode("utf-8") + b"\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+        except OSError:
+            self.failed_total += 1
+            return False
+        self._rows += 1
+        self.appended_total += 1
+        return True
+
+    def _lines(self) -> list[bytes]:
+        try:
+            with open(self.path, "rb") as fh:
+                return fh.readlines()
+        except OSError:
+            return []
+
+    def drain(self, limit: int = 200) -> list[tuple[str, str]]:
+        """The oldest ``limit`` rows (mint, src); remembered for ack()."""
+        lines = self._lines()
+        out: list[tuple[str, str]] = []
+        taken = 0
+        for line in lines:
+            if len(out) >= limit:
+                break
+            taken += 1
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue                       # torn tail: skipped, acked
+            if (isinstance(row, dict) and isinstance(row.get("mint"), str)
+                    and isinstance(row.get("src"), str)):
+                out.append((row["mint"], row["src"]))
+        self._taken = taken
+        self.drained_total += len(out)
+        return out
+
+    def ack(self) -> bool:
+        """Drop the rows the last drain handed over (atomic rewrite)."""
+        taken, self._taken = self._taken, 0
+        if taken <= 0:
+            return True
+        lines = self._lines()
+        rest = lines[taken:]
+        tmp = self.path + ".tmp"
+        try:
+            with open(tmp, "wb") as fh:
+                fh.writelines(rest)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, self.path)
+        except OSError:
+            self._taken = taken                # retried by the next ack
+            return False
+        self._rows = sum(1 for line in rest if line.strip())
+        self.acked_total += taken
+        return True
+
+    def health(self) -> dict[str, int]:
+        return {"rows": self._rows, "max_rows": self.max_rows,
+                "appended_total": self.appended_total,
+                "refused_total": self.refused_total,
+                "failed_total": self.failed_total,
+                "drained_total": self.drained_total,
+                "acked_total": self.acked_total}
+
