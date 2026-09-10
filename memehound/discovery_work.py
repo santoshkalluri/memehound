@@ -1496,12 +1496,18 @@ class DiscoverySpill:
         try:
             with open(self.path, "rb") as fh:
                 return fh.readlines()
-        except OSError:
-            return []
+        except FileNotFoundError:
+            if not self._rows and not self._taken:
+                return []              # a never-created, empty spill
+            raise
 
     def drain(self, limit: int = 200) -> list[tuple[str, str]]:
         """The oldest ``limit`` rows (mint, src); remembered for ack()."""
-        lines = self._lines()
+        try:
+            lines = self._lines()
+        except OSError:
+            self.failed_total += 1
+            raise                       # keep the previous pending ACK
         out: list[tuple[str, str]] = []
         taken = 0
         for line in lines:
@@ -1521,21 +1527,23 @@ class DiscoverySpill:
 
     def ack(self) -> bool:
         """Drop the rows the last drain handed over (atomic rewrite)."""
-        taken, self._taken = self._taken, 0
+        taken = self._taken
         if taken <= 0:
             return True
-        lines = self._lines()
-        rest = lines[taken:]
         tmp = self.path + ".tmp"
         try:
+            # A failed read is not an empty spill: never overwrite it.
+            lines = self._lines()
+            rest = lines[taken:]
             with open(tmp, "wb") as fh:
                 fh.writelines(rest)
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp, self.path)
         except OSError:
-            self._taken = taken                # retried by the next ack
+            self.failed_total += 1
             return False
+        self._taken = 0
         self._rows = sum(1 for line in rest if line.strip())
         self.acked_total += taken
         return True
@@ -1547,4 +1555,3 @@ class DiscoverySpill:
                 "failed_total": self.failed_total,
                 "drained_total": self.drained_total,
                 "acked_total": self.acked_total}
-

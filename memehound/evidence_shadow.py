@@ -372,6 +372,13 @@ class EvidenceShadow:
         row = {"cycle": batch.seq, "assembled_at": now,
                **record.to_dict()}
         try:
+            incoming_bytes = len((json.dumps(
+                row, default=str, separators=(",", ":")) + "\n").encode("utf-8"))
+            if incoming_bytes <= self.ledger._max_bytes:
+                # Reserve before append can rotate away earlier evidence.
+                # Rate samples still represent complete cycles, not rows.
+                self._adjust_retention(now, incoming_bytes=incoming_bytes,
+                                       record_sample=False)
             if not self.ledger.append(row):
                 self.artifact_refused += 1  # one record larger than the cap
             else:
@@ -603,20 +610,22 @@ class EvidenceShadow:
         last_cycle = max(0, self.artifact_bytes_written - last)
         return in_window + last_cycle
 
-    def _adjust_retention(self, now: float) -> None:
+    def _adjust_retention(self, now: float, *, incoming_bytes: int = 0,
+                          record_sample: bool = True) -> None:
         """Raise the effective rotations so the kept window is at least
         retention_min_s; never lowers, capped. Retained bytes are modelled
         at their worst (rotations x max_bytes, right after a rotation)."""
         if self.retention_min_s <= 0:
             return
-        needed = self._bytes_in_retention_window(now)
+        needed = self._bytes_in_retention_window(now) + incoming_bytes
         for rate in (self.artifact_rate_recent_bps(now),
                      self.artifact_rate_bps(now)
                      if now - self.rate_started_at >= RATE_PROJECTION_MIN_SPAN_S
                      else None):
             if rate is not None:
                 needed = max(needed, rate * self.retention_min_s)
-        self._rate_samples.append((now, self.artifact_bytes_written))
+        if record_sample:
+            self._rate_samples.append((now, self.artifact_bytes_written))
         files_needed = math.ceil(needed / float(self.ledger._max_bytes))
         wanted = min(MAX_SHADOW_ROTATIONS, max(0, files_needed))
         if wanted > self.ledger.rotations:
