@@ -87,12 +87,18 @@ def test_unknown_incumbent_accepts_any_receipt_and_equal_receipt_reapplies():
     # the same cached response re-applied (equal receipt) is not "older"
     assert write_fields(tok, {"gmgn_holder_count": 5}, source="gmgn-deep",
                         received_at=base + 100, now=base + 950)
-    # explicit unknown, then an older receipt may fill again
+    # explicit unknown: the clear keeps its receipt (cold re-attack
+    # 2026-09-10, S8), so an OLDER receipt cannot fill the slot again —
+    # "asked at +960, got nothing" outranks a response from +50; a
+    # receipt at/after the clear fills it
     write_fields(tok, {"gmgn_holder_count": None}, source="gmgn-deep",
                  received_at=base + 960, now=base + 960, clear_unknown=True)
     assert tok.gmgn_holder_count is None
+    assert not write_fields(tok, {"gmgn_holder_count": 7}, source="gmgn-deep",
+                            received_at=base + 50, now=base + 970)
+    assert tok.gmgn_holder_count is None
     assert write_fields(tok, {"gmgn_holder_count": 7}, source="gmgn-deep",
-                        received_at=base + 50, now=base + 970)
+                        received_at=base + 960, now=base + 970)
     assert tok.gmgn_holder_count == 7
 
 
@@ -131,25 +137,34 @@ def test_cached_deep_reapply_is_a_noop_for_newer_fields_but_keeps_its_receipt():
 
 
 def test_empty_src_marker_is_unknown_for_the_receipt_rule():
-    """The gmgn-deep top10 fallback: the rpc read lands top10_src "" (no
-    source) at now, then the fallback stamps "gmgn-deep" with the EARLIER
-    deep-fetch receipt. "" is unknown, not an incumbent — provenance must
+    """The src-stamp "" marker ("no source") is unknown for the receipt
+    rule: a later stamp with an EARLIER receipt may replace it. The value
+    slot beside it is not (cold re-attack 2026-09-10, S8): an explicit
+    unknown keeps the receipt of its clear, so the gmgn-deep top10
+    fallback is written INSTEAD of the rpc clear, never after it (see
+    safety.Enricher and test_category2_cold_review F7) — provenance must
     not fork from value."""
     from memehound.field_provenance import write_fields
     tok = Token("M")
     base = 10_000.0
-    write_fields(tok, {"top10_pct": None, "top10_src": ""}, source="rpc",
+    write_fields(tok, {"top10_src": ""}, source="rpc",
                  received_at=base + 10, now=base + 10,
-                 allow_zero=("top10_src",), clear_unknown=True)
-    assert write_fields(tok, {"top10_pct": 42.37, "top10_src": "gmgn-deep"},
+                 allow_zero=("top10_src",))
+    assert write_fields(tok, {"top10_src": "gmgn-deep"},
                         source="gmgn-deep", received_at=base + 3,
-                        now=base + 10) == {"top10_pct", "top10_src"}
-    assert (tok.top10_pct, tok.top10_src) == (42.37, "gmgn-deep")
+                        now=base + 10) == {"top10_src"}
+    assert tok.top10_src == "gmgn-deep"
     # but a real text value with a newer receipt still holds
     assert not write_fields(tok, {"top10_src": "rpc"}, source="rpc",
                             received_at=base + 1, now=base + 10,
                             allow_zero=("top10_src",))
     assert tok.top10_src == "gmgn-deep"
+    # the value slot: a clear at +10 refuses a reading received at +3
+    write_fields(tok, {"top10_pct": None}, source="rpc",
+                 received_at=base + 10, now=base + 10, clear_unknown=True)
+    assert not write_fields(tok, {"top10_pct": 42.37}, source="gmgn-deep",
+                            received_at=base + 3, now=base + 10)
+    assert tok.top10_pct is None
 
 
 def test_health_carries_the_older_receipt_counter(cfg, monkeypatch):
@@ -252,7 +267,8 @@ def test_class_that_never_produces_shows_up_starved(cfg, monkeypatch):
     runtime = _runtime(cfg, scanner)
     start = time.time()
     fresh = runtime.health_payload(now=start + 1)["classes"]
-    assert set(fresh) == set(c2.CLASS_NAMES[k] for k in c2.PRODUCER_CLASSES)
+    assert set(fresh) == set(c2.CLASS_NAMES[k] for k in c2.PRODUCER_CLASSES) \
+        | {"candidate"}                 # the scan seam's row (cold review F4)
     assert fresh["fomo-trending"]["last_run_age_s"] is None
     assert fresh["fomo-trending"]["last_produced_age_s"] is None
     assert runtime.health_payload(now=start + 1)["starved_classes"] == []
@@ -320,18 +336,19 @@ def test_shadow_artifact_rotation_knob_and_health(cfg, monkeypatch):
     cfg._d["category2"] = {"enabled": True, "evidence_shadow": True,
                            "queue_bound": 64,
                            "evidence_shadow_max_bytes": 4_000,
-                           "evidence_shadow_rotations": 3}
+                           "evidence_shadow_rotations": 4}
     scanner = rt.offline_scanner(cfg, monkeypatch)
     shadow = EvidenceShadow(cfg, scanner)
     for i in range(60):
         shadow.ledger.append({"i": i, "pad": "y" * 400})
     path = os.path.join(cfg.data_dir, "evidence-shadow.jsonl")
-    assert os.path.exists(path + ".3")
-    assert not os.path.exists(path + ".4")
+    assert os.path.exists(path + ".4")
+    assert not os.path.exists(path + ".5")
     health = shadow.health_fragment(now=time.time())
-    assert health["artifact_rotations"] == 3
-    assert health["artifact_files"] == 4
-    total = sum(os.path.getsize(path + s) for s in ("", ".1", ".2", ".3"))
+    assert health["artifact_rotations"] == 4     # the floor (cold review F5)
+    assert health["artifact_files"] == 5
+    total = sum(os.path.getsize(path + s)
+                for s in ("", ".1", ".2", ".3", ".4"))
     assert health["artifact_bytes"] == total
     # default: 12 rotations
     cfg._d["category2"] = {"enabled": True, "evidence_shadow": True,

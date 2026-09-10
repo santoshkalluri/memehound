@@ -51,7 +51,8 @@ def _state(field, prov, now):
 # "older-receipt" refusals as an outcome instead of burying them as
 # conflicts. In-process counters, same lifetime as the conflict sink.
 REFUSAL_REASONS = (
-    'older-receipt', 'stale-never-replaces-fresh', 'canonical-pair-held',
+    'older-receipt', 'older-provider', 'stale-never-replaces-fresh',
+    'canonical-pair-held',
     'zero-means-unknown', 'unknown-never-merges', 'cross-field',
     'invalid-field-stamp', 'non-finite-field', 'field-capacity', 'other')
 _REFUSALS = {reason: 0 for reason in REFUSAL_REASONS}
@@ -69,13 +70,18 @@ def _note_refusal(reason) -> None:
 
 def prepare_field(tok, field, value, *, source, received_at, provider_at=None,
                   authority=None, now=None, allow_zero=False,
-                  clear_unknown=False, generation=None):
-    """Decide without writing; batch callers can reject pair switches atomically."""
+                  clear_unknown=False, generation=None, count=True):
+    """Decide without writing; batch callers can reject pair switches atomically.
+
+    ``count=False`` is the diagnosis-only form (cold re-attack 2026-09-10,
+    S6): a caller asking "WOULD this conflict?" for a row that was never
+    writable (an evidence-only source refused upstream) must not inflate
+    the health refusal counters with its dry run."""
     decision = _decide_field(tok, field, value, source=source,
         received_at=received_at, provider_at=provider_at, authority=authority,
         now=now, allow_zero=allow_zero, clear_unknown=clear_unknown,
         generation=generation)
-    if not decision.accepted:
+    if count and not decision.accepted:
         _note_refusal(decision.reason)
     return decision
 
@@ -107,6 +113,11 @@ def _decide_field(tok, field, value, *, source, received_at, provider_at=None,
                        getattr(tok, '_field_generation', 0) + 1))
     incoming = replace(incoming, state=_state(field, incoming, now))
     if value is None and clear_unknown:
+        # S8: receipts never go backwards for a clear either — a "got
+        # nothing" received BEFORE the reading it would wipe is older news
+        if (old is not None and old.receipt_ts is not None
+                and received < old.receipt_ts):
+            return ProvenanceMerge(False, old, None, 'older-receipt')
         return ProvenanceMerge(True, incoming, None, 'explicit-unknown')
     row = FIELD_CONTRACTS.get(field)
     if row is None and value is not None:
@@ -130,6 +141,10 @@ def commit_field(tok, field, decision, *, conflicts=None):
     # Token and retained observation must not share nested mutable values.
     setattr(tok, field, copy.deepcopy(prov.value))
     book[field] = copy.deepcopy(prov)
+    # a whole-value write from one response replaces any partial lineage
+    partial = getattr(tok, '_field_partial_lineage', None)
+    if partial:
+        partial.discard(field)
     tok._field_generation = max(getattr(tok, '_field_generation', 0),
                                 prov.generation)
     if decision.conflict is not None and conflicts is not None:
@@ -156,8 +171,21 @@ def write_fields(tok, values, *, source, received_at, provider_at=None,
     return accepted
 
 
+def _mark_partial(tok, field):
+    partial = getattr(tok, '_field_partial_lineage', None)
+    if partial is None:
+        partial = tok._field_partial_lineage = set()
+    partial.add(field)
+
+
 def write_union(tok, field, values, *, source, received_at, now=None):
-    """A retained member cannot acquire the receipt time of a later member."""
+    """A retained member cannot acquire the receipt time of a later member.
+
+    Cold review 2026-09-10 (F6): a union over an UNSTAMPED legacy set
+    used to pop the field's lineage, so the merged set read as unknown
+    forever. Now the merged set is stamped with the incoming receipt and
+    marked ``partial`` (retained members have no receipt of their own);
+    a later whole-value write clears the marker."""
     received = _stamp(received_at)
     if received is None:
         return False
@@ -166,14 +194,19 @@ def write_union(tok, field, values, *, source, received_at, now=None):
     merged = previous | incoming
     book = getattr(tok, '_field_provenance', {})
     old = book.get(field)
+    partial = False
     if previous - incoming:
         if old is None or not _same(old.value, previous) or old.receipt_ts is None:
-            setattr(tok, field, merged)
-            book.pop(field, None)
-            return True
-        received = min(old.receipt_ts, received)
-    return bool(write_fields(tok, {field: merged}, source=source,
-                             received_at=received, now=now))
+            partial = True
+        else:
+            received = min(old.receipt_ts, received)
+            partial = field in (getattr(tok, '_field_partial_lineage', None)
+                                or ())
+    accepted = bool(write_fields(tok, {field: merged}, source=source,
+                                 received_at=received, now=now))
+    if accepted and partial:
+        _mark_partial(tok, field)
+    return accepted
 
 
 def _plain(value):
@@ -201,6 +234,8 @@ def snapshot_fields(tok, fields=None, *, now=None):
             provider_ts=prov.provider_ts, receipt_ts=prov.receipt_ts,
             state=_state(field, prov, now).value, authority=prov.authority.value,
             generation=prov.generation)
+        if field in (getattr(tok, '_field_partial_lineage', None) or ()):
+            result[field]['lineage'] = 'partial'
     return result
 
 
@@ -239,6 +274,8 @@ def restore_fields(tok, rows, *, now=None):
                 _stamp(row.get('provider_ts')), receipt, FieldState.UNKNOWN,
                 MarketAuthority(row['authority']), generation)
             book[field] = replace(prov, state=_state(field, prov, now))
+            if row.get('lineage') == 'partial':
+                _mark_partial(tok, field)
         except (KeyError, TypeError, ValueError):
             continue
     tok._field_provenance = book

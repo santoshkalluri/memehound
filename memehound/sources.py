@@ -574,6 +574,22 @@ def _iso_ms(s) -> int:
         return 0
 
 
+# Cold review 2026-09-10 (F1): one dex label per venue at the source.
+# Gecko used to write the placeholder "gecko" as the DEX (it is a
+# provider, not a venue) and GMGN says "pump" where Dex says "pumpfun";
+# every such pair was recorded as an identity "conflict" on the mint.
+_DEX_ALIASES = {"pump": "pumpfun", "pump-fun": "pumpfun",
+                "pump.fun": "pumpfun", "pump_fun": "pumpfun",
+                "gecko": "", "geckoterminal": "", "dexscreener": ""}
+
+
+def normalize_dex(label) -> str:
+    """Canonical venue label: lower-cased, pump aliases folded to
+    "pumpfun", a provider name (not a venue) or nothing -> "" (unknown)."""
+    text = str(label or "").strip().lower()
+    return _DEX_ALIASES.get(text, text)
+
+
 def _gecko_pool_row(row) -> tuple[str, dict] | None:
     """One GeckoTerminal pool object -> (base mint, partial Token fields),
     or None for a malformed/SOL-base row. Shared by the list pages and
@@ -609,7 +625,9 @@ def _gecko_pool_row(row) -> tuple[str, dict] | None:
         "chg_h24": _maybe_f(chg.get("h24")),
         "pair_created_ms": _iso_ms(a.get("pool_created_at")),
         "pair_address": (a.get("address") or ""),
-        "dex": "gecko",
+        # the pool's own venue (relationships.dex), never a placeholder
+        "dex": normalize_dex(((rel.get("dex") or {}).get("data") or {})
+                             .get("id")),
     }
 
 
@@ -975,7 +993,7 @@ def _rank_fields(row: dict, source: str, interval: str = "") -> dict:
                          or row.get("pool_address")
                          or row.get("migrated_pool")
                          or ""),
-        "dex": row.get("exchange") or "",
+        "dex": normalize_dex(row.get("exchange")),
         "socials": int(bool(row.get("twitter_username") or row.get("twitter")
                             or row.get("telegram") or row.get("website"))),
         "websites": int(bool(row.get("website"))),
@@ -1384,7 +1402,7 @@ def _apply_info_fields(row: dict) -> dict:
         "pair_created_ms": int(created * 1000) if created else 0,
         "pair_address": (row.get("biggest_pool_address")
                          or pool.get("pool_address") or ""),
-        "dex": pool.get("exchange") or "",
+        "dex": normalize_dex(pool.get("exchange")),
         "socials": sum(bool(link.get(k)) for k in
                        ("twitter_username", "telegram", "discord")),
         "websites": int(bool(link.get("website"))),
@@ -1440,7 +1458,7 @@ def _apply_pool_fields(row: dict) -> dict:
         "pair_address": pool_addr,
         "liquidity_usd": _f(row.get("liquidity")),
         "price_usd": _f(row.get("price")),
-        "dex": row.get("exchange") or "",
+        "dex": normalize_dex(row.get("exchange")),
         "gmgn_pool_exchange": row.get("exchange") or "",
     }
 

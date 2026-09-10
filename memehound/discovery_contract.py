@@ -521,18 +521,53 @@ class ProvenanceMerge:
 
 
 # Live book run 2026-08-24: Fomo tracked Jupiter within ~1.1% on the
-# overlapping positions, so ~10x that agreement noise is a disagreement
-# worth retaining; anything under it is provider jitter, not a conflict.
-CONFLICT_MATERIAL_REL_DIFF = 0.10
+# overlapping positions, so 25% relative delta is a genuine two-story
+# disagreement, never jitter. Cold review 2026-09-10: this is the ONE
+# threshold — scanner's refused-observation writer aliases it (two
+# knobs, 10% here and 25% there, disagreed about what a conflict was).
+CONFLICT_MATERIAL_REL_DIFF = 0.25
+# Cold review 2026-09-10 (F1): a conflict is a disagreement about a
+# READING. Identity/text fields (two pools naming differently is the
+# pair authority's business; "pump" vs "pumpfun" vs a placeholder is a
+# label, not a value) and rolling-window fields (the m5/h1 windows and
+# every change percent differ between providers by construction — each
+# reads its own clock) never form one. Live, they flooded the 8-deep
+# per-mint ring (dex 551, chg_m5 507, buys_m5 420 of 5.7k ledger rows)
+# and evicted price/liquidity conflicts before the record froze.
+CONFLICT_EXCLUDED_FIELDS = frozenset({
+    "pair_address", "dex", "name", "symbol", "socials", "websites",
+    "boosts", "market_src", "top10_src", "tape_src", "gmgn_rug_src",
+    "gmgn_risk_src", "fomo_source", "gmgn_pool_exchange", "gmgn_launchpad",
+    "vol_m5", "buys_m5", "sells_m5", "chg_m5", "chg_m30",
+    "vol_h1", "buys_h1", "sells_h1", "chg_h1", "chg_h24",
+    # Cold re-attack 2026-09-10 (S4): the tape's rolling windows (whale /
+    # dolphin flow, large buyers, breadth, organic score) are each
+    # provider's own window too — never a two-story disagreement.
+    "tape_organic", "whale_buy", "whale_net_sol", "dolphin_net_sol",
+    "large_buyers", "flow_breadth",
+})
+# per-(mint, field) latest-conflict memory, beside the ring
+CONFLICT_FIELDS_PER_MINT = 16
+# Cold re-attack 2026-09-10 (S4): the material readings hold reserved
+# slots in that memory — a flood of conflicts on OTHER fields can evict
+# each other, never these; only a newer conflict on the SAME field
+# replaces one.
+CONFLICT_RESERVED_FIELDS = frozenset({
+    "price_usd", "liquidity_usd", "market_cap_usd", "fdv", "vol_h24",
+})
 
 
 def _materially_different(a, b) -> bool:
+    """A conflict is a disagreement about a numeric READING. Text, maps,
+    sets and lists (phase, inflow maps, smart-buyer sets...) never form
+    one (cold re-attack 2026-09-10, S4): two providers naming or listing
+    differently is not two stories about the coin."""
     if _finite(a) and _finite(b):
         if a == b:
             return False
         base = max(abs(a), abs(b))
         return bool(base) and abs(a - b) / base > CONFLICT_MATERIAL_REL_DIFF
-    return a != b
+    return False
 
 
 def _zero_like(value) -> bool:
@@ -587,16 +622,49 @@ def merge_provenance(field: str, incumbent: FieldProvenance | None,
     # this rule too, or provenance would fork from value at the gmgn-deep
     # top10 fallback (rpc "" lands at now, the fallback's receipt is the
     # earlier deep fetch).
-    if (incumbent is not None and incumbent.value is not None
-            and incumbent.value != ""
-            and incumbent.state is not FieldState.UNKNOWN
+    # Cold re-attack 2026-09-10 (S8): an explicit unknown (value None,
+    # written by a clear) KEEPS the receipt of the clear — "we asked at
+    # T and got nothing" is a reading about T — so a response received
+    # before the clear can no longer regress the slot to the value the
+    # clear just wiped (roundtrip 90@-10 -> unknown@-5 -> 80@-8 landed).
+    # A slot never written (incumbent None) still admits any receipt.
+    if (incumbent is not None and incumbent.value != ""
             and incumbent.receipt_ts is not None
             and challenger.receipt_ts is not None
             and challenger.receipt_ts < incumbent.receipt_ts):
         return refused("older-receipt")
+    # Cold review 2026-09-10 (F3): provider time never goes backwards
+    # either. When BOTH sides carry the provider's own stamp, a
+    # challenger whose provider time is older than the incumbent's is
+    # older data however late it arrived — live, a Fomo trending row
+    # (source_at -200 s) received after a ws tick (event_at -10 s)
+    # replaced it. An equal stamp (the same row again) still applies; a
+    # side without a provider stamp keeps the receipt rule above.
+    if (incumbent is not None and incumbent.value is not None
+            and incumbent.value != ""
+            and incumbent.state is not FieldState.UNKNOWN
+            and incumbent.provider_ts is not None
+            and challenger.provider_ts is not None
+            and challenger.provider_ts < incumbent.provider_ts):
+        return refused("older-provider")
+    # Cold re-attack 2026-09-10 (S5): when the incumbent carries NO
+    # provider stamp, its receipt is the latest moment its data can date
+    # from. A challenger the provider stamped BEFORE that receipt is
+    # provably older than what the slot already holds, however late it
+    # arrived (a trending row at source_at -200 s beat a ranked-list
+    # value received at -30 s). Stamped at/after the receipt: applies.
+    if (incumbent is not None and incumbent.value is not None
+            and incumbent.value != ""
+            and incumbent.state is not FieldState.UNKNOWN
+            and incumbent.provider_ts is None
+            and incumbent.receipt_ts is not None
+            and challenger.provider_ts is not None
+            and challenger.provider_ts < incumbent.receipt_ts):
+        return refused("older-provider")
     conflict = None
     if (incumbent is not None and incumbent.state is FieldState.FRESH
             and challenger.state is FieldState.FRESH
+            and field not in CONFLICT_EXCLUDED_FIELDS
             and incumbent.provider != challenger.provider
             and _materially_different(incumbent.value, challenger.value)):
         conflict = FieldConflict(field=field, incumbent=incumbent,
@@ -616,22 +684,54 @@ class ConflictRing:
     ``per_mint`` conflicts survive per mint and at most ``max_mints``
     mints are tracked, oldest-tracked evicted first."""
 
-    def __init__(self, per_mint: int = 8, max_mints: int = 512):
+    def __init__(self, per_mint: int = 8, max_mints: int = 512,
+                 fields_per_mint: int = CONFLICT_FIELDS_PER_MINT):
         self._per_mint = max(1, int(per_mint))
         self._max_mints = max(1, int(max_mints))
+        self._fields_per_mint = max(1, int(fields_per_mint))
         self._rings: dict[str, deque] = {}
+        # Cold review 2026-09-10 (F1): the ring alone let 8 conflicts on
+        # OTHER fields evict a price conflict before the record froze.
+        # Beside it, the latest conflict per (mint, field) is kept —
+        # bounded at fields_per_mint, oldest-noted field evicted first —
+        # so one field's disagreement can only be replaced by a newer
+        # disagreement on the SAME field.
+        self._latest: dict[str, dict[str, FieldConflict]] = {}
 
     def note(self, mint: str, conflict: FieldConflict) -> None:
         mint = str(mint)
         ring = self._rings.get(mint)
         if ring is None:
             while len(self._rings) >= self._max_mints:
-                self._rings.pop(next(iter(self._rings)))
+                evicted = next(iter(self._rings))
+                self._rings.pop(evicted)
+                self._latest.pop(evicted, None)
             ring = self._rings[mint] = deque(maxlen=self._per_mint)
+            self._latest[mint] = {}
         ring.append(conflict)
+        latest = self._latest[mint]
+        latest.pop(conflict.field, None)
+        while len(latest) >= self._fields_per_mint:
+            # S4: reserved (material) fields are never evicted by
+            # another field's conflict; oldest-noted of the rest goes
+            evictable = [f for f in latest if f not in CONFLICT_RESERVED_FIELDS]
+            if not evictable:
+                break
+            oldest = min(evictable, key=lambda f: latest[f].noted_at)
+            latest.pop(oldest)
+        latest[conflict.field] = conflict
 
     def conflicts(self, mint: str) -> tuple:
-        return tuple(self._rings.get(str(mint)) or ())
+        mint = str(mint)
+        ring = self._rings.get(mint)
+        if not ring:
+            return ()
+        held = list(ring)
+        seen = {id(c) for c in held}
+        held.extend(c for c in self._latest.get(mint, {}).values()
+                    if id(c) not in seen)
+        held.sort(key=lambda c: c.noted_at)
+        return tuple(held)
 
 
 class ConflictLedger:
@@ -648,6 +748,7 @@ class ConflictLedger:
         self._max_bytes = max(1, int(max_bytes))
         self.rotations = max(1, int(rotations))
         self._size: int | None = None    # measured lazily on first append
+        self.last_line_bytes = 0
 
     def _rotate(self) -> None:
         for n in range(self.rotations, 0, -1):
@@ -676,4 +777,5 @@ class ConflictLedger:
         with open(self._path, "ab") as fh:
             fh.write(line)
         self._size += len(line)
+        self.last_line_bytes = len(line)
         return True

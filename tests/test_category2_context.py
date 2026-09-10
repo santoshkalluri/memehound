@@ -88,7 +88,8 @@ def test_prepared_record_freezes_all_sections_and_nested_values(cfg):
     saved = json.loads((Path(cfg.data_dir) / 'evidence-shadow.jsonl').read_text())
     assert saved['market']['price_usd'] == 10
     assert saved['market']['sources'] == ['original']
-    assert saved['market']['fomo']['price_usd'] == 10
+    # cold review 2026-09-10 (F2): each fomo value rides with its own lineage
+    assert saved['market']['fomo']['price_usd']['value'] == 10
     assert saved['security']['rug_score'] == 5
     assert saved['security']['rug_risks'] == ['original']
     assert saved['flow']['whale_net_sol'] == 1

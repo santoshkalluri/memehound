@@ -15,6 +15,8 @@ from .audit import NullAudit, radar_gate, score_reasons, token_snapshot
 from .discovery_contract import (
     PAIR_MARKET_FIELDS,
     SUPPORTING_COMMON_FIELDS,
+    CONFLICT_EXCLUDED_FIELDS,
+    CONFLICT_MATERIAL_REL_DIFF,
     ConflictLedger,
     ConflictRing,
     FieldConflict,
@@ -309,10 +311,11 @@ def merge_pair_fields(tok: Token, fields: dict,
 
 # ---- refusal-conflict retention (Phase A ConflictRing's production
 # writer). A refusal is only a CONFLICT when two CURRENT readings
-# disagree materially: 25% relative delta — live agreement noise between
-# providers on the same pool ran ~1% (fomo-vs-jupiter book check
-# 2026-08-24), so 25% is a genuine two-story disagreement, never jitter.
-CONFLICT_MATERIAL_REL_DELTA = 0.25
+# disagree materially: the ONE threshold lives in discovery_contract
+# (cold review 2026-09-10: two knobs disagreed) — 25% relative delta,
+# live agreement noise between providers on the same pool ran ~1%
+# (fomo-vs-jupiter book check 2026-08-24).
+CONFLICT_MATERIAL_REL_DELTA = CONFLICT_MATERIAL_REL_DIFF
 # both sides must be CURRENT for the loser to matter: same window the
 # fomo attach treats as fresh (category2.fomo_freshness_s default) —
 # beyond it the refused side is old data, not a live disagreement
@@ -324,8 +327,9 @@ _CONFLICT_REFUSALS = frozenset({"rejected-pair-downgrade",
                                 "untrusted-pair-source",
                                 "evidence-only-source"})
 # identity is not a reading: two pools NAMING differently is the pair
-# authority's business, never a value disagreement
-_CONFLICT_IDENTITY_FIELDS = ("pair_address", "dex")
+# authority's business, never a value disagreement — the shared set
+# (identity/text + rolling-window jitter) lives in discovery_contract
+_CONFLICT_IDENTITY_FIELDS = CONFLICT_EXCLUDED_FIELDS
 
 
 class ConflictSink:
@@ -387,9 +391,12 @@ def _note_refused_market_conflicts(sink: ConflictSink, tok: Token,
         if abs(incumbent_value - challenger_value) / base \
                 <= CONFLICT_MATERIAL_REL_DELTA:
             continue
+        # diagnosis only (S6): this row was refused upstream and is never
+        # written, so its dry-run refusals must not count in health
         decision = prepare_field(tok, field, challenger_value,
             source=obs.source, received_at=received_at,
-            provider_at=obs.provider_at, authority=obs.authority, now=now)
+            provider_at=obs.provider_at, authority=obs.authority, now=now,
+            count=False)
         if decision.conflict is not None:
             sink.note(tok.mint, decision.conflict)
 
@@ -683,6 +690,10 @@ class Scanner:
         self.ag_ack = None                 # app wires AgNominator.ack
         self.foreign_births = None         # app wires feed.drain_foreign
         self.recovered_nominations = None  # app wires gap-recovery drain
+        self.recovered_ack = None          # P5: spill ack after a durable
+                                           # inbox flush (app wires)
+        self.drained_while_locked_total = 0  # P3: drains run under a
+                                           # persistence lock (memory)
         self.held_check = None             # app wires: "does the Trader
                                            # actually hold this mint?"
         # category 1E: the fairness selector sits ABOVE this inbox and
@@ -800,6 +811,7 @@ class Scanner:
             getattr(cfg, "data_dir", "data"), DISCOVERY_CLAIMS_FILE)
         self._claims_dirty = False
         self._staged_claims: dict[str, dict] | None = None
+        self.inbox_persist_failures = 0    # K1: failed inbox writes (rows kept)
         if self.inbox_enabled:
             work_limit = min(DISCOVERY_CLAIM_MAX, max(1, int(
                 getattr(dcfg, "work_limit", DISCOVERY_CLAIM_MAX)
@@ -814,6 +826,29 @@ class Scanner:
                     getattr(dcfg, "retry_cap_s", 300.0) or 300.0),
                 receipt_clock=time.time,
             )
+            boot_health = self.discovery_work.health(now=time.time())
+            quarantined = boot_health.get("quarantined")
+            rejected = int(boot_health.get("rows_rejected_at_load") or 0)
+            if rejected:
+                # P8 (2026-09-10): rows the validator refused were set
+                # aside beside the file — counted, named, never silent
+                sample = sorted(self._rejected_sample(
+                    boot_health.get("rejected_rows_file")))[:5]
+                self.audit.write(
+                    "radar", "discovery-inbox", decision="set-aside",
+                    reason="rows-rejected-at-load",
+                    evidence={"count": rejected,
+                              "file": boot_health.get("rejected_rows_file"),
+                              "sample_mints": sample})
+            if quarantined:
+                # K3 (2026-09-10): the store moved a corrupt file aside
+                # and rebuilt itself from the rows it could still read
+                self.audit.write(
+                    "radar", "discovery-inbox", decision="quarantine",
+                    reason="corrupt-inbox-file",
+                    evidence={"file": quarantined,
+                              "salvaged_rows":
+                                  self.discovery_work.pending_count})
             if self.second_resolver_enabled:
                 self.discovery_work.arm_second_resolver_policy()
             for work in self.discovery_work.snapshot().values():
@@ -984,6 +1019,19 @@ class Scanner:
             else:
                 self._claims_by_source.pop(source, None)
 
+    def _rejected_sample(self, name) -> list[str]:
+        """Mints named in the P8 sidecar (best effort, for the audit row)."""
+        if not name:
+            return []
+        try:
+            with open(os.path.join(os.path.dirname(
+                    str(self.discovery_work.path)), str(name)),
+                    encoding="utf-8") as fh:
+                rows = json.load(fh).get("rows") or {}
+            return [str(m) for m in rows][:5]
+        except (OSError, ValueError, AttributeError):
+            return []
+
     def _sync_discovery_work(self) -> None:
         try:
             self.discovery_work.sync()
@@ -1107,8 +1155,24 @@ class Scanner:
         try:
             results = self.discovery_work.nominate_many(
                 nominations, parked_mints=parked_mints)
-        except (OSError, DiscoveryWorkLoadError):
-            return          # memory retained + dirty; the store retries
+        except (OSError, DiscoveryWorkLoadError) as error:
+            # K1 (2026-09-10): the store holds the batch in memory (dirty)
+            # and rewrites it with the next durable mutation; the fault
+            # is never silent — one row per coin says what is held at
+            # risk (the RAM-only producers behind launch-recheck / x-first
+            # / births / backfill cannot be re-asked after a crash), and
+            # nobody is acked while the store is mutation-locked
+            self.inbox_persist_failures += 1
+            detail = f"{type(error).__name__}: {error}"[:200]
+            for mint, row in sorted(staged.items()):
+                self.audit.write(
+                    "radar", "discovery-claim", mint=mint,
+                    decision="retain", reason="inbox-persist-failed",
+                    evidence={"sources": sorted(row["sources"]),
+                              "parked": bool(row["parked"]),
+                              "error": detail,
+                              "failures": self.inbox_persist_failures})
+            return
         rejected = [nomination for nomination, result
                     in zip(nominations, results)
                     if result is NominationResult.REJECTED]
@@ -2111,7 +2175,7 @@ class Scanner:
         acked: AG keeps its disk cursor before the batch, KOL keeps the
         wave in its snapshot, and a fresh producer replays the work once
         (bounded by their own age guards)."""
-        for ack in (self.x_wave_ack, self.ag_ack):
+        for ack in (self.x_wave_ack, self.ag_ack, self.recovered_ack):
             if ack is None:
                 continue
             try:
@@ -2140,7 +2204,14 @@ class Scanner:
         if "event-drains" in due:
             self._source_schedule.note_attempt("event-drains", monotonic_now)
             drained_ok = False
-            if not locked:
+            # P3 (2026-09-10): a PERSISTENCE lock (dirty / failed write)
+            # no longer skips the drain — the store retains every row in
+            # memory (K1), audits each coin, and rewrites all of them on
+            # the first good write; skipping left the producers' bounded
+            # RAM buffers to overflow in silence. A LOAD lock is different:
+            # the store refuses everything, so the producers keep their
+            # copies (back-pressure; their overflow is audited per coin).
+            if not self.discovery_work.load_locked:
                 available = (self.discovery_work.max_items
                              - self.discovery_work.pending_count)
                 if available >= min(EVENT_DRAIN_RESERVATION,
@@ -2148,6 +2219,8 @@ class Scanner:
                     # Ownership transfers are durable before any provider
                     # coroutine reaches its first await; a full inbox
                     # leaves the callbacks unconsumed for a later drain.
+                    if locked:
+                        self.drained_while_locked_total += 1
                     drained_ok = self._drain_event_sources(found, wall_now)
             if drained_ok:
                 self._source_schedule.note_success(

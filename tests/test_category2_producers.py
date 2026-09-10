@@ -608,12 +608,25 @@ def test_conflict_recorded_through_real_fomo_attach(cfg, monkeypatch):
     # row equals the incumbent on every field except price (2.0 vs 1.0):
     # exactly one material fresh-fresh disagreement. Received AFTER the
     # dex row: since round 2 (2026-09-09) an older receipt is refused as
-    # "older-receipt", never recorded as a conflict
+    # "older-receipt", never recorded as a conflict. Cold re-attack
+    # 2026-09-10 (S5): a row the provider STAMPED before the dex receipt
+    # is older data too ("older-provider"), so a first row at source_at
+    # -30 records nothing; the disagreement is a row stamped after it
+    from memehound.fomo_discovery import FomoDiscoveryStore
+    store = FomoDiscoveryStore(fomo.store_path(cfg))   # one live collector
+    attacher = fomo.make_attacher(cfg, scanner)
+    stale = fomo.ranked_row(fomo.MINT_TRACKED, price=2.0, mcap="400000",
+                            liq="50000", vol5m=5_000, chg5m=0.03)
+    fomo.ingest(cfg, "trending", [stale], source_at=now - 30,
+                received_at=now - 3, store=store)
+    attacher.attach_cycle(now=now - 2.5)
+    assert tok.fomo_price_usd == 2.0    # the evidence still attached
+    assert scanner.conflict_ring.conflicts(fomo.MINT_TRACKED) == ()
     row = fomo.ranked_row(fomo.MINT_TRACKED, price=2.0, mcap="400000",
                           liq="50000", vol5m=5_000, chg5m=0.03)
-    fomo.ingest(cfg, "trending", [row], source_at=now - 30,
-                received_at=now - 2)
-    attacher = fomo.make_attacher(cfg, scanner)
+    fomo.ingest(cfg, "trending", [row], source_at=now - 4,
+                received_at=now - 2, store=store)
+    store.close()
 
     attacher.attach_cycle(now=now)
 

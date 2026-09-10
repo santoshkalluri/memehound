@@ -46,8 +46,11 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
+import math
 import os
 import time
+from collections import deque
 from dataclasses import dataclass
 
 from .discovery_contract import ConflictLedger
@@ -118,6 +121,9 @@ _FOMO_STAMPS = (
     ("liquidity_usd", "fomo_liquidity_usd"),
     ("block_number", "fomo_block_number"),
 )
+# the fomo values that carry their own per-field lineage in the block
+_FOMO_VALUE_FIELDS = frozenset({"fomo_price_usd", "fomo_market_cap_usd",
+                                "fomo_liquidity_usd"})
 
 _SNAPSHOT_FIELDS = tuple(dict.fromkeys(
     _MARKET_FIELDS + _SECURITY_FIELDS + _FLOW_FIELDS
@@ -141,6 +147,32 @@ def _num(value) -> float:
         return float(value or 0.0)
     except (TypeError, ValueError, OverflowError):
         return 0.0
+
+
+# Cold review 2026-09-10 (F5): retention was rate-dependent and
+# un-floored — 13 x 4 MB gave 30.6 min at 27 KB/s but 18 min at 47 KB/s,
+# and the knob admitted 1. The rotations knob is floored at 4, and
+# evidence_shadow_min_minutes (default 20) raises the EFFECTIVE rotations
+# when the measured write rate would keep less than that, bounded at 48
+# (49 x 4 MB = 196 MB worst case). Health publishes oldest_record_age_s
+# so the kept window is a number, not an estimate.
+MIN_SHADOW_ROTATIONS = 4
+MAX_SHADOW_ROTATIONS = 48
+DEFAULT_SHADOW_MIN_MINUTES = 20.0
+# the boot-average rate needs this much history before health shows it
+RATE_WARMUP_S = 60.0
+# Cold re-attack 2026-09-10 (S3): the boot average lagged a rate spike
+# (2.2x after an hour kept 14.4 min of a 20-min floor). The adjuster now
+# takes the LARGEST of three needs: the bytes actually written in the
+# last retention window (+ one cycle of slack — exact, no extrapolation,
+# so a restart burst is covered from its first cycle without
+# provisioning the maximum), a recent-window rate, and the boot average.
+# Both rate projections wait for RATE_PROJECTION_MIN_SPAN_S of history so
+# one lumpy first cycle cannot over-provision disk forever (rotations
+# never lower).
+RATE_RECENT_WINDOW_S = 600.0
+RATE_PROJECTION_MIN_SPAN_S = 300.0
+RATE_SAMPLE_CAP = 4096
 
 
 class EvidenceShadow:
@@ -167,11 +199,28 @@ class EvidenceShadow:
         rotations = int(
             getattr(c2cfg, "evidence_shadow_rotations",
                     DEFAULT_SHADOW_ROTATIONS) or DEFAULT_SHADOW_ROTATIONS)
+        self.configured_rotations = rotations
+        # S3: the floor knob is validated here too (config.load rejects
+        # it, a hand-built cfg does not): anything below one minute or
+        # non-finite falls back to the default instead of disabling
+        min_minutes = getattr(c2cfg, "evidence_shadow_min_minutes",
+                              DEFAULT_SHADOW_MIN_MINUTES)
+        if (isinstance(min_minutes, bool)
+                or not isinstance(min_minutes, (int, float))
+                or not math.isfinite(min_minutes) or min_minutes < 1):
+            min_minutes = DEFAULT_SHADOW_MIN_MINUTES
+        self.retention_min_s = 60.0 * float(min_minutes)
+        # (monotonic time, cumulative artifact bytes) per assembled cycle
+        self._rate_samples: deque = deque(maxlen=RATE_SAMPLE_CAP)
         data_dir = getattr(cfg, "data_dir", "data")
         self._artifact_path = os.path.join(data_dir, EVIDENCE_SHADOW_FILE)
-        self.ledger = ConflictLedger(self._artifact_path,
-                                     max_bytes=max_bytes,
-                                     rotations=rotations)
+        self.ledger = ConflictLedger(
+            self._artifact_path, max_bytes=max_bytes,
+            rotations=min(MAX_SHADOW_ROTATIONS,
+                          max(MIN_SHADOW_ROTATIONS, rotations)))
+        self.artifact_bytes_written = 0
+        self.rate_started_at = time.time()
+        self._oldest_first_at: dict[int, float | None] = {}   # inode ->
         self._err = err_fn or (
             lambda exc: f"{type(exc).__name__}: {exc}"[:200])
         # the runtime's shadow loop sleeps on this; enqueue() sets it so
@@ -298,6 +347,7 @@ class EvidenceShadow:
         # latest-per-mint memory stays bounded by the token registry
         for mint in [m for m in self.latest if m not in tokens]:
             del self.latest[mint]
+        self._adjust_retention(now)
         self.cycles_assembled += 1
         self.last_cycle_ms = round(
             (time.monotonic() - started) * 1000.0, 3)
@@ -324,6 +374,8 @@ class EvidenceShadow:
         try:
             if not self.ledger.append(row):
                 self.artifact_refused += 1  # one record larger than the cap
+            else:
+                self.artifact_bytes_written += self.ledger.last_line_bytes
         except Exception as exc:
             # a squatted/corrupt/unwritable artifact path is testimony,
             # never an exception into the runtime loop
@@ -365,10 +417,50 @@ class EvidenceShadow:
             if not seen_at and not pair_seen:
                 missing.append("receipt:market")
 
+        # Cold review 2026-09-10 (F2): the block used to pair every
+        # fomo_* value with the LAST row's source/received_at/source_at
+        # while market_cap_usd/liquidity_usd came from an older trending
+        # row. Now each value carries its OWN lineage (provider, receipt,
+        # provider time, state) read from the field book; the block-level
+        # source/generation/received_at/source_at/block_number describe
+        # the latest attach only, never a value.
+        lineage = (age_snapshot(context['provenance'], now=now) if frozen
+                   else snapshot_fields(tok, now=now))
         fomo = {}
         for short, attr in _FOMO_STAMPS:
             value = get(attr)
-            if value is not None:
+            if value is None:
+                continue
+            if attr in _FOMO_VALUE_FIELDS:
+                row = lineage.get(attr) or {}
+                own = row if row.get("value") == value else {}
+                fomo[short] = {"value": value,
+                               "source": own.get("provider"),
+                               "received_at": own.get("receipt_ts"),
+                               "source_at": own.get("provider_ts"),
+                               "state": own.get("state", "unknown")}
+            elif attr == "fomo_block_number":
+                # Cold re-attack 2026-09-10 (S7): the token keeps the
+                # block of the LAST ws row; only ws rows write it, so it
+                # rode beside every later trending/ranked attach. It is
+                # per-row: the block-level stamp names it only when the
+                # latest attach wrote it (same receipt), and it pairs
+                # with the price that ws row carried.
+                block_row = lineage.get(attr) or {}
+                if block_row.get("value") != value:
+                    continue
+                block_receipt = block_row.get("receipt_ts")
+                if block_receipt is None:
+                    continue
+                price_row = fomo.get("price_usd")
+                if (price_row is not None
+                        and price_row.get("received_at") == block_receipt
+                        and price_row.get("source_at")
+                        == block_row.get("provider_ts")):
+                    price_row["block_number"] = value
+                if block_receipt == get("fomo_received_at"):
+                    fomo[short] = value
+            else:
                 fomo[short] = value
         if fomo:
             market["fomo"] = fomo
@@ -453,8 +545,7 @@ class EvidenceShadow:
             rank=int(rank),
             reasons=tuple(str(reason) for reason in (reasons or ())),
             generation=int(generation),
-            provenance=(age_snapshot(context['provenance'], now=now) if frozen
-                        else snapshot_fields(tok, now=now)),
+            provenance=lineage,
         )
 
     # ------------------------------------------------------------- health
@@ -474,7 +565,97 @@ class EvidenceShadow:
     def _artifact_bytes(self) -> int:
         return sum(self._artifact_files())
 
+    def artifact_rate_bps(self, now: float) -> float | None:
+        """Measured artifact write rate since boot; None inside warm-up."""
+        elapsed = now - self.rate_started_at
+        if elapsed < RATE_WARMUP_S or self.artifact_bytes_written <= 0:
+            return None
+        return self.artifact_bytes_written / elapsed
+
+    def artifact_rate_recent_bps(self, now: float) -> float | None:
+        """Write rate over the last RATE_RECENT_WINDOW_S of samples; None
+        until RATE_PROJECTION_MIN_SPAN_S of history sits in the window."""
+        window_start = now - RATE_RECENT_WINDOW_S
+        anchor = (self.rate_started_at, 0)
+        for stamp, total in self._rate_samples:
+            if stamp >= window_start:
+                break
+            anchor = (stamp, total)
+        span = now - anchor[0]
+        if span < RATE_PROJECTION_MIN_SPAN_S:
+            return None
+        return max(0, self.artifact_bytes_written - anchor[1]) / span
+
+    def _bytes_in_retention_window(self, now: float) -> int:
+        """Bytes written inside the last retention_min_s, plus the last
+        cycle's bytes: a file can fill (and drop the oldest) any time
+        before the next adjustment."""
+        window_start = now - self.retention_min_s
+        anchor = (self.rate_started_at, 0)
+        for stamp, total in self._rate_samples:
+            if stamp >= window_start:
+                break
+            anchor = (stamp, total)
+        if anchor[0] < self.rate_started_at:
+            anchor = (self.rate_started_at, 0)
+        in_window = max(0, self.artifact_bytes_written - anchor[1])
+        last = self._rate_samples[-1][1] if self._rate_samples else 0
+        last_cycle = max(0, self.artifact_bytes_written - last)
+        return in_window + last_cycle
+
+    def _adjust_retention(self, now: float) -> None:
+        """Raise the effective rotations so the kept window is at least
+        retention_min_s; never lowers, capped. Retained bytes are modelled
+        at their worst (rotations x max_bytes, right after a rotation)."""
+        if self.retention_min_s <= 0:
+            return
+        needed = self._bytes_in_retention_window(now)
+        for rate in (self.artifact_rate_recent_bps(now),
+                     self.artifact_rate_bps(now)
+                     if now - self.rate_started_at >= RATE_PROJECTION_MIN_SPAN_S
+                     else None):
+            if rate is not None:
+                needed = max(needed, rate * self.retention_min_s)
+        self._rate_samples.append((now, self.artifact_bytes_written))
+        files_needed = math.ceil(needed / float(self.ledger._max_bytes))
+        wanted = min(MAX_SHADOW_ROTATIONS, max(0, files_needed))
+        if wanted > self.ledger.rotations:
+            self.ledger.rotations = wanted
+
+    def oldest_record_age_s(self, now: float) -> float | None:
+        """Age of the first record in the oldest generation on disk. The
+        first line of a generation never changes once written, so it is
+        read once per inode and cached; bounded by the file count."""
+        for suffix in reversed(self._artifact_suffixes()):
+            path = self._artifact_path + suffix
+            try:
+                inode = os.stat(path).st_ino
+            except OSError:
+                continue
+            if inode not in self._oldest_first_at:
+                self._oldest_first_at[inode] = self._first_assembled_at(path)
+            first = self._oldest_first_at[inode]
+            if first is None:
+                continue
+            for stale in [i for i in self._oldest_first_at if i != inode]:
+                del self._oldest_first_at[stale]
+            return max(0.0, now - first)
+        return None
+
+    @staticmethod
+    def _first_assembled_at(path) -> float | None:
+        try:
+            with open(path, "rb") as fh:
+                line = fh.readline(65_536)
+            row = json.loads(line)
+            stamp = row.get("assembled_at")
+        except (OSError, ValueError, AttributeError):
+            return None
+        return (float(stamp) if isinstance(stamp, (int, float))
+                and not isinstance(stamp, bool) else None)
+
     def health_fragment(self, *, now: float | None = None) -> dict:
+        now = time.time() if now is None else float(now)
         return {
             "cycles_enqueued": self.cycles_enqueued,
             "cycles_assembled": self.cycles_assembled,
@@ -493,6 +674,12 @@ class EvidenceShadow:
             "artifact_bytes": self._artifact_bytes(),
             "artifact_files": len(self._artifact_files()),
             "artifact_rotations": self.ledger.rotations,
+            "configured_rotations": self.configured_rotations,
+            "effective_rotations": self.ledger.rotations,
+            "retention_floor_min": self.retention_min_s / 60.0,
+            "artifact_rate_bps": self.artifact_rate_bps(now),
+            "artifact_rate_recent_bps": self.artifact_rate_recent_bps(now),
+            "oldest_record_age_s": self.oldest_record_age_s(now),
             "artifact_refused": self.artifact_refused,
             "artifact_errors": self.artifact_errors,
             "latest_mints": len(self.latest),
@@ -507,7 +694,10 @@ class EvidenceShadow:
 
 __all__ = [
     "DEFAULT_SHADOW_MAX_BYTES",
+    "DEFAULT_SHADOW_MIN_MINUTES",
     "DEFAULT_SHADOW_ROTATIONS",
+    "MAX_SHADOW_ROTATIONS",
+    "MIN_SHADOW_ROTATIONS",
     "EVIDENCE_SHADOW_FILE",
     "EvidenceShadow",
 ]

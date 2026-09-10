@@ -364,7 +364,7 @@ def test_flooded_artifact_stays_under_cap_plus_one_rotation(
         cfg, monkeypatch):
     # Full per-field lineage makes each record larger than the old 8KB fixture.
     cap = 64_000
-    # rotations=1 pins the original single-generation law; the round-2
+    # rotations=1 is floored to 4 (cold review 2026-09-10 F5); the round-2
     # N-rotation retention has its own test in test_category2_round2_repairs
     scanner, runtime = rigged(cfg, monkeypatch, max_bytes=cap, rotations=1)
     run(scanner.scan())
@@ -382,7 +382,17 @@ def test_flooded_artifact_stays_under_cap_plus_one_rotation(
     path = artifact_path(cfg)
     assert os.path.getsize(path) <= cap
     assert os.path.getsize(path + ".1") <= cap
-    assert not os.path.exists(path + ".2")      # one generation at rotations=1
+    assert os.path.exists(path + ".4")          # the floor keeps four
+    # a flood is a high write rate: the retention floor raises the
+    # EFFECTIVE rotations from its first cycle (cold re-attack 2026-09-10,
+    # S3; the 60 s warm-up used to hide this), bounded at 48 — disk stays
+    # under (48+1) x cap by law, and no file beyond the effective count
+    from memehound.evidence_shadow import MAX_SHADOW_ROTATIONS
+    effective = shadow.ledger.rotations
+    assert 4 <= effective <= MAX_SHADOW_ROTATIONS
+    assert not os.path.exists(f"{path}.{effective + 1}")
+    assert shadow.health_fragment()["effective_rotations"] == effective
+    assert shadow._artifact_bytes() <= (MAX_SHADOW_ROTATIONS + 1) * cap
     rows = artifact_rows(cfg)
     generations = [row["generation"] for row in rows
                    if row["mint"] == MINTS[0]]
@@ -563,7 +573,11 @@ def test_fomo_stamps_ride_and_absent_stamps_are_counted_debt(
     assert fomo["source"] == "fomo:ws"
     assert fomo["generation"] == 3
     assert fomo["received_at"] == now - 5.0
-    assert fomo["price_usd"] == 9.99
+    # cold review 2026-09-10 (F2): a value rides with its OWN lineage; set
+    # straight on the token it has none, and none is invented
+    assert fomo["price_usd"]["value"] == 9.99
+    assert fomo["price_usd"]["received_at"] is None
+    assert fomo["price_usd"]["state"] == "unknown"
     assert "source_at" not in fomo          # never fabricated
     assert "provider_ts:fomo" in record.freshness["stamps_missing"]
 

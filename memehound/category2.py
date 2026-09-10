@@ -246,6 +246,13 @@ class Category2Runtime:
         self.class_last_run_at = {klass: None for klass in PRODUCER_CLASSES}
         self.class_last_produced_at = {
             klass: None for klass in PRODUCER_CLASSES}
+        # cold review 2026-09-10 (F4): the scan seam (class 3, candidate)
+        # has no producer, so it gets its own row — when the scan last
+        # submitted to it and when the slow lane last served an item
+        self.seam_submitted = 0
+        self.seam_served = 0
+        self.seam_last_submitted_at: float | None = None
+        self.seam_last_served_at: float | None = None
         self.class_idle_alert_s = max(1.0, float(
             getattr(c2cfg, "class_idle_alert_s", DEFAULT_CLASS_IDLE_ALERT_S)
             or DEFAULT_CLASS_IDLE_ALERT_S))
@@ -323,8 +330,13 @@ class Category2Runtime:
         mint = str(mint or "")
         if not mint:
             return "ignored"
-        return self.queue.submit(mint, self._true_class(mint, klass),
-                                 receipt=receipt, now=now)
+        outcome = self.queue.submit(mint, self._true_class(mint, klass),
+                                    receipt=receipt, now=now)
+        if klass == CLASS_CANDIDATE:
+            self.seam_submitted += 1
+            self.seam_last_submitted_at = (time.time() if now is None
+                                           else float(now))
+        return outcome
 
     def shadow_enqueue(self, entries) -> str:
         """Scan-seam entry for the 2G shadow: bounded (one batch store +
@@ -552,6 +564,9 @@ class Category2Runtime:
             return False
         self.enrich_ok += 1
         self.served += 1
+        if item.klass == CLASS_CANDIDATE:
+            self.seam_served += 1
+            self.seam_last_served_at = time.time()
         return True
 
     async def _cycle(self) -> int:
@@ -744,6 +759,20 @@ class Category2Runtime:
             anchor = last_prod if last_prod is not None else self.started_at
             if armed and wall - anchor > self.class_idle_alert_s:
                 starved.append(name)
+        # the scan seam's row (F4): not a producer, never "starved" —
+        # a quiet seam is the scan's business, its ages show it
+        submitted_at, served_at = (self.seam_last_submitted_at,
+                                   self.seam_last_served_at)
+        classes[CLASS_NAMES[CLASS_CANDIDATE]] = {
+            "armed": bool(getattr(getattr(self.cfg, "category2", None),
+                                  "enrichment_offloaded", False)),
+            "submitted": self.seam_submitted,
+            "served": self.seam_served,
+            "last_submitted_age_s": (None if submitted_at is None
+                                     else max(0.0, wall - submitted_at)),
+            "last_served_age_s": (None if served_at is None
+                                  else max(0.0, wall - served_at)),
+        }
         return classes, starved
 
     def health_payload(self, *, now: float | None = None) -> dict:

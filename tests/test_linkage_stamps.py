@@ -203,7 +203,7 @@ def test_top10_provenance_both_ways_with_identical_value_semantics(
     tok = Token(mint="M2")
     run(enricher.enrich(tok))
     assert tok.top10_pct == round(0.4237 * 100, 2) == 42.37
-    assert tok.top10_src == "gmgn-deep"
+    assert tok.top10_src == "gmgn-deep-fallback"   # labelled (cold review F7)
 
     # neither — the value stays unknown and the provenance stays empty:
     # a stamp without its value would be an invented reading

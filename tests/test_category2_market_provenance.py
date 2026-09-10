@@ -181,7 +181,7 @@ def test_boost_max_and_signal_union_keep_received_time(monkeypatch):
     assert tok._field_provenance['gmgn_signal_types'].receipt_ts == T-10
 
 
-def test_scanner_union_keeps_legacy_contribution_unknown(monkeypatch):
+def test_scanner_union_marks_legacy_contribution_partial(monkeypatch):
     from memehound.field_provenance import snapshot_fields
     tok = Token('MINT')
     tok.gmgn_signal_types = {'old'}
@@ -194,8 +194,11 @@ def test_scanner_union_keeps_legacy_contribution_unknown(monkeypatch):
     scanner._evaluate_discovery((PairObservation(tok.mint, frozenset({'gmgn-flow'}),
         {'gmgn_signal_types': {'new'}}, 'gmgn', received_at=T),))
     assert tok.gmgn_signal_types == {'old', 'new'}
+    # cold review 2026-09-10 (F6): stamped with the incoming receipt and
+    # marked partial (the legacy member has no receipt of its own)
     field = snapshot_fields(tok, ['gmgn_signal_types'], now=T)['gmgn_signal_types']
-    assert field['state'] == 'unknown' and field['receipt_ts'] is None
+    assert field['receipt_ts'] == T and field['state'] != 'unknown'
+    assert field['lineage'] == 'partial'
 
 
 @pytest.mark.parametrize('stamp', [None, float('nan'), 'bad', True])

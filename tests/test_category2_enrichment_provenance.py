@@ -226,7 +226,12 @@ def test_gmgn_union_retains_old_member_age_or_remains_unknown():
     legacy = Token(mint="LEGACY", gmgn_signal_types={6})
     safety._apply_gmgn_deep(legacy, {"gmgn_signal_types": {7}}, 10_000, 10_000)
     assert legacy.gmgn_signal_types == {6, 7}
-    assert "gmgn_signal_types" not in getattr(legacy, "_field_provenance", {})
+    # cold review 2026-09-10 (F6): the merged set over an unstamped legacy
+    # member is stamped with the incoming receipt and marked partial,
+    # never popped to unknown
+    assert legacy._field_provenance["gmgn_signal_types"].receipt_ts == 10_000
+    row = snapshot_fields(legacy, ["gmgn_signal_types"], now=10_000)
+    assert row["gmgn_signal_types"]["lineage"] == "partial"
 
 
 def test_smart_buyer_union_does_not_refresh_older_members(providers):

@@ -315,29 +315,55 @@ class Enricher:
             # 2H src:top10_pct (scout hotspot 5): provenance follows the
             # value exactly at BOTH writers — rpc holder read here, the
             # gmgn-deep rate fallback below. Value math unchanged.
-            write_fields(tok, {"top10_pct": pct,
-                              "top10_src": "rpc" if pct is not None else ""},
-                         source="rpc", received_at=at or time.time(),
-                         allow_zero=("top10_src",), clear_unknown=True)
-            if tok.top10_pct is None and tok.gmgn_top10_holder_rate is not None:
+            # Cold review 2026-09-10 (F7): remember what the slot held
+            # BEFORE this write — a fallback may never reach back past it
+            prior = getattr(tok, "_field_provenance", {}).get("top10_pct")
+            cleared_at = (prior.receipt_ts if prior is not None
+                          and prior.value == tok.top10_pct else None)
+            # Cold re-attack 2026-09-10 (S8): an explicit unknown keeps the
+            # receipt of its clear, and a value received BEFORE that clear
+            # is refused. The gmgn fallback rate is fetched moments before
+            # the rpc read in this same pass, so the fallback is decided
+            # FIRST and the pass writes either the fallback (over the
+            # prior reading, which it is newer than) or the clear — never
+            # a clear that the fallback then has to reach back past.
+            fallback = None
+            if pct is None and tok.gmgn_top10_holder_rate is not None:
                 rate_provenance = getattr(tok, "_field_provenance", {}).get(
                     "gmgn_top10_holder_rate")
                 rate_at = (rate_provenance.receipt_ts if rate_provenance is not None
                            and rate_provenance.value == tok.gmgn_top10_holder_rate
                            else None)
                 fallback_pct = round(tok.gmgn_top10_holder_rate * 100, 2)
-                if rate_at is None:
+                if cleared_at is not None and (rate_at is None
+                                               or rate_at <= cleared_at):
+                    # the gmgn rate is no newer than the reading (or
+                    # explicit unknown) the rpc read just cleared: falling
+                    # back would regress the picture to older data — the
+                    # slot becomes/stays an explicit unknown until a newer
+                    # rate or holder read lands
+                    pass
+                elif rate_at is None:
+                    fallback = ("legacy", fallback_pct, None)
+                else:
+                    fallback = ("stamped", fallback_pct, rate_at)
+            if fallback is not None and fallback[0] == "stamped":
+                write_fields(tok, {"top10_pct": fallback[1],
+                                  "top10_src": "gmgn-deep-fallback"},
+                             source="gmgn-deep", received_at=fallback[2])
+            else:
+                write_fields(tok, {"top10_pct": pct,
+                                  "top10_src": "rpc" if pct is not None else ""},
+                             source="rpc", received_at=at or time.time(),
+                             allow_zero=("top10_src",), clear_unknown=True)
+                if fallback is not None and tok.top10_pct is None:
                     # Preserve the legacy fallback without borrowing a newer
                     # fetch stamp. The unmatched field value has unknown lineage.
                     book = getattr(tok, "_field_provenance", {})
                     book.pop("top10_pct", None)
                     book.pop("top10_src", None)
-                    tok.top10_pct = fallback_pct
+                    tok.top10_pct = fallback[1]
                     tok.top10_src = "gmgn-deep"
-                else:
-                    write_fields(tok, {"top10_pct": fallback_pct,
-                                      "top10_src": "gmgn-deep"},
-                                 source="gmgn-deep", received_at=rate_at)
 
             at, trip = self._trip.get(tok.mint, (0.0, None))
             if now - at > TRIP_TTL:

@@ -407,7 +407,9 @@ def test_gecko_token_pools_result_keeps_the_deepest_base_pool(monkeypatch):
     assert result.outcome is SourceOutcome.SUCCESS
     row = result.value
     assert row["pair_address"] == "real"
-    assert row["liquidity_usd"] == 20_000.0 and row["dex"] == "gecko"
+    # no relationships.dex in the fixture: unknown, never the "gecko"
+    # placeholder (cold review 2026-09-10 F1)
+    assert row["liquidity_usd"] == 20_000.0 and row["dex"] == ""
     assert row["price_usd"] == 0.002
 
 
