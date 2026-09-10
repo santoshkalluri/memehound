@@ -383,10 +383,19 @@ class Rpc:
 
     async def signatures(self, addr: str, limit: int = 20,
                          before: str | None = None) -> list:
+        return await self.signatures_page(addr, limit, before) or []
+
+    async def signatures_page(self, addr: str, limit: int = 20,
+                              before: str | None = None) -> list | None:
+        """Like signatures(), but a call that did not complete (method
+        circuit open, transport error, RPC error) is None — never an
+        empty page. The wallet poller needs the difference (1D,
+        2026-09-10): an empty page is positive evidence, None is not."""
         opts: dict = {"limit": limit}
         if before:
             opts["before"] = before
-        return await self.call("getSignaturesForAddress", [addr, opts]) or []
+        res = await self.call("getSignaturesForAddress", [addr, opts])
+        return res if isinstance(res, list) else None
 
     async def transaction(self, sig: str):
         return await self.call("getTransaction", [sig, {

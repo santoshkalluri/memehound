@@ -277,6 +277,10 @@ class AgNominator:
         self._armed = False
         self._checkpointed: tuple | None = None
         self._last: dict[str, float] = {}   # mint -> last nomination t
+        # 1B (2026-09-10): a returned batch is owed until the durable inbox
+        # acks it — the on-disk cursor waits, so a crash between the return
+        # and the inbox write replays the batch instead of losing it
+        self._unacked = False
 
     def _arm(self) -> None:
         """First poll: resume the checkpointed cursor when the file is the
@@ -348,10 +352,21 @@ class AgNominator:
                 cutoff = now - NOMINATE_COOLDOWN_S
                 self._last = {m: t for m, t in self._last.items()
                               if t > cutoff}
-            self._checkpoint()
+            if out:
+                self._unacked = True        # cursor held until ack()
+            elif not self._unacked:
+                self._checkpoint()          # nothing owed: plain progress
             return out
         except Exception:
             return []
+
+    def ack(self) -> None:
+        """The durable inbox owns every batch returned so far (scanner
+        calls this after DiscoveryWorkStore persisted): checkpoint now.
+        Never called on a failed inbox write, so the disk cursor stays
+        before the batch and a fresh instance replays it once."""
+        self._unacked = False
+        self._checkpoint()
 
 
 class Prices:

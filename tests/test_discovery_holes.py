@@ -43,8 +43,8 @@ def test_age_waiver_off_by_default():
     assert "too-old" in reasons
 
 
-def test_x_wave_nominates_on_two_distinct_handles():
-    kb = KolBook("/nonexistent.db", "/tmp")
+def test_x_wave_nominates_on_two_distinct_handles(tmp_path):
+    kb = KolBook("/nonexistent.db", str(tmp_path))
     now = time.time()
     kb._note_wave("MINTX", "alpha", now)
     assert kb.wave_mints() == []                      # one voice: no
@@ -56,8 +56,8 @@ def test_x_wave_nominates_on_two_distinct_handles():
     assert kb.wave_mints() == []
 
 
-def test_x_wave_window_expires_old_voices():
-    kb = KolBook("/nonexistent.db", "/tmp")
+def test_x_wave_window_expires_old_voices(tmp_path):
+    kb = KolBook("/nonexistent.db", str(tmp_path))
     now = time.time()
     kb._note_wave("MINTY", "alpha", now - 40 * 60)    # outside 30min window
     kb._note_wave("MINTY", "beta", now)
@@ -78,8 +78,8 @@ def test_launch_recheck_due_drains_once(cfg):
     assert "M2" in lane._recheck                      # not due yet
 
 
-def test_x_wave_refuses_rug_lineage_and_records_evidence():
-    kb = KolBook("/nonexistent.db", "/tmp")
+def test_x_wave_refuses_rug_lineage_and_records_evidence(tmp_path):
+    kb = KolBook("/nonexistent.db", str(tmp_path))
     rows = []
 
     class Aud:
@@ -165,8 +165,9 @@ def test_x_wave_queue_survives_restart(tmp_path):
     again = KolBook(str(tmp_path / "none.db"), str(tmp_path))
     assert again.wave_mints() == ["MINTQ"]              # replayed once
     assert again.wave_mints() == []
+    again.wave_ack()                                    # inbox durable (1B)
     third = KolBook(str(tmp_path / "none.db"), str(tmp_path))
-    assert third.wave_mints() == []                     # drained = gone
+    assert third.wave_mints() == []                     # drained+acked = gone
     again._note_wave("MINTQ", "gamma", now + 2)         # 6h dedupe survived
     again._note_wave("MINTQ", "delta", now + 3)
     assert again.wave_mints() == []

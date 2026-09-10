@@ -363,6 +363,9 @@ class KolBook:
         # the tweets). The queue is snapshotted (mint -> queued_at) and
         # replayed at boot inside WAVE_WINDOW_S only.
         self._wave_queued_at: dict[str, float] = {}
+        # 1B (2026-09-10): drained by the scanner, inbox not yet durable —
+        # kept in the on-disk queue snapshot until wave_ack()
+        self._wave_unacked: dict[str, float] = {}
         self.wave_queue_path = os.path.join(data_dir, WAVE_QUEUE)
         self.blocked = None       # app wires v2gate.reason (rug lineage)
         self.waves_blocked = 0
@@ -438,8 +441,10 @@ class KolBook:
         try:
             tmp = self.wave_queue_path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump({"queued": [[m, self._wave_queued_at.get(m, 0.0)]
-                                      for m in self._wave_ready]}, fh)
+                json.dump({"queued": list(map(list,
+                                              self._wave_unacked.items()))
+                           + [[m, self._wave_queued_at.get(m, 0.0)]
+                              for m in self._wave_ready]}, fh)
             os.replace(tmp, self.wave_queue_path)
         except OSError:
             pass                        # never break the scan loop
@@ -490,14 +495,22 @@ class KolBook:
                                       "known_to_radar": known})
 
     def wave_mints(self, limit: int = 10) -> list[str]:
-        """Drain x-wave nominations for scanner._discover (source x-wave)."""
+        """Drain x-wave nominations for scanner._discover (source x-wave).
+        The drained rows leave RAM but stay in the disk snapshot until
+        wave_ack() says the durable inbox holds them (1B, 2026-09-10)."""
         out, self._wave_ready = (self._wave_ready[:max(1, limit)],
                                  self._wave_ready[max(1, limit):])
-        if out:
-            for m in out:
-                self._wave_queued_at.pop(m, None)
-            self._save_wave_queue()
+        for m in out:
+            self._wave_unacked[m] = self._wave_queued_at.pop(m, 0.0)
         return out
+
+    def wave_ack(self) -> None:
+        """Scanner callback after DiscoveryWorkStore persisted the drain:
+        the obligation is the inbox's now, drop it from the snapshot."""
+        if not self._wave_unacked:
+            return
+        self._wave_unacked.clear()
+        self._save_wave_queue()
 
     # ------------------------------------------------- x-first (exp 5)
 

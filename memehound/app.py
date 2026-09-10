@@ -8,8 +8,10 @@ import math
 import os
 import re
 import sqlite3
+import sys
 import textwrap
 import time
+import warnings
 from collections import Counter, deque
 
 from rich.console import Console
@@ -4735,6 +4737,7 @@ class App:
             # launch-taint + pro-buyer stamps read the same live records
             self.trader.launches = launchlane.launches.get
             self.scanner.x_wave = self.kolbook.wave_mints
+            self.scanner.x_wave_ack = self.kolbook.wave_ack
             # exp 5 x-first REBUILD (2026-08-14, verdict = start+3d): one
             # fresh KOL call + zero tracked-wallet prints + unknown to the
             # radar -> one forced look; knob 0 keeps the experiment dark.
@@ -4755,7 +4758,9 @@ class App:
             # AG curated alerts -> radar eyes (Tier 1, user-approved
             # 2026-07-31): nomination only, every gate still judges
             from .agbook import AgNominator
-            self.scanner.ag_nominate = AgNominator().mints
+            nominator = AgNominator()
+            self.scanner.ag_nominate = nominator.mints
+            self.scanner.ag_ack = nominator.ack       # 1B: after the inbox
             # v2 seam #3 (shadow): ears tee into a spine journal when
             # v2.spine_shadow is on; tee() is the plain callback when off
             self.spineshadow = SpineShadow(self.cfg, self.log)
@@ -7268,6 +7273,73 @@ async def cmd_live_state_init(cfg, wallet: str, *, acknowledge: bool,
         cfg, rpc, wallet, acknowledge=acknowledge)
 
 
+def _run_daemon_loop(coro, *, executor_join_s: float = 3.0):
+    """asyncio.run() with a BOUNDED default-executor join (2026-09-10).
+
+    loop.getaddrinfo() runs every DNS lookup in the default executor.
+    When the resolver hangs (a dead upstream), asyncio.run() waits up to
+    300 s for those threads on close and the interpreter joins them again
+    at exit with no bound — the 2026-09-09 23:52 stop: 'state saved. bye.'
+    one second after SIGTERM, SIGKILL at TimeoutStopSec=20 s. Everything
+    durable is already on disk by then, so the join gets executor_join_s
+    and main() ends the process itself (see _exit_daemon)."""
+    loop = asyncio.new_event_loop()
+    try:
+        asyncio.set_event_loop(loop)
+        return loop.run_until_complete(coro)
+    finally:
+        try:
+            pending = asyncio.all_tasks(loop)
+            for task in pending:
+                task.cancel()
+            if pending:
+                loop.run_until_complete(
+                    asyncio.gather(*pending, return_exceptions=True))
+            loop.run_until_complete(loop.shutdown_asyncgens())
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                loop.run_until_complete(
+                    loop.shutdown_default_executor(executor_join_s))
+        finally:
+            asyncio.set_event_loop(None)
+            loop.close()
+
+
+# Set by main() once the `watch` path has completed the bounded shutdown
+# (_run_daemon_loop's finally). run.py reads it to decide whether the
+# process ends with _exit_daemon; main() itself never calls os._exit, so
+# in-process callers (tests) get their control flow back.
+_DAEMON_EXIT_PENDING = False
+
+
+def daemon_exit_pending() -> bool:
+    """True when the last main() call ran the watch daemon loop and the
+    process should now end via _exit_daemon (run.py's job)."""
+    return _DAEMON_EXIT_PENDING
+
+
+def _exit_daemon(status) -> None:
+    """End the watch process without the interpreter's unbounded join of
+    executor threads (concurrent.futures registers one at exit). Called
+    from run.py ONLY, after main() returned (or raised) with every store
+    closed and the lock released; stdio is flushed so the last log lines
+    land in watch.log. Never called from main(): an in-process caller
+    (pytest) would be killed silently."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except (OSError, ValueError):
+            pass
+    if isinstance(status, int):
+        code = status
+    elif status is None:
+        code = 0
+    else:                       # SystemExit("message") semantics
+        print(status, file=sys.stderr, flush=True)
+        code = 1
+    os._exit(code)
+
+
 def _close_app_stores(app) -> None:
     """Close durable stores even when the shadow checkpoint reports failure."""
     try:
@@ -7279,6 +7351,8 @@ def _close_app_stores(app) -> None:
 
 
 def main(argv=None):
+    global _DAEMON_EXIT_PENDING
+    _DAEMON_EXIT_PENDING = False
     ap = build_parser()
     args = ap.parse_args(argv)
     if args.cmd == "pulse":
@@ -7366,9 +7440,18 @@ def main(argv=None):
             await HTTP.close()
 
     try:
-        status = asyncio.run(run())
+        if args.cmd == "watch":
+            try:
+                status = _run_daemon_loop(run())
+            finally:
+                # bounded shutdown done (also on an exception out of
+                # watch): run.py now ends the process with _exit_daemon.
+                _DAEMON_EXIT_PENDING = True
+        else:
+            status = asyncio.run(run())
     finally:
         if lock_fd is not None:
             os.close(lock_fd)
     if args.cmd in {"live-state-init", "state-acknowledge"}:
         raise SystemExit(status)
+    return status

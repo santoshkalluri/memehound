@@ -96,3 +96,43 @@ def test_live_state_init_lock_refusal_preserves_every_state_byte(
         os.close(fd)
 
     assert {name: (tmp_path / name).read_bytes() for name in names} == before
+
+
+def test_watch_main_returns_in_process_without_os_exit(tmp_path,
+                                                       monkeypatch):
+    """main() must never end the interpreter itself: the bounded hard exit
+    belongs to run.py (the real process entry). Before 2026-09-10 the
+    in-process `watch --minutes 0` above killed pytest with exit 0 at ~92%,
+    hiding every test collected after this file. os._exit is trapped so
+    that regression fails loudly instead of silently ending the run."""
+    cfg = SimpleNamespace(data_dir=str(tmp_path))
+
+    class FakeAudit:
+        def close(self):
+            pass
+
+    class FakeApp:
+        def __init__(self, received, **_kwargs):
+            self.audit = FakeAudit()
+
+        async def watch(self, _minutes):
+            return None
+
+    async def close_http():
+        pass
+
+    def trapped_exit(code):
+        raise AssertionError(f"main() called os._exit({code!r})")
+
+    monkeypatch.setattr(app_mod.config, "load", lambda _path: cfg)
+    monkeypatch.setattr(app_mod, "App", FakeApp)
+    monkeypatch.setattr(app_mod.HTTP, "close", close_http)
+    monkeypatch.setattr(os, "_exit", trapped_exit)
+
+    result = app_mod.main(["--config", "unused", "watch", "--minutes", "0"])
+
+    assert result is None or isinstance(result, int)
+    assert app_mod.daemon_exit_pending() is True
+    # the lock was released on the way out: a fresh acquire succeeds
+    fd = acquire_watch_lock(str(tmp_path))
+    os.close(fd)

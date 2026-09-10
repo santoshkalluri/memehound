@@ -677,6 +677,10 @@ class Scanner:
         self.x_wave = None                 # app wires KolBook.wave_mints
         self.x_first = None                # app wires KolBook.x_first_mints
         self.ag_nominate = None            # app wires AgNominator.mints
+        # 1B (2026-09-10): producers keep their obligation until the inbox
+        # batch is durable; the scanner acks them after the flush
+        self.x_wave_ack = None             # app wires KolBook.wave_ack
+        self.ag_ack = None                 # app wires AgNominator.ack
         self.foreign_births = None         # app wires feed.drain_foreign
         self.recovered_nominations = None  # app wires gap-recovery drain
         self.held_check = None             # app wires: "does the Trader
@@ -2097,7 +2101,23 @@ class Scanner:
         self._flush_staged_claims(staged, now)
         if self.discovery_work.mutation_locked:
             ok = False          # ownership not durable yet: not a success
+        else:
+            self._ack_event_sources()
         return ok
+
+    def _ack_event_sources(self) -> None:
+        """Release the producers' copies ONLY once the inbox batch is
+        durable (1B, 2026-09-10). On a failed inbox write nobody is
+        acked: AG keeps its disk cursor before the batch, KOL keeps the
+        wave in its snapshot, and a fresh producer replays the work once
+        (bounded by their own age guards)."""
+        for ack in (self.x_wave_ack, self.ag_ack):
+            if ack is None:
+                continue
+            try:
+                ack()
+            except Exception:
+                pass            # an ack failure only delays the release
 
     async def _discover_source_aware(self) -> dict[str, set[str]]:
         """Collect only DUE sources on the monotonic clocks, evaluate them
@@ -2422,8 +2442,12 @@ class Scanner:
         # can fail/cancel the scan.
         if self.inbox_enabled:
             self._flush_staged_claims(staged, now)
+            if not self.discovery_work.mutation_locked:
+                self._ack_event_sources()
         else:
             self._save_discovery_claims()
+            if not self._claims_dirty:
+                self._ack_event_sources()
         for m, fields in gmgn.items():
             if not isinstance(fields, dict):
                 fields = {}          # a malformed provider row degrades to

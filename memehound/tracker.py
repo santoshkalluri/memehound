@@ -42,6 +42,12 @@ async def transactions_for_signatures(rpc: Rpc, sigs: list[str],
     return await asyncio.gather(*(rpc.transaction(sig) for sig in sigs))
 
 
+class PollIncomplete(Exception):
+    """poll_wallet got no signature page at all (1D, 2026-09-10): the RPC
+    method is circuit-open or the call errored. Tracker.run swallows it
+    WITHOUT stamping the wallet polled; replay_pending reports it."""
+
+
 class Tracker:
     def __init__(self, cfg, rpc: Rpc, audit=None):
         self.cfg = cfg
@@ -73,6 +79,9 @@ class Tracker:
         self._poll_gap_latest_bt: dict[str, float | None] = {}
         self._poll_gap_rows: dict[str, OrderedDict[str, None]] = {}
         self._poll_gap_ready: set[str] = set()
+        # 1D (2026-09-10): wallet -> why its last poll did not complete
+        # (rpc-unavailable / rpc-error); cleared by the next real page
+        self._poll_incomplete: dict[str, str] = {}
         # durable wallet cursors + reconnect catch-up (category 1D task 3).
         # cursor_store None = both lanes off, byte-for-byte legacy. The app
         # attaches a WalletCursorStore under recovery.wallet_cursor_persist;
@@ -158,6 +167,7 @@ class Tracker:
         self._fetch_retry_gap.pop(addr, None)
         self._poll_gap_before.pop(addr, None)
         self._poll_gap_latest.pop(addr, None)
+        self._poll_incomplete.pop(addr, None)
         self._poll_gap_latest_bt.pop(addr, None)
         self._poll_gap_rows.pop(addr, None)
         self._poll_gap_ready.discard(addr)
@@ -283,9 +293,33 @@ class Tracker:
         for wallet in wallets or ():
             before = self._poll_gap_before.get(wallet)
             backlog = len(self._poll_gap_rows.get(wallet) or ())
-            if before is not None or backlog:
+            incomplete = self._poll_incomplete.get(wallet)
+            if before is not None or backlog or incomplete:
                 out[wallet] = {"continuation": before, "backlog": backlog}
+                if incomplete:
+                    # the last poll never got a page (circuit open, RPC
+                    # error): positive "not replayed" evidence, 2026-09-10
+                    out[wallet]["incomplete"] = incomplete
         return out
+
+    async def _signatures_page(self, addr: str, **opts) -> list:
+        """One signature page for the poller. A provider that can tell a
+        failed call from an empty page (Rpc.signatures_page) makes a
+        failure raise PollIncomplete; a plain signatures() double cannot,
+        so its list is taken as complete."""
+        paged = getattr(self.rpc, "signatures_page", None)
+        if paged is None:
+            return await self.rpc.signatures(addr, **opts)
+        unavailable = getattr(self.rpc, "unavailable", None)
+        circuit_open = bool(unavailable is not None
+                            and unavailable("getSignaturesForAddress"))
+        sigs = await paged(addr, **opts)
+        if sigs is None:
+            reason = "rpc-unavailable" if circuit_open else "rpc-error"
+            self._poll_incomplete[addr] = reason
+            raise PollIncomplete(f"{addr}: {reason}")
+        self._poll_incomplete.pop(addr, None)
+        return sigs
 
     # ------------------------------------------------------------ pipeline
 
@@ -677,7 +711,7 @@ class Tracker:
         last = self.cursor.get(addr)
         recovery_anchor = self._fetch_retry_gap.get(addr) if last is None else None
         if last is None and recovery_anchor is None:
-            sigs = await self.rpc.signatures(
+            sigs = await self._signatures_page(
                 addr, limit=POLL_SIGNATURE_PAGE)
             if not self._membership_current(addr, generation) or not sigs:
                 return []
@@ -707,7 +741,7 @@ class Tracker:
         if addr not in self._poll_gap_ready:
             before = self._poll_gap_before.get(addr)
             try:
-                sigs = await self.rpc.signatures(
+                sigs = await self._signatures_page(
                     addr, limit=POLL_SIGNATURE_PAGE, **(
                         {"before": before} if before else {}))
             except TypeError:
@@ -919,6 +953,9 @@ class Tracker:
                     poll_generation = self._wallet_generation.get(addr)
                     try:
                         await self.poll_wallet(addr)
+                    except PollIncomplete:
+                        pass    # no page came back: NOT a completed poll,
+                                # no stamp (replay_pending says why)
                     except Exception:
                         pass                       # one bad wallet never kills the loop
                     else:

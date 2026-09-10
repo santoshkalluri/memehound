@@ -528,6 +528,7 @@ def test_nominator_restart_replay_is_age_bounded_and_rewrite_safe(tmp_path):
                                alert_type="kyc_freshy_buy")) + "\n")
     again = agbook.AgNominator(p)
     assert again.mints() == [MINT]             # 2h-old row never replays
+    again.ack()                                # the inbox took it (1B)
     p.write_text("".join(json.dumps(row(key=f"rewrite{i}", t=now,
                                         alert_type="kyc_freshy_buy")) + "\n"
                          for i in range(4)))   # bigger AND different

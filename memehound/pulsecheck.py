@@ -334,13 +334,36 @@ def check_discovery_sources(ctx: dict) -> dict:
         os.path.join(ctx["data_dir"], HEALTH_FILE))
     if doc is None:
         if status == "missing":
-            return {}                    # inbox not enabled: nothing to judge
+            # 1E (2026-09-10): "missing" is "monitoring off" ONLY when
+            # nothing ever proved the feature ran. A prior successful read
+            # (baseline stamp) or a prior finding from this probe means the
+            # evidence was LOST — its own finding, and the prior findings
+            # are carried, exactly like the unreadable case.
+            carried = _carry(ctx, *_DISCOVERY_FILE_FINDINGS)
+            seen = _num((ctx.get("baseline") or {}).get(
+                "discovery_health_seen_at"))
+            prior = any((v or {}).get("probe") == "discovery-sources"
+                        for v in (ctx.get("active") or {}).values())
+            if not carried and seen is None and not prior:
+                return {}                # never enabled: nothing to judge
+            return {"discovery-health-missing":
+                    f"{HEALTH_FILE} is gone after it was read before "
+                    f"(last valid read "
+                    f"{(now - seen) / 60:.1f}m ago) — discovery health "
+                    "evidence is lost, not off; nothing is cleared until "
+                    "a valid snapshot lands"
+                    if seen is not None else
+                    f"{HEALTH_FILE} is gone while discovery findings were "
+                    "active — evidence lost, not off; nothing is cleared "
+                    "until a valid snapshot lands",
+                    **carried}
         return {"discovery-health-unreadable":
                 f"{HEALTH_FILE} is present but not readable as a JSON "
                 "object (torn write or corrupt file) — discovery health is "
                 "unknown; nothing is cleared until a valid snapshot lands",
                 **_carry(ctx, *_DISCOVERY_FILE_FINDINGS)}
     generated = _num(doc.get("generated_at"))
+    ctx["baseline"]["discovery_health_seen_at"] = now   # feature has run
     limit = float(opts["health_file_stale_s"])
     skew = float(opts["clock_skew_s"])
     if generated is not None and generated > now + skew:
