@@ -140,6 +140,12 @@ class AuditTrail:
             seen.popitem(last=False)
 
     def write(self, stage: str, action: str, **fields) -> None:
+        from .decision_trace import observe_audit
+        try:
+            observe_audit(self, stage, action, fields)
+        except Exception as exc:
+            self.errors += 1
+            self.last_error = f"category3 trace: {type(exc).__name__}"
         if not self.enabled:
             return
         raw = fields.pop("raw", None)

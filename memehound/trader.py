@@ -17,6 +17,7 @@ from datetime import date
 from enum import Enum
 
 from .audit import NullAudit, token_snapshot
+from . import decision_trace as DT
 from . import learnscore
 from . import moonerscore
 from . import sources as S
@@ -2002,6 +2003,9 @@ class Trader:
     def journal(self, kind: str, **fields):
         if not self.persist:
             return
+        if kind in {"open", "live_buy_merged", "live_buy_failed",
+                    "entry_price_rejected"}:
+            fields = {**DT.links(self, fields.get("mint")), **fields}
         os.makedirs(self.data_dir, exist_ok=True)
         path = os.path.join(self.data_dir, LEDGER)
         try:                                   # rotate a huge audit trail
@@ -2333,6 +2337,8 @@ class Trader:
         operation_id = str(operation["id"])
         mint = str(operation.get("mint") or "")
         context = operation["context"]
+        trace_ids = {key: context[key] for key in ("decision_id", "intent_id")
+                     if isinstance(context.get(key), str) and context[key]}
         try:
             sol_price = float(context.get("sol_price") or 0.0)
             usd_in = sol * sol_price
@@ -2359,8 +2365,14 @@ class Trader:
             existing.usd_in += usd_in
             existing.evidence["live_operation_id"] = operation_id
             existing.evidence["wallet_token_raw"] = wallet_token_raw
+            if trace_ids:
+                existing.evidence["last_entry"] = {
+                    **trace_ids, "operation_id": operation_id}
         else:
             evidence = dict(context.get("evidence") or {})
+            evidence.update(trace_ids)
+            if trace_ids:
+                evidence["last_entry"] = {**trace_ids, "operation_id": operation_id}
             evidence["live_operation_id"] = operation_id
             evidence["wallet_token_raw"] = wallet_token_raw
             self.positions[mint] = Position(
@@ -2396,12 +2408,17 @@ class Trader:
                 feed_price=float(context.get("feed_price") or 0.0),
                 price_src="live-fill", mode="LIVE", fill_src="chain",
                 signature=operation.get("signature") or "",
-                operation_id=operation_id, recovered=True, t=operation_t)
+                operation_id=operation_id, recovered=True, t=operation_t,
+                **trace_ids)
         self._live_booked_ops.add(operation_id)
         if (self.executor is not None
                 and hasattr(self.executor, "advance_integrity")):
             self.executor.advance_integrity(operation_id)
         self.save()
+        if trace_ids:
+            DT._emit(self, "entry", "outcome", mint=mint, **trace_ids,
+                     outcome="booked", reason="recovered-booking",
+                     operation_id=operation_id, recovered=True)
         self.log(f"🩹 reconciled live BUY {symbol} ({operation_id[:8]}): "
                  "wallet, ledger and position now agree")
         return True
@@ -2950,6 +2967,7 @@ class Trader:
                       "token_amount": ev.token_amount},
         )
 
+    @DT.traced_lane("copy", buy_only=True)
     async def on_wallet_event(self, ev: WalletEvent, sol_price: float,
                               copy_allowed: bool = True,
                               observed_role: str | None = None):
@@ -3605,6 +3623,7 @@ class Trader:
         return sum(1 for p in self.positions.values()
                    if p.reason.startswith("slow-copy"))
 
+    @DT.traced_lane("slow-copy", buy_only=True)
     async def on_slow_event(self, ev: WalletEvent, sol_price: float):
         """Slow-copy lane: follow a day-scale wallet with day-scale exits.
 
@@ -3672,6 +3691,8 @@ class Trader:
                              evidence={"wallet": ev.wallet})
             return
         if self.executor is not None or ev.mint in self.positions:
+            DT.lane_skip(self, ev.mint, "slow-copy",
+                         "live-mode" if self.executor is not None else "already-held")
             return
         if time.time() - self.recently_closed.get(ev.mint, 0) < REENTRY_COOLDOWN_S:
             self.audit.write("strategy", "slow-copy", mint=ev.mint,
@@ -3748,6 +3769,7 @@ class Trader:
             return
         sol = round(float(getattr(c, "slow_size_sol", 0.05)), 4)
         if sol < 0.01:
+            DT.lane_skip(self, ev.mint, "slow-copy", "size-too-small", size_sol=sol)
             return
         ok = await self.open(tok, sol, f"slow-copy:{ev.wallet[:6]}",
                              ev.wallet, sol_price)
@@ -4162,6 +4184,7 @@ class Trader:
         return await self.close(victim.mint, None, "evicted-for-convergence",
                                 sol_price)
 
+    @DT.traced_entry
     async def open(self, tok: Token, sol: float, reason: str,
                    leader: str, sol_price: float) -> bool:
         """Returns True when a position was actually booked (or a live race
@@ -4172,7 +4195,7 @@ class Trader:
             self._log_once(("live-integrity-entry", tok.mint),
                            f"⛔ live entry blocked {tok.symbol}: state "
                            "integrity has not been verified")
-            return False
+            return DT.refuse(self, tok.mint, "live-integrity-unverified")
         self._rollover()
         # post-rug re-buy ban — FIRST, above every override: a mint that
         # exited via a rug-class reason may not be re-bought by ANY lane
@@ -4215,9 +4238,14 @@ class Trader:
         # now. Entries still in flight occupy slots and budget too — two
         # concurrent opens on DIFFERENT mints must not both pass caps that
         # were read before a multi-second buy completed.
-        if (tok.mint in self.positions or tok.mint in self._inflight
-                or self._slot_full(reason)):
-            return False
+        if tok.mint in self.positions:
+            return DT.refuse(self, tok.mint, "already-held")
+        if tok.mint in self._inflight:
+            return DT.refuse(self, tok.mint, "already-inflight")
+        if self._slot_full(reason):
+            return DT.refuse(self, tok.mint, "slot-full",
+                             open_positions=len(self.positions),
+                             opening=len(self._opening))
         headroom = max(0.0, self._day_budget_allowance()
                        - self.day_spent_sol - self.day_reserved_sol)
         clipped = min(sol, headroom)
@@ -4227,7 +4255,9 @@ class Trader:
                 # refusals used to vanish silently, so 18 idle hours a
                 # day left no trace of what they cost
                 self._note_budget_refusal(tok, reason)
-            return False
+            return DT.refuse(self, tok.mint,
+                             "daily-budget" if sol >= 0.01 else "size-too-small",
+                             requested_sol=sol, headroom_sol=headroom)
         sol = clipped
         self._inflight.add(tok.mint)
         self._opening.add(tok.mint)
@@ -4244,6 +4274,8 @@ class Trader:
         """Price one PAPER buy from a fresh quote for its exact SOL size."""
         requested_raw = int(sol * 1e9)
         if requested_raw <= 0 or not sol_price:
+            DT.refuse(self, tok.mint, "invalid-paper-quote-input",
+                      requested_raw=requested_raw, sol_price=sol_price)
             return None
         outcome = {}
         quote = await S.jup_quote(
@@ -4292,6 +4324,7 @@ class Trader:
         usd_in = sol_in * sol_price
         entry = usd_in / qty if qty else 0.0
         if not qty or not entry or not math.isfinite(entry):
+            DT.refuse(self, tok.mint, "invalid-paper-fill-arithmetic")
             return None
 
         route_labels = []
@@ -4404,6 +4437,7 @@ class Trader:
                                            "token": token_snapshot(tok)})
                 return False
             live_context = {
+                **DT.links(self, tok.mint),
                 "symbol": tok.symbol, "reason": reason, "leader": leader,
                 "sol_price": sol_price, "feed_price": feed_price or 0.0,
                 "price_src": price_src, "decimals": tok.decimals,
@@ -4423,14 +4457,16 @@ class Trader:
             if not ok:
                 self.log(f"❌ live buy failed {tok.symbol}: {detail}")
                 self.journal("live_buy_failed", mint=tok.mint, error=str(detail))
-                return False
+                return DT.execution_result(self, tok.mint, "live-buy-failed",
+                                           executor_detail=str(detail))
             operation_id = str((fill or {}).get("operation_id") or "")
             wallet_post_raw = _strict_uint(
                 (fill or {}).get("wallet_post_token_raw"))
             if operation_id and wallet_post_raw is None:
                 self.log(f"⛔ live buy evidence invalid {tok.symbol}: exact "
                          "post-token balance is required")
-                return False
+                return DT.execution_result(self, tok.mint, "live-post-balance-missing",
+                                           operation_id=operation_id)
             if (operation_id
                     and hasattr(self.executor,
                                 "validate_integrity_transition")):
@@ -4450,6 +4486,12 @@ class Trader:
                 pos.usd_in += add_usd
                 if wallet_post_raw is not None:
                     pos.evidence["wallet_token_raw"] = wallet_post_raw
+                trace_ids = DT.links(self, tok.mint)
+                if trace_ids:
+                    pos.evidence["last_entry"] = {
+                        **trace_ids, "operation_id": operation_id or None}
+                if operation_id:
+                    pos.evidence["live_operation_id"] = operation_id
                 self.day_spent_sol += fill["sol"]
                 self.overall_spent_sol += fill["sol"]
                 self.overall_spent_usd += add_usd
@@ -4509,15 +4551,16 @@ class Trader:
         else:
             # A live executor returning success without a chain fill is not a
             # paper trade. The real executor rejects this before reaching here.
-            return False
+            return DT.execution_result(self, tok.mint, "live-fill-missing")
         if not qty or not entry:
-            return False
+            return DT.refuse(self, tok.mint, "invalid-entry-fill")
         # evidence-card blob: what was KNOWN at this moment, persisted so the
         # card never has to reconstruct history.
         proven = (set(tok.smart_buyers or ())
                   | set((tok.inflow_proven or {}).keys()))
         age_at = tok.trade_age_min
         evidence = {
+            **DT.links(self, tok.mint),
             "phase": (tok.phase if tok.phase and tok.phase != "unknown"
                       else None),
             "organic": tok.tape_organic,
@@ -4552,6 +4595,10 @@ class Trader:
         if operation_id:
             evidence["live_operation_id"] = operation_id
             evidence["wallet_token_raw"] = wallet_post_raw
+        trace_ids = DT.links(self, tok.mint)
+        if trace_ids:
+            evidence["last_entry"] = {
+                **trace_ids, "operation_id": operation_id or None}
         # composite record-only stamps (mooner score / whale flow / launch
         # taint / pro buyers) — same provider the shadow marks ride
         evidence.update(self.coin_stamps(tok))
@@ -7831,6 +7878,7 @@ class Trader:
         self.ghost.on_prices(prices, now, exclude=set(self.positions))
         self.ghost.reap(now)
 
+    @DT.traced_lane("smart-inflow")
     async def maybe_smart_inflow(self, tok: Token, sol_price: float):
         """Paper lane: ≥N wallets from the trader DATABASE — every wallet the
         scout ever proved profitable, not just the copy roster — bought this
@@ -7943,6 +7991,7 @@ class Trader:
             evidence={"size_sol": sol, "token": token_snapshot(tok)},
         )
 
+    @DT.traced_lane("fresh-green")
     async def maybe_fresh_green(self, tok: Token, sol_price: float):
         """Paper-only strategy: take brand-new 🟢 tokens at half size. Runs only
         without an executor — live mode never auto-buys off the radar."""
@@ -8261,6 +8310,7 @@ class Trader:
         hours = lt.tm_hour + lt.tm_min / 60.0         # the LOCAL day
         return int(cap * min(1.0, (hours + 1.0) / 24.0))
 
+    @DT.traced_lane("re-look")
     async def maybe_re_look(self, tok: Token, sol_price: float):
         """The 4th trigger: re-enter a coin the memory book already knows —
         one we saw early and passed on (or refused), that has since proved
@@ -8269,9 +8319,12 @@ class Trader:
         them. Paper only."""
         c = self.cfg.copy
         if self.executor is not None or tok.mint in self.positions:
+            DT.lane_skip(self, tok.mint, "re-look",
+                         "live-mode" if self.executor is not None else "already-held")
             return
         branch = self._re_look_branch(tok)
         if not branch:
+            DT.lane_skip(self, tok.mint, "re-look", "no-relook-branch")
             return
         # insiders leaving = the weather is wrong; the memory book knowing a
         # coin means nothing if its holders are distributing or shelling out
@@ -8294,8 +8347,13 @@ class Trader:
             return
         now = time.time()
         if now - self.relook_last.get(tok.mint, 0) < 86400:
+            DT.lane_skip(self, tok.mint, "re-look", "relook-cooldown",
+                         eligible_at=self.relook_last.get(tok.mint, 0) + 86400)
             return                              # one re-look per mint per 24h
         if now - self.recently_closed.get(tok.mint, 0) < REENTRY_COOLDOWN_S:
+            DT.lane_skip(self, tok.mint, "re-look", "reentry-cooldown",
+                         eligible_at=self.recently_closed.get(tok.mint, 0)
+                         + REENTRY_COOLDOWN_S)
             return
         self._rollover()
         cap_now = self._re_look_allowance()
@@ -8328,6 +8386,7 @@ class Trader:
             return
         sol = round(float(getattr(c, "re_look_size_sol", 0.06)), 4)
         if sol < 0.01:
+            DT.lane_skip(self, tok.mint, "re-look", "size-too-small", size_sol=sol)
             return
         ok = await self.open(tok, sol, f"re-look:{branch}", "", sol_price)
         if ok:
@@ -8346,6 +8405,7 @@ class Trader:
             evidence={"branch": branch, "size_sol": sol,
                       "token": token_snapshot(tok)})
 
+    @DT.traced_lane("accum")
     async def maybe_accum(self, tok: Token, sol_price: float):
         """Accum-confluence lane (audit 2026-07-24, 5,696 labeled coins):
         2+ hype families lit AND quiet-accumulation phase = 51.8% went 5x /
@@ -8353,8 +8413,12 @@ class Trader:
         every safety gate applies; the lane's own ledger grades it."""
         c = self.cfg.copy
         if self.executor is not None or tok.mint in self.positions:
+            DT.lane_skip(self, tok.mint, "accum",
+                         "live-mode" if self.executor is not None else "already-held")
             return
         if tok.phase != "quiet-accum" or (tok.confluence or 0) < 2:
+            DT.lane_skip(self, tok.mint, "accum", "accum-conditions-not-met",
+                         phase=tok.phase, confluence=tok.confluence)
             return
         self.shadow.mark("accum-confluence", tok)
         if not getattr(c, "accum_paper", False):
@@ -8364,8 +8428,13 @@ class Trader:
             return
         now = time.time()
         if now - self.accum_last.get(tok.mint, 0) < 86400:
+            DT.lane_skip(self, tok.mint, "accum", "accum-cooldown",
+                         eligible_at=self.accum_last.get(tok.mint, 0) + 86400)
             return
         if now - self.recently_closed.get(tok.mint, 0) < REENTRY_COOLDOWN_S:
+            DT.lane_skip(self, tok.mint, "accum", "reentry-cooldown",
+                         eligible_at=self.recently_closed.get(tok.mint, 0)
+                         + REENTRY_COOLDOWN_S)
             return
         self._rollover()
         if self.accum_count >= int(getattr(c, "accum_per_day", 6)):
@@ -8407,6 +8476,7 @@ class Trader:
             return
         sol = round(float(getattr(c, "accum_size_sol", 0.06)), 4)
         if sol < 0.01:
+            DT.lane_skip(self, tok.mint, "accum", "size-too-small", size_sol=sol)
             return
         ok = await self.open(tok, sol, "accum", "", sol_price)
         if ok:
@@ -8450,6 +8520,7 @@ class Trader:
                                        "token": token_snapshot(tok)})
         return ok
 
+    @DT.traced_lane("whale-fomo")
     async def maybe_whale_fomo(self, tok: Token, sol_price: float):
         """Paper-only lane: NO smart wallets needed — big INDEPENDENT money
         piling in. Whale flow was measured on every token but zero entry
