@@ -98,6 +98,8 @@ import glob
 import hashlib
 import json
 import os
+import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -1374,6 +1376,572 @@ def _trading_dead(data_dir: str, now: float, state: dict, *,
         f"{sources_why} (limit {dead_s / 60:.0f}m) — older daemon "
         "without an http block; loop alive, market unreachable"))
 
+# ---------------------------------------------------------------------------
+# CAT-1 TRUTH (2026-09-21, after cold-attack round 5): the daily line the
+# owner reads in ten seconds. Computed READ-ONLY from the running bot's own
+# records for the last 24 h; every number names the file it came from.
+# Sent once per local day on the first tick after CAT1_AFTER_LOCAL (the
+# morning brief lands at 08:35), as a kind:"pulse" row the Discord pusher
+# renders as "CAT-1 TRUTH — <date>", plus one pulse.log line and
+# data/cat1-truth-latest.json (the only file it writes besides the alert
+# row; the next day's block delta reads it). `--cat1-truth` prints the same
+# line now and writes nothing.
+#
+# Verdict rules, one per area (the code below follows these comments):
+#   wallet   LEAK  any irrecoverable (irrecoverable-sig, poll-gap
+#                  irrecoverable), stale-window baseline, cursor-store
+#                  reset, owed-overflow or baseline-no-cursor row > 0
+#            WATCH poll-gap strikes, stale-event marks or
+#                  transaction-process-error rows > 0
+#            CLEAN otherwise
+#   dupes    WATCH any trader duplicate-signature refusal > 0 (the guard
+#                  held, but something upstream delivered twice)
+#            CLEAN otherwise (never LEAK: a refusal is the guard working)
+#   blocks   LEAK  a block reason outside the three earned classes
+#                  (creator-rugged-Nx / creator-N-dead-launches /
+#                  funder-backed-N-rugs) — an unearned refusal
+#            WATCH blocked.json missing or unreadable (the gate fails
+#                  open unseen), or the map SHRANK since the last snapshot
+#            CLEAN otherwise
+#   http     LEAK  trading-dead fired (pulsecheck HARD or the trade
+#                  watchdog), evidence-unavailable, spooled HARD rows
+#                  replayed, or the watchdog's state-unsavable row
+#            WATCH the layer healed itself: rebuilds, phantoms, timeouts
+#                  or host saturation > 0
+#            CLEAN otherwise
+#   trading  LEAK  ledger.jsonl or trader_state.json missing/unreadable
+#            WATCH no open in the window
+#            CLEAN otherwise
+#   overall  the worst area (LEAK > WATCH > CLEAN)
+# ---------------------------------------------------------------------------
+
+CAT1_AFTER_LOCAL = (8, 40)             # first tick at/after this LOCAL time
+CAT1_WINDOW_S = 24 * 3600.0
+CAT1_LATEST_FILE = "cat1-truth-latest.json"
+CAT1_STATE_KEY = "cat1_truth"          # pulse-state.json: {"day", "at"}
+CAT1_STAMP_PREFIX = "memehound-pulse-cat1-"   # tmpfs: the day sent
+CAT1_DB_FILE = "memehound.db"
+CAT1_DECISIONS_FILES = ("decisions.jsonl", "decisions.jsonl.old",
+                        "decisions.jsonl.old.1")
+CAT1_TAIL_BYTES = 64 * 1024 * 1024     # ledger / alerts bounded reads
+CAT1_RANK = {"CLEAN": 0, "WATCH": 1, "LEAK": 2}
+_CAT1_BLOCK_CLASSES = (
+    ("creator-rugged", re.compile(r"^creator-rugged-\d+x$")),
+    ("creator-dead-launches", re.compile(r"^creator-\d+-dead-launches$")),
+    ("funder-backed-rugs", re.compile(r"^funder-backed-\d+-rugs$")),
+)
+
+
+def _cat1_due(now: float) -> bool:
+    """True once the LOCAL wall clock has passed CAT1_AFTER_LOCAL today."""
+    lt = time.localtime(now)
+    return (lt.tm_hour, lt.tm_min) >= CAT1_AFTER_LOCAL
+
+
+def _cat1_day(now: float) -> str:
+    return time.strftime("%Y-%m-%d", time.localtime(now))
+
+
+def _short(wallet) -> str:
+    return str(wallet or "")[:6]
+
+
+def _cat1_block_class(reason) -> str:
+    text = str(reason or "")
+    for name, rx in _CAT1_BLOCK_CLASSES:
+        if rx.match(text):
+            return name
+    return "other"
+
+
+def _read_jsonl_tail(path: str, max_bytes: int = CAT1_TAIL_BYTES) -> list:
+    """Rows from the last max_bytes of a jsonl file. A torn line, a NUL
+    run (the 08-17 disk-full shape) or a non-dict row is skipped, never a
+    crash. Missing file -> []."""
+    try:
+        size = os.stat(path).st_size
+        with open(path, "rb") as fh:
+            offset = max(0, size - max_bytes)
+            fh.seek(offset)
+            blob = fh.read()
+    except OSError:
+        return []
+    lines = blob.split(b"\n")
+    if offset > 0 and lines:
+        lines = lines[1:]
+    rows = []
+    for line in lines:
+        line = line.replace(b"\x00", b"").strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict):
+            rows.append(row)
+    return rows
+
+
+def _cat1_audit_rows(data_dir: str, since: float, now: float,
+                     stages: tuple) -> tuple[list, str]:
+    """Audit rows (t, stage, action, decision, reason, wallet) for the
+    window. Source 1: the events table in memehound.db (indexed on
+    (stage, t); holds the whole day; opened read-only, short timeout).
+    Source 2: the decisions.jsonl generations (the file rotates every ~40
+    min at production rate, so the fallback says how much of the window
+    it covers). Returns (rows, source description)."""
+    db_path = os.path.join(data_dir, CAT1_DB_FILE)
+    if os.path.exists(db_path):
+        try:
+            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True,
+                                  timeout=2.0)
+            try:
+                con.execute("pragma query_only=1")
+                marks = ",".join("?" for _ in stages)
+                cur = con.execute(
+                    "select t, stage, action, decision, reason, wallet "
+                    f"from events where stage in ({marks}) and t > ? "
+                    "and t <= ?", (*stages, since, now))
+                rows = [dict(zip(("t", "stage", "action", "decision",
+                                  "reason", "wallet"), r))
+                        for r in cur.fetchall()]
+            finally:
+                con.close()
+            return rows, f"{CAT1_DB_FILE} events table"
+        except (sqlite3.Error, OSError, ValueError):
+            pass
+    rows, oldest, seen = [], None, []
+    for name in CAT1_DECISIONS_FILES:
+        path = os.path.join(data_dir, name)
+        if not os.path.exists(path):
+            continue
+        seen.append(name)
+        for row in _read_jsonl_tail(path):
+            try:
+                t = float(row.get("t") or 0)
+            except (TypeError, ValueError):
+                continue
+            if t <= 0:
+                continue
+            oldest = t if oldest is None else min(oldest, t)
+            if since < t <= now and row.get("stage") in stages:
+                rows.append(row)
+    if not seen:
+        return [], "no audit source (memehound.db and decisions.jsonl missing)"
+    covered = (min(CAT1_WINDOW_S, now - oldest) / 3600.0
+               if oldest is not None else 0.0)
+    return rows, (f"{'+'.join(seen)} (covers {covered:.1f}h of "
+                  f"{CAT1_WINDOW_S / 3600:.0f}h)")
+
+
+def _cat1_wallets(rows: list, key) -> list:
+    """Up to three short wallet ids, most rows first."""
+    counts: dict = {}
+    for row in rows:
+        w = _short(row.get("wallet"))
+        if w:
+            counts[w] = counts.get(w, 0) + 1
+    return [w for w, _ in sorted(counts.items(),
+                                 key=lambda kv: (-kv[1], kv[0]))[:3]]
+
+
+def _cat1_wallet_area(rows: list, src: str) -> dict:
+    ing = [r for r in rows if r.get("stage") == "ingest"]
+
+    def pick(pred):
+        return [r for r in ing if pred(r)]
+
+    irrecoverable = pick(lambda r: r.get("action") == "irrecoverable-sig"
+                         or (r.get("action") == "miss"
+                             and r.get("decision") == "irrecoverable"))
+    stale_window = pick(lambda r: r.get("action") == "cursor-store"
+                        and r.get("decision") == "baseline")
+    reset = pick(lambda r: r.get("action") == "cursor-store"
+                 and r.get("decision") == "reset")
+    owed = pick(lambda r: r.get("action") == "cursor-store"
+                and r.get("reason") == "owed-overflow")
+    baseline_nc = pick(lambda r: r.get("action") == "gap-watch"
+                       and r.get("reason") == "baseline-no-cursor")
+    strikes = pick(lambda r: r.get("action") == "miss"
+                   and r.get("decision") == "defer"
+                   and r.get("reason") == "poll-gap-cursor-not-found")
+    stale_ev = pick(lambda r: r.get("action") == "stale-event")
+    proc_err = pick(lambda r: r.get("reason") == "transaction-process-error")
+    anchors = pick(lambda r: r.get("reason") == "owed-overflow-anchor")
+    leak = (len(irrecoverable) + len(stale_window) + len(reset) + len(owed)
+            + len(baseline_nc))
+    watch = len(strikes) + len(stale_ev) + len(proc_err)
+    verdict = "LEAK" if leak else ("WATCH" if watch else "CLEAN")
+    return {
+        "verdict": verdict, "src": src,
+        "irrecoverable": len(irrecoverable),
+        "stale_window": len(stale_window), "reset": len(reset),
+        "owed_overflow": len(owed), "baseline_no_cursor": len(baseline_nc),
+        "strikes": len(strikes), "stale_event": len(stale_ev),
+        "process_error": len(proc_err), "owed_anchor_restores": len(anchors),
+        "wallets": {
+            "irrecoverable": _cat1_wallets(irrecoverable, None),
+            "stale_window": _cat1_wallets(stale_window, None),
+            "reset": _cat1_wallets(reset, None),
+            "owed_overflow": _cat1_wallets(owed, None),
+            "baseline_no_cursor": _cat1_wallets(baseline_nc, None),
+            "strikes": _cat1_wallets(strikes, None),
+            "stale_event": _cat1_wallets(stale_ev, None),
+            "process_error": _cat1_wallets(proc_err, None),
+        },
+    }
+
+
+def _cat1_dupes_area(rows: list, src: str) -> dict:
+    dupes = [r for r in rows if r.get("stage") == "wallet"
+             and r.get("reason") == "duplicate-signature"]
+    return {"verdict": "WATCH" if dupes else "CLEAN", "src": src,
+            "count": len(dupes), "wallets": _cat1_wallets(dupes, None)}
+
+
+def _cat1_blocks_area(data_dir: str, rows: list, src: str,
+                      prev: dict | None, now: float) -> dict:
+    gate = [r for r in rows if r.get("stage") == "trade"
+            and r.get("action") == "entry_blocked_lineage"]
+    gate_by: dict = {}
+    for r in gate:
+        cls = _cat1_block_class(r.get("reason"))
+        gate_by[cls] = gate_by.get(cls, 0) + 1
+    blocked_path = os.path.join("v2", "blocked.json")
+    map_total, by_class, map_state = None, {}, "ok"
+    try:
+        with open(os.path.join(data_dir, blocked_path), encoding="utf-8") as fh:
+            blocked = json.load(fh)
+        if not isinstance(blocked, dict):
+            raise ValueError("not a map")
+        map_total = len(blocked)
+        for reason in blocked.values():
+            cls = _cat1_block_class(reason)
+            by_class[cls] = by_class.get(cls, 0) + 1
+    except OSError:
+        map_state = "missing"
+    except ValueError:
+        map_state = "unreadable"
+    delta, delta_by, since_h = None, None, None
+    pblocks = (prev or {}).get("blocks") if isinstance(prev, dict) else None
+    if (map_total is not None and isinstance(pblocks, dict)
+            and isinstance(pblocks.get("map_total"), int)):
+        delta = map_total - int(pblocks["map_total"])
+        pby = pblocks.get("map_by_class") or {}
+        delta_by = {}
+        for cls in set(by_class) | set(pby if isinstance(pby, dict) else {}):
+            d = by_class.get(cls, 0) - int((pby or {}).get(cls, 0) or 0)
+            if d:
+                delta_by[cls] = d
+        try:
+            since_h = round((now - float(prev.get("at") or 0)) / 3600.0, 1)
+        except (TypeError, ValueError):
+            since_h = None
+    if by_class.get("other"):
+        verdict = "LEAK"
+    elif map_state != "ok" or (delta is not None and delta < 0):
+        verdict = "WATCH"
+    else:
+        verdict = "CLEAN"
+    return {"verdict": verdict,
+            "src": f"{src}; {blocked_path} (map, delta vs {CAT1_LATEST_FILE})",
+            "gate_refusals": len(gate), "gate_by_class": gate_by,
+            "map_state": map_state, "map_total": map_total,
+            "map_by_class": by_class, "map_delta": delta,
+            "map_delta_by_class": delta_by, "map_delta_since_h": since_h,
+            # the bridge keeps these in RAM only (v2/bridge.py
+            # lineage_stale_skipped, Tail.replay): no file exposes them
+            "lineage_stale_skipped": None, "replay_flagged": None}
+
+
+def _cat1_http_area(data_dir: str, since: float, now: float) -> dict:
+    doc = _read_json(os.path.join(data_dir, HEALTH_FILE))
+    http = (doc or {}).get("http") if isinstance(doc, dict) else None
+    http = http if isinstance(http, dict) else {}
+
+    def n(key):
+        v = _num(http.get(key))
+        return int(v) if v is not None else None
+
+    rebuilds, phantoms = n("rebuilds"), n("phantoms")
+    timeouts, saturated = n("total_timeouts"), n("host_saturated")
+    # pulse.log: this watchdog's own lines, stamped ISO-8601 UTC
+    dead = restarts = evidence = spooled = 0
+    try:
+        with open(os.path.join(data_dir, LOG_FILE), "rb") as fh:
+            size = os.fstat(fh.fileno()).st_size
+            fh.seek(max(0, size - 8 * 1024 * 1024))
+            text = fh.read().decode("utf-8", "replace")
+    except OSError:
+        text = ""
+    for line in text.splitlines():
+        stamp, _, msg = line.partition(" ")
+        try:
+            t = datetime.fromisoformat(stamp).timestamp()
+        except ValueError:
+            continue
+        if not since < t <= now:
+            continue
+        if msg.startswith("HARD trading-dead:"):
+            dead += 1
+        elif msg.startswith("restarted "):
+            restarts += 1
+        elif msg.startswith("HARD evidence-unavailable:"):
+            evidence += 1
+        elif msg.startswith("appended ") and "spooled HARD row" in msg:
+            try:
+                spooled += int(msg.split()[1])
+            except (IndexError, ValueError):
+                spooled += 1
+    wd_dead = wd_resumed = wd_unsavable = 0
+    for row in _read_jsonl_tail(os.path.join(data_dir, ALERTS_FILE)):
+        if row.get("kind") != "pulse" or row.get("source") != "trade-watchdog":
+            continue
+        try:
+            t = float(row.get("at") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not since < t <= now:
+            continue
+        failures = row.get("failures") or []
+        if "trading-dead" in failures:
+            wd_dead += 1
+        if "trading-resumed" in failures:
+            wd_resumed += 1
+        if "trade-watchdog-state-unsavable" in failures:
+            wd_unsavable += 1
+    if dead or evidence or spooled or wd_dead or wd_unsavable:
+        verdict = "LEAK"
+    elif any((v or 0) > 0 for v in (rebuilds, phantoms, timeouts, saturated)):
+        verdict = "WATCH"
+    else:
+        verdict = "CLEAN"
+    return {"verdict": verdict,
+            "src": f"{HEALTH_FILE} http block; {LOG_FILE}; {ALERTS_FILE} "
+                   "trade-watchdog rows",
+            "http_block": bool(http),
+            "rebuilds": rebuilds, "phantoms": phantoms, "timeouts": timeouts,
+            "host_saturated": saturated,
+            "trading_dead": dead, "restarts": restarts,
+            "evidence_unavailable": evidence, "spooled_replayed": spooled,
+            "watchdog_dead": wd_dead, "watchdog_resumed": wd_resumed,
+            "watchdog_unsavable": wd_unsavable}
+
+
+def _cat1_trading_area(data_dir: str, since: float, now: float) -> dict:
+    ledger_path = os.path.join(data_dir, LEDGER_FILE)
+    ledger_ok = os.path.exists(ledger_path)
+    opens = closes = 0
+    pnl = 0.0
+    for row in _read_jsonl_tail(ledger_path):
+        try:
+            t = float(row.get("t") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not since < t <= now:
+            continue
+        kind = row.get("kind")
+        if kind == "open":
+            opens += 1
+        elif kind == "close":
+            closes += 1
+            v = _num(row.get("pnl_usd"))
+            pnl += v if v is not None else 0.0
+    positions, state_ok = None, False
+    st = _read_json(os.path.join(data_dir, "trader_state.json"))
+    if isinstance(st, dict):
+        state_ok = True
+        pos = st.get("positions")
+        positions = len(pos) if isinstance(pos, (dict, list)) else 0
+    if not ledger_ok or not state_ok:
+        verdict = "LEAK"
+    elif opens == 0:
+        verdict = "WATCH"
+    else:
+        verdict = "CLEAN"
+    return {"verdict": verdict,
+            "src": f"{LEDGER_FILE}; trader_state.json positions",
+            "opens": opens, "closes": closes, "realized_usd": round(pnl, 2),
+            "positions": positions, "ledger_readable": ledger_ok,
+            "state_readable": state_ok}
+
+
+def cat1_truth(data_dir: str, *, now: float | None = None,
+               window_s: float = CAT1_WINDOW_S) -> dict:
+    """The CAT-1 TRUTH report for the window ending at now. Read-only:
+    nothing under data_dir is written. Never raises on a missing or
+    broken file — each area degrades and says so."""
+    now = time.time() if now is None else now
+    since = now - window_s
+    prev = _read_json(os.path.join(data_dir, CAT1_LATEST_FILE))
+    rows, src = _cat1_audit_rows(data_dir, since, now,
+                                 ("ingest", "wallet", "trade"))
+    report = {
+        "day": _cat1_day(now), "at": now, "window_h": window_s / 3600.0,
+        "wallet": _cat1_wallet_area(rows, src),
+        "dupes": _cat1_dupes_area(rows, src),
+        "blocks": _cat1_blocks_area(data_dir, rows, src,
+                                    prev if isinstance(prev, dict) else None,
+                                    now),
+        "http": _cat1_http_area(data_dir, since, now),
+        "trading": _cat1_trading_area(data_dir, since, now),
+    }
+    report["overall"] = max(
+        (report[a]["verdict"] for a in ("wallet", "dupes", "blocks", "http",
+                                        "trading")),
+        key=lambda v: CAT1_RANK.get(v, 2))
+    return report
+
+
+def _fmt_n(v) -> str:
+    return "n/a" if v is None else str(v)
+
+
+def _with_wallets(count: int, wallets: list) -> str:
+    return f"{count} ({','.join(wallets)})" if count and wallets else str(count)
+
+
+_CAT1_WALLET_KEYS = (("irrecoverable", "irrecoverable"),
+                     ("stale-window", "stale_window"), ("reset", "reset"),
+                     ("owed-overflow", "owed_overflow"),
+                     ("baseline-no-cursor", "baseline_no_cursor"),
+                     ("strikes", "strikes"), ("stale-event", "stale_event"),
+                     ("process-error", "process_error"))
+
+
+def _by_class(d: dict | None, signed: bool = False) -> str:
+    fmt = "{k} {v:+d}" if signed else "{k} {v}"
+    return ", ".join(fmt.format(k=k, v=v) for k, v in sorted((d or {}).items()))
+
+
+def cat1_area_lines(report: dict) -> dict:
+    """{area: one compact line} — shared by the log line and the card."""
+    w, d, b = report["wallet"], report["dupes"], report["blocks"]
+    h, t = report["http"], report["trading"]
+    ww = w.get("wallets") or {}
+    wallet = " ".join(f"{label} {_with_wallets(w[key], ww.get(key) or [])}"
+                      for label, key in _CAT1_WALLET_KEYS)
+    dupes = ("duplicate-signature "
+             f"{_with_wallets(d['count'], d.get('wallets') or [])}")
+    if b.get("map_total") is None:
+        map_part = f"map {b.get('map_state')}"
+    else:
+        if b.get("map_delta") is None:
+            delta = "first snapshot"
+        else:
+            delta = (f"{b['map_delta']:+d} in "
+                     f"{_fmt_n(b.get('map_delta_since_h'))}h: "
+                     f"{_by_class(b.get('map_delta_by_class'), True) or 'no change'}")
+        map_part = (f"map {b['map_total']} ({_by_class(b.get('map_by_class'))})"
+                    f"; {delta}")
+    blocks = (f"gate refusals {b['gate_refusals']} "
+              f"({_by_class(b.get('gate_by_class')) or 'none'}); {map_part}; "
+              f"lineage-stale-skipped {_fmt_n(b.get('lineage_stale_skipped'))}"
+              f" replay-flagged {_fmt_n(b.get('replay_flagged'))}")
+    http = (f"rebuilds {_fmt_n(h['rebuilds'])} phantoms {_fmt_n(h['phantoms'])}"
+            f" timeouts {_fmt_n(h['timeouts'])} host-saturated "
+            f"{_fmt_n(h['host_saturated'])}; pulse trading-dead "
+            f"{h['trading_dead']} restarts {h['restarts']} "
+            f"evidence-unavailable {h['evidence_unavailable']} "
+            f"spooled-replayed {h['spooled_replayed']}; watchdog dead "
+            f"{h['watchdog_dead']} resumed {h['watchdog_resumed']} "
+            f"unsavable {h['watchdog_unsavable']}")
+    trading = (f"opens {t['opens']} closes {t['closes']} realized "
+               f"{t['realized_usd']:+.2f} USD positions "
+               f"{_fmt_n(t['positions'])}")
+    return {"wallet": wallet, "dupes": dupes, "blocks": blocks,
+            "http": http, "trading": trading}
+
+
+def format_cat1_line(report: dict) -> str:
+    parts = cat1_area_lines(report)
+    return (f"CAT-1 TRUTH {report['day']} ({report['window_h']:.0f}h) — "
+            + " | ".join(f"{a.upper()} {report[a]['verdict']}: {parts[a]}"
+                         for a in ("wallet", "dupes", "blocks", "http",
+                                   "trading"))
+            + f" | OVERALL {report['overall']}")
+
+
+def cat1_alert_row(report: dict, *, now: float) -> dict:
+    """The discord-alerts.jsonl row (kind pulse, rendered by discordbot
+    as the titled card)."""
+    return {"kind": "pulse", "status": "info", "at": now,
+            "failures": ["cat1-truth"],
+            "detail": {"cat1-truth": report}, "action": "alert-only",
+            "source": "cat1-truth"}
+
+
+def _cat1_stamp_path(data_dir: str) -> str:
+    return os.path.join(RESTART_STAMP_DIR,
+                        f"{CAT1_STAMP_PREFIX}{_stamp_key(data_dir)}")
+
+
+def _cat1_sent_today(data_dir: str, state: dict, day: str) -> bool:
+    """Three independent memories (round-5 pattern), any one suffices:
+    the state file, the tmpfs stamp, and the alerts file's own tail (the
+    row IS the evidence: if it landed, it is there)."""
+    sent = state.get(CAT1_STATE_KEY)
+    if isinstance(sent, dict) and sent.get("day") == day:
+        return True
+    try:
+        with open(_cat1_stamp_path(data_dir), encoding="utf-8") as fh:
+            if fh.read().strip() == day:
+                return True
+    except OSError:
+        pass
+    for row in _read_jsonl_tail(os.path.join(data_dir, ALERTS_FILE),
+                                4 * 1024 * 1024):
+        detail = row.get("detail")
+        if (row.get("kind") == "pulse" and isinstance(detail, dict)
+                and isinstance(detail.get("cat1-truth"), dict)
+                and detail["cat1-truth"].get("day") == day):
+            return True
+    return False
+
+
+def _cat1_stage(data_dir: str, now: float, state: dict, result: dict) -> None:
+    """Runs AFTER the hard verdict is settled, inside its own try/except:
+    a broken report can neither hide a dead job nor trigger anything.
+    Never references the restart helper."""
+    result["cat1_truth"] = None
+    try:
+        if not _cat1_due(now):
+            return
+        day = _cat1_day(now)
+        if _cat1_sent_today(data_dir, state, day):
+            return
+        report = cat1_truth(data_dir, now=now)
+        line = format_cat1_line(report)
+        if not _alert(data_dir, cat1_alert_row(report, now=now)):
+            # nothing landed, nobody was told: the next tick tries again
+            _log(data_dir, now, f"CAT-1 TRUTH {day}: discord append failed "
+                                f"({ALERTS_FILE} unwritable) — retry next tick")
+            return
+        _log(data_dir, now, line)
+        state[CAT1_STATE_KEY] = {"day": day, "at": now}
+        try:
+            os.makedirs(RESTART_STAMP_DIR, exist_ok=True)
+            with open(_cat1_stamp_path(data_dir), "w", encoding="utf-8") as fh:
+                fh.write(day)
+        except OSError:
+            pass
+        path = os.path.join(data_dir, CAT1_LATEST_FILE)
+        tmp = f"{path}.tmp-{os.getpid()}"
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(report, fh, sort_keys=True, indent=1)
+            os.replace(tmp, path)
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        result["cat1_truth"] = report["overall"]
+    except Exception as e:
+        _log(data_dir, now, f"CAT-1 TRUTH stage error: {type(e).__name__}: {e}")
+
+
 
 def run_check(data_dir: str, *,
               now: float | None = None,
@@ -1389,7 +1957,8 @@ def run_check(data_dir: str, *,
               trading_dead_s: float = DEFAULT_TRADING_DEAD_S,
               trading_dead_sources=DEFAULT_TRADING_DEAD_SOURCES,
               trading_dead_market_hosts=DEFAULT_TRADING_DEAD_MARKET_HOSTS,
-              clock_skew_s: float = DEFAULT_CLOCK_SKEW_S) -> dict:
+              clock_skew_s: float = DEFAULT_CLOCK_SKEW_S,
+              cat1_truth: bool = False) -> dict:
     """One pulse. Returns {"failures", "soft_failures", "action", "alerted",
     "health"}.
 
@@ -1400,7 +1969,10 @@ def run_check(data_dir: str, *,
             local append failed (cold attack D-1): "webhook" |
             "webhook-failed" | "no-webhook-url".
     health: None unless the soft health stage is enabled (health_options
-            with enabled=True); it never changes action or failures."""
+            with enabled=True); it never changes action or failures.
+    cat1_truth: None, or the day's overall verdict when the once-a-day
+            CAT-1 TRUTH row was sent on this tick (cat1_truth=True); the
+            stage runs after the verdict and never changes it."""
     now = time.time() if now is None else now
     state_path = os.path.join(data_dir, STATE_FILE)
     state = _load_state(state_path)
@@ -1454,7 +2026,8 @@ def run_check(data_dir: str, *,
             detail["trading-dead"] = why
 
     result = {"failures": failures, "soft_failures": [], "action": "none",
-              "alerted": False, "alert_fallback": None, "health": None}
+              "alerted": False, "alert_fallback": None, "health": None,
+              "cat1_truth": None}
     state["last_run_at"] = now
 
     if failures:
@@ -1516,6 +2089,8 @@ def run_check(data_dir: str, *,
               }[action] + ("" if result["alerted"]
                            else " (discord append failed)"))
         _health_stage(data_dir, now, runner, state, health, result)
+        if cat1_truth:
+            _cat1_stage(data_dir, now, state, result)
         _save_state(state_path, state)
         return result
 
@@ -1544,6 +2119,8 @@ def run_check(data_dir: str, *,
     else:
         _log(data_dir, now, "ok")
     _health_stage(data_dir, now, runner, state, health, result)
+    if cat1_truth:
+        _cat1_stage(data_dir, now, state, result)
     _save_state(state_path, state)
     return result
 
@@ -1554,6 +2131,12 @@ def main(argv: list[str] | None = None) -> int:
         description="memehound job-liveness pulse (external watchdog)")
     parser.add_argument("--data", default=None,
                         help="data dir (default: config data_dir)")
+    parser.add_argument("--cat1-truth", action="store_true",
+                        help="print the CAT-1 TRUTH line for the last 24h "
+                             "from the live files now (read-only: no alert "
+                             "row, no log line, no state) and exit")
+    parser.add_argument("--json", action="store_true",
+                        help="with --cat1-truth: also print the report")
     parser.add_argument("--health-preview", action="store_true",
                         help="run ONLY the soft health probes against the "
                              "live files and print the findings; writes "
@@ -1563,6 +2146,12 @@ def main(argv: list[str] | None = None) -> int:
     pc = cfg.pulsecheck
     data_dir = args.data or cfg.data_dir
     health = health_options_from_config(pc)
+    if args.cat1_truth:
+        report = cat1_truth(data_dir)
+        print(format_cat1_line(report))
+        if args.json:
+            print(json.dumps(report, sort_keys=True, indent=1))
+        return 0
     if args.health_preview:
         print(json.dumps(preview_health(data_dir, opts=health),
                          sort_keys=True, indent=1))
@@ -1582,7 +2171,10 @@ def main(argv: list[str] | None = None) -> int:
         trading_dead_market_hosts=tuple(
             str(h) for h in getattr(pc, "trading_dead_market_hosts",
                                     DEFAULT_TRADING_DEAD_MARKET_HOSTS)),
-        clock_skew_s=float(pc.clock_skew_s))
+        clock_skew_s=float(pc.clock_skew_s),
+        # CAT-1 TRUTH daily line (2026-09-21): on unless the config says
+        # pulsecheck.cat1_truth_enabled: false (no yaml edit needed)
+        cat1_truth=bool(getattr(pc, "cat1_truth_enabled", True)))
     print(json.dumps(result, sort_keys=True))
     return 1 if result["failures"] else 0
 

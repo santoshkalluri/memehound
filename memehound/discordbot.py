@@ -203,6 +203,47 @@ def embed_trade(row: dict, entry_price: float | None = None,
 COLOR_ALERT = 0xE67E22          # orange: insider-flow warning on a held coin
 
 
+_CAT1_COLORS = {"CLEAN": COLOR_WIN, "WATCH": COLOR_ALERT, "LEAK": COLOR_LOSS}
+
+
+def _embed_cat1_truth(report: dict) -> dict:
+    """CAT-1 TRUTH (2026-09-21): pulsecheck's once-a-day line — one card,
+    one field per area headed by its verdict, the sources in the footer.
+    Renders whatever the report holds; a missing area says so."""
+    from .pulsecheck import cat1_area_lines
+    day = str(report.get("day") or "?")
+    overall = str(report.get("overall") or "?")
+    areas = ("wallet", "dupes", "blocks", "http", "trading")
+    try:
+        parts = cat1_area_lines(report)
+    except Exception:                       # a report shape this code
+        parts = {a: json.dumps(report.get(a), sort_keys=True)   # predates
+                 for a in areas}
+    fields, verdicts, sources = [], [], []
+    for area in areas:
+        block = report.get(area) if isinstance(report.get(area), dict) else {}
+        verdict = str(block.get("verdict") or "?")
+        verdicts.append(f"{area} {verdict}")
+        fields.append({"name": _clip(f"{area.upper()} — {verdict}",
+                                     EMBED_TITLE),
+                       "value": _clip(str(parts.get(area) or "n/a"),
+                                      EMBED_FIELD),
+                       "inline": False})
+        src = block.get("src")
+        if src and src not in sources:
+            sources.append(str(src))
+    desc = [f"last {float(report.get('window_h') or 24):.0f}h, from the "
+            "bot's own records, read-only",
+            " · ".join(verdicts),
+            f"**OVERALL {overall}**"]
+    return {"title": _clip(f"CAT-1 TRUTH — {day}", EMBED_TITLE),
+            "color": _CAT1_COLORS.get(overall, COLOR_ALERT),
+            "description": _clip("\n".join(desc), EMBED_DESC),
+            "fields": fields,
+            "footer": {"text": _clip("sources: " + " | ".join(sources),
+                                     EMBED_FOOTER)}}
+
+
 def embed_alert(row: dict) -> dict | None:
     """Render one supported row from data/discord-alerts.jsonl."""
     if row.get("kind") == "paper-exit-pending":
@@ -271,6 +312,9 @@ def embed_alert(row: dict) -> dict | None:
                 "color": COLOR_LOSS,
                 "description": _clip("\n".join(lines), EMBED_DESC),
                 "fields": []}
+    if row.get("kind") == "pulse" and isinstance(
+            (row.get("detail") or {}).get("cat1-truth"), dict):
+        return _embed_cat1_truth((row.get("detail") or {})["cat1-truth"])
     if row.get("kind") == "pulse" and row.get("health"):
         # pulsecheck soft health stage (run_health_checks): one row per
         # sweep with failures = finding kinds and detail = kind -> message,
