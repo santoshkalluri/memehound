@@ -587,3 +587,60 @@ def test_passive_snapshot_shows_the_live_maintenance_phase(cfg):
     app._maintenance_worker.completed = 4
     row = by_name(passive_snapshot(cfg, app, meta, now=400.0))["maintenance"]
     assert row.status == "OK"
+
+
+def test_discovery_health_snapshot_carries_the_http_layer_block(
+        cfg, monkeypatch):
+    """2026-09-21 (audit record A): pulsecheck's HARD trading-dead probe
+    judges "loop alive, market unreachable" from the daemon's own HTTP
+    view — per-host time of the last response, rebuild count, requests
+    still in flight. Numbers only, non-finite dropped, never invented."""
+    import math
+    import time
+    from memehound import http as H
+    from memehound.diagnostics import write_discovery_health_snapshot
+
+    _inbox_cfg(cfg)
+    h = H.Http()
+    h.last_success_at = {"api.dexscreener.com": 990.0,
+                         "lite-api.jup.ag": 995.5,
+                         "bad-host": math.nan}
+    h.rebuilds = 2
+    h.last_rebuild_at = 980.0
+    h.last_rebuild_reason = "100 phantom connections"
+    monkeypatch.setattr(H, "HTTP", h)
+
+    class Work:
+        max_items = 5000
+
+        def health(self, *, now):
+            return _work_health()
+
+    scanner = SimpleNamespace(
+        _source_schedule=None, _discovery_now=lambda: 100.0,
+        discovery_work=Work())
+    write_discovery_health_snapshot(
+        cfg, scanner, now=1_000.0, monotonic_now=100.0)
+    with open(os.path.join(cfg.data_dir, "discovery-health.json"),
+              encoding="utf-8") as fh:
+        doc = json.load(fh)
+    block = doc["http"]
+    assert block["hosts"] == {"api.dexscreener.com": 990.0,
+                              "lite-api.jup.ag": 995.5}
+    assert block["last_success_at"] == 995.5
+    assert block["rebuilds"] == 2
+    assert block["last_rebuild_at"] == 980.0
+    assert block["last_rebuild_reason"] == "100 phantom connections"
+    assert block["inflight"] == 0 and block["phantoms"] == 0
+    assert block["started_at"] <= time.time()
+
+    # the layer cannot report: an empty block, not a guess
+    class Broken:
+        def health(self):
+            raise RuntimeError("boom")
+    monkeypatch.setattr(H, "HTTP", Broken())
+    write_discovery_health_snapshot(
+        cfg, scanner, now=1_000.0, monotonic_now=100.0)
+    with open(os.path.join(cfg.data_dir, "discovery-health.json"),
+              encoding="utf-8") as fh:
+        assert json.load(fh)["http"] == {}

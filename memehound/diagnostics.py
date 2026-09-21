@@ -169,6 +169,41 @@ def _snapshot_wall_time(
     return wall_now - max(0.0, monotonic_now - timestamp)
 
 
+def _http_health_block(http=None) -> dict:
+    """JSON-safe copy of Http.health() (memehound.http.HTTP by default):
+    finite numbers and host names only, bounded, and an empty dict — not a
+    guess — when the layer cannot report."""
+    if http is None:
+        from .http import HTTP as http
+    try:
+        raw = http.health()
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for key in ("started_at", "rebuilds", "last_rebuild_at",
+                "last_success_at", "inflight", "phantoms"):
+        value = raw.get(key)
+        if value is None:
+            out[key] = None
+        elif (type(value) in (int, float) and math.isfinite(float(value))):
+            out[key] = value
+    out["last_rebuild_reason"] = str(raw.get("last_rebuild_reason")
+                                     or "")[:120]
+    hosts = raw.get("hosts")
+    out["hosts"] = {
+        str(name)[:128]: float(stamp)
+        for name, stamp in (hosts.items() if isinstance(hosts, dict)
+                            else ())
+        if type(stamp) in (int, float) and math.isfinite(float(stamp))
+    } if hosts else {}
+    if len(out["hosts"]) > _DISCOVERY_HEALTH_MAX_SOURCES:
+        newest = sorted(out["hosts"].items(), key=lambda kv: -kv[1])
+        out["hosts"] = dict(newest[:_DISCOVERY_HEALTH_MAX_SOURCES])
+    return out
+
+
 def write_discovery_health_snapshot(
         cfg, scanner, *, now: float | None = None,
         monotonic_now: float | None = None,
@@ -256,6 +291,12 @@ def write_discovery_health_snapshot(
         "generated_at": wall_now,
         "sources": sources,
         "inbox": inbox,
+        # 2026-09-21 (audit record A): the shared HTTP layer's own view —
+        # per-host time of the last response, pool rebuild count, requests
+        # still running after their caller gave up. pulsecheck's HARD
+        # trading-dead probe judges "loop alive, market unreachable" from
+        # this block. Numbers only; never invented when the layer has none.
+        "http": _http_health_block(),
     }
     if isinstance(wallet_ws, dict):
         doc["wallet_ws"] = {

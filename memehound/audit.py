@@ -177,6 +177,27 @@ class AuditTrail:
             self.last_error = str(e)
             print(f"audit write failed: {e}", file=sys.stderr, flush=True)
 
+    def disable_db_retention(self) -> int:
+        """Switch DB retention off on EVERY LogDB this trail writes through:
+        the direct one and the SQLite writer behind the event bus (audit
+        2026-09-21 finding 4: a passive command flipped only ``_db``, which
+        stays None under the bus, so the bus writer kept archiving and
+        deleting journal rows beside the daemon). Returns how many writers
+        were switched."""
+        switched = 0
+        db = self._db
+        if db is not None and hasattr(db, "enforce_retention"):
+            db.enforce_retention = False
+            switched += 1
+        bus = self.bus
+        handlers = getattr(bus, "handlers", None)
+        for handler in (handlers() if callable(handlers) else []):
+            hdb = getattr(handler, "db", None)
+            if hdb is not None and hasattr(hdb, "enforce_retention"):
+                hdb.enforce_retention = False
+                switched += 1
+        return switched
+
     def flush(self, timeout: float = 5.0) -> bool:
         if self.bus is not None:
             return self.bus.flush(timeout=timeout)

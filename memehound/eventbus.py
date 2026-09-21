@@ -179,6 +179,12 @@ class EventBus:
     def stats(self) -> dict[str, dict[str, Any]]:
         return {name: sub.stats() for name, sub in self._subs.items()}
 
+    def handlers(self) -> list:
+        """The subscriber handlers, for owners that must reach the
+        writers behind the bus (e.g. a passive process switching off DB
+        retention on the SQLite writer it never sees directly)."""
+        return [sub.handler for sub in self._subs.values()]
+
 
 class SQLiteEventSubscriber:
     def __init__(self, path: str, retention=None):

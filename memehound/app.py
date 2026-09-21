@@ -1302,6 +1302,86 @@ def format_trade_watchdog_note(report: dict) -> str:
     )
 
 
+WATCHDOG_STATE_FILE = "trade-watchdog-state.json"
+DEFAULT_WATCHDOG_DEAD_WINDOWS = 8
+
+
+def trade_watchdog_alarm(state: dict, report: dict, *, dead_windows: int,
+                         now: float | None = None) -> dict | None:
+    """2026-09-21 (audit record A): 900 consecutive "no new buys" windows
+    only appended a notes file. Pure step: mutates `state`
+    (empty_windows, alarmed) and returns ONE discord row when the streak
+    reaches `dead_windows` (TRADING DEAD), nothing while it persists, and
+    one row when buys resume (TRADING RESUMED). The rows are kind "pulse"
+    so the existing pusher renders them."""
+    now = time.time() if now is None else now
+    empty = int(state.get("empty_windows") or 0)
+    alarmed = bool(state.get("alarmed"))
+    interval_min = float(report.get("interval_min") or 15.0)
+    if int(report.get("open_count") or 0) > 0:
+        state["empty_windows"] = 0
+        state["alarmed"] = False
+        if not alarmed:
+            return None
+        opens = report.get("opens") or [{}]
+        latest = opens[-1] if isinstance(opens[-1], dict) else {}
+        state["resumed_at"] = now
+        return {"kind": "pulse", "status": "soft", "at": now,
+                "failures": ["trading-resumed"],
+                "detail": {"trading-resumed":
+                           f"buys resumed after {empty} empty "
+                           f"{interval_min:.0f}m windows "
+                           f"({empty * interval_min / 60:.1f}h): latest "
+                           f"{latest.get('symbol') or latest.get('mint') or '?'}"},
+                "action": "alert-only", "source": "trade-watchdog"}
+    empty += 1
+    state["empty_windows"] = empty
+    if alarmed or empty < max(1, int(dead_windows)):
+        return None
+    state["alarmed"] = True
+    state["alarmed_at"] = now
+    flags = ", ".join(str(f) for f in (report.get("flags") or []))
+    return {"kind": "pulse", "status": "soft", "at": now,
+            "failures": ["trading-dead"],
+            "detail": {"trading-dead":
+                       f"no new buys for {empty} windows of "
+                       f"{interval_min:.0f}m ({empty * interval_min / 60:.1f}h); "
+                       f"open positions {int(report.get('open_positions') or 0)}; "
+                       f"green radar rows {int(report.get('greens') or 0)}; "
+                       f"blockers: {flags or 'none obvious'} — the loop may "
+                       "be alive while the market is unreachable: check "
+                       "pulse.log and the http block of discovery-health.json"},
+            "action": "alert-only", "source": "trade-watchdog"}
+
+
+def trade_watchdog_alarm_tick(cfg, report: dict,
+                              now: float | None = None) -> dict | None:
+    """Load data/trade-watchdog-state.json (corrupt = empty, never a
+    crash), step the alarm, append the row if any, save. dead_windows
+    comes from config trade_watchdog.dead_windows with a default."""
+    from . import pulsecheck as pulse_mod
+    data_dir = str(cfg.data_dir)
+    try:
+        os.makedirs(data_dir, exist_ok=True)   # an unsavable counter would
+    except OSError:                            # be a silent alarm again
+        pass
+    path = os.path.join(data_dir, WATCHDOG_STATE_FILE)
+    state = pulse_mod._load_state(path)
+    block = getattr(cfg, "trade_watchdog", None)
+    try:
+        dead_windows = int(getattr(block, "dead_windows",
+                                   DEFAULT_WATCHDOG_DEAD_WINDOWS)
+                           or DEFAULT_WATCHDOG_DEAD_WINDOWS)
+    except (TypeError, ValueError):
+        dead_windows = DEFAULT_WATCHDOG_DEAD_WINDOWS
+    row = trade_watchdog_alarm(state, report, dead_windows=dead_windows,
+                               now=now)
+    if row is not None:
+        pulse_mod._alert(data_dir, row)
+    pulse_mod._save_state(path, state)
+    return row
+
+
 def append_changelog_note(note: str, root: str | None = None,
                           now: float | None = None,
                           filename: str = "CHANGELOG.md") -> bool:
@@ -2017,10 +2097,17 @@ class App:
         # same two-engines-one-book rule the flags above protect
         self.trader.ghost.enabled = False
         # the daemon is the sole DB-retention enforcer: a viewer sweeping
-        # caps too burned 14%+ CPU and raced the daemon (page-3 profile)
-        db = getattr(self.audit, "_db", None)
-        if db is not None:
-            db.enforce_retention = False
+        # caps too burned 14%+ CPU and raced the daemon (page-3 profile).
+        # Under the event bus the trail's own _db is None and the SQLite
+        # writer lives behind the bus — the trail switches off every
+        # writer it has (audit 2026-09-21 finding 4)
+        disable = getattr(self.audit, "disable_db_retention", None)
+        if callable(disable):
+            disable()
+        else:
+            db = getattr(self.audit, "_db", None)
+            if db is not None:
+                db.enforce_retention = False
         self.moonerflag.force_disabled = True   # viewer never pings/refires
         self.kolbook.attention = None           # viewer never pings cross-chain
         self.log("👓 daemon owns the book — running read-only")
@@ -6996,6 +7083,16 @@ async def cmd_trade_watchdog(app: App, interval_min: float, loop: bool,
             await asyncio.sleep(max(60.0, interval_min * 60))
         first = False
         report = trade_watchdog_report(app.cfg, interval_min)
+        try:
+            # 2026-09-21: the loud row after N empty windows; a broken
+            # alarm must never stop the watchdog itself
+            row = trade_watchdog_alarm_tick(app.cfg, report)
+        except Exception as exc:
+            row = None
+            console.print(f"trade-watchdog: alarm step failed: {exc!r}")
+        if row is not None:
+            console.print(f"trade-watchdog: discord row "
+                          f"{row['failures'][0]} written")
         if report["open_count"]:
             latest = report["opens"][-1]
             console.print(

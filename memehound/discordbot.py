@@ -302,8 +302,9 @@ def embed_alert(row: dict) -> dict | None:
                 "fields": fields}
     if row.get("kind") == "pulse":
         detail = row.get("detail") or {}
+        failures = [str(name) for name in (row.get("failures") or [])]
         lines = [f"`{name}`: {detail.get(name) or 'failed'}"
-                 for name in (row.get("failures") or [])]
+                 for name in failures]
         action = str(row.get("action") or "")
         lines.append("**" + {
             "restart": "daemon restarted automatically",
@@ -312,6 +313,21 @@ def embed_alert(row: dict) -> dict | None:
                               "operator needed",
             "alert-only": "warn-only check; no restart",
         }.get(action, action or "no action") + "**")
+        # 2026-09-21 (audit record A): the loud rows for "loop alive,
+        # market unreachable / no buys" — from pulsecheck's HARD probe
+        # (status hard, restart) and from the trade watchdog (status soft,
+        # one row after N empty windows, one when buys resume). They get
+        # their own titles so nine days of soft rows cannot hide them.
+        if "trading-resumed" in failures:
+            return {"title": "PULSE — TRADING RESUMED",
+                    "color": COLOR_WIN,
+                    "description": _clip("\n".join(lines), EMBED_DESC),
+                    "fields": []}
+        if "trading-dead" in failures:
+            return {"title": "PULSE — TRADING DEAD",
+                    "color": COLOR_LOSS,
+                    "description": _clip("\n".join(lines), EMBED_DESC),
+                    "fields": []}
         if row.get("status") == "soft":
             return {"title": "PULSE — QUIET LEDGER",
                     "color": COLOR_ALERT,

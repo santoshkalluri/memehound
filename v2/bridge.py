@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import time
 
 from datetime import datetime
@@ -28,6 +29,14 @@ BOOK_SNAPSHOT_EVERY_S = 900.0  # the full Token Book (~100s of MB): cursors
                                # persist ONLY alongside it, so a crash replays
                                # the gap instead of losing it
 TICK_EVERY_S = 300.0
+# Lineage idempotency (audit 2026-09-21 finding 3; first written up
+# 2026-08-10, v2books finding 12): every (mint, outcome) counts ONCE, keyed
+# in lineage.json beside the counters it feeds — one atomic write, so a
+# replayed launch row (cursor lag, rotation reread, crash) never inflates a
+# creator's or funder's tally. Keys are pruned by age and capped by count.
+LINEAGE_KEY_KEEP_S = 2 * 86400     # replay window is <=15 min of cursor lag
+                                   # or one reread of the current file
+LINEAGE_KEYS_MAX = 120_000
 EAR_UNGRADED_FRESH_S = 48 * 3600   # an ear wallet stays a grading candidate…
 EAR_UNGRADED_CAP = 400             # …this long; newest-first, capped
 
@@ -390,6 +399,7 @@ class Bridge:
         self._last_book_snapshot = time.time()  # relative to process start
         self._last_tick = 0.0
         self._dirty = 0
+        self._stop_requested = False
         # Wallets v1 already streams itself. Filled by seed_wallets(), which
         # the first tick calls before the first snapshot — but a bare set()
         # here would silently hand Cielo wallets we already stream if that
@@ -492,9 +502,37 @@ class Bridge:
     def _load_lineage(self) -> dict:
         try:
             with open(self.lineage_path, encoding="utf-8") as fh:
-                return json.load(fh)
+                lineage = json.load(fh)
         except Exception:
-            return {"creators": {}, "funders": {}}
+            lineage = {}
+        if not isinstance(lineage, dict):
+            lineage = {}
+        for key in ("creators", "funders", "counted"):
+            if not isinstance(lineage.get(key), dict):
+                lineage[key] = {}
+        return lineage
+
+    def _count_once(self, mint: str, outcome: str) -> bool:
+        """True the first time this (mint, outcome) is seen; False on any
+        replay. The key set is bounded: oldest keys go when the cap is hit,
+        stale ones at every light snapshot."""
+        counted = self.lineage["counted"]
+        key = f"{mint}:{outcome}"
+        if key in counted:
+            return False
+        counted[key] = int(time.time())
+        while len(counted) > LINEAGE_KEYS_MAX:
+            counted.pop(next(iter(counted)))
+        return True
+
+    def _prune_counted(self, now: float | None = None) -> int:
+        now = time.time() if now is None else now
+        counted = self.lineage["counted"]
+        stale = [k for k, t in counted.items()
+                 if now - float(t or 0) > LINEAGE_KEY_KEEP_S]
+        for k in stale:
+            counted.pop(k, None)
+        return len(stale)
 
     def _on_launch(self, ev: Event) -> None:
         if ev.kind != "v1:launch":
@@ -503,6 +541,11 @@ class Bridge:
         funder = ev.payload.get("funder")
         outcome = ev.payload.get("outcome")
         creators, funders = self.lineage["creators"], self.lineage["funders"]
+        if creator and outcome and not self._count_once(ev.mint, outcome):
+            # a replayed observation (cursor lag, rotation reread): it was
+            # judged AND counted the first time. Judging it again would
+            # read outcomes that came AFTER it as its priors.
+            return
         # judge on PRIORS first — a creator's first rug doesn't block that
         # same launch retroactively, it taints the NEXT one
         reason = self._taint_reason(creator, funder)
@@ -587,6 +630,7 @@ class Bridge:
         """The small derived exports v1 actually reads (seams #1/#2) — cheap
         enough for the 60s cadence; the multi-hundred-MB book is not."""
         assigned = self.wallets.allocate_transport(streamed=self._streamed)
+        self._prune_counted()
         for path, obj in ((self.lineage_path, self.lineage),
                           (self.blocked_path, self.blocked_map()),
                           (os.path.join(self.state_dir, "hot.json"),
@@ -631,8 +675,24 @@ class Bridge:
                 for m, r in self.book.rows.items()
                 if r["tier"] == "hot" and not r["blocked"]}
 
+    def _install_stop_handler(self) -> None:
+        """SIGTERM (the unit's KillSignal) asks for a clean stop: the loop
+        finishes its current drain and takes one FULL snapshot — book and
+        cursors together — before exiting. Without it every deploy restart
+        rolled the cursor back up to 15 min and replayed that window. The
+        handler only raises a flag; nothing is written from signal context."""
+        def _on_term(_signum, _frame):
+            self._stop_requested = True
+        try:
+            signal.signal(signal.SIGTERM, _on_term)
+        except (ValueError, OSError):
+            pass                    # not the main thread: no handler, as before
+
     def run(self, interval_s: float = 5.0, once: bool = False) -> None:
-        while True:
+        self._stop_requested = False
+        if not once:
+            self._install_stop_handler()
+        while not self._stop_requested:
             n = self.drain_once()
             if once:
                 self.book.tick(time.time())
@@ -641,7 +701,15 @@ class Bridge:
                                   "book": self.book.stats(),
                                   "spine": self.spine.stats()}, indent=1))
                 return
-            time.sleep(interval_s)
+            deadline = time.monotonic() + interval_s
+            while not self._stop_requested:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                time.sleep(min(0.25, left))
+        self.snapshot()
+        print(json.dumps({"stopped": "sigterm", "snapshot": "full",
+                          "book": self.book.stats()}), flush=True)
 
 
 def main() -> None:

@@ -3,11 +3,46 @@ from __future__ import annotations
 
 import asyncio
 import random
+import sys
 import time
+from collections import deque
 
 import httpx
 
 from .eventbus import publish_api_failure, publish_api_response
+
+# 2026-09-21 (audit record A): the daemon's shared pool died for nine days.
+# asyncio.wait_for cancellations from the scan-stage / scan-cycle wrappers
+# landed inside httpcore's lock checkpoint and left connection objects in
+# NEW/ACTIVE with no owner; httpcore never evicts those, so at 100 phantoms
+# every request waited the pool timeout and died as "request-error".
+# Two layers close it:
+#   SHIELD_REQUESTS — a caller's cancellation never reaches httpcore: the
+#     request runs in its own task, the caller waits on a shield, and the
+#     inner request finishes on its own bounded timeouts (no new phantom,
+#     no leaked socket).
+#   pool self-heal — belt for a leak class the shield does not cover: when
+#     PoolTimeouts pile up across hosts, or pool accounting shows busy
+#     connections nobody owns, the client is rebuilt and the old one is
+#     closed in the background (bounded; a hung aclose is dropped to GC).
+SHIELD_REQUESTS = True
+POOL_REBUILD_STREAK = 4          # PoolTimeouts with no response between...
+POOL_REBUILD_WINDOW_S = 60.0     # ...inside this window, on >= 2 hosts
+POOL_REBUILD_MIN_GAP_S = 30.0    # never rebuild more often than this
+POOL_CLOSE_TIMEOUT_S = 5.0       # a hung aclose() is abandoned to GC
+POOL_MAX_CONNECTIONS_FALLBACK = 100
+
+
+def _discard_result(task: "asyncio.Task") -> None:
+    """A shielded request whose caller gave up: retrieve the outcome so
+    asyncio never logs 'exception was never retrieved'. A returned
+    Response is fully read (client.request), so its connection is
+    already back in the pool."""
+    if not task.cancelled():
+        try:
+            task.exception()
+        except Exception:
+            pass
 
 # polite requests-per-second per host; public APIs ban the greedy
 HOST_RPS = {
@@ -113,6 +148,18 @@ class Http:
         self._pacers: dict[str, _Pacer] = {}
         self.errors: dict[str, int] = {}
         self.rate_limits: dict[str, int] = {}
+        self.shield = SHIELD_REQUESTS
+        # health, read by diagnostics.write_discovery_health_snapshot and
+        # judged by pulsecheck's trading-dead probe
+        self.started_at = time.time()
+        self.last_success_at: dict[str, float] = {}   # host -> wall clock
+        self.rebuilds = 0
+        self.last_rebuild_at: float | None = None
+        self.last_rebuild_reason = ""
+        self._last_rebuild_mono: float | None = None
+        self._pool_timeouts: deque[tuple[float, str]] = deque(maxlen=64)
+        self._inflight: set[asyncio.Task] = set()
+        self._closers: set[asyncio.Task] = set()
 
     async def client(self) -> httpx.AsyncClient:
         if self._client is None:
@@ -121,9 +168,147 @@ class Http:
         return self._client
 
     async def close(self):
-        if self._client is not None:
-            await self._client.aclose()
-            self._client = None
+        client, self._client = self._client, None
+        for task in list(self._inflight):
+            task.cancel()
+        if self._inflight:
+            await asyncio.gather(*self._inflight, return_exceptions=True)
+        if client is not None:
+            await client.aclose()
+        if self._closers:
+            await asyncio.gather(*self._closers, return_exceptions=True)
+
+    # -- health ---------------------------------------------------------
+
+    @property
+    def inflight(self) -> int:
+        """Requests still running after their caller gave up (shielded)."""
+        return len(self._inflight)
+
+    def health(self) -> dict:
+        """JSON-safe view for the health file. `last_success_at` means the
+        newest HTTP response received from that host — any status: the
+        question it answers is "can this process reach the market at all",
+        which a 429 or a 5xx answers yes and a PoolTimeout answers no."""
+        hosts = dict(self.last_success_at)
+        return {
+            "started_at": self.started_at,
+            "rebuilds": self.rebuilds,
+            "last_rebuild_at": self.last_rebuild_at,
+            "last_rebuild_reason": self.last_rebuild_reason,
+            "last_success_at": max(hosts.values()) if hosts else None,
+            "hosts": hosts,
+            "inflight": self.inflight,
+            "phantoms": self.phantom_count(),
+        }
+
+    def phantom_count(self) -> int:
+        """Connections httpcore holds in a busy (not idle, not closed)
+        state that no pool request owns. httpcore 1.0.9 keeps a request
+        attached to its connection until the response stream closes, so
+        an unowned busy connection is dead weight that will never be
+        evicted. Private attributes, guarded: any surprise reads as 0."""
+        client = self._client
+        if client is None:
+            return 0
+        try:
+            pool = client._transport._pool
+            owned = {id(r.connection) for r in pool._requests
+                     if r.connection is not None}
+            return sum(1 for c in pool._connections
+                       if id(c) not in owned
+                       and not c.is_idle() and not c.is_closed())
+        except Exception:
+            return 0
+
+    def _pool_max(self) -> int:
+        try:
+            return int(self._client._transport._pool._max_connections)
+        except Exception:
+            return POOL_MAX_CONNECTIONS_FALLBACK
+
+    # -- self-heal ------------------------------------------------------
+
+    def _note_response(self, host: str) -> None:
+        self.last_success_at[host] = time.time()
+        self._pool_timeouts.clear()          # "consecutive" = no response between
+
+    def _note_pool_timeout(self, host: str) -> bool:
+        """Cheap, specific detection; True when the client was rebuilt."""
+        now = time.monotonic()
+        self._pool_timeouts.append((now, host))
+        recent = [(t, h) for t, h in self._pool_timeouts
+                  if now - t <= POOL_REBUILD_WINDOW_S]
+        hosts = {h for _, h in recent}
+        streak = (len(recent) >= POOL_REBUILD_STREAK and len(hosts) >= 2)
+        phantoms = self.phantom_count()
+        stuck = phantoms >= max(1, self._pool_max() // 2)
+        if stuck:
+            # exact evidence (busy connections no request owns) always
+            # acts: measured 2026-09-21, a hung-network storm refills a
+            # fresh pool with unowned CONNECTING connections in seconds
+            # — httpcore's own pool-timeout deadline landing on the same
+            # checkpoint as the connection assignment, no outside
+            # cancellation needed — and a rate limit here only prolonged
+            # the outage. The heuristic streak rule below stays limited.
+            self._rebuild(f"{phantoms} phantom connections")
+            return True
+        if not streak:
+            return False
+        if (self._last_rebuild_mono is not None
+                and now - self._last_rebuild_mono < POOL_REBUILD_MIN_GAP_S):
+            return False
+        self._rebuild(f"{len(recent)} pool timeouts on {len(hosts)} hosts "
+                      f"in {POOL_REBUILD_WINDOW_S:.0f}s")
+        return True
+
+    def _rebuild(self, reason: str) -> None:
+        """Drop the client so the next call builds a fresh pool; close the
+        old one in the background, bounded — a hung aclose() must never
+        block the loop, so after the timeout the reference is simply
+        dropped and GC finishes the job."""
+        old, self._client = self._client, None
+        self.rebuilds += 1
+        self.last_rebuild_at = time.time()
+        self._last_rebuild_mono = time.monotonic()
+        self.last_rebuild_reason = reason
+        self._pool_timeouts.clear()
+        line = (f"http: rebuilt the shared client ({reason}); "
+                f"rebuild #{self.rebuilds}")
+        print(line, file=sys.stderr, flush=True)
+        publish_api_failure("POOL", "http://pool/rebuild", None,
+                            f"pool-rebuild:{reason}")
+        if old is not None:
+            task = asyncio.ensure_future(self._close_old(old))
+            self._closers.add(task)
+            task.add_done_callback(self._closers.discard)
+
+    @staticmethod
+    async def _close_old(old: httpx.AsyncClient) -> None:
+        try:
+            await asyncio.wait_for(old.aclose(), timeout=POOL_CLOSE_TIMEOUT_S)
+        except Exception:
+            pass                             # hung or broken: GC owns it now
+
+    # -- the one place a request is sent ---------------------------------
+
+    async def _send(self, method: str, url: str, **kw):
+        """client.request with the caller's cancellation kept OUT of
+        httpcore. The request runs in its own task; the caller waits on a
+        shield. If the caller is cancelled (a stage or scan deadline) the
+        inner request finishes on its own bounded timeouts, its result is
+        discarded, and the connection returns to the pool whole."""
+        client = await self.client()
+        if not self.shield:
+            return await client.request(method, url, **kw)
+        task = asyncio.ensure_future(client.request(method, url, **kw))
+        self._inflight.add(task)
+        task.add_done_callback(self._inflight.discard)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            task.add_done_callback(_discard_result)
+            raise
 
     def _pacer(self, url: str) -> _Pacer:
         host = httpx.URL(url).host or "?"
@@ -154,17 +339,19 @@ class Http:
             outcome["kind"] = "transport"
             outcome["status"] = None
             outcome["error_code"] = None
-        client = await self.client()
         host = httpx.URL(url).host or "?"
         for attempt in range(tries):
             try:
                 async def send():
                     if pace:
                         await self._pacer(url).wait()
-                    return await client.request(method, url, **kw)
+                    # the client is looked up per attempt: a rebuild between
+                    # attempts must not leave this call on a closed client
+                    return await self._send(method, url, **kw)
 
                 r = (await schedule_attempt(send)
                      if schedule_attempt is not None else await send())
+                self._note_response(host)
                 if r.status_code == 429:
                     self.rate_limits[host] = self.rate_limits.get(host, 0) + 1
                     if on_rate_limit is not None:
@@ -228,8 +415,12 @@ class Http:
                     outcome["kind"] = "ok"
                     outcome["status"] = r.status_code
                 return payload
-            except (httpx.HTTPError, ValueError):
+            except (httpx.HTTPError, ValueError) as e:
                 publish_api_failure(method, url, None, "request-error")
+                if isinstance(e, httpx.PoolTimeout):
+                    # no socket was ever opened: the pool itself refused
+                    # a slot — the phantom signature when it repeats
+                    self._note_pool_timeout(host)
                 # do NOT clobber a classification already made this attempt
                 # (e.g. bad_json above): only a genuinely unclassified failure
                 # stays "transport".

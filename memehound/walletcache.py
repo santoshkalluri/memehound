@@ -198,6 +198,10 @@ class Recorder:
         self.newest_ts = 0.0
         self.oldest_ts: float | None = None
         self.hit_bottom = False      # pagination exhausted = full history
+        # a transaction the walk could not fetch: coverage stops at the
+        # newest such row, whatever the walk saw below it (a horizon or
+        # history bottom reached past a hole proves nothing about the hole)
+        self.incomplete = False
 
     def note_sig(self, sig: str, ts: float) -> None:
         """Newest-first walks: the first signature seen IS the cursor."""
@@ -221,7 +225,11 @@ class Recorder:
             return
         if not self.newest_sig and not self.hit_bottom:
             return          # aborted walk: nothing seen, emptiness unproven
-        if self.hit_bottom:
+        if self.incomplete:
+            if self.oldest_ts is None:
+                return      # nothing above the hole: no coverage to record
+            floor = self.oldest_ts
+        elif self.hit_bottom:
             floor = 0.0
         elif reached_horizon:
             floor = horizon

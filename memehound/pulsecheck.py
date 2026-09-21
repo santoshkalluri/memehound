@@ -10,6 +10,13 @@ being done?". This one checks the job by its artifacts:
     - data/radar.json mtime        (scanner writes it every ~45s)
     - data/trader_state.json mtime (trader saves continuously)
     - `systemctl --user is-active memehound.service`
+    - trading-dead (2026-09-21, knob pulsecheck.trading_dead_enabled,
+      default OFF): the loop is alive but NO host has answered an HTTP
+      request for trading_dead_min — the nine-day phantom-pool signature
+      every check above stayed green through. Judged from the daemon's
+      http block in data/discovery-health.json (or the market sources'
+      last success for an older daemon); missing/unreadable/stale
+      evidence carries the previous verdict, never "healthy".
   SOFT (alert only, at most one per 6h — never a restart):
     - newest kind=="close" row in data/ledger.jsonl older than 12h
       (a bear market may legitimately produce no trades)
@@ -97,6 +104,14 @@ DEFAULT_STATE_STALE_S = 15 * 60
 DEFAULT_LEDGER_QUIET_S = 12 * 3600
 DEFAULT_RESTART_CAP_S = 3600
 DEFAULT_SOFT_CAP_S = 6 * 3600
+# HARD trading-dead (2026-09-21, audit record A): loop alive, market
+# unreachable. Judged from the daemon's http block in discovery-health.json
+# (newest response per host, or the process start for a young daemon), or
+# for an older daemon from these market sources' last success.
+DEFAULT_TRADING_DEAD_S = 15 * 60
+DEFAULT_TRADING_DEAD_SOURCES = ("dex-lists", "gecko-lists")
+DEFAULT_CLOCK_SKEW_S = 60.0
+TRADING_DEAD_KEY = "trading_dead"          # pulse-state.json: last verdict
 
 HEALTH_FILE = "discovery-health.json"
 GAPS_FILE = "feed-gaps.json"
@@ -851,6 +866,104 @@ def preview_health(data_dir: str, *, now: float | None = None,
             "baseline_after": state["health"].get("baseline", {})}
 
 
+def _trading_dead(data_dir: str, now: float, state: dict, *,
+                  dead_s: float, sources_wanted, skew_s: float) -> tuple[
+                      bool, str]:
+    """HARD probe (2026-09-21, audit record A): the daemon loop is alive
+    (radar/state fresh, unit active) but NO host has answered an HTTP
+    request for dead_s. That was the nine-day signature: 100 phantom
+    connections in the shared pool, every call a PoolTimeout, every
+    artifact fresh, every restart-capable check green.
+
+    Evidence: discovery-health.json's `http` block (newest response per
+    host; the process start counts as a stamp so a young daemon gets its
+    grace); an older daemon without that block is judged by the market
+    sources' last success. Missing, unreadable, stale or future-dated
+    evidence CARRIES the previous verdict (Cat-1 round 3, 1E) — it never
+    reads as healthy, and a dead verdict is only cleared by a valid,
+    fresh snapshot with a recent response. Returns (dead, detail)."""
+    prev = state.get(TRADING_DEAD_KEY)
+    prev = prev if isinstance(prev, dict) else None
+
+    def carry(why: str) -> tuple[bool, str]:
+        if prev is None or not prev.get("dead"):
+            return False, ""                 # nothing dead to carry
+        return True, f"{prev.get('detail') or 'trading dead'} — carried: {why}"
+
+    def judge(dead: bool, detail: str) -> tuple[bool, str]:
+        state[TRADING_DEAD_KEY] = {"dead": dead, "detail": detail,
+                                   "at": now,
+                                   "since": ((prev or {}).get("since", now)
+                                             if dead and prev
+                                             and prev.get("dead") else now)}
+        return dead, detail
+
+    doc, status = _read_json_status(os.path.join(data_dir, HEALTH_FILE))
+    if doc is None:
+        return carry(f"{HEALTH_FILE} {status}")
+    generated = _num(doc.get("generated_at"))
+    if generated is None:
+        return carry(f"{HEALTH_FILE} has no generated_at stamp")
+    if generated > now + skew_s:
+        return carry(f"{HEALTH_FILE} stamped {(generated - now) / 60:.1f}m "
+                     "in the future")
+    if now - generated > dead_s:
+        return carry(f"{HEALTH_FILE} {(now - generated) / 60:.1f}m old "
+                     "(daemon stopped publishing)")
+    http = doc.get("http")
+    if isinstance(http, dict) and http:
+        hosts = http.get("hosts")
+        hosts = hosts if isinstance(hosts, dict) else {}
+        stamps = [t for t in (_num(v) for v in hosts.values())
+                  if t is not None]
+        for key in ("last_success_at", "started_at"):
+            t = _num(http.get(key))
+            if t is not None:
+                stamps.append(t)
+        if not stamps:
+            return carry("http block carries no time stamps")
+        newest = max(stamps)
+        if newest > now + skew_s:
+            return carry("http block stamped in the future")
+        age = now - newest
+        if age < dead_s:
+            return judge(False, "")
+        rebuilds = int(_num(http.get("rebuilds")) or 0)
+        return judge(True, (
+            f"no HTTP response from any host for {age / 60:.1f}m "
+            f"(limit {dead_s / 60:.0f}m; hosts "
+            f"{', '.join(sorted(str(h) for h in hosts)) or 'none yet'}; "
+            f"pool rebuilds {rebuilds}) while radar/state stay fresh — "
+            "loop alive, market unreachable"))
+    sources = doc.get("sources")
+    if not isinstance(sources, dict):
+        return carry("no http block and no sources block")
+    wanted = [n for n in sources_wanted if n in sources]
+    if not wanted:
+        return carry("none of the market sources "
+                     f"({', '.join(sources_wanted)}) is listed")
+    stamps, per = [], []
+    for name in wanted:
+        t = _num((sources[name] or {}).get("last_success_at"))
+        if t is None:
+            per.append(f"{name} never")
+        else:
+            stamps.append(t)
+            per.append(f"{name} {(now - t) / 60:.1f}m ago")
+    if not stamps:
+        return carry("market sources carry no success stamp yet")
+    newest = max(stamps)
+    if newest > now + skew_s:
+        return carry("market source stamped in the future")
+    age = now - newest
+    if age < dead_s:
+        return judge(False, "")
+    return judge(True, (
+        f"no market-source success for {age / 60:.1f}m "
+        f"(limit {dead_s / 60:.0f}m): {', '.join(per)} — older daemon "
+        "without an http block; loop alive, market unreachable"))
+
+
 def run_check(data_dir: str, *,
               now: float | None = None,
               runner=subprocess.run,
@@ -860,7 +973,11 @@ def run_check(data_dir: str, *,
               restart_cap_s: float = DEFAULT_RESTART_CAP_S,
               soft_cap_s: float = DEFAULT_SOFT_CAP_S,
               service: str = SERVICE,
-              health: dict | None = None) -> dict:
+              health: dict | None = None,
+              trading_dead_enabled: bool = False,
+              trading_dead_s: float = DEFAULT_TRADING_DEAD_S,
+              trading_dead_sources=DEFAULT_TRADING_DEAD_SOURCES,
+              clock_skew_s: float = DEFAULT_CLOCK_SKEW_S) -> dict:
     """One pulse. Returns {"failures", "soft_failures", "action", "alerted",
     "health"}.
 
@@ -892,6 +1009,27 @@ def run_check(data_dir: str, *,
     if not _service_active(service, runner):
         failures.append("service-inactive")
         detail["service-inactive"] = f"{service} is not active"
+
+    # HARD 4 (2026-09-21): loop alive but no HTTP response from any host.
+    # Its own try/except: a broken probe must neither hide a dead job nor
+    # invent one — it carries the last verdict, exactly like lost evidence.
+    if trading_dead_enabled:
+        try:
+            dead, why = _trading_dead(
+                data_dir, now, state, dead_s=float(trading_dead_s),
+                sources_wanted=tuple(str(s) for s in trading_dead_sources),
+                skew_s=float(clock_skew_s))
+        except Exception as e:
+            prev = state.get(TRADING_DEAD_KEY)
+            prev = prev if isinstance(prev, dict) else {}
+            dead = bool(prev.get("dead"))
+            why = (f"{prev.get('detail') or 'trading dead'} — carried: "
+                   f"probe error {type(e).__name__}: {e}")
+            _log(data_dir, now, f"HARD trading-dead probe error: "
+                                f"{type(e).__name__}: {e}")
+        if dead:
+            failures.append("trading-dead")
+            detail["trading-dead"] = why
 
     result = {"failures": failures, "soft_failures": [], "action": "none",
               "alerted": False, "health": None}
@@ -982,7 +1120,11 @@ def main(argv: list[str] | None = None) -> int:
         restart_cap_s=float(pc.restart_cap_min) * 60,
         soft_cap_s=float(pc.soft_alert_cap_h) * 3600,
         service=str(pc.service),
-        health=health)
+        health=health,
+        trading_dead_enabled=bool(pc.trading_dead_enabled),
+        trading_dead_s=float(pc.trading_dead_min) * 60,
+        trading_dead_sources=tuple(str(s) for s in pc.trading_dead_sources),
+        clock_skew_s=float(pc.clock_skew_s))
     print(json.dumps(result, sort_keys=True))
     return 1 if result["failures"] else 0
 

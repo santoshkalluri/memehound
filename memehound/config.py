@@ -1347,6 +1347,35 @@ DEFAULTS = {
         "memory_services": ["memehound.service",
                             "memehound-v2-bridge.service"],
         "failed_unit_patterns": ["memehound*", "gmgn*"],   # list-units globs
+                                # HARD trading-dead probe (2026-09-21, audit
+                                # record A): nine days with the loop alive
+                                # (radar/state fresh, unit active) and EVERY
+                                # outbound HTTP call dead in the pool; no
+                                # HARD probe looked at HTTP success. Reads
+                                # the daemon's http block in
+                                # discovery-health.json (per-host last
+                                # response) — or, for an older daemon, the
+                                # market sources' last success — and
+                                # restarts (under restart_cap_min) when
+                                # nothing answered for trading_dead_min.
+                                # Missing/unreadable evidence carries the
+                                # previous verdict. Master knob OFF until
+                                # flipped: the pulse timer runs this file
+                                # live, and arming it against the current
+                                # dead daemon restarts it at the next tick.
+        "trading_dead_enabled": False,
+        "trading_dead_min": 15,
+        "trading_dead_sources": ["dex-lists", "gecko-lists"],
+    },
+    "trade_watchdog": {         # run.py trade-watchdog (memehound-trade-
+                                # watchdog.service, 15-minute windows).
+                                # 2026-09-21: 900 consecutive "no new buys"
+                                # windows only appended a notes file. After
+                                # dead_windows empty windows in a row it
+                                # writes ONE discord-alerts row (TRADING
+                                # DEAD), stays quiet, and writes one
+                                # TRADING RESUMED row when buys return.
+        "dead_windows": 8,          # 8 x 15m = 2h without a buy
     },
     "tape": {                   # the market-cap/price tape sidecar
                                 # (mcaptape.py, memehound-tape.service).

@@ -770,6 +770,18 @@ class RecoveryBudget:
                 "receipt_failures": self.receipt_failures}
 
 
+async def _signatures_page(rpc, addr: str, **opts) -> list | None:
+    """One signature page that keeps the failure/empty distinction:
+    Rpc.signatures_page is None when the call did not complete and [] only
+    for a real empty page; Rpc.signatures() collapses both to [], which
+    let an RPC outage read as a proven history bottom (audit 2026-09-21
+    finding 6). A provider without the paged form is taken as-is."""
+    paged = getattr(rpc, "signatures_page", None)
+    if callable(paged):
+        return await paged(addr, **opts)
+    return await rpc.signatures(addr, **opts)
+
+
 class TapeGapReconciler:
     """Bounded mint-tape replay for CRITICAL mints after an observed gap.
 
@@ -860,10 +872,14 @@ class TapeGapReconciler:
             if not self.budget.spend():
                 return 0, None, "budget-exhausted"
             try:
-                sigs = await self.rpc.signatures(
-                    mint, limit=self.page_limit,
+                sigs = await _signatures_page(
+                    self.rpc, mint, limit=self.page_limit,
                     **({"before": before} if before else {}))
             except Exception:
+                sigs = None
+            if sigs is None:
+                # a call that did not complete proves nothing: never
+                # "history bottom" (audit 2026-09-21 finding 6)
                 return 0, None, "signatures-error"
             if not sigs:
                 proven = True          # history bottom is a proven boundary
@@ -1061,11 +1077,13 @@ class PumpGapReconciler:
                 reason = "budget-exhausted"
                 break
             try:
-                sigs = await self.rpc.signatures(
-                    self.program, limit=self.page_limit,
+                sigs = await _signatures_page(
+                    self.rpc, self.program, limit=self.page_limit,
                     **({"before": before} if before else {}))
             except Exception:
-                reason = "signatures-error"
+                sigs = None
+            if sigs is None:
+                reason = "signatures-error"   # failed call != empty page
                 break
             if not sigs:
                 proven = True

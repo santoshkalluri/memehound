@@ -70,6 +70,11 @@ class Tracker:
         self._fetch_retry: OrderedDict[tuple[str, str], None] = OrderedDict()
         self._fetch_retry_overflow: dict[str, OrderedDict[str, None]] = {}
         self._fetch_retry_gap: dict[str, str] = {}
+        # claimed in `seen` but the transaction fetch has not returned yet
+        # (audit 2026-09-21 finding 1): the poll must not read such a
+        # claim as "processed" — a claim can still miss and turn into a
+        # retry, and a cursor already past it would strand that retry
+        self._fetch_in_flight: set[tuple[str, str]] = set()
         self.sigq: asyncio.Queue = asyncio.Queue(maxsize=500)
         self._burst: dict[str, deque] = {}     # wallet -> recent enqueue times
         self._poll_pending: deque[str] = deque()
@@ -427,6 +432,14 @@ class Tracker:
         self._fetch_retry[key] = None
         self._fetch_retry.move_to_end(key)
 
+    def _retries_owed(self, wallet: str) -> bool:
+        """A cursor never commits past a fetch this wallet is still owed
+        (bounded retry lane or its overflow): committing would put the
+        retry below the cursor, where nothing selects it again."""
+        if wallet in self._fetch_retry_overflow:
+            return True
+        return any(w == wallet for w, _sig in self._fetch_retry)
+
     def _fetch_finished(self, wallet: str, sig: str) -> None:
         self._fetch_retry.pop((wallet, sig), None)
         overflow = self._fetch_retry_overflow.get(wallet)
@@ -721,10 +734,27 @@ class Tracker:
                 self._fetch_finished(wallet, sig)
                 return []
             rpc = rung.rpc
-        tx = await rpc.transaction(sig)
-        if tx is None:                             # confirmed-commitment lag
-            await asyncio.sleep(1.2)
+        self._fetch_in_flight.add((wallet, sig))
+        try:
             tx = await rpc.transaction(sig)
+            if tx is None:                         # confirmed-commitment lag
+                await asyncio.sleep(1.2)
+                tx = await rpc.transaction(sig)
+        except Exception as exc:
+            # a raising fetch is a miss too: release the claim so the
+            # poll retries it instead of leaving it "seen" and unfetched
+            self.seen.pop((wallet, sig), None)
+            self._retry_fetch(wallet, sig)
+            self.audit.write(
+                "ingest", "miss",
+                wallet=wallet,
+                decision="retry-later",
+                reason="transaction-fetch-error",
+                evidence={"sig": sig, "error": repr(exc)[:120]},
+            )
+            return []
+        finally:
+            self._fetch_in_flight.discard((wallet, sig))
         if not self._membership_current(wallet, generation):
             self.seen.pop((wallet, sig), None)
             self._fetch_finished(wallet, sig)
@@ -917,18 +947,31 @@ class Tracker:
                 sig for wallet, sig in self._fetch_retry if wallet == addr}
             main_retry = [sig for sig in oldest_first
                           if sig in main_retry_set and sig not in overflow]
-            retry_set = set(overflow_retry) | set(main_retry)
+            # a retry that sits BELOW the cursor (a claim the poll once
+            # read as done, then missed) is still a fetch owed to this
+            # wallet: drain it here, since the backlog is built above the
+            # cursor and would never select it again
+            stranded = [sig for wallet, sig in self._fetch_retry
+                        if wallet == addr and sig not in backlog
+                        and sig not in overflow]
+            retry_set = set(overflow_retry) | set(main_retry) | set(stranded)
             fresh = [sig for sig in oldest_first if sig not in retry_set]
             retry_budget = max(0, limit - 1) if fresh else limit
-            selected = (overflow_retry + main_retry)[:retry_budget]
+            selected = (overflow_retry + main_retry + stranded)[:retry_budget]
             selected += fresh[:max(0, limit - len(selected))]
         origin = "gap-replay" if recovery_anchor is not None else "poll"
         for sig in selected:
             events += await self.process_sig(addr, sig, generation,
                                              origin=origin)
-            if (addr, sig) in self.seen:
+            if ((addr, sig) in self.seen
+                    and (addr, sig) not in self._fetch_in_flight):
+                # processed, or deliberately dropped. A claim whose fetch
+                # is still in flight on the WS lane is NOT done: popping
+                # it let the cursor commit past a fetch that then missed,
+                # stranding its retry forever (audit 2026-09-21 finding 1)
                 backlog.pop(sig, None)
-        if (not backlog and self._membership_current(addr, generation)):
+        if (not backlog and self._membership_current(addr, generation)
+                and not self._retries_owed(addr)):
             latest = self._poll_gap_latest.pop(addr)
             latest_bt = self._poll_gap_latest_bt.pop(addr, None)
             self._poll_gap_rows.pop(addr, None)
@@ -1256,6 +1299,12 @@ async def wallet_history(rpc: Rpc, addr: str, max_swaps: int = 20,
                                           # cache self-heals on the next call)
             break
         todo: list[str] = []
+        # (block time, signature-or-None) newest-first: coverage is granted
+        # only once a row's events are actually in hand, in page order, so
+        # a transient fetch miss caps the floor ABOVE the missing tx
+        # (audit 2026-09-21 finding 2 — the warm path already refuses to
+        # advance past a None tx; the cold walk cached the hole as covered)
+        rows: list[tuple[float, str | None]] = []
         reached = False
         capped = False
         for row in sigs:
@@ -1269,14 +1318,25 @@ async def wallet_history(rpc: Rpc, addr: str, max_swaps: int = 20,
                 capped = True
                 break
             if row.get("err") is not None:
-                rec.note_covered(bt)   # failed tx = provably no events
+                rows.append((bt, None))    # failed tx = provably no events
                 continue
-            rec.note_covered(bt)
+            rows.append((bt, row["signature"]))
             todo.append(row["signature"])
             fetched += 1
         txs = await transactions_for_signatures(
             rpc, todo, chunk_size=tx_chunk_size)
-        for sig, tx in zip(todo, txs):
+        fetched_tx = dict(zip(todo, txs))
+        for bt, sig in rows:
+            if sig is None:
+                if not rec.incomplete:
+                    rec.note_covered(bt)
+                continue
+            tx = fetched_tx.get(sig)
+            if tx is None:
+                rec.incomplete = True      # hole: floor stops above it
+                continue
+            if not rec.incomplete:
+                rec.note_covered(bt)
             evs = parse_swaps(tx, addr, solp)
             rec.add(sig, evs)
             for e in evs:

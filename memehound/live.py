@@ -105,6 +105,10 @@ class LiveExecutor:
         # effect, instead of making its caller re-evaluate limits and state.
         self._operation_active = False
         self._admitted_operation_id: str | None = None
+        # the coroutine task that holds the admission: while it is alive
+        # the prepared-unsigned row it owns is a live order, not an orphan
+        # (audit 2026-09-21 finding 5)
+        self._owner_task: asyncio.Task | None = None
 
     @property
     def recovery_required(self) -> bool:
@@ -119,7 +123,31 @@ class LiveExecutor:
             return False
         self._operation_active = True
         self._admitted_operation_id = None
+        try:
+            self._owner_task = asyncio.current_task()
+        except RuntimeError:
+            self._owner_task = None       # admitted outside a running loop
         return True
+
+    def _owner_alive(self) -> bool:
+        task = self._owner_task
+        return task is not None and not task.done()
+
+    def _abandon_unsigned_owned(self, operation_id: str | None) -> None:
+        """The owner is leaving (exception / cancellation) with its order
+        still prepared and unsigned: nothing was broadcast, so the row is
+        terminal now — never left for recovery to guess about."""
+        if not operation_id:
+            return
+        try:
+            operation = self.journal.operations().get(operation_id)
+            if (operation and operation["state"] == "prepared"
+                    and not operation.get("signature")):
+                self.journal.transition(
+                    operation_id, "abandoned",
+                    terminal_reason="owner exited before signing")
+        except Exception:
+            pass                          # the original error still propagates
 
     def _release_admission_if_safe(self, operation_id: str | None) -> None:
         if not self._operation_active:
@@ -127,12 +155,14 @@ class LiveExecutor:
         if operation_id is None:
             self._operation_active = False
             self._admitted_operation_id = None
+            self._owner_task = None
             return
         operation = self.journal.operations().get(operation_id)
         if operation and operation["state"] in {"booked", "failed",
                                                 "abandoned"}:
             self._operation_active = False
             self._admitted_operation_id = None
+            self._owner_task = None
 
     def mark_booked(self, operation_id: str) -> None:
         self.journal.transition(operation_id, "booked",
@@ -140,6 +170,7 @@ class LiveExecutor:
         if self._admitted_operation_id == operation_id:
             self._operation_active = False
             self._admitted_operation_id = None
+            self._owner_task = None
 
     def advance_integrity(self, operation_id: str) -> None:
         operation = self.journal.operations().get(operation_id)
@@ -190,6 +221,17 @@ class LiveExecutor:
             if operation.get("wallet") != wallet:
                 return False
             if operation["state"] == "prepared" and not signature:
+                if (self._operation_active
+                        and operation_id == self._admitted_operation_id
+                        and self._owner_alive()):
+                    # This process still owns the order: buy()/sell() is
+                    # between prepare() and signing (swap build, block
+                    # height). "Not signed yet" is not "dead" — abandoning
+                    # it here made the owner's later transition illegal
+                    # and lost the trade (audit 2026-09-21 finding 5).
+                    # An orphan — startup, or an owner task that died —
+                    # is abandoned as before.
+                    return False
                 # send_raw is only called after the signed transaction's stable
                 # signature is fsynced into this record.  No signature proves
                 # this operation never crossed the broadcast boundary.
@@ -502,6 +544,7 @@ class LiveExecutor:
             fill["operation_id"] = operation_id
             return True, detail, fill
         except BaseException:
+            self._abandon_unsigned_owned(operation_id)
             self._release_admission_if_safe(operation_id)
             raise
 
@@ -567,5 +610,6 @@ class LiveExecutor:
             fill["operation_id"] = operation_id
             return True, detail, fill
         except BaseException:
+            self._abandon_unsigned_owned(operation_id)
             self._release_admission_if_safe(operation_id)
             raise
