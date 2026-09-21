@@ -174,7 +174,20 @@ def _round3_process_flags_and_stamps(tmp_path, monkeypatch):
     module flags (revalpool.READ_ONLY, gmgn_meter.READ_ONLY_PATH) and
     pulsecheck writes its tmpfs restart stamp under RESTART_STAMP_DIR.
     None of that may leak between tests or into /run/user."""
-    from memehound import pulsecheck, revalpool
+    from memehound import pulsecheck, revalpool, wallet_cursor_store
     monkeypatch.setattr(revalpool, "READ_ONLY", False)
     monkeypatch.setattr(pulsecheck, "RESTART_STAMP_DIR",
                         str(tmp_path / "run"))
+    # round 4 (A3.2): the cursor store's frozen-checkpoint stamp lives on
+    # tmpfs too; keyed by file path, but never in /run/user from a test
+    monkeypatch.setattr(wallet_cursor_store, "STALE_STAMP_DIR",
+                        str(tmp_path / "run"), raising=False)
+    # round 4 (F3.1): the passive App flips module-level read-only flags
+    # and points the Jupiter meter under the data dir; none may leak
+    from memehound import gradegovernor, jupiter_meter, supplybook, walletcache
+    monkeypatch.setattr(walletcache, "READ_ONLY", False, raising=False)
+    monkeypatch.setattr(supplybook, "READ_ONLY", False, raising=False)
+    monkeypatch.setattr(gradegovernor, "READ_ONLY", False, raising=False)
+    monkeypatch.setattr(jupiter_meter, "READ_ONLY", False, raising=False)
+    monkeypatch.setattr(jupiter_meter, "STATE_PATH",
+                        str(tmp_path / "jupiter-spent-v2.json"))

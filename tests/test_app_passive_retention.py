@@ -42,11 +42,19 @@ def test_passive_app_never_runs_db_retention_through_the_bus(cfg):
     assert app.audit.bus is not None
     app.make_passive()
     try:
+        before = _count(cfg)
         for i in range(120):
             app.audit.write("scout", "grade", wallet=f"W{i}", decision="ok")
         app.audit.flush()
-        assert _count(cfg) >= 120, "passive process deleted journal rows"
+        # cold attack F3.1 (round 4) tightened this rule: the passive
+        # process no longer writes its rows INTO the daemon's DB with
+        # retention off — it writes none there at all (the SQLite bus
+        # writer is dropped; its rows live in decisions-passive.jsonl)
+        assert _count(cfg) == before, "passive process touched journal rows"
         assert _archives(cfg) == [], "passive process wrote an archive"
+        passive_rows = open(os.path.join(
+            cfg.data_dir, "decisions-passive.jsonl")).read().count("\n")
+        assert passive_rows >= 120
     finally:
         app.audit.close()
 

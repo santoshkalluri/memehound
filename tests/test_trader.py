@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 import time
+from dataclasses import replace
 
 from memehound.models import Token, WalletEvent
 from memehound.trader import Trader, TraderStateStatus
@@ -428,7 +429,11 @@ def test_sensor_wallet_buy_is_watch_only_for_entries(cfg):
     assert not t.positions
     assert "SENSOR" not in t.recent_buys
 
-    run(t.on_wallet_event(ev, 80.0, copy_allowed=True))
+    # cold attack A3.2 (round 4): one chain signature is booked once, so
+    # the roster-lane delivery is a NEW swap here (the app never hands
+    # the same signature to the trader twice; this test reused one)
+    ev2 = replace(ev, sig="sig-2")
+    run(t.on_wallet_event(ev2, 80.0, copy_allowed=True))
     assert "SENSOR" in t.positions
 
 

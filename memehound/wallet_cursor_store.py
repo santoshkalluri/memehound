@@ -41,12 +41,30 @@ Durability rules:
   merges from disk: the rows this instance touched since its last
   checkpoint win, every other row is taken from disk. The daemon (sole
   writer) never sees a foreign change and never merges.
+- Cold attack A3.2 (2026-09-21, round 4): "frozen durable advancement"
+  used to be silent across a restart. While the disk is full the daemon
+  keeps emitting swaps it can only remember in RAM; the next process
+  restored the old cursor and the old seen window and replayed every one
+  of them — a second copy-trade each. A FAILED checkpoint now leaves a
+  mark naming the wallets whose rows on disk are stale: a tmpfs stamp
+  (STALE_STAMP_DIR, survives the process; not a reboot) and a sidecar
+  ``<path>.frozen`` beside the file (an empty inode usually still fits
+  on a full disk; survives a reboot; unreadable = every row is suspect).
+  The next successful checkpoint removes both. A store that starts with a
+  mark DROPS those rows (``stale_windows`` tells the tracker, which
+  audits ONE ingest/cursor-store row) so the wallet baselines instead of
+  replaying: the downtime span is released, audited, never traded twice.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
+
+# A3.2: where the "checkpoint failed" mark lives beside the data disk
+STALE_STAMP_DIR = os.environ.get("XDG_RUNTIME_DIR") or "/dev/shm"
+STALE_STAMP_PREFIX = "memehound-cursor-frozen-"
 
 
 class WalletCursorStore:
@@ -73,8 +91,14 @@ class WalletCursorStore:
         self._touched: set[str] = set()     # wallets changed since the
                                             # last checkpoint (ours win)
         self._disk_sig: tuple | None = None
+        # A3.2: rows dropped at load because a previous process could not
+        # checkpoint them; one dict per mark, drained by the tracker
+        self.stale_windows: list[dict] = []
+        self._frozen_since: float | None = None
+        self._mark_pending = False      # a mark exists on some medium
         self._rows = self._read_rows()
         self._disk_sig = self._file_sig()
+        self._drop_stale_windows()
 
     # ------------------------------------------------------------- loading
 
@@ -151,6 +175,116 @@ class WalletCursorStore:
             "path": self.path, "quarantined": moved, "bytes": size,
             "error": repr(exc)[:160], "reason": "unreadable-file",
             "at": time.time()})
+
+    # ------------------------------------------- A3.2: frozen checkpoints
+
+    def _stamp_path(self) -> str:
+        key = hashlib.sha1(os.path.abspath(self.path).encode("utf-8")
+                           ).hexdigest()[:12]
+        return os.path.join(STALE_STAMP_DIR, f"{STALE_STAMP_PREFIX}{key}.json")
+
+    def _sidecar_path(self) -> str:
+        return self.path + ".frozen"
+
+    def _read_mark(self, path: str, check_path: bool) -> dict | None:
+        """The mark's dict, {} when the file exists but cannot be read
+        (every row suspect), None when absent — or, for the shared tmpfs
+        stamp, when it was written for another file."""
+        try:
+            with open(path, encoding="utf-8") as fh:
+                doc = json.load(fh)
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(doc, dict):
+            return {}
+        if check_path and doc.get("path") != os.path.abspath(self.path):
+            return None
+        return doc
+
+    def _marks(self) -> list[tuple[str, dict]]:
+        found = []
+        for kind, path, check in (("stamp", self._stamp_path(), True),
+                                  ("sidecar", self._sidecar_path(), False)):
+            doc = self._read_mark(path, check)
+            if doc is not None:
+                found.append((kind, doc))
+        return found
+
+    def _mark_frozen(self, at: float) -> None:
+        """A checkpoint failed: name the wallets whose rows on disk are now
+        behind what this process emitted. Best effort on both media; the
+        sidecar is written in place (a torn or empty sidecar reads as
+        "every row suspect", the safe direction)."""
+        if self._frozen_since is None:
+            self._frozen_since = at
+        self._mark_pending = True
+        wallets = set(self._touched)
+        for _kind, prev in self._marks():
+            if prev:
+                wallets |= {w for w in (prev.get("wallets") or [])
+                            if isinstance(w, str)}
+                since = prev.get("since")
+                if isinstance(since, (int, float)):
+                    self._frozen_since = min(self._frozen_since, float(since))
+        doc = {"v": 1, "path": os.path.abspath(self.path),
+               "since": self._frozen_since, "at": at,
+               "failed_flushes": self.failed_flushes,
+               "wallets": sorted(wallets)}
+        for path in (self._stamp_path(), self._sidecar_path()):
+            try:
+                os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+                with open(path, "w", encoding="utf-8") as fh:
+                    json.dump(doc, fh, separators=(",", ":"))
+            except OSError:
+                pass
+
+    def _clear_frozen(self) -> None:
+        self._frozen_since = None
+        self._mark_pending = False
+        for path in (self._stamp_path(), self._sidecar_path()):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+    def _drop_stale_windows(self) -> None:
+        """At load: a mark from a previous process means the rows it names
+        (or all rows, when the mark cannot say) were emitted past what the
+        file holds. Drop them so the tracker baselines those wallets, and
+        record the release for ONE audit row. The mark stays until the
+        next successful checkpoint writes the file without those rows."""
+        marks = self._marks()
+        if not marks:
+            return
+        self._mark_pending = True
+        wallets: set[str] = set()
+        all_rows = False
+        since = None
+        for _kind, doc in marks:
+            if not doc:
+                all_rows = True         # unreadable mark: every row suspect
+                continue
+            wallets |= {w for w in (doc.get("wallets") or [])
+                        if isinstance(w, str)}
+            if isinstance(doc.get("since"), (int, float)):
+                since = (float(doc["since"]) if since is None
+                         else min(since, float(doc["since"])))
+        if all_rows:
+            wallets = set(self._rows)
+        dropped = [w for w in wallets if w in self._rows]
+        for w in dropped:
+            del self._rows[w]
+            self._touched.add(w)
+            self._dirty += 1
+        self.stale_windows.append({
+            "reason": "stale-window", "wallets": sorted(dropped),
+            "named": sorted(wallets), "all_rows": all_rows,
+            "since": since, "marks": [kind for kind, _ in marks],
+            "path": self.path, "at": time.time()})
+        if dropped:
+            self.flush(force=True)
 
     def _merge_from_disk(self) -> None:
         """A4(c): the file changed since this instance last read or wrote
@@ -295,13 +429,17 @@ class WalletCursorStore:
             os.replace(tmp, self.path)
         except OSError:
             # frozen durable advancement: rows stay dirty, file keeps its
-            # last good truth, the failure is visible
+            # last good truth, the failure is visible — and (A3.2) marked
+            # for the next process, which must not replay this window
             self.failed_flushes += 1
+            self._mark_frozen(at)
             return False
         self._disk_sig = self._file_sig()
         self._touched.clear()
         self._dirty = 0
         self._last_flush = at
+        if self._mark_pending:
+            self._clear_frozen()
         return True
 
     # ------------------------------------------------------------- reading

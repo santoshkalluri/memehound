@@ -11,6 +11,7 @@ import json
 import math
 import os
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation, ROUND_DOWN
 from datetime import date
@@ -38,6 +39,7 @@ from .v2gate import BlockedGate
 
 LEDGER = "ledger.jsonl"
 STATE = "trader_state.json"
+BOOKED_EVENTS_MAX = 2000        # A3.2 belt: chain events remembered as taken
 BAG_PROBE_CHECKPOINTS = "bag-probe-checkpoints.jsonl"
 # the exit sweep's floor: _exit_sweep_budget clamps a broken knob up to
 # this, and the epoch soft-deadline governor never composes the sweep's
@@ -983,6 +985,12 @@ class Trader:
         # This is the exactly-once fence for a restart after state save but
         # before the operation journal's final `booked` fsync.
         self._live_booked_ops: set[str] = set()
+        # cold attack A3.2 (2026-09-21, round 4): the belt under the
+        # tracker's seen window — a chain event this trader already took
+        # (wallet, sig, mint, side) is never evaluated twice, in one
+        # process or across a restart that replays a stale window.
+        # Bounded, newest last, persisted with the state.
+        self._booked_events: OrderedDict[str, None] = OrderedDict()
         self._regime_ok = True                                # log transitions once
         self.conv_scores: dict[str, float] = {}              # mint -> live conviction
         self.equity: list = []                                # [(ts, total pnl usd)]
@@ -1372,6 +1380,9 @@ class Trader:
         self.equity = st.get("equity", []) or []
         self.conv_scores = st.get("conv", {}) or {}
         self._live_booked_ops = set(st.get("live_booked_ops") or [])
+        self._booked_events = OrderedDict(
+            (str(k), None) for k in (st.get("booked_events") or [])
+            if isinstance(k, str))
         day_bag_split_missing = (
             st.get("day") == str(date.today())
             and "day_paper_bag_realized_usd" not in st)
@@ -1521,6 +1532,7 @@ class Trader:
               "holder_hist": {m: v for m, v in self.holder_hist.items()
                               if m in self.positions and v},
               "live_booked_ops": sorted(self._live_booked_ops),
+              "booked_events": list(self._booked_events)[-BOOKED_EVENTS_MAX:],
               "rug_banned": {m: v for m, v in self.rug_banned.items()
                              if self.rug_ban_left_s(m) > 0}}
         path = os.path.join(self.data_dir, STATE)
@@ -2971,6 +2983,37 @@ class Trader:
     async def on_wallet_event(self, ev: WalletEvent, sol_price: float,
                               copy_allowed: bool = True,
                               observed_role: str | None = None):
+        # cold attack A3.2 (round 4): one chain signature is booked once.
+        # GMGN votes are not chain truth and keep their own cross-feed
+        # dedupe (app.on_event); a chain event that raises mid-way is
+        # un-booked so the tracker's owed-retry (A2) can deliver it again.
+        key = None
+        if ev.sig and ev.source != "gmgn_feed":
+            key = f"{ev.wallet}|{ev.sig}|{ev.mint}|{ev.side}"
+            if key in self._booked_events:
+                self.audit.write(
+                    "wallet", "event", wallet=ev.wallet, mint=ev.mint,
+                    side=ev.side, decision="skip",
+                    reason="duplicate-signature",
+                    evidence={"sig": ev.sig, "source": ev.source,
+                              "sol_amount": ev.sol_amount},
+                )
+                return
+            self._booked_events[key] = None
+            while len(self._booked_events) > BOOKED_EVENTS_MAX:
+                self._booked_events.popitem(last=False)
+        try:
+            return await self._on_wallet_event_booked(
+                ev, sol_price, copy_allowed=copy_allowed,
+                observed_role=observed_role)
+        except BaseException:
+            if key is not None:
+                self._booked_events.pop(key, None)
+            raise
+
+    async def _on_wallet_event_booked(self, ev: WalletEvent, sol_price: float,
+                                      copy_allowed: bool = True,
+                                      observed_role: str | None = None):
         c = self.cfg.copy
         gmgn_vote = ev.source == "gmgn_feed"
         if gmgn_vote:

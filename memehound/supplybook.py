@@ -27,6 +27,9 @@ SUPPLY_FILE = "mint-supply.json"
 MAX_MINTS = 50_000              # newest-learned wins; ~4 MB on disk
 
 _books: dict[str, "SupplyBook"] = {}
+# cold attack F3.1 (round 4): a passive App flips this — the book is read
+# and learned in RAM, never saved over the daemon's mint-supply.json
+READ_ONLY = False
 
 
 def for_dir(data_dir: str) -> "SupplyBook":
@@ -111,6 +114,8 @@ class SupplyBook:
     def save(self) -> None:
         """Atomic write, newest MAX_MINTS kept. Never raises — grading must
         not depend on this cache being writable."""
+        if READ_ONLY:
+            return
         try:
             if len(self.mints) > MAX_MINTS:
                 keep = sorted(self.mints.items(),

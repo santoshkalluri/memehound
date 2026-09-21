@@ -1647,6 +1647,10 @@ class App:
         self.page = page
         self.passive = (bool(passive) if passive is not None
                         else daemon_pid(cfg.data_dir) is not None)
+        # cold attack F3.1 (round 4): the module-level writers are told
+        # BEFORE any component can open a file (the wallet cache connects
+        # lazily, the Jupiter meter flushes from the first recorded call)
+        self._apply_passive_module_flags()
         # State-integrity failures can fire while Trader is being constructed.
         # The feed must exist before any component receives self.log/self.alert.
         self.loglines: deque[str] = deque(maxlen=30)
@@ -1703,6 +1707,9 @@ class App:
             # live DB sits at its caps, so one row written with retention
             # armed archived and deleted daemon rows beside the daemon.
             self.audit.disable_db_retention()
+            # F3.1 (round 4): and the viewer's rows go to decisions-passive
+            # .jsonl, never the daemon's file (which it also rotated) or DB
+            self.audit.make_passive()
         set_default_bus(self.audit.bus)
         alch = getattr(cfg, "alchemy", None)
         self.rpc = Rpc(cfg.rpc_url, fallback_url=(cfg.rpc_url_2 or None),
@@ -1773,6 +1780,8 @@ class App:
         self.scanner.enricher.clusters = self.clusters
         from .kolbook import KolBook
         self.kolbook = KolBook(self.audit.db_path, cfg.data_dir)
+        if self.passive:
+            self._apply_passive_component_flags()
         executor = LiveExecutor.create(cfg, self.rpc, live_flag, self.log)
         self.trader = Trader(cfg, cfg.data_dir, executor,
                              self.resolve_token, self.alert,
@@ -2124,10 +2133,31 @@ class App:
             except RuntimeError:
                 pass
 
+    def _apply_passive_module_flags(self) -> None:
+        """cold attack F3.1 (2026-09-21, round 4): the ONE passive flag,
+        handed to every module-level writer of a daemon-owned file. The
+        Jupiter meter is pointed under cfg.data_dir in BOTH modes (F3.1(d):
+        it ignored data_dir and merged a sandbox's deltas into the real
+        meter); the rest only flip when passive."""
+        from . import gradegovernor, jupiter_meter, supplybook, walletcache
+        jupiter_meter.configure(self.cfg.data_dir, read_only=self.passive)
+        if self.passive:
+            walletcache.READ_ONLY = True       # ro URI, no prune, no writes
+            supplybook.READ_ONLY = True        # mint-supply.json
+            gradegovernor.READ_ONLY = True     # grading-spent.json (RAM book)
+
+    def _apply_passive_component_flags(self) -> None:
+        """F3.1: the instance-level writers (built by __init__)."""
+        self.scanner.read_only = True      # first_seen.json, discovery-fairness.json
+        self.kolbook.read_only = True      # kol-book-x.json, wave queue, x-first
+        self.audit.make_passive()          # decisions-passive.jsonl, no DB
+
     def make_passive(self):
         """CLI one-shot beside a running daemon: read everything, write
         nothing, trade nothing — two engines must never share one book."""
         self.passive = True
+        self._apply_passive_module_flags()
+        self._apply_passive_component_flags()
         self.trader.persist = False
         # cold attack F-1/F-2 + item 11 (2026-09-21): the explicit path
         # mirrors the constructor — book read-only, budget file read-only,

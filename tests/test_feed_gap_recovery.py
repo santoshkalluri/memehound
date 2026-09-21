@@ -513,7 +513,15 @@ def test_failed_checkpoint_freezes_durable_advancement(tmp_path,
     store.note("W", "SECOND")
     assert not store.flush(force=True)             # frozen, counted
     assert store.failed_flushes >= 1
-    assert WalletCursorStore(path).restore("W")["sig"] == "FIRST"
+    # cold attack A3.2 (round 4) changed this line's rule: the file still
+    # holds FIRST, but a NEW process must not restore it — the wallet
+    # moved past FIRST while the disk was full, and replaying from FIRST
+    # emitted every swap since a second time. The frozen mark makes the
+    # next store drop the row (stale_windows names it) so the wallet
+    # baselines, audited; the retrying writer still lands SECOND below.
+    fresh = WalletCursorStore(path)
+    assert fresh.restore("W") is None
+    assert fresh.stale_windows and fresh.stale_windows[0]["wallets"] == ["W"]
 
     fail["on"] = False
     assert store.flush(force=True)                 # retry succeeds

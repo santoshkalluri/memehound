@@ -171,6 +171,16 @@ class EventBus:
             ok = sub.flush(remaining) and ok
         return ok
 
+    def unsubscribe(self, name: str) -> bool:
+        """Drop one subscriber (closed, its queue drained). True when it
+        existed. cold attack F3.1 (round 4): a passive App drops the
+        SQLite writer so a viewer never INSERTs into the daemon's DB."""
+        sub = self._subs.pop(name, None)
+        if sub is None:
+            return False
+        sub.close()
+        return True
+
     def close(self) -> None:
         for sub in list(self._subs.values()):
             sub.close()

@@ -130,6 +130,15 @@ DEFAULT_TRADING_DEAD_MARKET_HOSTS = ("api.dexscreener.com",
                                      "api.jup.ag", "lite-api.jup.ag")
 DEFAULT_CLOCK_SKEW_S = 60.0
 TRADING_DEAD_KEY = "trading_dead"          # pulse-state.json: last verdict
+# cold attack D3.1 (2026-09-21, round 4): pulse-state.json: the start of
+# the current no-market-success streak (the started_at of the FIRST young
+# process in it). The young-daemon grace is judged against this, not
+# against a started_at that every crash-restart resets.
+MARKET_SILENT_KEY = "market_silent_since"
+MARKET_SILENT_STAMP_PREFIX = "memehound-pulse-silent-"
+# cold attack D3.2 (round 4): HARD rows neither the alerts file nor the
+# webhook took wait here (tmpfs) and are appended at the next tick
+ALERT_SPOOL_PREFIX = "memehound-pulse-spool-"
 # cold attack D-1 (2026-09-21), third evidence of the last restart: a tiny
 # stamp on tmpfs, OUTSIDE the data dir, keyed by the data dir's absolute
 # path. A full or read-only data disk (the 08-17 incident shape) does not
@@ -293,8 +302,15 @@ def _alert_hard(data_dir: str, now: float, row: dict) -> tuple[bool,
         status, error = "webhook-failed", f" ({type(e).__name__}: {e})"  # raises"
     else:
         error = ""
+    spooled = ""
+    if not posted:
+        # cold attack D3.2 (round 4): both channels failed — the row
+        # waits on tmpfs and lands at the next tick's start
+        spooled = (" — spooled to tmpfs for the next tick"
+                   if _spool_alert(data_dir, row)
+                   else " — spool to tmpfs FAILED too; row lost past this log")
     msg = (f"discord append failed ({ALERTS_FILE} unwritable) — webhook "
-           f"fallback {status}{error}: failures={row.get('failures')} "
+           f"fallback {status}{error}{spooled}: failures={row.get('failures')} "
            f"action={row.get('action')} detail={row.get('detail')}")
     _log(data_dir, now, msg)
     print(f"pulsecheck {_iso(now)}: {msg}", file=sys.stderr, flush=True)
@@ -423,6 +439,116 @@ def _write_restart_stamp(data_dir: str, now: float) -> None:
                 os.unlink(other)
     except OSError:
         pass
+
+
+def _stamp_key(data_dir: str) -> str:
+    return hashlib.sha1(os.path.abspath(data_dir).encode("utf-8")
+                        ).hexdigest()[:12]
+
+
+def _market_silent_stamp_path(data_dir: str) -> str:
+    return os.path.join(RESTART_STAMP_DIR,
+                        f"{MARKET_SILENT_STAMP_PREFIX}{_stamp_key(data_dir)}.json")
+
+
+def _read_market_silent_stamp(data_dir: str) -> float | None:
+    """D3.1 belt: the streak start kept on tmpfs, for a data disk that
+    cannot save pulse-state.json. None when missing or foreign."""
+    try:
+        with open(_market_silent_stamp_path(data_dir), encoding="utf-8") as fh:
+            doc = json.load(fh)
+        if (not isinstance(doc, dict)
+                or doc.get("data_dir") != os.path.abspath(data_dir)):
+            return None
+        return _num(doc.get("since"))
+    except (OSError, ValueError):
+        return None
+
+
+def _write_market_silent_stamp(data_dir: str, since: float | None) -> None:
+    """Best effort, never raises. None removes the stamp (a success)."""
+    path = _market_silent_stamp_path(data_dir)
+    if since is None:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        return
+    tmp = f"{path}.tmp-{os.getpid()}"
+    try:
+        os.makedirs(RESTART_STAMP_DIR, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"since": since, "data_dir": os.path.abspath(data_dir)},
+                      fh)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def _alert_spool_path(data_dir: str) -> str:
+    return os.path.join(RESTART_STAMP_DIR,
+                        f"{ALERT_SPOOL_PREFIX}{_stamp_key(data_dir)}.jsonl")
+
+
+def _spool_alert(data_dir: str, row: dict) -> bool:
+    """D3.2: keep a HARD row on tmpfs when neither the alerts file nor the
+    webhook took it (full disk + DNS down, the 09-14 shape), so the next
+    tick can append it once the disk is back. Never raises."""
+    try:
+        os.makedirs(RESTART_STAMP_DIR, exist_ok=True)
+        with open(_alert_spool_path(data_dir), "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(dict(row, spooled=True), sort_keys=True) + "\n")
+        return True
+    except OSError:
+        return False
+
+
+def _replay_spooled_alerts(data_dir: str, now: float) -> int:
+    """D3.2: at the start of every tick, append the spooled rows to the
+    alerts file (the Discord pusher tails it by offset, so a late row is
+    still pushed). Rows the append still refuses stay spooled. Returns
+    how many landed."""
+    path = _alert_spool_path(data_dir)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            lines = [ln for ln in fh.read().splitlines() if ln.strip()]
+    except OSError:
+        return 0
+    if not lines:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        return 0
+    landed, kept = 0, []
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue                          # a torn spool line is dropped
+        if not isinstance(row, dict):
+            continue
+        if _alert(data_dir, row):
+            landed += 1
+        else:
+            kept.append(line)
+    try:
+        if kept:
+            tmp = f"{path}.tmp-{os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(kept) + "\n")
+            os.replace(tmp, path)
+        else:
+            os.unlink(path)
+    except OSError:
+        pass
+    if landed:
+        _log(data_dir, now, f"appended {landed} spooled HARD row(s) from "
+                            f"{path} (both channels had failed)")
+    return landed
 
 
 def _service_active(service: str, runner) -> bool:
@@ -1103,6 +1229,15 @@ def _trading_dead(data_dir: str, now: float, state: dict, *,
                                              if dead and prev_dead else now)}
         return dead, detail
 
+    def silence(since: float | None) -> None:
+        """D3.1: remember (or, on a success, forget) when the current
+        no-market-success streak began — state file and tmpfs both."""
+        if since is None:
+            state.pop(MARKET_SILENT_KEY, None)
+        else:
+            state[MARKET_SILENT_KEY] = since
+        _write_market_silent_stamp(data_dir, since)
+
     doc, status = _read_json_status(os.path.join(data_dir, HEALTH_FILE))
     if doc is None:
         if status == "unreadable" and memory_lost:
@@ -1170,18 +1305,41 @@ def _trading_dead(data_dir: str, now: float, state: dict, *,
             return carry("http block stamped in the future")
         newest_market = max(market.values()) if market else None
         market_ok = newest_market is not None and now - newest_market < dead_s
+        success_since_start = (started is not None
+                               and newest_market is not None
+                               and newest_market >= started)
+        if market_ok or success_since_start:
+            silence(None)                # the market answered this process
         if market_ok and sources_ok is not False:
             return judge(False, "")
         # not healthy. Grace for a young daemon: only while nothing on
         # the market has succeeded since it started AND the verdict it
         # inherited was not dead — a carried dead verdict stays dead
-        # until a real success clears it (the restart cap governs)
-        young = started is not None and 0 <= now - started < dead_s
-        success_since_start = (started is not None
-                               and newest_market is not None
-                               and newest_market >= started)
+        # until a real success clears it (the restart cap governs).
+        # cold attack D3.1 (round 4): "young" is judged against the START
+        # OF THE STREAK, not this process's started_at. A daemon that
+        # dies and is restarted by systemd every N < dead_s minutes reset
+        # started_at every time and was granted grace forever; the human
+        # was never told the market had not answered for hours. The
+        # streak start is the earliest started_at seen with no success
+        # since start, kept in pulse-state.json and on tmpfs (a full
+        # disk cannot save the state file); a real success clears it.
+        if started is not None and not success_since_start:
+            since = _num(state.get(MARKET_SILENT_KEY))
+            stamp = _read_market_silent_stamp(data_dir)
+            candidates = [t for t in (since, stamp, started)
+                          if t is not None and t <= now + skew_s]
+            streak_since = min(candidates) if candidates else started
+            if streak_since != since:
+                silence(streak_since)
+        else:
+            streak_since = None
+        young = (streak_since is not None
+                 and 0 <= now - streak_since < dead_s)
         if young and not success_since_start and not prev_dead:
-            return carry(f"daemon started {(now - started) / 60:.1f}m ago, "
+            return carry(f"daemon started {(now - started) / 60:.1f}m ago "
+                         f"(no market success for "
+                         f"{(now - streak_since) / 60:.1f}m across restarts), "
                          "no market success yet")
         rebuilds = int(_num(http.get("rebuilds")) or 0)
         parts = []
@@ -1241,6 +1399,7 @@ def run_check(data_dir: str, *,
     now = time.time() if now is None else now
     state_path = os.path.join(data_dir, STATE_FILE)
     state = _load_state(state_path)
+    _replay_spooled_alerts(data_dir, now)          # cold attack D3.2
 
     failures: list[str] = []
     detail: dict[str, str] = {}

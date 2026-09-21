@@ -59,6 +59,10 @@ EST_CALLS = {"roster": 5, "bench": 5, "watch": 5,
              "lists": 30, "hunt": 30, "miner": 30}
 
 _instances: dict[str, "GradeGovernor"] = {}
+# cold attack F3.1 (round 4): a passive App flips this — the day book is
+# read from disk once, then kept in RAM: a viewer's grades never spend
+# the daemon's ration and its unlocked read-modify-write never lands
+READ_ONLY = False
 
 
 def for_cfg(cfg) -> "GradeGovernor | None":
@@ -90,6 +94,7 @@ class GradeGovernor:
         # shed cutoffs): {"hunt": 0.15} caps the winner channel at 15% of
         # the day even while the total still has headroom.
         self.shares = dict(shares or {})
+        self._ram_book: dict | None = None      # READ_ONLY: the viewer's copy
 
     # ------------------------------------------------------------ persistence
 
@@ -101,6 +106,10 @@ class GradeGovernor:
         """Today's book, straight from disk — the counter must survive
         restarts (governor, not meter). Any other day on disk reads as a
         fresh zero book; the day is never refunded by a crash."""
+        ram = self._ram_book
+        if READ_ONLY and ram is not None and ram.get("day") == self._day_key(now):
+            return {"day": ram["day"], "total": ram["total"],
+                    "lines": dict(ram["lines"])}
         try:
             with open(self.spent_path, encoding="utf-8") as fh:
                 d = json.load(fh)
@@ -115,6 +124,9 @@ class GradeGovernor:
         return {"day": self._day_key(now), "total": 0, "lines": {}}
 
     def _write(self, book: dict) -> None:
+        if READ_ONLY:
+            self._ram_book = book
+            return
         os.makedirs(self.data_dir, exist_ok=True)
         tmp = self.spent_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:

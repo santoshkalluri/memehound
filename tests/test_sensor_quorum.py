@@ -24,8 +24,12 @@ def make_tok(mint="CONV", chg_m5=0.0):
 
 
 def buy(wallet, ts=None, mint="CONV"):
+    # cold attack A3.2 (round 4): the trader books one chain signature
+    # once, so each fake swap carries its own (a fixed "s" made a later
+    # ROSTER buy read as a replay of the first)
     return WalletEvent(wallet=wallet, side="BUY", mint=mint,
-                       token_amount=0.0, sol_amount=1.0, sig="s", ts=ts)
+                       token_amount=0.0, sol_amount=1.0,
+                       sig=f"s-{wallet}-{ts}", ts=ts)
 
 
 def gmgn_buy(wallet, ts=None, mint="CONV", *, sol_amount=999.0,

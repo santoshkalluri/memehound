@@ -915,6 +915,10 @@ class Scanner:
         self._first_seen_path = os.path.join(
             getattr(cfg, "data_dir", "data"), FIRST_SEEN_FILE)
         self._first_seen_dirty = False
+        # cold attack F3.1 (round 4): a passive App sets this; the
+        # scanner then keeps its anchors and lane truth in RAM only —
+        # first_seen.json and discovery-fairness.json belong to the daemon
+        self.read_only = False
         try:
             with open(self._first_seen_path, encoding="utf-8") as f:
                 raw = json.load(f)
@@ -2727,7 +2731,7 @@ class Scanner:
     def _save_first_seen(self):
         """Atomic tmp+rename, same rule as trader state: a crash mid-write
         must never leave a half-JSON anchor file behind."""
-        if not self._first_seen_dirty:
+        if not self._first_seen_dirty or self.read_only:
             return
         self._first_seen_dirty = False
         try:
@@ -2902,6 +2906,8 @@ class Scanner:
         shadow mode included, so 24h of projections exist BEFORE anyone
         flips the one enforcement flag. Atomic tmp+rename; a failed write
         never blocks a scan."""
+        if self.read_only:
+            return                  # F3.1: the daemon's file, not a viewer's
         interval = float(getattr(self.cfg, "scan_interval_s", 45) or 45)
         slack = max(1, int(getattr(getattr(self.cfg, "discovery", None),
                                    "pulse_slack_scans", 10) or 10))

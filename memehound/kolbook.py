@@ -338,6 +338,9 @@ class KolBook:
     def __init__(self, db_path: str, data_dir: str):
         self.db_path = db_path
         self.out_path = os.path.join(data_dir, "kol-book-x.json")
+        # cold attack F3.1 (round 4): a passive App sets this; exports,
+        # the wave queue and the x-first clocks are the daemon's files
+        self.read_only = False
         self.scored_path = os.path.join(data_dir, "shadow-scored.jsonl")
         self._con: sqlite3.Connection | None = None
         self._cursor_t = time.time()      # only NEW tweets; stale calls
@@ -438,6 +441,8 @@ class KolBook:
                                            t)
 
     def _save_wave_queue(self) -> None:
+        if self.read_only:
+            return
         try:
             tmp = self.wave_queue_path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
@@ -574,6 +579,8 @@ class KolBook:
         return {"day": self._xfirst_day_key(now), "spent": 0}
 
     def _write_x_first_spent(self) -> None:
+        if self.read_only:
+            return
         try:
             tmp = self.x_first_spent + ".tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
@@ -600,6 +607,8 @@ class KolBook:
         were RAM-only and all null — its clock measured nothing. The
         verdict is PINNED: started_at + 3 days, on the file and in the
         brief's experiment line."""
+        if self.read_only:
+            return
         try:
             try:
                 with open(self.x_first_started, encoding="utf-8") as fh:
@@ -962,6 +971,8 @@ class KolBook:
         }
 
     def export(self, shadow, now: float | None = None) -> None:
+        if self.read_only:
+            return
         book = self.rank(shadow, now)
         tmp = self.out_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:

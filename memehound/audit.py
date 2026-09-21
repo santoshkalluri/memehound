@@ -177,6 +177,30 @@ class AuditTrail:
             self.last_error = str(e)
             print(f"audit write failed: {e}", file=sys.stderr, flush=True)
 
+    def make_passive(self) -> None:
+        """cold attack F3.1 (2026-09-21, round 4): a passive command used
+        to append its rows to the daemon's decisions.jsonl (and ROTATE
+        it at the size cap, renaming the daemon's file) and INSERT them
+        into memehound.db through the bus. The viewer's rows now land in
+        a `-passive` sibling file (its own rotation) and in no database:
+        the writers are dropped, not muted, so nothing is left to write."""
+        root, ext = os.path.splitext(self.path)
+        if not root.endswith("-passive"):
+            self.path = f"{root}-passive{ext}"
+        self.db_enabled = False
+        if self._db is not None:
+            try:
+                self._db.close()
+            finally:
+                self._db = None
+        bus = self.bus
+        if bus is not None:
+            for name in ("sqlite", "raw-archive"):
+                try:
+                    bus.unsubscribe(name)
+                except Exception:
+                    pass
+
     def disable_db_retention(self) -> int:
         """Switch DB retention off on EVERY LogDB this trail writes through:
         the direct one and the SQLite writer behind the event bus (audit

@@ -319,9 +319,7 @@ class Tracker:
         named ONCE here (ingest/cursor-store reset unreadable-file)."""
         store = self.cursor_store
         pending = getattr(store, "unreadable", None)
-        if not pending:
-            return
-        for ev in list(pending):
+        for ev in list(pending or ()):
             self.audit.write(
                 "ingest", "cursor-store",
                 decision="reset", reason="unreadable-file",
@@ -330,7 +328,27 @@ class Tracker:
                           "bytes": ev.get("bytes"),
                           "error": ev.get("error")},
             )
-        del pending[:]
+        if pending:
+            del pending[:]
+        # A3.2 (round 4): rows a previous process emitted past but could
+        # not checkpoint (full or read-only disk). The store dropped them
+        # at load; those wallets baseline instead of replaying the window
+        # — an audited irrecoverable release, never a second copy-trade
+        stale = getattr(store, "stale_windows", None)
+        for ev in list(stale or ()):
+            wallets = ev.get("wallets") or []
+            self.audit.write(
+                "ingest", "cursor-store",
+                decision="baseline", reason="stale-window",
+                evidence={"path": ev.get("path"),
+                          "wallets": len(wallets),
+                          "sample": wallets[:20],
+                          "all_rows": bool(ev.get("all_rows")),
+                          "since": ev.get("since"),
+                          "marks": ev.get("marks")},
+            )
+        if stale:
+            del stale[:]
 
     def wallets_behind(self, since_mono: float) -> list[str]:
         """Wallets whose poll progress predates the gap: their cursors may
@@ -1077,7 +1095,35 @@ class Tracker:
                 # A nonstandard provider without pagination cannot prove gap
                 # recovery. Keep the cursor frozen rather than skip history.
                 return []
-            if not self._membership_current(addr, generation) or not sigs:
+            if not self._membership_current(addr, generation):
+                return []
+            if not sigs:
+                if before is None:
+                    return []
+                # cold attack A3.3 (round 4): an EMPTY page below the
+                # cursor means this provider's history ran out before the
+                # cursor was found (a cursor from another provider or a
+                # dropped fork). Returning here froze the walk forever:
+                # every later poll asked the same page, the head was
+                # never re-read, nothing was audited. It is a strike like
+                # a too-large gap; three in a row release the span,
+                # audited, and rebaseline at the head the walk started
+                # from, so what the WS lane missed above is emitted.
+                strikes = self._poll_gap_too_large.get(addr, 0) + 1
+                self._poll_gap_too_large[addr] = strikes
+                if strikes >= POLL_GAP_RESYNC_AFTER:
+                    self._resync_irrecoverable_gap(
+                        addr, boundary, strikes, generation,
+                        reason="poll-gap-cursor-not-found")
+                    return []
+                self.audit.write(
+                    "ingest", "miss", wallet=addr,
+                    decision="defer", reason="poll-gap-cursor-not-found",
+                    evidence={"boundary": boundary, "below": before,
+                              "backlog": len(backlog),
+                              "strikes": strikes,
+                              "resync_after": POLL_GAP_RESYNC_AFTER},
+                )
                 return []
             if addr not in self._poll_gap_latest:
                 self._poll_gap_latest[addr] = sigs[0]["signature"]
@@ -1208,7 +1254,9 @@ class Tracker:
         return True
 
     def _resync_irrecoverable_gap(self, addr: str, boundary: str,
-                                  strikes: int, generation) -> None:
+                                  strikes: int, generation, *,
+                                  reason: str = "poll-gap-irrecoverable",
+                                  ) -> None:
         """P6 (2026-09-10): the span between the stored cursor and the
         chain head is beyond POLL_GAP_MAX signatures — three polls in a
         row said so. Honest terminal verdict: one ``irrecoverable`` audit
@@ -1216,8 +1264,13 @@ class Tracker:
         that span released, the cursor rebaselined to the page head seen
         at the start of the walk (BASELINE: baseline_only() reports it,
         so no gap sweep reads it as recovered), and normal polling
-        resumes from there. Nothing here pretends the span was replayed."""
+        resumes from there. Nothing here pretends the span was replayed.
+        ``reason`` (A3.3, round 4): the same release for a walk whose
+        cursor this provider's history does not hold (backlog = what the
+        walk gathered above the empty page, not a floor)."""
         backlog = len(self._poll_gap_rows.pop(addr, ()))
+        at_least = (max(backlog, POLL_GAP_MAX)
+                    if reason == "poll-gap-irrecoverable" else backlog)
         latest = self._poll_gap_latest.pop(addr, None)
         latest_bt = self._poll_gap_latest_bt.pop(addr, None)
         self._poll_gap_before.pop(addr, None)
@@ -1234,9 +1287,9 @@ class Tracker:
         self.poll_gap_irrecoverable_total += 1
         self.audit.write(
             "ingest", "miss", wallet=addr,
-            decision="irrecoverable", reason="poll-gap-irrecoverable",
+            decision="irrecoverable", reason=reason,
             evidence={"limit": POLL_GAP_MAX, "boundary": boundary,
-                      "backlog_at_least": max(backlog, POLL_GAP_MAX),
+                      "backlog_at_least": at_least,
                       "strikes": strikes, "retries_released": released,
                       "rebaselined_to": latest,
                       "total": self.poll_gap_irrecoverable_total},
@@ -1438,7 +1491,13 @@ async def _cache_serve(rpc: Rpc, cache, addr: str, horizon: float,
         return None                    # the call did not complete: the
                                        # cold walk decides, never the cache
     fresh: list[dict] = []
-    found = not newest_sig             # empty-history cursor: all rows fresh
+    # cold attack B3.2 (round 4): an empty-history cursor ("") used to
+    # read as "all rows fresh" whatever their number, so a wallet that
+    # traded 120 times after a proven-empty walk was topped up with the
+    # newest page and served, floor 0, as complete forever. A full page
+    # above an empty cursor is more than the top-up may vouch for: the
+    # cold walk decides, exactly like a full page above a real cursor.
+    found = not newest_sig and len(sigs) < FRESH_SIG_PAGE
     if newest_sig:
         for row in sigs:
             if row.get("signature") == newest_sig:
@@ -1449,6 +1508,13 @@ async def _cache_serve(rpc: Rpc, cache, addr: str, horizon: float,
         fresh = list(sigs)
     if not found:
         return None                    # >1 page of new activity: cold rewalk
+    if any(r.get("blockTime") is None for r in fresh) or (
+            sigs and sigs[0].get("blockTime") is None):
+        # cold attack B3.1 (round 4): a row whose block time the node
+        # does not know cannot be placed on the coverage ruler; the cold
+        # walk records the honest edge above it, the cache never stamps
+        # a cursor at time 0
+        return None
     good = [r["signature"] for r in fresh if r.get("err") is None]
     if good:
         txs = await transactions_for_signatures(rpc, good,
@@ -1512,15 +1578,32 @@ async def wallet_history(rpc: Rpc, addr: str, max_swaps: int = 20,
                                       pagination_token=token)
             if items is None:
                 break                     # endpoint unavailable / errored
+            if not items and taken == 0:
+                # cold attack B3.2 (round 4): an empty FIRST page from the
+                # fast path is what a `{}` / null-data reply turns into —
+                # not a proven empty history. The classic walk below
+                # proves emptiness (or not) with a signatures page.
+                page_ok = False
+                break
             page_ok = True
             for item in items:
                 sigs_ = (item.get("transaction") or {}).get("signatures") or []
                 sig = sigs_[0] if sigs_ else "?"
-                bt = float(item.get("blockTime") or 0)
+                raw_bt = item.get("blockTime")
+                if raw_bt is None:
+                    # cold attack B3.1 (round 4): block time unknown — the
+                    # row cannot be placed against the horizon or the
+                    # floor. Coverage stops above it; the walk goes on
+                    # for the events below, none of which extend coverage
+                    rec.incomplete = True
+                    taken += 1
+                    continue
+                bt = float(raw_bt)
                 rec.note_sig(sig, bt)
                 if bt < horizon:
                     return done(True)
-                rec.note_covered(bt)
+                if not rec.incomplete:
+                    rec.note_covered(bt)
                 taken += 1
                 evs = parse_swaps(item, addr, solp)
                 rec.add(sig, evs)
@@ -1559,12 +1642,21 @@ async def wallet_history(rpc: Rpc, addr: str, max_swaps: int = 20,
         # a transient fetch miss caps the floor ABOVE the missing tx
         # (audit 2026-09-21 finding 2 — the warm path already refuses to
         # advance past a None tx; the cold walk cached the hole as covered)
-        rows: list[tuple[float, str | None]] = []
+        rows: list[tuple[float | None, str | None]] = []
         reached = False
         capped = False
         for row in sigs:
             before = row["signature"]
-            bt = float(row.get("blockTime") or 0)
+            raw_bt = row.get("blockTime")
+            if raw_bt is None:
+                # cold attack B3.1 (round 4): "null if not available" is
+                # not the year 1970. Reading it as 0 ended the walk at
+                # the horizon and cached the rows below as covered; the
+                # row is a hole instead — coverage stops above it, the
+                # walk continues, the next call re-walks the top
+                rows.append((None, None))
+                continue
+            bt = float(raw_bt)
             rec.note_sig(row["signature"], bt)
             if bt < horizon:
                 reached = True
@@ -1582,6 +1674,9 @@ async def wallet_history(rpc: Rpc, addr: str, max_swaps: int = 20,
             rpc, todo, chunk_size=tx_chunk_size)
         fetched_tx = dict(zip(todo, txs))
         for bt, sig in rows:
+            if bt is None:
+                rec.incomplete = True      # unknown block time: a hole
+                continue
             if sig is None:
                 if not rec.incomplete:
                     rec.note_covered(bt)

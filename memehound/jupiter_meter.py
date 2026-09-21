@@ -59,6 +59,23 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_STATE_PATH = os.path.join(_ROOT, "data", "jupiter-spent-v2.json")
 STATE_PATH = (os.environ.get("MEMEHOUND_JUPITER_METER_PATH")
               or DEFAULT_STATE_PATH)
+# cold attack F3.1(d) (2026-09-21, round 4): the path above is repo-root
+# relative and ignored cfg.data_dir, so a process pointed at another data
+# dir still merged its deltas into the daemon's meter. App.configure()
+# puts the file under the configured data dir; READ_ONLY keeps a passive
+# process's delta in RAM (snapshot() still shows disk + delta).
+READ_ONLY = False
+
+
+def configure(data_dir: str, read_only: bool = False) -> str:
+    """Point the meter at ``<data_dir>/jupiter-spent-v2.json`` (the
+    MEMEHOUND_JUPITER_METER_PATH override still wins) and set whether
+    this process may flush. Returns the path in force."""
+    global STATE_PATH, READ_ONLY
+    if not os.environ.get("MEMEHOUND_JUPITER_METER_PATH"):
+        STATE_PATH = os.path.join(str(data_dir), "jupiter-spent-v2.json")
+    READ_ONLY = bool(read_only)
+    return STATE_PATH
 
 FLUSH_MIN_INTERVAL_S = 20.0
 # "error" (2026-08-11): the server answered, and the answer was a failure.
@@ -163,7 +180,7 @@ def _write(st: dict) -> None:
 def _maybe_flush(force: bool = False) -> None:
     global _state, _last_flush, _dirty
     _ensure_owner()
-    if _state is None or not _dirty:
+    if _state is None or not _dirty or READ_ONLY:
         return
     now = time.monotonic()
     if not force and (now - _last_flush) < FLUSH_MIN_INTERVAL_S:

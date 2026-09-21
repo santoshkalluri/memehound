@@ -21,9 +21,14 @@ def make_tok(mint="MINT1", price=1.0, score=80.0):
                  mint_renounced=True, freeze_renounced=True)
 
 
+# cold attack A3.2 (round 4): the trader books one chain signature
+# once, so every fake swap needs its own
+_SIGS = iter(range(1, 10_000_000))
+
+
 def buy_ev(wallet="LEAD", mint="MINT1", qty=1000.0, sol=1.0):
     return WalletEvent(wallet=wallet, side="BUY", mint=mint, token_amount=qty,
-                       sol_amount=sol, sig="s", ts=time.time())
+                       sol_amount=sol, sig=f"s{next(_SIGS)}", ts=time.time())
 
 
 def run(coro):
