@@ -54,6 +54,15 @@ Durability rules:
   mark DROPS those rows (``stale_windows`` tells the tracker, which
   audits ONE ingest/cursor-store row) so the wallet baselines instead of
   replaying: the downtime span is released, audited, never traded twice.
+- Cold attack A4.1 (2026-09-21, round 5): the owed list's cap dropped the
+  OLDEST owed signatures silently; a wallet with no cursor yet (it never
+  baselines while it owes) and more misses than the cap lost the dropped
+  ones across a restart — re-queued 64, drained them, baselined at the
+  head. The oldest dropped signature is now kept as the row's ``anchor``
+  (an exact boundary; the tracker's RAM anchor of the same kind did not
+  survive a restart); ``_restore_cursor`` seeds the recovery walk from
+  it so the span is re-walked oldest-first, and the overflow is audited
+  once (ingest/cursor-store owed-overflow). A committed cursor clears it.
 """
 from __future__ import annotations
 
@@ -133,10 +142,13 @@ class WalletCursorStore:
             owed = [s for s in (row.get("owed") or [])
                     if isinstance(s, str) and s][-self.owed_max:] \
                 if isinstance(row.get("owed"), list) else []
+            anchor = row.get("anchor")
+            if not isinstance(anchor, str) or not anchor:
+                anchor = None
             if not isinstance(wallet, str) or not wallet:
                 continue
             if not isinstance(sig, str) or not sig:
-                if not recent and not owed:
+                if not recent and not owed and not anchor:
                     continue
                 sig = None          # a seen window / owed list, no cursor
             try:
@@ -149,6 +161,7 @@ class WalletCursorStore:
                     "updated_at": float(row.get("updated_at") or 0.0),
                     "recent": recent,
                     "owed": owed,
+                    "anchor": anchor,
                 }
             except (TypeError, ValueError):
                 continue
@@ -324,6 +337,9 @@ class WalletCursorStore:
             "updated_at": at,
             "recent": recent,
             "owed": list(previous.get("owed") or []),
+            # A4.1: a committed cursor means the span was walked; the
+            # overflow episode (if any) is over
+            "anchor": None,
         }
         self._touched.add(str(wallet))
         self._dirty += 1
@@ -355,35 +371,50 @@ class WalletCursorStore:
         self.flush(at=at)
 
     def note_owed(self, wallet: str, sig: str, owed: bool,
-                  at: float | None = None) -> None:
+                  at: float | None = None) -> str | None:
         """A5: a fetch this wallet is owed joins (owed=True) or leaves
         (owed=False) the row's durable owed list, beside the cursor. A
         wallet without a cursor yet keeps an owed-only row. Batched to
-        disk like the cursor; bounded by ``owed_max`` (oldest dropped)."""
+        disk like the cursor; bounded by ``owed_max`` (oldest dropped).
+
+        Cold attack A4.1 (round 5): a dropped signature is not forgotten.
+        The OLDEST one dropped since the last committed cursor is kept as
+        the row's ``anchor`` — an exact history boundary the tracker
+        re-walks after a restart (its RAM anchor did not survive one), so
+        a cursorless wallet with more misses than the cap loses nothing.
+        Returns that anchor the one time it is set (the caller audits the
+        overflow once per episode); a committed cursor (note) ends the
+        episode. None otherwise."""
         if not wallet or not sig or self.owed_max <= 0:
-            return
+            return None
         at = time.time() if at is None else float(at)
         row = self._rows.get(str(wallet))
         if row is None:
             if not owed:
-                return
+                return None
             row = self._rows[str(wallet)] = {
                 "sig": None, "block_time": None, "generation": None,
-                "updated_at": at, "recent": [], "owed": []}
+                "updated_at": at, "recent": [], "owed": [],
+                "anchor": None}
         lst = row.setdefault("owed", [])
+        new_anchor = None
         if owed:
             if sig in lst:
-                return
+                return None
             lst.append(str(sig))
+            dropped = lst[:-self.owed_max]
             del lst[:-self.owed_max]
+            if dropped and not row.get("anchor"):
+                row["anchor"] = new_anchor = dropped[0]
         else:
             if sig not in lst:
-                return
+                return None
             lst.remove(sig)
         row["updated_at"] = at
         self._touched.add(str(wallet))
         self._dirty += 1
         self.flush(at=at)
+        return new_anchor
 
     def forget(self, wallet: str) -> None:
         """Membership ended: the cursor obligation dies with it. A future

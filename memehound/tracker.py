@@ -285,6 +285,21 @@ class Tracker:
         # the retry lane; a restart no longer forgets them
         for sig in owed:
             self._retry_fetch(addr, sig, count_miss=False)
+        anchor = row.get("anchor")
+        if anchor and not row.get("sig"):
+            # cold attack A4.1 (round 5): the durable owed list overflowed
+            # in the previous process and this wallet has no cursor to
+            # walk from. The oldest dropped signature is an exact
+            # boundary: the first poll walks the head down to it and
+            # replays the span oldest-first (the seen window skips what
+            # was already emitted) before it baselines
+            self._fetch_retry_gap[addr] = str(anchor)
+            self.audit.write(
+                "ingest", "cursor-restore", wallet=addr,
+                decision="restore", reason="owed-overflow-anchor",
+                evidence={"age_s": round(age, 1), "anchor": anchor,
+                          "owed": len(owed)},
+            )
 
     def _commit_cursor(self, addr: str, sig: str,
                        block_time: float | None = None, *,
@@ -518,12 +533,23 @@ class Tracker:
 
     def _note_owed(self, wallet: str, sig: str, owed: bool) -> None:
         """A5: mirror an owed fetch into the durable store beside the
-        cursor so a restart re-queues it."""
+        cursor so a restart re-queues it. A4.1 (round 5): the store says
+        ONCE per episode when its cap dropped the oldest owed signature
+        (kept as the row's anchor); that is audited here, once."""
         if self.cursor_store is not None:
             try:
-                self.cursor_store.note_owed(wallet, sig, owed)
+                anchor = self.cursor_store.note_owed(wallet, sig, owed)
             except Exception:
-                pass            # bookkeeping never blocks the event path
+                return          # bookkeeping never blocks the event path
+            if anchor:
+                self.audit.write(
+                    "ingest", "cursor-store", wallet=wallet,
+                    decision="defer", reason="owed-overflow",
+                    evidence={"anchor": anchor,
+                              "owed_max": getattr(self.cursor_store,
+                                                  "owed_max", None),
+                              "sig": sig},
+                )
 
     def _retry_fetch(self, wallet: str, sig: str, *,
                      count_miss: bool = True) -> None:
@@ -1106,9 +1132,11 @@ class Tracker:
                 # dropped fork). Returning here froze the walk forever:
                 # every later poll asked the same page, the head was
                 # never re-read, nothing was audited. It is a strike like
-                # a too-large gap; three in a row release the span,
-                # audited, and rebaseline at the head the walk started
-                # from, so what the WS lane missed above is emitted.
+                # a too-large gap; three in a row release the span (the
+                # rows the walk gathered above the empty page are NOT
+                # emitted: an audited irrecoverable release, A4.2(a)) and
+                # rebaseline at the head the walk started from, so the
+                # wallet polls normally again from there.
                 strikes = self._poll_gap_too_large.get(addr, 0) + 1
                 self._poll_gap_too_large[addr] = strikes
                 if strikes >= POLL_GAP_RESYNC_AFTER:
@@ -1161,6 +1189,14 @@ class Tracker:
                 self._poll_gap_too_large.pop(addr, None)
             else:
                 self._poll_gap_before[addr] = sigs[-1]["signature"]
+                # cold attack A4.2(b) (round 5): a page that arrived and
+                # moved the walk is not a strike. Strikes must be
+                # CONSECUTIVE: three transient empties spread over a long
+                # walk (each answered on the next poll) used to add up and
+                # release a span whose cursor was reachable all along. The
+                # too-large path returns before this line, so its own
+                # consecutive-strike rule is untouched.
+                self._poll_gap_too_large.pop(addr, None)
                 return []
 
         events: list[WalletEvent] = []
@@ -1470,6 +1506,24 @@ async def _history_page(rpc: Rpc, addr: str, **opts) -> list | None:
     return await rpc.signatures(addr, **opts)
 
 
+def _stamp_event_ts(events: list[dict], bt: float) -> list[dict] | None:
+    """Cold attack B4.2 (round 5): an event's own time comes from the
+    fetched TRANSACTION (parse_swaps reads tx.blockTime, "null if not
+    available"), while the walk placed the row by the SIGNATURE row's
+    time. A transaction without one handed the swap out at ts 0 (graded
+    as 1970), cached it at 0 under a floor that said "covered", and the
+    next process's prune deleted it: the warm path then served the rest
+    as the whole history. The signature row's time is the event's time
+    when the transaction has none. None = an event still has no time at
+    all (the caller treats the row as a hole, never a row cached at 0)."""
+    for e in events:
+        if not e.get("ts"):
+            e["ts"] = float(bt or 0)
+    if any(not e.get("ts") for e in events):
+        return None
+    return events
+
+
 async def _cache_serve(rpc: Rpc, cache, addr: str, horizon: float,
                        max_swaps: int, solp: float,
                        tx_chunk_size: int) -> list[WalletEvent] | None:
@@ -1479,7 +1533,8 @@ async def _cache_serve(rpc: Rpc, cache, addr: str, horizon: float,
     or too much new activity since the cursor) — caller does the cold walk,
     which itself repopulates the cache.
     """
-    from .walletcache import FRESH_SIG_PAGE
+    from . import walletcache as wc_mod
+    FRESH_SIG_PAGE = wc_mod.FRESH_SIG_PAGE
     cur = cache.cursor(addr)
     if cur is None:
         return None
@@ -1515,15 +1570,31 @@ async def _cache_serve(rpc: Rpc, cache, addr: str, horizon: float,
         # walk records the honest edge above it, the cache never stamps
         # a cursor at time 0
         return None
-    good = [r["signature"] for r in fresh if r.get("err") is None]
+    if fresh and wc_mod.READ_ONLY:
+        # cold attack B4.1 (round 5): a viewer's cache takes no writes
+        # (F3.1), so the fresh rows fetched here would be parsed and
+        # thrown away while the cached, older rows were served as the
+        # whole history — a hole at the top, graded as complete. The cold
+        # walk decides instead (it returns its own events; its Recorder's
+        # writes are the same no-ops). Nothing is fetched here first.
+        return None
+    good = [(r["signature"], float(r["blockTime"]))
+            for r in fresh if r.get("err") is None]
     if good:
-        txs = await transactions_for_signatures(rpc, good,
+        txs = await transactions_for_signatures(rpc, [s for s, _ in good],
                                                 chunk_size=tx_chunk_size)
         if any(tx is None for tx in txs):
             return None    # transient fetch miss: don't advance the cursor
                            # past a tx we never parsed — cold walk recovers
-        for sig, tx in zip(good, txs):
-            cache.add_events(addr, sig, parse_swaps(tx, addr, solp))
+        parsed = []
+        for (sig, bt), tx in zip(good, txs):
+            evs = _stamp_event_ts(parse_swaps(tx, addr, solp), bt)
+            if evs is None:
+                return None    # B4.2: an event with no time at all is a
+                               # hole, never a row cached at 1970
+            parsed.append((sig, evs))
+        for sig, evs in parsed:
+            cache.add_events(addr, sig, evs)
     if sigs:
         cache.set_cursor(addr, sigs[0].get("signature") or newest_sig,
                          float(sigs[0].get("blockTime") or 0), floor_ts)
@@ -1602,10 +1673,13 @@ async def wallet_history(rpc: Rpc, addr: str, max_swaps: int = 20,
                 rec.note_sig(sig, bt)
                 if bt < horizon:
                     return done(True)
+                taken += 1
+                evs = _stamp_event_ts(parse_swaps(item, addr, solp), bt)
+                if evs is None:
+                    rec.incomplete = True      # B4.2: no time at all — a hole
+                    continue
                 if not rec.incomplete:
                     rec.note_covered(bt)
-                taken += 1
-                evs = parse_swaps(item, addr, solp)
                 rec.add(sig, evs)
                 for e in evs:
                     if e["sol_amount"] >= 0.02:
@@ -1685,9 +1759,12 @@ async def wallet_history(rpc: Rpc, addr: str, max_swaps: int = 20,
             if tx is None:
                 rec.incomplete = True      # hole: floor stops above it
                 continue
+            evs = _stamp_event_ts(parse_swaps(tx, addr, solp), bt)
+            if evs is None:
+                rec.incomplete = True      # B4.2: no time at all — a hole
+                continue
             if not rec.incomplete:
                 rec.note_covered(bt)
-            evs = parse_swaps(tx, addr, solp)
             rec.add(sig, evs)
             for e in evs:
                 if e["sol_amount"] >= 0.02:            # drop dust spam

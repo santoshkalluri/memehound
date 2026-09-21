@@ -242,17 +242,22 @@ def _load_state(path: str) -> dict:
         return {}
 
 
-def _save_state(path: str, state: dict) -> None:
+def _save_state(path: str, state: dict) -> bool:
+    """True when the state landed; False when it could not (the caller
+    keeps its RAM copy and says so — cold attack D4.1, round 5). Never
+    raises."""
     tmp = f"{path}.tmp-{os.getpid()}"
     try:
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(state, fh, sort_keys=True)
         os.replace(tmp, path)
+        return True
     except OSError:
         try:
             os.unlink(tmp)
         except OSError:
             pass
+        return False
 
 
 def _alert(data_dir: str, row: dict) -> bool:

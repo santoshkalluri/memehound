@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import random
 import sys
 import time
@@ -172,6 +173,23 @@ def _retry_after_seconds(value) -> float | None:
     except (TypeError, ValueError):
         return None
     return secs if secs >= 0 else None
+
+
+def _retry_delay(value, attempt: int) -> float:
+    """The wait before the next attempt after a 429 on a retrying host:
+    the Retry-After header in seconds, else this attempt's own backoff
+    (2 ** attempt). Cold attack E4.1 (round 5): a header that is not a
+    finite non-negative number (nan, inf, -7, an HTTP-date) is ABSENT —
+    nan slipped past both `retry > cap` and `min(retry, cap)` and reached
+    asyncio.sleep(nan): three back-to-back attempts with no backoff."""
+    fallback = float(2 ** attempt)
+    try:
+        secs = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    if not math.isfinite(secs) or secs < 0:
+        return fallback
+    return secs
 
 
 class Http:
@@ -486,7 +504,7 @@ class Http:
                             self._pacer(url).hold(ra)
                         break
                     cap = FAST_FAIL_429.get(host, 20.0)
-                    retry = float(r.headers.get("retry-after") or 2 ** attempt)
+                    retry = _retry_delay(r.headers.get("retry-after"), attempt)
                     if retry > cap and host in FAST_FAIL_429:
                         break  # not recovering in useful time; caller falls back
                     await asyncio.sleep(min(retry, cap) + random.random())

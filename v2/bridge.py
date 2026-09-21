@@ -632,21 +632,34 @@ class Bridge:
         ignored, so a fresh lineage still counts every row once."""
         counted = self.lineage["counted"]
         key = f"{mint}:{outcome}"
-        if key in counted:
-            return False
         epoch = self.lineage.get("epoch")
         row = self.book.rows.get(mint)
         marks = (row or {}).get("lineage_counted")
+
+        def stamp():
+            nonlocal marks
+            if row is not None:
+                if not isinstance(marks, dict):
+                    marks = row["lineage_counted"] = {}
+                marks[outcome] = epoch
+
+        if key in counted:
+            # cold attack C4.2 (round 5): a key hit is a count under THIS
+            # epoch (keys and epoch live in the same file), so the row
+            # gets its mark here too. Returning before the stamp let a
+            # crash-lag re-read (lineage saved, book + cursor not yet)
+            # be absorbed by the key with the row left unmarked; once
+            # the key was pruned, v1's late re-emit counted the death
+            # again. snapshot() still writes lineage before the book.
+            stamp()
+            return False
         if isinstance(marks, dict) and marks.get(outcome) == epoch:
             self.lineage_book_skipped += 1
             return False
         counted[key] = int(time.time())
         while len(counted) > LINEAGE_KEYS_MAX:
             counted.pop(next(iter(counted)))
-        if row is not None:
-            if not isinstance(marks, dict):
-                marks = row["lineage_counted"] = {}
-            marks[outcome] = epoch
+        stamp()
         return True
 
     def _prune_counted(self, now: float | None = None) -> int:

@@ -46,6 +46,11 @@ STATE_PATH = (os.environ.get("MEMEHOUND_GMGN_CACHE_PATH")
 DATA_DIR = os.path.join(_ROOT, "data")
 
 ENABLED = False                 # config gmgn.rug_cache_enabled; legacy off
+# cold attack F4.2 (2026-09-21, round 5): a passive App (a viewer beside
+# the daemon) flips this — note() still remembers in RAM for its own
+# verdicts, but the snapshot is never flushed over the daemon's file
+# (a viewer's stale copy erased what the daemon had learned since)
+READ_ONLY = False
 TTL_H = 168.0                   # config gmgn.rug_cache_ttl_h
 BAD_MIN = 0.3                   # mirrors safety.py's rug_ratio red bar
 MAX_ENTRIES = 50_000            # per layer; oldest fetched_at evicted first
@@ -79,13 +84,33 @@ _ag_checked = 0.0
 _ag_mtime = 0.0
 
 
-def configure(enabled, ttl_h) -> None:
-    global ENABLED, TTL_H
+def configure(enabled, ttl_h, data_dir=None, read_only=None) -> None:
+    """``data_dir`` (F4.2, round 5): the cache files follow cfg.data_dir
+    like the Jupiter meter does (they were _ROOT-absolute, so even a
+    sandboxed run hit the real data/); the env overrides still win. A
+    path change drops the RAM snapshot so the right file is read.
+    ``read_only``: see READ_ONLY."""
+    global ENABLED, TTL_H, READ_ONLY, STATE_PATH, AG_STATE_PATH, DATA_DIR
+    global _state, _ag_state
     try:
         ENABLED = bool(enabled)
         TTL_H = max(1.0, float(ttl_h or TTL_H))
     except (TypeError, ValueError):
         ENABLED = False
+    if data_dir:
+        DATA_DIR = str(data_dir)
+        path = (os.environ.get("MEMEHOUND_GMGN_CACHE_PATH")
+                or os.path.join(DATA_DIR, "gmgn-rug-cache.json"))
+        if path != STATE_PATH:
+            STATE_PATH = path
+            _state = None
+        ag_path = (os.environ.get("MEMEHOUND_AG_DRAIN_PATH")
+                   or os.path.join(DATA_DIR, "ag-drain-cache.json"))
+        if ag_path != AG_STATE_PATH:
+            AG_STATE_PATH = ag_path
+            _ag_state = None
+    if read_only is not None:
+        READ_ONLY = bool(read_only)
 
 
 def configure_ag(bad_frac, min_n) -> None:
@@ -131,9 +156,23 @@ def _evict(layer: dict) -> None:
         del layer[k]
 
 
+def _viewer() -> bool:
+    """This process must not write the daemon's file: its own flag, or —
+    the belt — the wallet cache's, which only a passive App ever flips
+    (a caller that set the round-4 flags by hand without an App is a
+    viewer too, and must not be a half one)."""
+    if READ_ONLY:
+        return True
+    try:
+        from . import walletcache
+        return bool(walletcache.READ_ONLY)
+    except Exception:
+        return False
+
+
 def _maybe_flush(force: bool = False) -> None:
     global _last_flush, _dirty
-    if _state is None or not _dirty:
+    if _state is None or not _dirty or _viewer():
         return
     now = time.monotonic()
     if not force and (now - _last_flush) < _FLUSH_MIN_INTERVAL_S:

@@ -16,6 +16,14 @@ def _no_daemon_in_process_table(monkeypatch):
     from memehound import app as app_mod
     monkeypatch.setattr(app_mod, "_pid_is_watch", lambda pid: False)
     app_mod._daemon_pid_cache.clear()
+    # round 5 (F4.1): scan/scout/grade also ask systemd whether the
+    # daemon's unit owns the data dir; a test never inherits this box's
+    # live unit. Tests of the witness itself patch it again on top.
+    monkeypatch.setattr(app_mod, "_daemon_unit_state", lambda: "inactive",
+                        raising=False)
+    # round 5 (D4.1): the trade watchdog's per-process alarm counter
+    getattr(app_mod, "_WATCHDOG_RAM", {}).clear()
+    getattr(app_mod, "_WATCHDOG_UNSAVABLE_TOLD", set()).clear()
 
 
 @pytest.fixture(autouse=True)
@@ -70,6 +78,12 @@ def _gmgn_budget_cache_offline(tmp_path, monkeypatch):
     monkeypatch.setattr(gmgn_cache, "_index_at", 0.0)
     monkeypatch.setattr(gmgn_cache, "_index_loader", None)
     monkeypatch.setattr(gmgn_cache, "ENABLED", False)
+    # round 5 (F4.2): the passive App flips the cache read-only and points
+    # it under cfg.data_dir; neither may leak between tests
+    monkeypatch.setattr(gmgn_cache, "READ_ONLY", False, raising=False)
+    monkeypatch.setattr(gmgn_cache, "AG_STATE_PATH",
+                        str(tmp_path / "ag-drain-cache.json"))
+    monkeypatch.setattr(gmgn_cache, "_ag_state", None)
 
 
 @pytest.fixture(autouse=True)

@@ -251,6 +251,62 @@ def daemon_pid(data_dir: str) -> int | None:
         return None
 
 
+# cold attack F4.1 (2026-09-21, round 5): which subcommands may write.
+# `passive` used to be decided from the process table ONCE, at App
+# construction, for every command but `watch`. memehound.service is
+# Restart=on-failure with RestartSec=15s, so for 15 s after every crash
+# (and the whole hour after a failed pulse restart) no daemon is in the
+# table — and any viewer built then (`brief` from the autopsy timer,
+# `report`, the operator's own `status`/`top` while the daemon crash-
+# loops) was a full writer for its whole life: it rewrote
+# wallet-cursors.json, decisions.jsonl and memehound.db with retention
+# armed. A pure viewer is passive unconditionally now. scan/scout/grade
+# legitimately write when they run ALONE (no daemon is meant to run);
+# they keep the process-table rule with a second witness: the systemd
+# unit's state — a unit that is active, activating (auto-restart) or on
+# its way down owns the data dir, so the command is a viewer.
+PASSIVE_VIEWER_COMMANDS = frozenset({
+    "check", "wallet", "report", "brief", "hold", "status",
+    "trade-watchdog", "top"})
+WRITER_WHEN_ALONE_COMMANDS = frozenset({"scan", "scout", "grade"})
+_DAEMON_OWNED_UNIT_STATES = frozenset({
+    "active", "activating", "reloading", "deactivating"})
+
+
+def _daemon_unit_state() -> str:
+    """ActiveState of the daemon's user unit, or "unknown" when systemd
+    cannot be asked (no systemd, a timeout, a dev box). Never raises."""
+    import subprocess
+    from .pulsecheck import SERVICE
+    try:
+        out = subprocess.run(
+            ["systemctl", "--user", "show", SERVICE, "-p", "ActiveState",
+             "--value"], capture_output=True, text=True, timeout=5)
+        state = (out.stdout or "").strip().lower()
+        return state or "unknown"
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def daemon_unit_owns_data_dir() -> bool:
+    """True when the daemon's unit is running, restarting or stopping —
+    the crash window included. "inactive", "failed" and "unknown" say no."""
+    return _daemon_unit_state() in _DAEMON_OWNED_UNIT_STATES
+
+
+def passive_for_command(cmd: str) -> bool | None:
+    """What main() passes as App(passive=...): False for the daemon, True
+    for every pure viewer, None for the three writer-when-alone commands
+    (App decides: the process table, or the unit owning the data dir)."""
+    if cmd == "watch":
+        return False
+    if cmd in PASSIVE_VIEWER_COMMANDS:
+        return True
+    if cmd in WRITER_WHEN_ALONE_COMMANDS:
+        return None             # App: process table or the unit's state
+    return None
+
+
 def acquire_watch_lock(data_dir: str) -> int:
     """Single-instance guard: hold an flock for the daemon's lifetime.
 
@@ -1354,19 +1410,37 @@ def trade_watchdog_alarm(state: dict, report: dict, *, dead_windows: int,
             "action": "alert-only", "source": "trade-watchdog"}
 
 
+# cold attack D4.1 (round 5): the alarm counter of this process, per state
+# file. The loop (`trade-watchdog --loop`) used to re-load the file every
+# tick and the save swallowed its errors, so with the data dir unwritable
+# (full or read-only disk — the incident class the outage bar exists for)
+# the counter never moved past what the disk held: a TRADING DEAD row
+# every 15 min, or never. RAM is the counter now; disk seeds it and wins
+# only when it carries a NEWER save (another tick's), and a failed save
+# is said loudly, once per process, as a pulse-style row.
+_WATCHDOG_RAM: dict[str, dict] = {}
+_WATCHDOG_UNSAVABLE_TOLD: set[str] = set()
+
+
 def trade_watchdog_alarm_tick(cfg, report: dict,
                               now: float | None = None) -> dict | None:
-    """Load data/trade-watchdog-state.json (corrupt = empty, never a
-    crash), step the alarm, append the row if any, save. dead_windows
-    comes from config trade_watchdog.dead_windows with a default."""
+    """Merge data/trade-watchdog-state.json (corrupt = empty, never a
+    crash) with this process's counter, step the alarm, append the row
+    if any, save. dead_windows comes from config
+    trade_watchdog.dead_windows with a default."""
     from . import pulsecheck as pulse_mod
+    now = time.time() if now is None else float(now)
     data_dir = str(cfg.data_dir)
     try:
         os.makedirs(data_dir, exist_ok=True)   # an unsavable counter would
     except OSError:                            # be a silent alarm again
         pass
     path = os.path.join(data_dir, WATCHDOG_STATE_FILE)
-    state = pulse_mod._load_state(path)
+    disk = pulse_mod._load_state(path)
+    state = _WATCHDOG_RAM.get(path)
+    if state is None or (float(disk.get("updated_at") or 0.0)
+                         > float(state.get("updated_at") or 0.0)):
+        state = _WATCHDOG_RAM[path] = disk
     block = getattr(cfg, "trade_watchdog", None)
     try:
         dead_windows = int(getattr(block, "dead_windows",
@@ -1376,9 +1450,24 @@ def trade_watchdog_alarm_tick(cfg, report: dict,
         dead_windows = DEFAULT_WATCHDOG_DEAD_WINDOWS
     row = trade_watchdog_alarm(state, report, dead_windows=dead_windows,
                                now=now)
+    state["updated_at"] = now
     if row is not None:
         pulse_mod._alert(data_dir, row)
-    pulse_mod._save_state(path, state)
+    if not pulse_mod._save_state(path, state):
+        msg = (f"trade-watchdog: {WATCHDOG_STATE_FILE} unsavable in "
+               f"{data_dir}; the alarm counter lives in this process "
+               f"only (empty_windows={state.get('empty_windows')}, "
+               f"alarmed={bool(state.get('alarmed'))}) — a watchdog "
+               "restart forgets the streak")
+        print(msg, file=sys.stderr, flush=True)
+        if path not in _WATCHDOG_UNSAVABLE_TOLD:
+            _WATCHDOG_UNSAVABLE_TOLD.add(path)
+            told = {"kind": "pulse", "status": "soft", "at": now,
+                    "failures": ["trade-watchdog-state-unsavable"],
+                    "detail": {"trade-watchdog-state-unsavable": msg},
+                    "action": "alert-only", "source": "trade-watchdog"}
+            if not pulse_mod._alert(data_dir, told):
+                pulse_mod._spool_alert(data_dir, told)
     return row
 
 
@@ -1639,14 +1728,20 @@ class App:
                  persist: bool = True, passive: bool | None = None):
         """``passive`` (cold attack F1b, 2026-09-21): True = a viewer
         beside a running daemon, decided BEFORE anything is built; None =
-        decide from the process table (a `run.py watch` is running); False
-        = this process IS the daemon (main passes it for `watch`, whose
-        flock already refused any second daemon)."""
+        decide from the process table (a `run.py watch` is running) or,
+        F4.1 (round 5), from the daemon's systemd unit (active, restarting
+        or stopping = it owns the data dir); False = this process IS the
+        daemon (main passes it for `watch`, whose flock already refused
+        any second daemon)."""
         self.cfg = cfg
         self.headless = headless
         self.page = page
         self.passive = (bool(passive) if passive is not None
-                        else daemon_pid(cfg.data_dir) is not None)
+                        # F4.1 (round 5): the process table OR the daemon's
+                        # unit — a unit that is restarting (15 s after a
+                        # crash) owns the data dir with no pid in the table
+                        else (daemon_pid(cfg.data_dir) is not None
+                              or daemon_unit_owns_data_dir()))
         # cold attack F3.1 (round 4): the module-level writers are told
         # BEFORE any component can open a file (the wallet cache connects
         # lazily, the Jupiter meter flushes from the first recorded call)
@@ -1687,7 +1782,10 @@ class App:
                               getattr(gcfg, "miner_weight_ceiling", 0),
                               role="bot")
         gmgn_cache.configure(getattr(gcfg, "rug_cache_enabled", False),
-                             getattr(gcfg, "rug_cache_ttl_h", 168))
+                             getattr(gcfg, "rug_cache_ttl_h", 168),
+                             # F4.2 (round 5): under cfg.data_dir, and a
+                             # viewer never flushes over the daemon's file
+                             data_dir=cfg.data_dir, read_only=self.passive)
         gmgn_cache.configure_ag(getattr(gcfg, "ag_drain_bad_frac", 0.0),
                                 getattr(gcfg, "ag_drain_min_n", 5))
         pcfg = getattr(cfg, "pricing", object())
@@ -1955,7 +2053,12 @@ class App:
         # overhaul's pre-registered verdict instrument (plan success
         # metric, checkpoint deploy+14d, verdict deploy+28d).
         if cohort.enabled(cfg):
-            cohort.ensure_marker(cfg, self.store)
+            if not self.passive:
+                # cold attack F4.3 (round 5): the marker is the cohort
+                # study's verdict clock — a deploy timestamp and an
+                # incumbents snapshot; only the daemon may write it, never
+                # a viewer's roster view
+                cohort.ensure_marker(cfg, self.store)
             self.store._stamp_seats = True
             self.trader.cohort_lookup = (
                 lambda w: cohort.cohort_for(cfg, w, self.store))
@@ -2139,12 +2242,14 @@ class App:
         Jupiter meter is pointed under cfg.data_dir in BOTH modes (F3.1(d):
         it ignored data_dir and merged a sandbox's deltas into the real
         meter); the rest only flip when passive."""
-        from . import gradegovernor, jupiter_meter, supplybook, walletcache
+        from . import (gmgn_cache, gradegovernor, jupiter_meter, supplybook,
+                       walletcache)
         jupiter_meter.configure(self.cfg.data_dir, read_only=self.passive)
         if self.passive:
             walletcache.READ_ONLY = True       # ro URI, no prune, no writes
             supplybook.READ_ONLY = True        # mint-supply.json
             gradegovernor.READ_ONLY = True     # grading-spent.json (RAM book)
+            gmgn_cache.READ_ONLY = True        # gmgn-rug-cache.json (F4.2)
 
     def _apply_passive_component_flags(self) -> None:
         """F3.1: the instance-level writers (built by __init__)."""
@@ -7703,8 +7808,9 @@ def main(argv=None):
                       page=getattr(args, "page", "trade"),
                       persist=(args.cmd == "watch"),
                       # the daemon keeps retention and the cursor store;
-                      # every other command decides from the process table
-                      passive=(False if args.cmd == "watch" else None))
+                      # a viewer is passive whatever the process table
+                      # says (F4.1, round 5); scan/scout/grade decide
+                      passive=passive_for_command(args.cmd))
             if args.cmd == "scan":
                 await cmd_scan(app)
             elif args.cmd == "check":
