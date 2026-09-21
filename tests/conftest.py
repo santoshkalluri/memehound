@@ -9,6 +9,16 @@ from memehound import config  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
+def _no_daemon_in_process_table(monkeypatch):
+    """App() now decides passivity from the process table (cold attack
+    F1b): a test must never inherit "a daemon runs on this box". Tests of
+    daemon_pid itself patch _pid_is_watch again on top of this."""
+    from memehound import app as app_mod
+    monkeypatch.setattr(app_mod, "_pid_is_watch", lambda pid: False)
+    app_mod._daemon_pid_cache.clear()
+
+
+@pytest.fixture(autouse=True)
 def _gmgn_meter_offline(tmp_path, monkeypatch):
     """Tests never touch the live GMGN counter. Two tests
     (test_gmgn_rate_limit_backoff_*) drive the real `_gmgn_json`, so without

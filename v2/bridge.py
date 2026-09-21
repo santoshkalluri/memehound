@@ -391,6 +391,14 @@ class Bridge:
         self.walletbook_path = os.path.join(state_dir, "walletbook.jsonl")
         self.transports_path = os.path.join(state_dir, "transports.json")
         self.lineage = self._load_lineage()
+        self.lineage_stale_skipped = 0      # C1: rows too old to count
+        # C1: a double count needs prior counts to exist. A bridge whose
+        # lineage came back EMPTY (first-ever start, or lineage.json lost
+        # along with its counters) counts every row once; one that loaded
+        # counts skips rows older than the key window (see _on_launch)
+        self._lineage_loaded = any(
+            bool(self.lineage.get(k)) for k in ("creators", "funders",
+                                                "counted"))
         self.wallets = WalletBook.load(self.walletbook_path)
         self.spine.subscribe(self.book.on_event)
         self.spine.subscribe(self._on_launch)
@@ -537,10 +545,26 @@ class Bridge:
     def _on_launch(self, ev: Event) -> None:
         if ev.kind != "v1:launch":
             return
+        stale = (self._lineage_loaded
+                 and time.time() - float(ev.observed_at or 0.0)
+                 > LINEAGE_KEY_KEEP_S)
+        # cold attack C1 (2026-09-21): the idempotency keys live
+        # LINEAGE_KEY_KEEP_S; the file they guard spans months and is
+        # re-read from offset 0 after a rotation the cursor cannot follow,
+        # a compaction, or a lost bridge-cursor.json. With counts already
+        # on disk, a row older than the key window was COUNTED when it was
+        # fresh (its key has since been pruned): it is still judged on the
+        # priors (a block is idempotent) but never counted again.
         creator = ev.payload.get("creator")
         funder = ev.payload.get("funder")
         outcome = ev.payload.get("outcome")
         creators, funders = self.lineage["creators"], self.lineage["funders"]
+        if stale:
+            self.lineage_stale_skipped += 1
+            reason = self._taint_reason(creator, funder)
+            if reason:
+                self.book.block(ev.mint, reason, now=ev.observed_at)
+            return              # judged, never counted again
         if creator and outcome and not self._count_once(ev.mint, outcome):
             # a replayed observation (cursor lag, rotation reread): it was
             # judged AND counted the first time. Judging it again would

@@ -31,6 +31,23 @@ POOL_REBUILD_WINDOW_S = 60.0     # ...inside this window, on >= 2 hosts
 POOL_REBUILD_MIN_GAP_S = 30.0    # never rebuild more often than this
 POOL_CLOSE_TIMEOUT_S = 5.0       # a hung aclose() is abandoned to GC
 POOL_MAX_CONNECTIONS_FALLBACK = 100
+# cold attack E1 (2026-09-21): one hung host called at the Helius pacer
+# rate owned all 100 pool slots; healthy hosts PoolTimeout'd behind it and
+# the streak rule rebuilt the pool for a single dead host. No host may hold
+# more than this many requests in flight; a caller past the cap waits at
+# most HOST_QUEUE_TIMEOUT_S for a slot and then fails typed
+# (host-saturated) WITHOUT touching the pool.
+HOST_INFLIGHT_MAX = 24
+HOST_QUEUE_TIMEOUT_S = 8.0
+# cold attack E2: a single-try host's Retry-After is fed into its pacer so
+# every caller waits it out; one bogus header (Cloudflare sends 3600+)
+# parked Gecko for 27.8 h. Never hold a host longer than this.
+RETRY_AFTER_CAP_S = 120.0
+
+
+class HostSaturated(httpx.TransportError):
+    """Typed outcome for a request that never got a per-host slot: the
+    host already has HOST_INFLIGHT_MAX requests in flight."""
 
 
 def _discard_result(task: "asyncio.Task") -> None:
@@ -160,6 +177,10 @@ class Http:
         self._pool_timeouts: deque[tuple[float, str]] = deque(maxlen=64)
         self._inflight: set[asyncio.Task] = set()
         self._closers: set[asyncio.Task] = set()
+        self._host_slots: dict[str, asyncio.Semaphore] = {}
+        self._host_inflight: dict[str, int] = {}
+        self.host_saturated: dict[str, int] = {}      # host -> typed fails
+        self._retry_after_capped: set[str] = set()   # logged once per host
 
     async def client(self) -> httpx.AsyncClient:
         if self._client is None:
@@ -185,11 +206,15 @@ class Http:
         """Requests still running after their caller gave up (shielded)."""
         return len(self._inflight)
 
+    def host_inflight(self, host: str) -> int:
+        """Requests currently holding a slot on this host."""
+        return self._host_inflight.get(host, 0)
+
     def health(self) -> dict:
         """JSON-safe view for the health file. `last_success_at` means the
-        newest HTTP response received from that host — any status: the
-        question it answers is "can this process reach the market at all",
-        which a 429 or a 5xx answers yes and a PoolTimeout answers no."""
+        newest 2xx received from that host (cold attack D1.2, 2026-09-21:
+        a 429/403 storm used to stamp it and read as "market reachable").
+        The pool-timeout streak still resets on ANY response."""
         hosts = dict(self.last_success_at)
         return {
             "started_at": self.started_at,
@@ -229,9 +254,10 @@ class Http:
 
     # -- self-heal ------------------------------------------------------
 
-    def _note_response(self, host: str) -> None:
-        self.last_success_at[host] = time.time()
+    def _note_response(self, host: str, status: int) -> None:
         self._pool_timeouts.clear()          # "consecutive" = no response between
+        if 200 <= status < 300:
+            self.last_success_at[host] = time.time()
 
     def _note_pool_timeout(self, host: str) -> bool:
         """Cheap, specific detection; True when the client was rebuilt."""
@@ -241,6 +267,12 @@ class Http:
                   if now - t <= POOL_REBUILD_WINDOW_S]
         hosts = {h for _, h in recent}
         streak = (len(recent) >= POOL_REBUILD_STREAK and len(hosts) >= 2)
+        if streak and self._host_inflight:
+            # E1: while ONE host owns most of the busy slots the pool is
+            # not sick, that host is — its timeouts are not a streak
+            top = max(self._host_inflight.values())
+            if top >= max(1, self._pool_max() // 2):
+                streak = False
         phantoms = self.phantom_count()
         stuck = phantoms >= max(1, self._pool_max() // 2)
         if stuck:
@@ -298,10 +330,38 @@ class Http:
         shield. If the caller is cancelled (a stage or scan deadline) the
         inner request finishes on its own bounded timeouts, its result is
         discarded, and the connection returns to the pool whole."""
-        client = await self.client()
-        if not self.shield:
-            return await client.request(method, url, **kw)
-        task = asyncio.ensure_future(client.request(method, url, **kw))
+        host = httpx.URL(url).host or "?"
+        slots = self._host_slots.get(host)
+        if slots is None:
+            slots = self._host_slots[host] = asyncio.Semaphore(
+                HOST_INFLIGHT_MAX)
+        try:
+            await asyncio.wait_for(slots.acquire(),
+                                   timeout=HOST_QUEUE_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            self.host_saturated[host] = self.host_saturated.get(host, 0) + 1
+            raise HostSaturated(
+                f"{host}: {HOST_INFLIGHT_MAX} requests already in flight "
+                f"for {HOST_QUEUE_TIMEOUT_S:.0f}s")
+        self._host_inflight[host] = self._host_inflight.get(host, 0) + 1
+
+        def release(_task=None) -> None:
+            self._host_inflight[host] = max(
+                0, self._host_inflight.get(host, 0) - 1)
+            slots.release()
+
+        try:
+            client = await self.client()
+            if not self.shield:
+                try:
+                    return await client.request(method, url, **kw)
+                finally:
+                    release()
+            task = asyncio.ensure_future(client.request(method, url, **kw))
+        except BaseException:
+            release()
+            raise
+        task.add_done_callback(release)      # the slot lives with the request
         self._inflight.add(task)
         task.add_done_callback(self._inflight.discard)
         try:
@@ -351,7 +411,7 @@ class Http:
 
                 r = (await schedule_attempt(send)
                      if schedule_attempt is not None else await send())
-                self._note_response(host)
+                self._note_response(host, r.status_code)
                 if r.status_code == 429:
                     self.rate_limits[host] = self.rate_limits.get(host, 0) + 1
                     if on_rate_limit is not None:
@@ -365,6 +425,17 @@ class Http:
                         # hold (on_rate_limit) and the pacer carry the wait
                         ra = _retry_after_seconds(r.headers.get("retry-after"))
                         if ra is not None:
+                            if ra > RETRY_AFTER_CAP_S:
+                                if host not in self._retry_after_capped:
+                                    self._retry_after_capped.add(host)
+                                    print(f"http: {host} sent Retry-After "
+                                          f"{ra:.0f}s; holding "
+                                          f"{RETRY_AFTER_CAP_S:.0f}s (cap)",
+                                          file=sys.stderr, flush=True)
+                                publish_api_failure(
+                                    method, url, 429,
+                                    f"retry-after-capped:{ra:.0f}")
+                                ra = RETRY_AFTER_CAP_S
                             self._pacer(url).hold(ra)
                         break
                     cap = FAST_FAIL_429.get(host, 20.0)
@@ -416,7 +487,10 @@ class Http:
                     outcome["status"] = r.status_code
                 return payload
             except (httpx.HTTPError, ValueError) as e:
-                publish_api_failure(method, url, None, "request-error")
+                publish_api_failure(method, url, None,
+                                    "host-saturated"
+                                    if isinstance(e, HostSaturated)
+                                    else "request-error")
                 if isinstance(e, httpx.PoolTimeout):
                     # no socket was ever opened: the pool itself refused
                     # a slot — the phantom signature when it repeats

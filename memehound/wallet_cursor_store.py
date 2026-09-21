@@ -29,6 +29,18 @@ Durability rules:
   signatures left 8 duplicates) and the config refuses anything under
   the 25-row poll page. The tracker checkpoints the window at every WS
   batch boundary (queue drained), not only every 25 changes / 5 s.
+- Cold attack A5 (2026-09-21): each row also keeps the signatures the
+  wallet is still OWED (``owed``: a fetch that missed and waits for the
+  poll's retry). They lived in RAM only, so a restart between the miss
+  and the retry lost the swap for good. Bounded per wallet
+  (``owed_max``); absent in older files = no obligation.
+- Cold attack A4(c) (2026-09-21): a SECOND store on the same file (a
+  passive command's tracker) used to rewrite the whole file from its own
+  stale snapshot — the daemon's newer cursors and seen windows rolled
+  back on disk. A flush that finds the file changed underneath it now
+  merges from disk: the rows this instance touched since its last
+  checkpoint win, every other row is taken from disk. The daemon (sole
+  writer) never sees a foreign change and never merges.
 """
 from __future__ import annotations
 
@@ -40,28 +52,44 @@ import time
 class WalletCursorStore:
     def __init__(self, path: str, flush_every_s: float = 5.0,
                  flush_every_n: int = 25, max_rows: int = 4000,
-                 recent_max: int = 64):
+                 recent_max: int = 64, owed_max: int = 64):
         self.path = str(path)
         self.flush_every_s = max(0.0, float(flush_every_s))
         self.flush_every_n = max(1, int(flush_every_n))
         self.max_rows = max(1, int(max_rows))
         self.recent_max = max(0, int(recent_max))   # 0 = no seen window
+        self.owed_max = max(0, int(owed_max))       # 0 = owed not kept
         self.failed_flushes = 0
+        self.merges = 0                 # A4(c): flushes that found a
+                                        # foreign write and merged
         self._rows: dict[str, dict] = {}
         self._dirty = 0
         self._last_flush = 0.0
-        self._load()
+        self._touched: set[str] = set()     # wallets changed since the
+                                            # last checkpoint (ours win)
+        self._disk_sig: tuple | None = None
+        self._rows = self._read_rows()
+        self._disk_sig = self._file_sig()
 
     # ------------------------------------------------------------- loading
 
-    def _load(self) -> None:
+    def _file_sig(self) -> tuple | None:
+        """(inode, mtime_ns, size) of the file, or None when absent."""
+        try:
+            st = os.stat(self.path)
+        except OSError:
+            return None
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+    def _read_rows(self) -> dict[str, dict]:
+        rows: dict[str, dict] = {}
         try:
             with open(self.path, encoding="utf-8") as fh:
                 payload = json.load(fh)
         except (OSError, ValueError):
-            return
+            return rows
         if not isinstance(payload, dict):
-            return
+            return rows
         for wallet, row in (payload.get("wallets") or {}).items():
             if not isinstance(row, dict):
                 continue
@@ -69,14 +97,17 @@ class WalletCursorStore:
             recent = [s for s in (row.get("recent") or [])
                       if isinstance(s, str) and s][-self.recent_max:] \
                 if isinstance(row.get("recent"), list) else []
+            owed = [s for s in (row.get("owed") or [])
+                    if isinstance(s, str) and s][-self.owed_max:] \
+                if isinstance(row.get("owed"), list) else []
             if not isinstance(wallet, str) or not wallet:
                 continue
             if not isinstance(sig, str) or not sig:
-                if not recent:
+                if not recent and not owed:
                     continue
-                sig = None          # a seen window without a cursor yet
+                sig = None          # a seen window / owed list, no cursor
             try:
-                self._rows[wallet] = {
+                rows[wallet] = {
                     "sig": sig,
                     "block_time": (None if row.get("block_time") is None
                                    else float(row["block_time"])),
@@ -84,9 +115,25 @@ class WalletCursorStore:
                                    else int(row["generation"])),
                     "updated_at": float(row.get("updated_at") or 0.0),
                     "recent": recent,
+                    "owed": owed,
                 }
             except (TypeError, ValueError):
                 continue
+        return rows
+
+    def _merge_from_disk(self) -> None:
+        """A4(c): the file changed since this instance last read or wrote
+        it — another process owns rows in it. Take the file as the base
+        and lay only OUR touched rows (and forgets) over it."""
+        merged = self._read_rows()
+        for wallet in self._touched:
+            row = self._rows.get(wallet)
+            if row is None:
+                merged.pop(wallet, None)
+            else:
+                merged[wallet] = row
+        self._rows = merged
+        self.merges += 1
 
     # ------------------------------------------------------------- writing
 
@@ -105,7 +152,9 @@ class WalletCursorStore:
             "generation": generation,
             "updated_at": at,
             "recent": list(previous.get("recent") or []),
+            "owed": list(previous.get("owed") or []),
         }
+        self._touched.add(str(wallet))
         self._dirty += 1
         self.flush(at=at)
 
@@ -121,13 +170,45 @@ class WalletCursorStore:
         if row is None:
             row = self._rows[str(wallet)] = {
                 "sig": None, "block_time": None, "generation": None,
-                "updated_at": at, "recent": []}
+                "updated_at": at, "recent": [], "owed": []}
         recent = row.setdefault("recent", [])
         if sig in recent:
             return
         recent.append(str(sig))
         del recent[:-self.recent_max]
         row["updated_at"] = at
+        self._touched.add(str(wallet))
+        self._dirty += 1
+        self.flush(at=at)
+
+    def note_owed(self, wallet: str, sig: str, owed: bool,
+                  at: float | None = None) -> None:
+        """A5: a fetch this wallet is owed joins (owed=True) or leaves
+        (owed=False) the row's durable owed list, beside the cursor. A
+        wallet without a cursor yet keeps an owed-only row. Batched to
+        disk like the cursor; bounded by ``owed_max`` (oldest dropped)."""
+        if not wallet or not sig or self.owed_max <= 0:
+            return
+        at = time.time() if at is None else float(at)
+        row = self._rows.get(str(wallet))
+        if row is None:
+            if not owed:
+                return
+            row = self._rows[str(wallet)] = {
+                "sig": None, "block_time": None, "generation": None,
+                "updated_at": at, "recent": [], "owed": []}
+        lst = row.setdefault("owed", [])
+        if owed:
+            if sig in lst:
+                return
+            lst.append(str(sig))
+            del lst[:-self.owed_max]
+        else:
+            if sig not in lst:
+                return
+            lst.remove(sig)
+        row["updated_at"] = at
+        self._touched.add(str(wallet))
         self._dirty += 1
         self.flush(at=at)
 
@@ -135,6 +216,7 @@ class WalletCursorStore:
         """Membership ended: the cursor obligation dies with it. A future
         re-track baselines fresh instead of inheriting this owner's span."""
         if self._rows.pop(str(wallet), None) is not None:
+            self._touched.add(str(wallet))
             self._dirty += 1
             self.flush()
 
@@ -150,6 +232,12 @@ class WalletCursorStore:
         if (not force and self._dirty < self.flush_every_n
                 and at - self._last_flush < self.flush_every_s):
             return False
+        disk_sig = self._file_sig()
+        if disk_sig is not None and disk_sig != self._disk_sig:
+            # another writer changed the file (A4(c)); an ABSENT file is
+            # not a foreign write — an operator reset — and is rewritten
+            # from memory in full, as before
+            self._merge_from_disk()
         if len(self._rows) > self.max_rows:
             for wallet in sorted(
                     self._rows,
@@ -171,6 +259,8 @@ class WalletCursorStore:
             # last good truth, the failure is visible
             self.failed_flushes += 1
             return False
+        self._disk_sig = self._file_sig()
+        self._touched.clear()
         self._dirty = 0
         self._last_flush = at
         return True
@@ -184,6 +274,7 @@ class WalletCursorStore:
             return None
         out = dict(row)
         out["recent"] = list(row.get("recent") or [])
+        out["owed"] = list(row.get("owed") or [])
         return out
 
     def stats(self, now: float | None = None) -> dict:
@@ -192,5 +283,6 @@ class WalletCursorStore:
                      default=None)
         return {"rows": len(self._rows), "dirty": self._dirty,
                 "failed_flushes": self.failed_flushes,
+                "merges": self.merges,
                 "oldest_age_s": (None if oldest is None
                                  else max(0.0, now - oldest))}

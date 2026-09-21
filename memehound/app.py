@@ -232,7 +232,7 @@ def daemon_pid(data_dir: str) -> int | None:
     try:
         with open(os.path.join(data_dir, "watch.pid"), encoding="utf-8") as f:
             pid = int(f.read().split()[0])
-        if _pid_is_watch(pid):
+        if pid != os.getpid() and _pid_is_watch(pid):
             _daemon_pid_cache[data_dir] = pid
             return pid
     except (OSError, ValueError):
@@ -1636,10 +1636,17 @@ def grade_line(meta: dict) -> str:
 class App:
     def __init__(self, cfg, live_flag: bool = False, extra_wallets=(),
                  headless: bool = False, page: str = "trade",
-                 persist: bool = True):
+                 persist: bool = True, passive: bool | None = None):
+        """``passive`` (cold attack F1b, 2026-09-21): True = a viewer
+        beside a running daemon, decided BEFORE anything is built; None =
+        decide from the process table (a `run.py watch` is running); False
+        = this process IS the daemon (main passes it for `watch`, whose
+        flock already refused any second daemon)."""
         self.cfg = cfg
         self.headless = headless
         self.page = page
+        self.passive = (bool(passive) if passive is not None
+                        else daemon_pid(cfg.data_dir) is not None)
         # State-integrity failures can fire while Trader is being constructed.
         # The feed must exist before any component receives self.log/self.alert.
         self.loglines: deque[str] = deque(maxlen=30)
@@ -1689,6 +1696,13 @@ class App:
         S.SOL_PRICE_FAIL_RETRY_S = max(0.0, float(
             getattr(pcfg, "sol_failure_retry_s", S.SOL_PRICE_FAIL_RETRY_S)))
         self.audit = AuditTrail(cfg)
+        if self.passive:
+            # F1b: retention goes off the moment the trail exists — before
+            # the first row this constructor can write (a state-integrity
+            # alert() lands here) — never at make_passive() afterwards. The
+            # live DB sits at its caps, so one row written with retention
+            # armed archived and deleted daemon rows beside the daemon.
+            self.audit.disable_db_retention()
         set_default_bus(self.audit.bus)
         alch = getattr(cfg, "alchemy", None)
         self.rpc = Rpc(cfg.rpc_url, fallback_url=(cfg.rpc_url_2 or None),
@@ -1724,7 +1738,11 @@ class App:
             getattr(_rcfg, "wallet_reconnect_catchup_max_per_epoch", 25))
         self.tracker.cursor_max_age_s = float(
             getattr(_rcfg, "wallet_max_gap_age_s", 21600) or 21600)
-        if bool(getattr(_rcfg, "wallet_cursor_persist", False)):
+        if (bool(getattr(_rcfg, "wallet_cursor_persist", False))
+                and not self.passive):
+            # A4(c): a viewer never owns wallet-cursors.json — its
+            # untrack()/restore paths would rewrite the daemon's file
+            # from a stale snapshot (cursors and seen windows rolled back)
             from .wallet_cursor_store import WalletCursorStore
             self.tracker.cursor_store = WalletCursorStore(
                 os.path.join(cfg.data_dir, "wallet-cursors.json"),
@@ -2088,7 +2106,12 @@ class App:
     def make_passive(self):
         """CLI one-shot beside a running daemon: read everything, write
         nothing, trade nothing — two engines must never share one book."""
+        self.passive = True
         self.trader.persist = False
+        # A4(c): the daemon owns wallet-cursors.json; a passive untrack
+        # (scout demotion) must never flush this process's stale snapshot
+        # over it. The store is dropped, not muted: nothing left to write.
+        self.tracker.cursor_store = None
         for k in ("enabled", "fresh_green_paper", "smart_inflow_paper",
                   "whale_fomo_paper", "slow_copy_paper"):
             self.cfg.copy.as_dict()[k] = False
@@ -7602,7 +7625,10 @@ def main(argv=None):
                       extra_wallets=getattr(args, "track", []),
                       headless=getattr(args, "headless", False),
                       page=getattr(args, "page", "trade"),
-                      persist=(args.cmd == "watch"))
+                      persist=(args.cmd == "watch"),
+                      # the daemon keeps retention and the cursor store;
+                      # every other command decides from the process table
+                      passive=(False if args.cmd == "watch" else None))
             if args.cmd == "scan":
                 await cmd_scan(app)
             elif args.cmd == "check":

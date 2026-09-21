@@ -20,6 +20,18 @@ from .rpc import Rpc, parse_swaps
 
 FEED_MAX = 200
 SEEN_MAX = 800
+# cold attack A1 (2026-09-21): `seen` is ONE bounded set across the whole
+# roster, so a busy hour evicted a WS-emitted signature before its
+# wallet's next sweep and the poll emitted it again. Each wallet keeps its
+# own bounded window of settled signatures beside it (same size as the
+# durable K5 window); eviction from the shared set never forgets them.
+SEEN_WALLET_MAX = 64
+SEEN_WINDOWS_MAX = 4000
+# cold attack A3 (2026-09-21): a fetch that keeps missing is retried this
+# many times (or for Tracker.cursor_max_age_s, whichever comes first),
+# then released with an audited ingest/irrecoverable-sig row so the
+# wallet's cursor can move again instead of owing it forever
+FETCH_MISS_MAX = 12
 WORKERS = 2
 POLL_SIGNATURE_PAGE = 25
 OVERFLOW_PER_WALLET_MAX = 25
@@ -75,6 +87,12 @@ class Tracker:
         # claim as "processed" — a claim can still miss and turn into a
         # retry, and a cursor already past it would strand that retry
         self._fetch_in_flight: set[tuple[str, str]] = set()
+        # A1: wallet -> bounded window of settled signatures (processed
+        # or deliberately dropped) that outlive eviction from `seen`
+        self._seen_window: dict[str, OrderedDict[str, None]] = {}
+        # A3: (wallet, sig) -> (misses so far, monotonic first miss)
+        self._fetch_miss: dict[tuple[str, str], tuple[int, float]] = {}
+        self.irrecoverable_sig_total = 0
         self.sigq: asyncio.Queue = asyncio.Queue(maxsize=500)
         self._burst: dict[str, deque] = {}     # wallet -> recent enqueue times
         self._poll_pending: deque[str] = deque()
@@ -198,8 +216,11 @@ class Tracker:
         self._poll_gap_rows.pop(addr, None)
         self._poll_gap_ready.discard(addr)
         self._poll_gap_too_large.pop(addr, None)
+        self._seen_window.pop(addr, None)
         for key in [key for key in self._fetch_retry if key[0] == addr]:
             self._fetch_retry.pop(key, None)
+        for key in [key for key in self._fetch_miss if key[0] == addr]:
+            self._fetch_miss.pop(key, None)
         try:
             current = asyncio.current_task()
         except RuntimeError:
@@ -226,26 +247,34 @@ class Tracker:
             # K5: what the previous process already emitted must not be
             # emitted again by the first poll's replay
             self._seen_restored[addr] = set(recent)
-        if not row.get("sig"):
-            return                  # a seen window without a cursor yet
+        owed = [sig for sig in (row.get("owed") or []) if sig]
         age = max(0.0, time.time() - float(row.get("updated_at") or 0.0))
         if age > float(self.cursor_max_age_s or 0.0):
-            self.cursor_restore_skipped.append((addr, age))
+            # the span (cursor and every fetch still owed in it) is
+            # irrecoverable by policy: marked, forgotten, never silent
+            if row.get("sig") or owed:
+                self.cursor_restore_skipped.append((addr, age))
+                self.audit.write(
+                    "ingest", "cursor-restore", wallet=addr,
+                    decision="skip", reason="gap-older-than-max-age",
+                    evidence={"age_s": round(age, 1),
+                              "max_age_s": self.cursor_max_age_s,
+                              "sig": row.get("sig"), "owed": len(owed)},
+                )
             self.cursor_store.forget(addr)
+            return
+        if row.get("sig"):
+            self.cursor[addr] = row["sig"]
             self.audit.write(
                 "ingest", "cursor-restore", wallet=addr,
-                decision="skip", reason="gap-older-than-max-age",
-                evidence={"age_s": round(age, 1),
-                          "max_age_s": self.cursor_max_age_s,
-                          "sig": row.get("sig")},
+                decision="restore", reason="durable-cursor",
+                evidence={"age_s": round(age, 1), "sig": row.get("sig"),
+                          "owed": len(owed)},
             )
-            return
-        self.cursor[addr] = row["sig"]
-        self.audit.write(
-            "ingest", "cursor-restore", wallet=addr,
-            decision="restore", reason="durable-cursor",
-            evidence={"age_s": round(age, 1), "sig": row.get("sig")},
-        )
+        # A5: fetches the previous process still owed this wallet rejoin
+        # the retry lane; a restart no longer forgets them
+        for sig in owed:
+            self._retry_fetch(addr, sig, count_miss=False)
 
     def _commit_cursor(self, addr: str, sig: str,
                        block_time: float | None = None, *,
@@ -375,34 +404,83 @@ class Tracker:
     # ------------------------------------------------------------ pipeline
 
     def _mark_seen(self, wallet: str, sig: str) -> bool:
-        """True if sig was already processed."""
+        """True if sig was already processed (or settled by policy)."""
         key = (wallet, sig)
         if key in self.seen:
             return True
+        window = self._seen_window.get(wallet)
         restored = self._seen_restored.get(wallet)
-        if restored is not None and sig in restored:
-            # K5: emitted by the previous process; join the live set so
+        if ((window is not None and sig in window)
+                or (restored is not None and sig in restored)):
+            # settled earlier (this process's per-wallet window, A1) or
+            # emitted by the previous process (K5): join the live set so
             # the poll's backlog bookkeeping sees it as done
-            self.seen[key] = None
-            while len(self.seen) > SEEN_MAX:
-                self.seen.popitem(last=False)
+            self._claim(key)
             return True
+        self._claim(key)
+        return False
+
+    def _claim(self, key: tuple[str, str]) -> None:
         self.seen[key] = None
         while len(self.seen) > SEEN_MAX:
-            self.seen.popitem(last=False)
-        return False
+            # A1: what falls out of the shared set moves into its
+            # wallet's window; a claim whose fetch is still in flight is
+            # never evicted (its miss path must still find it)
+            for old in self.seen:
+                if old not in self._fetch_in_flight:
+                    break
+            else:
+                break
+            del self.seen[old]
+            self._remember(*old)
+
+    def _remember(self, wallet: str, sig: str) -> None:
+        """A1: one settled signature joins the wallet's bounded window."""
+        window = self._seen_window.get(wallet)
+        if window is None:
+            while len(self._seen_window) >= SEEN_WINDOWS_MAX:
+                self._seen_window.pop(next(iter(self._seen_window)))
+            window = self._seen_window[wallet] = OrderedDict()
+        window[sig] = None
+        window.move_to_end(sig)
+        while len(window) > SEEN_WALLET_MAX:
+            window.popitem(last=False)
 
     def _note_processed(self, wallet: str, sig: str) -> None:
         """K5: a fully processed signature joins the durable seen window
-        beside the wallet's cursor (the store bounds and batches it)."""
+        beside the wallet's cursor (the store bounds and batches it),
+        and (A1) the wallet's live window."""
+        self._remember(wallet, sig)
         if self.cursor_store is not None:
             try:
                 self.cursor_store.note_seen(wallet, sig)
             except Exception:
                 pass            # bookkeeping never blocks the event path
 
-    def _retry_fetch(self, wallet: str, sig: str) -> None:
+    def _note_owed(self, wallet: str, sig: str, owed: bool) -> None:
+        """A5: mirror an owed fetch into the durable store beside the
+        cursor so a restart re-queues it."""
+        if self.cursor_store is not None:
+            try:
+                self.cursor_store.note_owed(wallet, sig, owed)
+            except Exception:
+                pass            # bookkeeping never blocks the event path
+
+    def _retry_fetch(self, wallet: str, sig: str, *,
+                     count_miss: bool = True) -> None:
         key = (wallet, sig)
+        if count_miss:
+            # A3: a fetch that keeps missing is released after the cap
+            # (audited) instead of owing the wallet forever
+            count, first = self._fetch_miss.get(key, (0, time.monotonic()))
+            count += 1
+            self._fetch_miss[key] = (count, first)
+            age = time.monotonic() - first
+            if (count >= FETCH_MISS_MAX
+                    or age > float(self.cursor_max_age_s or 0.0)):
+                self._release_irrecoverable_sig(wallet, sig, count, age)
+                return
+        self._note_owed(wallet, sig, True)
         if key not in self._fetch_retry and len(self._fetch_retry) >= SEEN_MAX:
             # Preserve older cursor obligations. The new miss remains unseen,
             # so polling can retry it; overflow blocks cursor advancement until
@@ -447,6 +525,29 @@ class Tracker:
             overflow.pop(sig, None)
             if not overflow:
                 self._fetch_retry_overflow.pop(wallet, None)
+        self._fetch_miss.pop((wallet, sig), None)
+        self._note_owed(wallet, sig, False)
+
+    def _release_irrecoverable_sig(self, wallet: str, sig: str,
+                                   misses: int, age: float) -> None:
+        """A3: honest terminal verdict for one signature whose transaction
+        never came back (pruned history, dropped tx): the obligation is
+        released, the signature is marked settled so the poll's backlog
+        bookkeeping and cursor can move past it, and ONE audit row names
+        it. Nothing here pretends the swap was seen."""
+        self._fetch_finished(wallet, sig)
+        self._claim((wallet, sig))
+        self._remember(wallet, sig)
+        self.irrecoverable_sig_total += 1
+        self.audit.write(
+            "ingest", "irrecoverable-sig", wallet=wallet,
+            decision="irrecoverable", reason="transaction-fetch-miss-cap",
+            evidence={"sig": sig, "misses": misses,
+                      "age_s": round(age, 1),
+                      "max_misses": FETCH_MISS_MAX,
+                      "max_age_s": self.cursor_max_age_s,
+                      "total": self.irrecoverable_sig_total},
+        )
 
     def enqueue_sig(self, wallet: str, sig: str,
                     generation: int | None = None):
@@ -734,47 +835,75 @@ class Tracker:
                 self._fetch_finished(wallet, sig)
                 return []
             rpc = rung.rpc
+        # the claim is "in flight" until it is settled: fetched AND
+        # delivered, or released into the retry lane. The poll never reads
+        # an in-flight claim as done (finding 1 + cold attack A2)
         self._fetch_in_flight.add((wallet, sig))
         try:
-            tx = await rpc.transaction(sig)
-            if tx is None:                         # confirmed-commitment lag
-                await asyncio.sleep(1.2)
+            try:
                 tx = await rpc.transaction(sig)
-        except Exception as exc:
-            # a raising fetch is a miss too: release the claim so the
-            # poll retries it instead of leaving it "seen" and unfetched
-            self.seen.pop((wallet, sig), None)
-            self._retry_fetch(wallet, sig)
-            self.audit.write(
-                "ingest", "miss",
-                wallet=wallet,
-                decision="retry-later",
-                reason="transaction-fetch-error",
-                evidence={"sig": sig, "error": repr(exc)[:120]},
-            )
-            return []
+                if tx is None:                     # confirmed-commitment lag
+                    await asyncio.sleep(1.2)
+                    tx = await rpc.transaction(sig)
+            except Exception as exc:
+                # a raising fetch is a miss too: release the claim so the
+                # poll retries it instead of leaving it "seen" and unfetched
+                self.seen.pop((wallet, sig), None)
+                self._retry_fetch(wallet, sig)
+                self.audit.write(
+                    "ingest", "miss",
+                    wallet=wallet,
+                    decision="retry-later",
+                    reason="transaction-fetch-error",
+                    evidence={"sig": sig, "error": repr(exc)[:120]},
+                )
+                return []
+            if not self._membership_current(wallet, generation):
+                self.seen.pop((wallet, sig), None)
+                self._fetch_finished(wallet, sig)
+                return []
+            if rung is not None:
+                rung.note_result(tx is not None)   # dead keys get benched
+            if tx is None:
+                # transient fetch failure: release the claim so polling
+                # retries, otherwise the event is lost forever
+                self.seen.pop((wallet, sig), None)
+                self._retry_fetch(wallet, sig)
+                self.audit.write(
+                    "ingest", "miss",
+                    wallet=wallet,
+                    decision="retry-later",
+                    reason="transaction-fetch-miss",
+                    evidence={"sig": sig},
+                )
+                return []
+            self._fetch_finished(wallet, sig)
+            try:
+                return await self._deliver(wallet, sig, tx, generation,
+                                           origin)
+            except Exception as exc:
+                # cold attack A2: the transaction is in hand but the swap
+                # never reached its listeners (price lookup, parser, hold
+                # check or a listener raised). A claim that stays "seen"
+                # here is a swap lost with the cursor committed past it:
+                # release the claim, owe the fetch again, say so
+                self.seen.pop((wallet, sig), None)
+                self._retry_fetch(wallet, sig)
+                self.audit.write(
+                    "ingest", "miss",
+                    wallet=wallet,
+                    decision="retry-later",
+                    reason="transaction-process-error",
+                    evidence={"sig": sig, "error": repr(exc)[:120]},
+                )
+                return []
         finally:
             self._fetch_in_flight.discard((wallet, sig))
-        if not self._membership_current(wallet, generation):
-            self.seen.pop((wallet, sig), None)
-            self._fetch_finished(wallet, sig)
-            return []
-        if rung is not None:
-            rung.note_result(tx is not None)       # dead keys get benched
-        if tx is None:
-            # transient fetch failure: release the claim so polling retries,
-            # otherwise the event is lost forever
-            self.seen.pop((wallet, sig), None)
-            self._retry_fetch(wallet, sig)
-            self.audit.write(
-                "ingest", "miss",
-                wallet=wallet,
-                decision="retry-later",
-                reason="transaction-fetch-miss",
-                evidence={"sig": sig},
-            )
-            return []
-        self._fetch_finished(wallet, sig)
+
+    async def _deliver(self, wallet: str, sig: str, tx, generation: int,
+                       origin: str) -> list[WalletEvent]:
+        """Parse a fetched transaction and emit its swaps (the part of
+        process_sig after the fetch; any exception releases the claim)."""
         solp = await S.sol_price()
         if not self._membership_current(wallet, generation):
             self.seen.pop((wallet, sig), None)
@@ -864,8 +993,17 @@ class Tracker:
             if overflow:
                 retries = list(overflow) + [sig for sig in retries
                                              if sig not in overflow]
+
+            def ws_claim_in_flight() -> bool:
+                # cold attack A5: a WS claim still fetching may yet miss
+                # and become a retry; a baseline committed over it would
+                # strand that retry below the cursor. Wait a poll.
+                return any(wallet == addr
+                           for wallet, _sig in self._fetch_in_flight)
             if not retries:
-                self._commit_cursor(addr, latest, latest_bt, baseline=True)
+                if not ws_claim_in_flight():
+                    self._commit_cursor(addr, latest, latest_bt,
+                                        baseline=True)
                 return []
             events: list[WalletEvent] = []
             for sig in retries[:self.cfg.tracker.max_tx_per_poll]:
@@ -873,12 +1011,21 @@ class Tracker:
                                                  origin="poll")
             if (not any(wallet == addr for wallet, _sig in self._fetch_retry)
                     and addr not in self._fetch_retry_overflow
+                    and not ws_claim_in_flight()
                     and self._membership_current(addr, generation)):
                 self._commit_cursor(addr, latest, latest_bt, baseline=True)
             return events
 
         boundary = recovery_anchor or last
         backlog = self._poll_gap_rows.setdefault(addr, OrderedDict())
+        if addr in self._poll_gap_ready and addr in self._poll_gap_latest:
+            # cold attack A3: the walk reached the cursor on an earlier
+            # poll but the wallet still owes fetches (or drains a long
+            # backlog). Keep looking at the chain head every poll so what
+            # the WS lane misses meanwhile joins the backlog; the cursor
+            # still never commits while anything is owed.
+            if not await self._refresh_gap_head(addr, generation, backlog):
+                return []
         if addr not in self._poll_gap_ready:
             before = self._poll_gap_before.get(addr)
             try:
@@ -980,6 +1127,45 @@ class Tracker:
             self._commit_cursor(addr, latest, latest_bt)
         return events
 
+    async def _refresh_gap_head(self, addr: str, generation,
+                                backlog: OrderedDict) -> bool:
+        """A3: one head page for a wallet whose walk is already complete.
+        Rows above the walk's head join the FRONT of the backlog (newest
+        first, like the walk left it). True = go on to fetch this poll's
+        selection; False = nothing to do this poll (membership lost, no
+        page) or the span was handed back to the exact walker because
+        more than a page arrived since the walk's head."""
+        latest = self._poll_gap_latest.get(addr)
+        sigs = await self._signatures_page(addr, limit=POLL_SIGNATURE_PAGE)
+        if not self._membership_current(addr, generation):
+            return False
+        if not sigs or sigs[0]["signature"] == latest:
+            return True                 # nothing new above the head
+        fresh: list[dict] = []
+        found = False
+        for row in sigs:
+            if row["signature"] == latest:
+                found = True
+                break
+            fresh.append(row)
+        if not found or len(backlog) + len(fresh) > POLL_GAP_MAX:
+            # more than a page above the old head (or a span the walker
+            # must judge too large): re-walk from the head down to the
+            # cursor; settled rows are skipped by the seen window
+            self._poll_gap_ready.discard(addr)
+            self._poll_gap_before.pop(addr, None)
+            self._poll_gap_latest.pop(addr, None)
+            self._poll_gap_latest_bt.pop(addr, None)
+            backlog.clear()
+            return False
+        for row in reversed(fresh):
+            if row.get("err") is None:
+                backlog.setdefault(row["signature"], None)
+                backlog.move_to_end(row["signature"], last=False)
+        self._poll_gap_latest[addr] = sigs[0]["signature"]
+        self._poll_gap_latest_bt[addr] = sigs[0].get("blockTime")
+        return True
+
     def _resync_irrecoverable_gap(self, addr: str, boundary: str,
                                   strikes: int, generation) -> None:
         """P6 (2026-09-10): the span between the stored cursor and the
@@ -997,9 +1183,12 @@ class Tracker:
         self._poll_gap_ready.discard(addr)
         self._poll_gap_too_large.pop(addr, None)
         self._fetch_retry_gap.pop(addr, None)
-        released = len(self._fetch_retry_overflow.pop(addr, ()) or ())
+        released = 0
+        for sig in list(self._fetch_retry_overflow.get(addr) or ()):
+            self._fetch_finished(addr, sig)
+            released += 1
         for key in [key for key in self._fetch_retry if key[0] == addr]:
-            self._fetch_retry.pop(key, None)
+            self._fetch_finished(*key)
             released += 1
         self.poll_gap_irrecoverable_total += 1
         self.audit.write(
@@ -1173,6 +1362,20 @@ class Tracker:
                 self.cursor_store.flush(force=True)
 
 
+async def _history_page(rpc: Rpc, addr: str, **opts) -> list | None:
+    """One signature page for the history walker, or None when the call
+    did not complete. Rpc.signatures_page tells a failed call from an
+    empty page; a plain signatures() double cannot, so its list is
+    returned as is and the caller treats an empty FIRST page as unproven
+    (cold attack B1(2), 2026-09-21: a dead RPC was cached as "empty
+    history, whole window covered" and the wallet was graded on its
+    newest page forever)."""
+    paged = getattr(rpc, "signatures_page", None)
+    if paged is not None:
+        return await paged(addr, **opts)
+    return await rpc.signatures(addr, **opts)
+
+
 async def _cache_serve(rpc: Rpc, cache, addr: str, horizon: float,
                        max_swaps: int, solp: float,
                        tx_chunk_size: int) -> list[WalletEvent] | None:
@@ -1189,7 +1392,10 @@ async def _cache_serve(rpc: Rpc, cache, addr: str, horizon: float,
     newest_sig, _newest_ts, floor_ts = cur
     if floor_ts > horizon:
         return None                    # caller wants deeper than we covered
-    sigs = await rpc.signatures(addr, limit=FRESH_SIG_PAGE)
+    sigs = await _history_page(rpc, addr, limit=FRESH_SIG_PAGE)
+    if sigs is None:
+        return None                    # the call did not complete: the
+                                       # cold walk decides, never the cache
     fresh: list[dict] = []
     found = not newest_sig             # empty-history cursor: all rows fresh
     if newest_sig:
@@ -1291,12 +1497,20 @@ async def wallet_history(rpc: Rpc, addr: str, max_swaps: int = 20,
             return done(False)            # partial fast result beats rewalking
     before: str | None = None
     fetched = 0
+    proves_empty = getattr(rpc, "signatures_page", None) is not None
     while len(out) < max_swaps and fetched < max_tx:
-        sigs = await rpc.signatures(addr, limit=50, before=before)
+        sigs = await _history_page(rpc, addr, limit=50, before=before)
+        if sigs is None:
+            # the call did not complete (circuit open, transport error,
+            # 429): a hole, never a bottom — coverage stops above it
+            # (B1(2)); with nothing above it no cursor is recorded at all
+            rec.incomplete = True
+            break
         if not sigs:
-            if before is None:
-                rec.hit_bottom = True     # empty history (or dead RPC — the
-                                          # cache self-heals on the next call)
+            if before is None and proves_empty:
+                rec.hit_bottom = True     # a proven empty history; a plain
+                                          # signatures() double cannot
+                                          # prove it, so nothing is cached
             break
         todo: list[str] = []
         # (block time, signature-or-None) newest-first: coverage is granted

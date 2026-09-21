@@ -1366,6 +1366,10 @@ DEFAULTS = {
         "trading_dead_enabled": False,
         "trading_dead_min": 15,
         "trading_dead_sources": ["dex-lists", "gecko-lists"],
+        "trading_dead_market_hosts": [   # http block: only these hosts'
+            "api.dexscreener.com",       # 2xx count as "market reachable"
+            "api.geckoterminal.com",     # (cold attack D1, 2026-09-21)
+            "api.jup.ag", "lite-api.jup.ag"],
     },
     "trade_watchdog": {         # run.py trade-watchdog (memehound-trade-
                                 # watchdog.service, 15-minute windows).

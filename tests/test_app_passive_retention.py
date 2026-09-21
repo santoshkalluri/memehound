@@ -55,7 +55,7 @@ def test_daemon_app_still_enforces_retention_through_the_bus(cfg):
     """The guard is passive-only: the daemon remains the retention owner."""
     _arm(cfg)
     from memehound.app import App
-    app = App(cfg)
+    app = App(cfg, passive=False)
     try:
         for i in range(120):
             app.audit.write("scout", "grade", wallet=f"W{i}", decision="ok")
