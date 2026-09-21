@@ -23,8 +23,16 @@ SEEN_MAX = 800
 # cold attack A1 (2026-09-21): `seen` is ONE bounded set across the whole
 # roster, so a busy hour evicted a WS-emitted signature before its
 # wallet's next sweep and the poll emitted it again. Each wallet keeps its
-# own bounded window of settled signatures beside it (same size as the
-# durable K5 window); eviction from the shared set never forgets them.
+# own window of settled signatures beside it; eviction from the shared
+# set never forgets them.
+# cold attack A-1/A-2 (2026-09-21, round 2): that window was a 64-entry
+# FIFO at all times, so >64 signatures between two cursor commits fell
+# out of it (and the poll's oldest-first re-emission evicted exactly the
+# rows it was about to select: ALL of them twice). The window now keeps
+# EVERY signature settled since the wallet's cursor last moved (hard cap
+# POLL_GAP_MAX: a span beyond it is rebaselined, never replayed) and is
+# trimmed back to SEEN_WALLET_MAX only at _commit_cursor, as the tail
+# that still catches a late WS duplicate of a just-committed row.
 SEEN_WALLET_MAX = 64
 SEEN_WINDOWS_MAX = 4000
 # cold attack A3 (2026-09-21): a fetch that keeps missing is retried this
@@ -186,6 +194,8 @@ class Tracker:
         self.wallets[addr] = label
         self.priorities[addr] = priority
         self._wallet_tracked_at.setdefault(addr, time.monotonic())
+        if self.cursor_store is not None:
+            self._audit_store_resets()
         if (fresh_membership and self.cursor_store is not None
                 and addr not in self.cursor):
             self._restore_cursor(addr)
@@ -286,6 +296,12 @@ class Tracker:
         it was never fetched, so it cannot count as gap replay."""
         self.cursor[addr] = sig
         self._seen_restored.pop(addr, None)     # K5: window now behind us
+        window = self._seen_window.get(addr)
+        if window is not None:
+            # A-1: everything settled so far is behind the cursor; keep
+            # only the bounded tail
+            while len(window) > SEEN_WALLET_MAX:
+                window.popitem(last=False)
         if baseline:
             self._baseline_polled_at[addr] = time.monotonic()
         else:
@@ -294,6 +310,27 @@ class Tracker:
             self.cursor_store.note(
                 addr, sig, block_time=block_time,
                 generation=self._wallet_generation.get(addr))
+            self._audit_store_resets()
+
+    def _audit_store_resets(self) -> None:
+        """A-3: a wallet-cursors.json the store could not read was moved
+        aside (``<path>.corrupt-<ts>``) and every wallet baselines as an
+        operator reset. That release is irrecoverable by policy and is
+        named ONCE here (ingest/cursor-store reset unreadable-file)."""
+        store = self.cursor_store
+        pending = getattr(store, "unreadable", None)
+        if not pending:
+            return
+        for ev in list(pending):
+            self.audit.write(
+                "ingest", "cursor-store",
+                decision="reset", reason="unreadable-file",
+                evidence={"path": ev.get("path"),
+                          "quarantined": ev.get("quarantined"),
+                          "bytes": ev.get("bytes"),
+                          "error": ev.get("error")},
+            )
+        del pending[:]
 
     def wallets_behind(self, since_mono: float) -> list[str]:
         """Wallets whose poll progress predates the gap: their cursors may
@@ -435,15 +472,19 @@ class Tracker:
             self._remember(*old)
 
     def _remember(self, wallet: str, sig: str) -> None:
-        """A1: one settled signature joins the wallet's bounded window."""
+        """A1: one settled signature joins the wallet's window. A-2: a
+        signature already there keeps its place (re-inserting an old row
+        must never push a newer one out), and between two commits the
+        window only grows (up to POLL_GAP_MAX); _commit_cursor trims."""
         window = self._seen_window.get(wallet)
         if window is None:
             while len(self._seen_window) >= SEEN_WINDOWS_MAX:
                 self._seen_window.pop(next(iter(self._seen_window)))
             window = self._seen_window[wallet] = OrderedDict()
+        if sig in window:
+            return
         window[sig] = None
-        window.move_to_end(sig)
-        while len(window) > SEEN_WALLET_MAX:
+        while len(window) > POLL_GAP_MAX:
             window.popitem(last=False)
 
     def _note_processed(self, wallet: str, sig: str) -> None:

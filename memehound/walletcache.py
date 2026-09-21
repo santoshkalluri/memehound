@@ -117,11 +117,16 @@ class WalletCache:
             return {}
 
     def set_cursor(self, wallet: str, newest_sig: str, newest_ts: float,
-                   floor_ts: float) -> None:
+                   floor_ts: float, *, incomplete: bool = False) -> None:
         """floor_ts only ever deepens (a shallower later walk must not
-        erase the coverage a deeper earlier walk already paid for)."""
+        erase the coverage a deeper earlier walk already paid for) —
+        EXCEPT after an incomplete walk (cold attack B-1, 2026-09-21): a
+        hole between the new head and the old coverage means the two are
+        not contiguous, so the floor is the walk's own honest edge just
+        above the hole; the next call re-walks the top and, once
+        complete, deepens the floor again."""
         cur = self.cursor(wallet)
-        if cur is not None:
+        if cur is not None and not incomplete:
             floor_ts = min(floor_ts, cur[2])
         self.con.execute(
             """
@@ -236,5 +241,5 @@ class Recorder:
         else:
             floor = self.oldest_ts if self.oldest_ts is not None else horizon
         self.cache.set_cursor(self.wallet, self.newest_sig, self.newest_ts,
-                              floor)
+                              floor, incomplete=self.incomplete)
         self.cache.misses += 1

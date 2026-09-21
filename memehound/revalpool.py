@@ -26,6 +26,12 @@ CALLS_PER_RECHECK_EST = 30      # warm cache ~1-5 calls, cold ~50; mixed est.
 
 _pool = None
 _pool_key = None
+# cold attack F-1 residual (2026-09-21): a passive command beside the
+# daemon must not re-label keys in the daemon's rpc-keyring.json nor
+# build rungs that persist reval-spare-<key>-spent.json from their own
+# snapshot. The passive App sets this; for_cfg then answers None and the
+# walk rides the caller's (read-only) rpc.
+READ_ONLY = False
 
 
 class RevalPool:
@@ -93,7 +99,7 @@ def for_cfg(cfg) -> RevalPool | None:
     gcfg = getattr(cfg, "grade", None)
     want = int(getattr(gcfg, "spare_keys", 0) or 0)
     data_dir = getattr(cfg, "data_dir", "data")
-    if want <= 0:
+    if want <= 0 or READ_ONLY:
         return None
     key = (data_dir, want)
     if _pool is not None and _pool_key == key:

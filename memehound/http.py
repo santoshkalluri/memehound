@@ -50,6 +50,12 @@ class HostSaturated(httpx.TransportError):
     host already has HOST_INFLIGHT_MAX requests in flight."""
 
 
+class TotalTimeout(httpx.TimeoutException):
+    """cold attack E-1 (2026-09-21): typed outcome for a request that ran
+    past TOTAL_S end to end (a host that keeps trickling body bytes under
+    the per-read timeout). Retried like any other timeout."""
+
+
 def _discard_result(task: "asyncio.Task") -> None:
     """A shielded request whose caller gave up: retrieve the outcome so
     asyncio never logs 'exception was never retrieved'. A returned
@@ -77,6 +83,15 @@ HOST_RPS = {
 }
 DEFAULT_RPS = 2.0
 TIMEOUT = httpx.Timeout(12.0, connect=8.0)
+# cold attack E-1 (2026-09-21): httpx's timeout is PER READ, not per
+# request. A host that trickles one body byte every few seconds never
+# trips it; with the shield the inner task then runs as long as the
+# server drips, its per-host slot stays taken, and after HOST_INFLIGHT_MAX
+# of them the host is dead to the process for good. No single request may
+# run longer than this, whatever the server sends: past it the task that
+# OWNS the request cancels it (the response stream closes normally, the
+# connection is not a phantom) and the call fails typed `total_timeout`.
+TOTAL_S = 3.0 * TIMEOUT.read
 UA = {"User-Agent": "memehound/0.1 (research tool)"}
 
 # hosts whose 429s don't recover quickly: fail fast instead of honoring
@@ -180,6 +195,7 @@ class Http:
         self._host_slots: dict[str, asyncio.Semaphore] = {}
         self._host_inflight: dict[str, int] = {}
         self.host_saturated: dict[str, int] = {}      # host -> typed fails
+        self.total_timeouts: dict[str, int] = {}      # E-1: host -> typed fails
         self._retry_after_capped: set[str] = set()   # logged once per host
 
     async def client(self) -> httpx.AsyncClient:
@@ -212,9 +228,11 @@ class Http:
 
     def health(self) -> dict:
         """JSON-safe view for the health file. `last_success_at` means the
-        newest 2xx received from that host (cold attack D1.2, 2026-09-21:
-        a 429/403 storm used to stamp it and read as "market reachable").
-        The pool-timeout streak still resets on ANY response."""
+        newest 2xx WITH A JSON BODY received from that host (cold attack
+        D1.2, 2026-09-21: a 429/403 storm used to stamp it and read as
+        "market reachable"; cold attack D-3 (2026-09-21): so did a 200
+        captive-portal/WAF HTML page, because the stamp preceded the
+        parse). The pool-timeout streak still resets on ANY response."""
         hosts = dict(self.last_success_at)
         return {
             "started_at": self.started_at,
@@ -225,6 +243,7 @@ class Http:
             "hosts": hosts,
             "inflight": self.inflight,
             "phantoms": self.phantom_count(),
+            "total_timeouts": dict(self.total_timeouts),   # E-1
         }
 
     def phantom_count(self) -> int:
@@ -256,8 +275,14 @@ class Http:
 
     def _note_response(self, host: str, status: int) -> None:
         self._pool_timeouts.clear()          # "consecutive" = no response between
-        if 200 <= status < 300:
-            self.last_success_at[host] = time.time()
+        # cold attack D-3 (2026-09-21): a 2xx alone no longer stamps
+        # last_success_at; see _note_success (called once the body parsed)
+
+    def _note_success(self, host: str) -> None:
+        """cold attack D-3 (2026-09-21): the market-reachable stamp needs a
+        2xx AND a JSON body. A 200 text/html sign-in page is a WAF/captive
+        portal, not the market answering."""
+        self.last_success_at[host] = time.time()
 
     def _note_pool_timeout(self, host: str) -> bool:
         """Cheap, specific detection; True when the client was rebuilt."""
@@ -324,6 +349,24 @@ class Http:
 
     # -- the one place a request is sent ---------------------------------
 
+    async def _bounded_request(self, client: httpx.AsyncClient, method: str,
+                               url: str, **kw):
+        """cold attack E-1 (2026-09-21): client.request under a TOTAL
+        deadline. This runs INSIDE the shielded task, so the deadline
+        fires even after the caller has gone; the task owns the request,
+        so its own cancellation closes the response stream and returns
+        the connection whole (the phantom detector stays as the belt).
+        A caller's cancellation (Http.close) passes through untouched."""
+        try:
+            return await asyncio.wait_for(client.request(method, url, **kw),
+                                          timeout=TOTAL_S)
+        except asyncio.TimeoutError:
+            host = httpx.URL(url).host or "?"
+            self.total_timeouts[host] = self.total_timeouts.get(host, 0) + 1
+            raise TotalTimeout(
+                f"{host}: request still streaming after {TOTAL_S:.0f}s "
+                f"(read timeout {TIMEOUT.read}s per chunk)") from None
+
     async def _send(self, method: str, url: str, **kw):
         """client.request with the caller's cancellation kept OUT of
         httpcore. The request runs in its own task; the caller waits on a
@@ -354,10 +397,12 @@ class Http:
             client = await self.client()
             if not self.shield:
                 try:
-                    return await client.request(method, url, **kw)
+                    return await self._bounded_request(client, method, url,
+                                                       **kw)
                 finally:
                     release()
-            task = asyncio.ensure_future(client.request(method, url, **kw))
+            task = asyncio.ensure_future(       # E-1: total deadline inside
+                self._bounded_request(client, method, url, **kw))
         except BaseException:
             release()
             raise
@@ -387,7 +432,9 @@ class Http:
         sites are untouched; only the caller that passes `outcome` sees it.
 
         `outcome["kind"]` ∈ ok | no_route | server_error | rate_limited |
-        not_found | client_error | bad_json | transport. Only `no_route`/`ok`
+        not_found | client_error | bad_json | total_timeout | transport
+        (`total_timeout`: cold attack E-1, the request ran past TOTAL_S
+        while the host kept trickling bytes). Only `no_route`/`ok`
         mean "the server actually answered"; everything else means "we never
         got a decision" and callers must defer, not book a result.
 
@@ -481,6 +528,7 @@ class Http:
                         outcome["kind"] = "bad_json"
                         outcome["status"] = r.status_code
                     raise
+                self._note_success(host)     # D-3: after the parse, not before
                 publish_api_response(method, url, r.status_code, payload)
                 if outcome is not None:
                     outcome["kind"] = "ok"
@@ -490,7 +538,14 @@ class Http:
                 publish_api_failure(method, url, None,
                                     "host-saturated"
                                     if isinstance(e, HostSaturated)
+                                    else "total-timeout"
+                                    if isinstance(e, TotalTimeout)
                                     else "request-error")
+                if isinstance(e, TotalTimeout) and outcome is not None:
+                    # E-1: no response arrived whole this attempt, so no
+                    # classification was made; this one is the truth
+                    outcome["kind"] = "total_timeout"
+                    outcome["status"] = None
                 if isinstance(e, httpx.PoolTimeout):
                     # no socket was ever opened: the pool itself refused
                     # a slot — the phantom signature when it repeats

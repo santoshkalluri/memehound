@@ -52,14 +52,19 @@ import time
 class WalletCursorStore:
     def __init__(self, path: str, flush_every_s: float = 5.0,
                  flush_every_n: int = 25, max_rows: int = 4000,
-                 recent_max: int = 64, owed_max: int = 64):
+                 recent_max: int = 64, owed_max: int = 64,
+                 recent_hard_max: int = 5000):
         self.path = str(path)
         self.flush_every_s = max(0.0, float(flush_every_s))
         self.flush_every_n = max(1, int(flush_every_n))
         self.max_rows = max(1, int(max_rows))
         self.recent_max = max(0, int(recent_max))   # 0 = no seen window
         self.owed_max = max(0, int(owed_max))       # 0 = owed not kept
+        # A-1: the between-commit growth bound (POLL_GAP_MAX)
+        self.recent_hard_max = max(self.recent_max, int(recent_hard_max))
         self.failed_flushes = 0
+        # A-3: one dict per file this store had to quarantine
+        self.unreadable: list[dict] = []
         self.merges = 0                 # A4(c): flushes that found a
                                         # foreign write and merged
         self._rows: dict[str, dict] = {}
@@ -83,19 +88,23 @@ class WalletCursorStore:
 
     def _read_rows(self) -> dict[str, dict]:
         rows: dict[str, dict] = {}
+        if not os.path.exists(self.path):
+            return rows                 # absent = fresh / operator reset
         try:
             with open(self.path, encoding="utf-8") as fh:
                 payload = json.load(fh)
-        except (OSError, ValueError):
-            return rows
-        if not isinstance(payload, dict):
+            if not isinstance(payload, dict):
+                raise ValueError(
+                    f"top-level {type(payload).__name__}, not an object")
+        except (OSError, ValueError) as exc:
+            self._quarantine(exc)
             return rows
         for wallet, row in (payload.get("wallets") or {}).items():
             if not isinstance(row, dict):
                 continue
             sig = row.get("sig")
             recent = [s for s in (row.get("recent") or [])
-                      if isinstance(s, str) and s][-self.recent_max:] \
+                      if isinstance(s, str) and s][-self.recent_hard_max:] \
                 if isinstance(row.get("recent"), list) else []
             owed = [s for s in (row.get("owed") or [])
                     if isinstance(s, str) and s][-self.owed_max:] \
@@ -121,6 +130,28 @@ class WalletCursorStore:
                 continue
         return rows
 
+    def _quarantine(self, exc: Exception) -> None:
+        """A-3: the file exists but cannot be read as this store's JSON.
+        Move it aside (never overwrite the only copy of a damaged truth)
+        and record what happened for the tracker's audit row. A file
+        that cannot even be renamed is left where it is and recorded
+        too; the next flush's atomic replace then takes its place."""
+        try:
+            size = os.path.getsize(self.path)
+        except OSError:
+            size = None
+        target = f"{self.path}.corrupt-{int(time.time())}"
+        moved = None
+        try:
+            os.replace(self.path, target)
+            moved = target
+        except OSError:
+            pass
+        self.unreadable.append({
+            "path": self.path, "quarantined": moved, "bytes": size,
+            "error": repr(exc)[:160], "reason": "unreadable-file",
+            "at": time.time()})
+
     def _merge_from_disk(self) -> None:
         """A4(c): the file changed since this instance last read or wrote
         it — another process owns rows in it. Take the file as the base
@@ -145,13 +176,19 @@ class WalletCursorStore:
             return
         at = time.time() if at is None else float(at)
         previous = self._rows.get(str(wallet)) or {}
+        # A-1: a committed cursor puts everything processed so far behind
+        # it; the window shrinks back to its bounded tail (late WS
+        # duplicates of just-committed rows are still caught)
+        recent = list(previous.get("recent") or [])
+        if self.recent_max:
+            del recent[:-self.recent_max]
         self._rows[str(wallet)] = {
             "sig": str(sig),
             "block_time": (None if block_time is None
                            else float(block_time)),
             "generation": generation,
             "updated_at": at,
-            "recent": list(previous.get("recent") or []),
+            "recent": recent,
             "owed": list(previous.get("owed") or []),
         }
         self._touched.add(str(wallet))
@@ -175,7 +212,9 @@ class WalletCursorStore:
         if sig in recent:
             return
         recent.append(str(sig))
-        del recent[:-self.recent_max]
+        # A-1: grows until the cursor commits (note); only the walker's
+        # own span bound caps it here
+        del recent[:-self.recent_hard_max]
         row["updated_at"] = at
         self._touched.add(str(wallet))
         self._dirty += 1

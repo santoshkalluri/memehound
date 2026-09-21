@@ -17,6 +17,15 @@ being done?". This one checks the job by its artifacts:
       http block in data/discovery-health.json (or the market sources'
       last success for an older daemon); missing/unreadable/stale
       evidence carries the previous verdict, never "healthy".
+    - evidence-unavailable (cold attack D-2, 2026-09-21): verdict memory
+      LOST (pulse-state.json missing/corrupt) AND discovery-health.json
+      present but unreadable — HARD, alert-only, never a restart.
+    The 1/hour cap is the newest of pulse-state.json's last_restart_at,
+    systemd's ActiveEnterTimestamp and a tmpfs stamp under
+    RESTART_STAMP_DIR (cold attack D-1, 2026-09-21): a full disk cannot
+    save the state file; the other two survive it.
+    A HARD row that cannot be appended is POSTed to the Discord webhook
+    directly (config discord.webhook_url) and said on stderr.
   SOFT (alert only, at most one per 6h — never a restart):
     - newest kind=="close" row in data/ledger.jsonl older than 12h
       (a bear market may legitimately produce no trades)
@@ -85,11 +94,14 @@ exactly the kind of disk accident it exists to catch).
 from __future__ import annotations
 
 import argparse
+import glob
+import hashlib
 import json
 import os
 import subprocess
 import sys
 import time
+import urllib.request
 from datetime import datetime, timezone
 
 SERVICE = "memehound.service"
@@ -118,6 +130,14 @@ DEFAULT_TRADING_DEAD_MARKET_HOSTS = ("api.dexscreener.com",
                                      "api.jup.ag", "lite-api.jup.ag")
 DEFAULT_CLOCK_SKEW_S = 60.0
 TRADING_DEAD_KEY = "trading_dead"          # pulse-state.json: last verdict
+# cold attack D-1 (2026-09-21), third evidence of the last restart: a tiny
+# stamp on tmpfs, OUTSIDE the data dir, keyed by the data dir's absolute
+# path. A full or read-only data disk (the 08-17 incident shape) does not
+# touch tmpfs, so the 1/hour cap holds even when the state file cannot be
+# saved and systemd answers nothing. Tests monkeypatch this to tmp_path.
+RESTART_STAMP_DIR = os.environ.get("XDG_RUNTIME_DIR") or "/dev/shm"
+RESTART_STAMP_PREFIX = "memehound-pulse-"
+RESTART_STAMP_MAX_AGE_S = 2 * 86400        # prune older stamps on write
 
 HEALTH_FILE = "discovery-health.json"
 GAPS_FILE = "feed-gaps.json"
@@ -240,6 +260,169 @@ def _alert(data_dir: str, row: dict) -> bool:
         return True
     except OSError:
         return False
+
+
+def _alert_hard(data_dir: str, now: float, row: dict) -> tuple[bool,
+                                                                str | None]:
+    """cold attack D-1 (2026-09-21): the HARD row, with a fallback. When
+    the local append fails (full or read-only disk — the incident class,
+    and the one time the human MUST be told) the row is POSTed to the
+    Discord webhook directly; when that cannot happen either, it is said
+    loudly on stderr (the journal) as well as pulse.log, which may sit on
+    the same sick disk. Returns (alerted, fallback): fallback is None when
+    the append worked, else "webhook" | "webhook-failed" | "no-webhook-url".
+    Never raises into run_check."""
+    if _alert(data_dir, row):
+        return True, None
+    posted, status = False, "no-webhook-url"
+    try:
+        try:
+            from .discordbot import embed_alert
+            embed = embed_alert(row)
+        except Exception:
+            embed = None
+        payload = ({"embeds": [embed]} if embed else
+                   {"content": "pulse HARD (fallback): "
+                    + json.dumps(row, sort_keys=True)[:1900]})
+        payload["allowed_mentions"] = {"parse": []}
+        url = _webhook_url()
+        if url:
+            posted = bool(_post_webhook(url, payload))
+            status = "webhook" if posted else "webhook-failed"
+    except Exception as e:                 # the poster contract is "never
+        status, error = "webhook-failed", f" ({type(e).__name__}: {e})"  # raises"
+    else:
+        error = ""
+    msg = (f"discord append failed ({ALERTS_FILE} unwritable) — webhook "
+           f"fallback {status}{error}: failures={row.get('failures')} "
+           f"action={row.get('action')} detail={row.get('detail')}")
+    _log(data_dir, now, msg)
+    print(f"pulsecheck {_iso(now)}: {msg}", file=sys.stderr, flush=True)
+    return posted, status
+
+
+def _parse_systemd_stamp(text: str) -> float | None:
+    """cold attack D-1 (2026-09-21): `systemctl show -p ActiveEnterTimestamp
+    --value` as epoch seconds, or None. Tolerant of the shapes systemd
+    prints: "Mon 2026-09-21 08:58:12 UTC", "2026-09-21 08:58:12 CEST" (a
+    local zone: read as the host's local time), "@1758445092"
+    (--timestamp=unix), and the nothings: "", "n/a", "0"."""
+    s = (text or "").strip()
+    if not s or s.lower() in ("n/a", "0"):
+        return None
+    if s.startswith("@"):
+        return _num(s[1:])
+    parts = s.split()
+    if parts and not parts[0][:1].isdigit():
+        parts = parts[1:]                    # weekday
+    if len(parts) < 2:
+        return None
+    try:
+        naive = datetime.strptime(f"{parts[0]} {parts[1]}",
+                                  "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+    zone = parts[2].upper() if len(parts) > 2 else ""
+    if zone in ("UTC", "GMT", "Z"):
+        return naive.replace(tzinfo=timezone.utc).timestamp()
+    try:
+        return float(time.mktime(naive.timetuple()))
+    except (OverflowError, ValueError):
+        return None
+
+
+def _unit_active_since(service: str, runner, now: float) -> float | None:
+    """cold attack D-1 (2026-09-21): when the unit last became active, from
+    systemd — evidence of the last (re)start that survives a full disk.
+    None when systemd cannot say (empty/"n/a"/unparseable) or the stamp
+    lies in the future beyond the clock-skew tolerance."""
+    try:
+        proc = runner(["systemctl", "--user", "show", "-p",
+                       "ActiveEnterTimestamp", "--value", service],
+                      capture_output=True, text=True, timeout=30)
+        stamp = _parse_systemd_stamp(
+            proc.stdout if proc.returncode == 0 else "")
+    except Exception:
+        return None
+    if stamp is None or stamp > now + DEFAULT_CLOCK_SKEW_S:
+        return None
+    return stamp
+
+
+def _webhook_url() -> str:
+    """cold attack D-1 (2026-09-21): the URL the Discord pusher posts to,
+    read the way discordbot.run_pusher reads it (config `discord.webhook_url`,
+    config.py DEFAULTS; config.load() honours the same config.yaml the
+    pulse timer runs with). Empty when unset or the config cannot load."""
+    try:
+        from . import config
+        return str(config.load().discord.webhook_url or "").strip()
+    except Exception:
+        return ""
+
+
+def _post_webhook(url: str, payload: dict) -> bool:
+    """cold attack D-1 (2026-09-21): one direct POST (stdlib only, 5 s
+    ceiling). Never raises — the caller is the watchdog's alert path."""
+    try:
+        body = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            url, data=body,
+            headers={"Content-Type": "application/json",
+                     "User-Agent": "memehound-pulse/1"})
+        with urllib.request.urlopen(req, timeout=5):
+            return True
+    except Exception:
+        return False
+
+
+def _restart_stamp_path(data_dir: str) -> str:
+    """cold attack D-1 (2026-09-21): RESTART_STAMP_DIR/memehound-pulse-<sha1
+    of the absolute data dir, 12 hex>.json — one stamp per data dir."""
+    key = hashlib.sha1(os.path.abspath(data_dir).encode("utf-8")).hexdigest()
+    return os.path.join(RESTART_STAMP_DIR,
+                        f"{RESTART_STAMP_PREFIX}{key[:12]}.json")
+
+
+def _read_restart_stamp(data_dir: str) -> float | None:
+    """cold attack D-1 (2026-09-21): the tmpfs stamp's last_restart_at, or
+    None when missing, unreadable, or written for another data dir."""
+    try:
+        with open(_restart_stamp_path(data_dir), encoding="utf-8") as fh:
+            doc = json.load(fh)
+        if (not isinstance(doc, dict)
+                or doc.get("data_dir") != os.path.abspath(data_dir)):
+            return None
+        return _num(doc.get("last_restart_at"))
+    except (OSError, ValueError):
+        return None
+
+
+def _write_restart_stamp(data_dir: str, now: float) -> None:
+    """cold attack D-1 (2026-09-21): best-effort (never raises) tmpfs stamp
+    of this restart attempt; stamps older than RESTART_STAMP_MAX_AGE_S in
+    the same directory are pruned so test runs do not litter."""
+    path = _restart_stamp_path(data_dir)
+    tmp = f"{path}.tmp-{os.getpid()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"last_restart_at": now,
+                       "data_dir": os.path.abspath(data_dir)}, fh)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return
+    try:
+        cutoff = time.time() - RESTART_STAMP_MAX_AGE_S
+        for other in glob.glob(os.path.join(
+                RESTART_STAMP_DIR, f"{RESTART_STAMP_PREFIX}*.json")):
+            if other != path and os.stat(other).st_mtime < cutoff:
+                os.unlink(other)
+    except OSError:
+        pass
 
 
 def _service_active(service: str, runner) -> bool:
@@ -875,7 +1058,7 @@ def preview_health(data_dir: str, *, now: float | None = None,
 def _trading_dead(data_dir: str, now: float, state: dict, *,
                   dead_s: float, sources_wanted, skew_s: float,
                   market_hosts=DEFAULT_TRADING_DEAD_MARKET_HOSTS) -> tuple[
-                      bool, str]:
+                      bool | None, str]:
     """HARD probe (2026-09-21, audit record A): the daemon loop is alive
     (radar/state fresh, unit active) but the MARKET has not answered for
     dead_s. That was the nine-day signature: 100 phantom connections in
@@ -896,10 +1079,17 @@ def _trading_dead(data_dir: str, now: float, state: dict, *,
     unreadable, stale or future-dated evidence CARRIES the previous
     verdict (Cat-1 round 3, 1E) — it never reads as healthy, and a dead
     verdict is only cleared by a valid, fresh snapshot with a recent
-    market success. Returns (dead, detail)."""
+    market success. Returns (dead, detail); dead is None for
+    `evidence-unavailable` (cold attack D-2, below)."""
     prev = state.get(TRADING_DEAD_KEY)
     prev = prev if isinstance(prev, dict) else None
     prev_dead = bool(prev and prev.get("dead"))
+    # cold attack D-2 (2026-09-21): an EMPTY state is verdict memory LOST
+    # (pulse-state.json missing or corrupt), not "nothing was ever dead"
+    # — a state file from a prior run that simply holds no verdict is
+    # memory that says nothing was dead, and stays silent (pinned by
+    # tests/test_pulse_trading_dead.py).
+    memory_lost = not state
 
     def carry(why: str) -> tuple[bool, str]:
         if not prev_dead:
@@ -915,6 +1105,18 @@ def _trading_dead(data_dir: str, now: float, state: dict, *,
 
     doc, status = _read_json_status(os.path.join(data_dir, HEALTH_FILE))
     if doc is None:
+        if status == "unreadable" and memory_lost:
+            # cold attack D-2 (2026-09-21): memory lost AND the evidence
+            # unreadable = there is nothing to carry and nothing to judge;
+            # the old rule read that as healthy. It is a HARD finding of
+            # its own, evidence-unavailable: ALERT-ONLY, never a restart —
+            # restarting on evidence nobody can read, with no dead verdict
+            # on record, could loop a healthy daemon every hour.
+            return None, (f"{HEALTH_FILE} is present but unreadable (torn "
+                          f"write or corrupt file) and {STATE_FILE} holds no "
+                          "verdict memory (missing or corrupt) — the trading "
+                          "verdict cannot be carried or judged; nothing reads "
+                          "as healthy until a valid snapshot lands")
         return carry(f"{HEALTH_FILE} {status}")
     generated = _num(doc.get("generated_at"))
     if generated is None:
@@ -1029,7 +1231,11 @@ def run_check(data_dir: str, *,
     "health"}.
 
     action: "none" | "restart" | "restart-failed" | "restart-capped"
-            | "alert-only" (soft) | "soft-capped" (soft, deduped).
+            | "alert-only" (soft, or the lone HARD evidence-unavailable)
+            | "soft-capped" (soft, deduped).
+    alert_fallback: None, or how the HARD row reached Discord when the
+            local append failed (cold attack D-1): "webhook" |
+            "webhook-failed" | "no-webhook-url".
     health: None unless the soft health stage is enabled (health_options
             with enabled=True); it never changes action or failures."""
     now = time.time() if now is None else now
@@ -1075,29 +1281,64 @@ def run_check(data_dir: str, *,
                    f"probe error {type(e).__name__}: {e}")
             _log(data_dir, now, f"HARD trading-dead probe error: "
                                 f"{type(e).__name__}: {e}")
-        if dead:
+        if dead is None:
+            # cold attack D-2 (2026-09-21): HARD, alert-only (see the probe)
+            failures.append("evidence-unavailable")
+            detail["evidence-unavailable"] = why
+        elif dead:
             failures.append("trading-dead")
             detail["trading-dead"] = why
 
     result = {"failures": failures, "soft_failures": [], "action": "none",
-              "alerted": False, "health": None}
+              "alerted": False, "alert_fallback": None, "health": None}
     state["last_run_at"] = now
 
     if failures:
+        restartable = [f for f in failures if f != "evidence-unavailable"]
         last_restart = float(state.get("last_restart_at") or 0)
-        capped = (now - last_restart) < restart_cap_s
-        if capped:
-            action = "restart-capped"
+        if not restartable:
+            # cold attack D-2 (2026-09-21): evidence-unavailable alone
+            # alarms and restarts nothing; alongside a real HARD failure
+            # the restart below proceeds as before
+            action = "alert-only"
         else:
-            action = ("restart" if _restart(service, runner)
-                      else "restart-failed")
-            # a failed restart attempt still burns the cap slot — hammering
-            # systemctl every 5 minutes fixes nothing the alarm won't
-            state["last_restart_at"] = now
+            # cold attack D-1 (2026-09-21): the cap is the NEWEST of three
+            # evidences — the state file's last_restart_at, systemd's
+            # ActiveEnterTimestamp (asked through the same runner), and the
+            # tmpfs stamp (RESTART_STAMP_DIR). On a full or read-only data
+            # disk the state file cannot be saved, so it alone let every
+            # 5-minute tick restart the daemon; systemd's stamp and tmpfs
+            # both survive that disk. The systemd stamp counts only while
+            # the unit is active: for an inactive unit it is the start of a
+            # process that has since died, and starting it again is not
+            # hammering. Still uncovered, plainly: tmpfs unwritable AND
+            # systemd silent AND the data disk unsavable — three
+            # independent failures at once (a reboot clears tmpfs, but a
+            # reboot also restarts the daemon, and systemd then knows).
+            if "service-inactive" not in failures:
+                since = _unit_active_since(service, runner, now)
+                if since is not None:
+                    last_restart = max(last_restart, since)
+            stamp = _read_restart_stamp(data_dir)
+            if stamp is not None and stamp <= now + DEFAULT_CLOCK_SKEW_S:
+                last_restart = max(last_restart, stamp)
+            capped = (now - last_restart) < restart_cap_s
+            if capped:
+                action = "restart-capped"
+            else:
+                action = ("restart" if _restart(service, runner)
+                          else "restart-failed")
+                # a failed restart attempt still burns the cap slot —
+                # hammering systemctl every 5 minutes fixes nothing the
+                # alarm won't
+                state["last_restart_at"] = now
+                _write_restart_stamp(data_dir, now)      # cold attack D-1
         result["action"] = action
-        result["alerted"] = _alert(data_dir, {
-            "kind": "pulse", "status": "hard", "at": now,
-            "failures": failures, "detail": detail, "action": action})
+        # cold attack D-1 (2026-09-21): append, or POST the webhook directly
+        result["alerted"], result["alert_fallback"] = _alert_hard(
+            data_dir, now, {
+                "kind": "pulse", "status": "hard", "at": now,
+                "failures": failures, "detail": detail, "action": action})
         for name in failures:
             _log(data_dir, now, f"HARD {name}: {detail[name]}")
         _log(data_dir, now,
@@ -1106,6 +1347,8 @@ def run_check(data_dir: str, *,
                                 "alarm raised, operator needed",
               "restart-capped": "restart capped (last restart "
                                 f"{_iso(last_restart)}) — alarm only",
+              "alert-only": "evidence unavailable — alarm only, no restart "
+                            "on evidence nobody can read",
               }[action] + ("" if result["alerted"]
                            else " (discord append failed)"))
         _health_stage(data_dir, now, runner, state, health, result)

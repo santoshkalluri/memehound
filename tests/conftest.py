@@ -166,3 +166,15 @@ def cfg(tmp_path):
     c = config.load(str(tmp_path / "nonexistent.yaml"))
     c._d["data_dir"] = str(tmp_path / "data")
     return c
+
+
+@pytest.fixture(autouse=True)
+def _round3_process_flags_and_stamps(tmp_path, monkeypatch):
+    """Cold attack round 3 (2026-09-21): the passive App flips two
+    module flags (revalpool.READ_ONLY, gmgn_meter.READ_ONLY_PATH) and
+    pulsecheck writes its tmpfs restart stamp under RESTART_STAMP_DIR.
+    None of that may leak between tests or into /run/user."""
+    from memehound import pulsecheck, revalpool
+    monkeypatch.setattr(revalpool, "READ_ONLY", False)
+    monkeypatch.setattr(pulsecheck, "RESTART_STAMP_DIR",
+                        str(tmp_path / "run"))

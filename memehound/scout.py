@@ -471,6 +471,11 @@ class Store:
         self.sensors_path = os.path.join(data_dir, SENSORS_FILE)
         self.slow_path = os.path.join(data_dir, SLOW_FILE)
         self.history_path = os.path.join(data_dir, GRADED_HISTORY_FILE)
+        # cold attack F-1 (2026-09-21): a passive command beside the daemon
+        # holds the book read-only — save()/history() write nothing. Its
+        # snapshot of tracked/sensors/slow rolled the daemon's roster back
+        # (last writer wins; the graded merge does not cover tracked.json).
+        self.read_only = False
         self.wallets: dict[str, dict] = self._read(self.path)
         self.graded: dict[str, dict] = self._read(self.graded_path)
         self.sensors: dict[str, dict] = self._read(self.sensors_path)
@@ -517,6 +522,8 @@ class Store:
         return {}
 
     def save(self):
+        if self.read_only:             # cold attack F-1: viewer never writes
+            return
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
         # merge-on-save: the daemon and a CLI one-shot (grade/scout) each
         # hold their own copy — per-wallet newest verdict wins, so neither
@@ -646,6 +653,8 @@ class Store:
     def history(self, entry: dict) -> None:
         """Append one verdict event to the permanent history. Never raises —
         the live grading path must not depend on this file being writable."""
+        if self.read_only:             # cold attack F-1: viewer never writes
+            return
         try:
             with open(self.history_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(

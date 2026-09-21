@@ -1712,7 +1712,10 @@ class App:
                                                  "rpc-calls-today.json"),
                        extra_fallbacks=[getattr(alch, "failover_url", ""),
                                         getattr(alch, "failover_url_2", "")]
-                       if alch else None)
+                       if alch else None,
+                       # cold attack F-2 (2026-09-21): a viewer reads the
+                       # daemon's day count, never writes it back
+                       read_only=self.passive)
         self.scanner = Scanner(cfg, self.rpc, audit=self.audit)
         # hot-feed degradation visible in watch.log (08-04 hardening); the
         # launch lane's own HotFeed instance stays silent — one reporter
@@ -1749,6 +1752,16 @@ class App:
                 recent_max=int(getattr(
                     _rcfg, "wallet_seen_persist_n", 64) or 0))   # K5/P4
         self.store = scout_mod.Store(cfg.data_dir)
+        # cold attack F-1 (2026-09-21): a viewer never rewrites the
+        # daemon's book (tracked/sensors/slow/graded + history) from its
+        # own snapshot; item 11: nor the daemon's gmgn-spent.json, which
+        # is a whole-file rewrite from a per-process snapshot
+        self.store.read_only = self.passive
+        if self.passive:
+            from . import gmgn_meter, revalpool
+            gmgn_meter.READ_ONLY_PATH = gmgn_meter.STATE_PATH
+            # nor the daemon's rpc-keyring.json / per-key rung meters
+            revalpool.READ_ONLY = True
         # B1 (scout.bench_enabled): the bench rides this store's save/add
         # paths for the whole process lifetime — tier evictions land there
         # instead of vanishing, passes recorded anywhere are comebacks.
@@ -2046,6 +2059,14 @@ class App:
                 cfg.tracker, "watch_on_helius", True)),
         )
 
+        # cold attack F-1 (2026-09-21): both exports are the daemon's —
+        # the v2 bridge reads watch-tier.json as the truth of what v1
+        # streams and the GMGN collector tails gmgn-watch-wallets.txt. A
+        # passive command computes its tier in RAM (above) and publishes
+        # nothing; its own snapshot replaced the live seats. (getattr:
+        # test stand-ins build App without __init__.)
+        if getattr(self, "passive", False):
+            return result
         try:
             tmp = wt_path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
@@ -2108,6 +2129,14 @@ class App:
         nothing, trade nothing — two engines must never share one book."""
         self.passive = True
         self.trader.persist = False
+        # cold attack F-1/F-2 + item 11 (2026-09-21): the explicit path
+        # mirrors the constructor — book read-only, budget file read-only,
+        # GMGN meter never flushed
+        self.store.read_only = True
+        self.rpc.read_only = True
+        from . import gmgn_meter, revalpool
+        gmgn_meter.READ_ONLY_PATH = gmgn_meter.STATE_PATH
+        revalpool.READ_ONLY = True
         # A4(c): the daemon owns wallet-cursors.json; a passive untrack
         # (scout demotion) must never flush this process's stale snapshot
         # over it. The store is dropped, not muted: nothing left to write.
@@ -6933,12 +6962,23 @@ async def cmd_grade(app: App, path: str, via: str = "import"):
     a list, theirs or ours."""
     if daemon_pid(app.cfg.data_dir):
         app.make_passive()
+    if app.passive:
+        # cold attack F-1 (2026-09-21): grade's whole output IS the book
+        # (graded.json, graded-history.jsonl, grading-spent.json) and the
+        # daemon has no intake for a wallet list — its only polled intake,
+        # v2/ear-ungraded.txt, is the bridge's own export. A passive grade
+        # therefore wrote the daemon's files from its snapshot; now it
+        # refuses before spending a call. Exit 2 so scripts notice.
+        console.print("[red]grade needs the daemon's book: the daemon owns "
+                      "graded.json — run `grade` from the daemon host after "
+                      "stopping it, or let the daemon grade[/]")
+        return 2
     try:
         with open(path) as fh:
             rows = [ln.strip() for ln in fh]
     except OSError as e:
         console.print(f"[red]cannot read {path}: {e}[/]")
-        return
+        return 1
     wallets = [w for w in dict.fromkeys(rows) if w and not w.startswith("#")]
     gcfg = getattr(app.cfg, "grade", object())
     grade_url = getattr(gcfg, "rpc_url", "") or ""
@@ -6964,11 +7004,17 @@ async def cmd_grade(app: App, path: str, via: str = "import"):
                       f"{stats['failed']} failed; rerun safely resumes[/]")
     for g in keepers[:15]:
         console.print(f"  {g.wallet}  [dim]{scout_mod.label_for(g, 'import')}[/]")
+    return 0
 
 
 async def cmd_scout(app: App):
     if daemon_pid(app.cfg.data_dir):
         app.make_passive()
+        # cold attack F-1 (2026-09-21): the book is the daemon's; a
+        # passive scout shows its verdicts and persists none of them
+        console.print("[yellow]daemon running: scout is read-only here — "
+                      "grades are shown, not saved (the daemon owns the "
+                      "book)[/]")
     await app.scan_cycle()
     for w, action, label in await scout_mod.revalidate(
             app.cfg, app.rpc, app.store, progress=console.print,
@@ -7638,8 +7684,9 @@ def main(argv=None):
             elif args.cmd == "scout":
                 await cmd_scout(app)
             elif args.cmd == "grade":
-                await cmd_grade(app, args.file,
-                                via=getattr(args, "via", "import"))
+                # cold attack F-1: a refused passive grade exits non-zero
+                return await cmd_grade(app, args.file,
+                                       via=getattr(args, "via", "import"))
             elif args.cmd == "watch":
                 await app.watch(args.minutes)
             elif args.cmd == "report":

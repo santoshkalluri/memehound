@@ -169,26 +169,49 @@ class Tail:
     def __init__(self, path: str, state: dict):
         self.path = path
         self.state = state  # {"inode": int, "offset": int}
+        # cold attack C-1 (2026-09-21): True while the line just yielded
+        # by read_new() is one this Tail cannot vouch it has NOT read
+        # before — a reread below the persisted offset after a rewind
+        # (new inode, truncation), a rotated generation it cannot trace,
+        # or the whole file when the cursor was lost. A line past the
+        # persisted offset is a first read, whatever its age. Consumers
+        # that do not care keep iterating plain lines as before.
+        self.replay = False
 
     def read_new(self):
+        self.replay = False
         try:
             st = os.stat(self.path)
         except FileNotFoundError:
             return
+        replay_below = 0        # C-1: bytes of this file already read once
         if st.st_ino != self.state.get("inode"):
-            # rotation: v1 renames the file to .old and starts fresh. Drain
-            # the unread tail of the rotated-out file first — if the bridge
-            # was down across a rotation, that tail is otherwise lost.
-            yield from self._drain_rotated()
+            if self.state.get("inode") is None:
+                # lost (or first) cursor: nothing says how much of the
+                # file was read before, so all of it counts as a reread
+                replay_below = st.st_size
+            else:
+                # rotation: v1 renames the file to .old and starts fresh.
+                # Drain the unread tail of the rotated-out file first — if
+                # the bridge was down across a rotation, that tail is
+                # otherwise lost.
+                traced = yield from self._drain_rotated()
+                if not traced:
+                    # tracked inode gone (compaction, 3+ rotations): the
+                    # new file may hold what we already read up to offset
+                    replay_below = self.state.get("offset", 0)
             self.state["inode"] = st.st_ino
             self.state["offset"] = 0
         elif st.st_size < self.state.get("offset", 0):
+            replay_below = self.state.get("offset", 0)
             self.state["offset"] = 0          # truncated in place
         if st.st_size == self.state.get("offset", 0):
+            self.replay = False
             return
         with open(self.path, encoding="utf-8", errors="replace") as fh:
             fh.seek(self.state.get("offset", 0))
             while True:
+                start = self.state.get("offset", 0)
                 line = fh.readline()
                 if not line:
                     break
@@ -197,14 +220,19 @@ class Tail:
                 self.state["offset"] = fh.tell()
                 line = line.strip()
                 if line:
+                    self.replay = start < replay_below
                     yield line
+        self.replay = False
 
     def _drain_rotated(self):
         """Drain rotated-out generations before resetting the cursor. v1 now
         keeps two (.old.1 older, .old newer). Wherever our tracked inode is
         found, read its tail from the cursor, then every newer generation in
         full. If the tracked file is gone (3+ rotations missed), fall back to
-        the reread-from-zero doctrine — spine dedup absorbs the overlap."""
+        the reread-from-zero doctrine — spine dedup absorbs the overlap.
+        Returns True when the tracked inode was found (every line yielded
+        was a first read), False when it was not (C-1: those lines, and the
+        new file up to the old offset, are flagged as replays)."""
         tracked = self.state.get("inode")
         offset = self.state.get("offset", 0)
         old1, old = self.path + ".old.1", self.path + ".old"
@@ -215,14 +243,19 @@ class Tail:
             except OSError:
                 return None
 
+        self.replay = False
         if ino(old) == tracked:
             yield from self._read_final(old, offset)
-        elif ino(old1) == tracked:
+            return True
+        if ino(old1) == tracked:
             yield from self._read_final(old1, offset)
             yield from self._read_final(old, 0)
-        elif tracked is not None:
+            return True
+        if tracked is not None:
+            self.replay = True
             yield from self._read_final(old1, 0)
             yield from self._read_final(old, 0)
+        return False
 
     @staticmethod
     def _read_final(path, offset):
@@ -392,6 +425,7 @@ class Bridge:
         self.transports_path = os.path.join(state_dir, "transports.json")
         self.lineage = self._load_lineage()
         self.lineage_stale_skipped = 0      # C1: rows too old to count
+        self._replay = False                # C-1: row in flight is a reread
         # C1: a double count needs prior counts to exist. A bridge whose
         # lineage came back EMPTY (first-ever start, or lineage.json lost
         # along with its counters) counts every row once; one that loaded
@@ -545,7 +579,7 @@ class Bridge:
     def _on_launch(self, ev: Event) -> None:
         if ev.kind != "v1:launch":
             return
-        stale = (self._lineage_loaded
+        stale = (self._replay and self._lineage_loaded
                  and time.time() - float(ev.observed_at or 0.0)
                  > LINEAGE_KEY_KEEP_S)
         # cold attack C1 (2026-09-21): the idempotency keys live
@@ -555,6 +589,10 @@ class Bridge:
         # on disk, a row older than the key window was COUNTED when it was
         # fresh (its key has since been pruned): it is still judged on the
         # priors (a block is idempotent) but never counted again.
+        # cold attack C-1 (2026-09-21): that rule holds for REPLAYED rows
+        # only (the Tail flags them). A row past the persisted offset is a
+        # first read — after a bridge outage longer than the key window it
+        # is old, yet never counted — so its age does not skip it.
         creator = ev.payload.get("creator")
         funder = ev.payload.get("funder")
         outcome = ev.payload.get("outcome")
@@ -614,8 +652,10 @@ class Bridge:
             for line in tail.read_new():
                 ev = to_event(line)
                 if ev is not None:
+                    self._replay = tail.replay      # C-1: see _on_launch
                     self.spine.ingest(ev)
                     n += 1
+            self._replay = False
         now = time.time()
         self._dirty += n
         if now - self._last_tick > TICK_EVERY_S:
@@ -646,8 +686,13 @@ class Bridge:
         crash into silent event loss (the gap is never re-read)."""
         self.book.save(self.book_path)
         self.wallets.save(self.walletbook_path)
-        self._save_cursors()
+        # cold attack C-2 (2026-09-21): lineage BEFORE the cursor. A kill
+        # between the two then leaves the cursor behind lineage, and the
+        # rows it re-reads are absorbed by the (mint, outcome) keys; the
+        # old order left the cursor past rows whose counts lived only in
+        # RAM. Both writes are tmp + os.replace, so neither can be torn.
         self.snapshot_light()
+        self._save_cursors()
         self._dirty = 0
 
     def snapshot_light(self) -> None:

@@ -50,6 +50,14 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATE_PATH = (os.environ.get("MEMEHOUND_GMGN_METER_PATH")
               or os.path.join(_ROOT, "data", "gmgn-spent.json"))
 
+# cold attack F-2 shape (2026-09-21, item 11): this meter loads the file
+# once and then rewrites the WHOLE file from its own snapshot at every
+# flush — no lock, no merge (walletminer got its own file for that reason).
+# A passive command beside the daemon (`run.py check`) therefore rolled the
+# daemon's count back. The App marks the file it must never write here;
+# compared by PATH, so a mark left for another file never silences this one.
+READ_ONLY_PATH: str | None = None
+
 FLUSH_MIN_INTERVAL_S = 20.0
 MAX_CMD_KEYS = 200
 OUTCOMES = ("ok", "failed", "rate_limited", "timeout", "error")
@@ -151,6 +159,8 @@ def _maybe_flush(force: bool = False) -> None:
     global _last_flush, _dirty
     if _state is None or not _dirty:
         return
+    if READ_ONLY_PATH and READ_ONLY_PATH == STATE_PATH:
+        return          # passive process: count in RAM, never write (item 11)
     now = time.monotonic()
     if not force and (now - _last_flush) < FLUSH_MIN_INTERVAL_S:
         return

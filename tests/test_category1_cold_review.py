@@ -518,7 +518,10 @@ def test_k5_recent_window_is_bounded_and_survives_note(tmp_path):
                               flush_every_s=0.0, recent_max=4)
     for i in range(10):
         store.note_seen(WALLET, f"S{i}")
-    assert store.restore(WALLET)["recent"] == ["S6", "S7", "S8", "S9"]
+    # cold attack A-1 (2026-09-21): between two cursor commits EVERY
+    # processed signature is kept (a restart must not re-emit any of
+    # them); the bound applies once the cursor moves past them
+    assert store.restore(WALLET)["recent"] == [f"S{i}" for i in range(10)]
     store.note(WALLET, "S9", generation=1)
     assert store.restore(WALLET)["recent"] == ["S6", "S7", "S8", "S9"]
     again = WalletCursorStore(str(tmp_path / "c.json"))

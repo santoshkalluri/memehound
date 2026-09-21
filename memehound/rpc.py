@@ -31,8 +31,15 @@ class Rpc:
     def __init__(self, url: str, fallback_url: str | None = None,
                  day_call_budget: int = 0, say=None,
                  persist_path: str | None = None,
-                 extra_fallbacks: list[str] | None = None):
+                 extra_fallbacks: list[str] | None = None,
+                 read_only: bool = False):
         self.persist_path = persist_path   # day-calls survive restarts
+        # cold attack F-2 (2026-09-21): a passive command beside the daemon
+        # LOADS the day count from persist_path (so it respects the budget
+        # it can see) but never writes it back — its 200-call-boundary
+        # rewrite carried a stale snapshot over the daemon's count and a
+        # restart refunded the difference.
+        self.read_only = bool(read_only)
         self.url = url
         # a keyed provider at its monthly cap answers EVERY call with
         # -32429 until reset — the public node is starved but alive
@@ -98,6 +105,8 @@ class Rpc:
             return 0
 
     def _persist_calls(self):
+        if self.read_only or not self.persist_path:   # cold attack F-2
+            return
         try:
             import json
             import os
@@ -133,7 +142,8 @@ class Rpc:
             self._day_calls = self._load_calls(d)   # restart-survivor
         before = self._day_calls
         self._day_calls += n
-        if self.persist_path and before // 200 != self._day_calls // 200:
+        if (self.persist_path and not self.read_only          # F-2
+                and before // 200 != self._day_calls // 200):
             self._persist_calls()
         if self._day_calls > self.day_call_budget and self.fallback_url:
             if self._day_calls - n <= self.day_call_budget:   # first crossing
