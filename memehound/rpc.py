@@ -6,6 +6,9 @@ aggregator without decoding a single program instruction.
 """
 from __future__ import annotations
 
+import sys
+from collections import OrderedDict
+
 from .http import HTTP
 from .models import SOL_MINT, USDC_MINT, USDT_MINT
 
@@ -16,6 +19,31 @@ STABLES = {USDC_MINT, USDT_MINT}
 PUBLIC_RPC = "https://api.mainnet-beta.solana.com"
 TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
 TOKEN_2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+
+# Solana transaction version the client can read (2026-09-21): mainnet
+# ships version-1 transactions now, and a getTransaction asked with
+# ``maxSupportedTransactionVersion: 0`` answers JSON-RPC -32015 for every
+# one of them ("Transaction version (1) is not supported by the
+# requesting client"). The tracker read that as a plain fetch miss for
+# days and released the trades as irrecoverable. Every getTransaction /
+# getTransactionsForAddress call site asks for THIS value. Bump it when
+# Solana ships version 2 and the provider starts answering -32015 again
+# (the Rpc says so once per process; the tracker files the miss as
+# ``unsupported-tx-version`` and keeps the fetch owed).
+MAX_TX_VERSION = 1
+RPC_UNSUPPORTED_TX_VERSION = -32015     # the JSON-RPC error code
+_UNSUPPORTED_SAID = False               # the loud line, once per process
+_UNSUPPORTED_SIGS_MAX = 4096            # refused signatures remembered
+
+
+def unsupported_tx_version_error(obj) -> bool:
+    """True when ``obj`` is a JSON-RPC error envelope (or a bare error)
+    for a transaction version newer than MAX_TX_VERSION."""
+    if not isinstance(obj, dict):
+        return False
+    err = obj.get("error", obj)
+    return (isinstance(err, dict)
+            and err.get("code") == RPC_UNSUPPORTED_TX_VERSION)
 
 
 def _rpc_uint(value) -> int | None:
@@ -65,6 +93,41 @@ class Rpc:
         self.say = say or (lambda *_: None)
         self._day = None
         self._day_calls = 0
+        # -32015 (transaction version newer than MAX_TX_VERSION): a typed
+        # miss. call() answers None like any error, but remembers WHICH
+        # signature was refused so the tracker can file it as a client
+        # bug (never counted toward its release cap) — see
+        # unsupported_tx_version(). Bounded, oldest forgotten.
+        self._unsupported_sigs: OrderedDict[str, None] = OrderedDict()
+        self.unsupported_tx_version_total = 0
+
+    def _note_unsupported(self, params, err: dict) -> None:
+        """A -32015 answer for ``params`` (getTransaction-style: the
+        signature first). Loud once per process; counted always."""
+        global _UNSUPPORTED_SAID
+        self.unsupported_tx_version_total += 1
+        sig = params[0] if isinstance(params, list) and params else None
+        if isinstance(sig, str) and sig:
+            self._unsupported_sigs[sig] = None
+            self._unsupported_sigs.move_to_end(sig)
+            while len(self._unsupported_sigs) > _UNSUPPORTED_SIGS_MAX:
+                self._unsupported_sigs.popitem(last=False)
+        if not _UNSUPPORTED_SAID:
+            _UNSUPPORTED_SAID = True
+            line = (f"⚠ rpc -32015: the provider refuses a transaction "
+                    f"version newer than this client's "
+                    f"maxSupportedTransactionVersion={MAX_TX_VERSION} — "
+                    f"every such fetch is a typed miss (unsupported-tx-"
+                    f"version), kept owed, never released; bump "
+                    f"memehound.rpc.MAX_TX_VERSION and restart. Provider "
+                    f"said: {str(err.get('message', ''))[:160]}")
+            print(line, file=sys.stderr, flush=True)
+            self.say(line)
+
+    def unsupported_tx_version(self, sig: str) -> bool:
+        """Did the provider refuse ``sig`` with -32015 (a version this
+        client cannot read)? The tracker asks after a None fetch."""
+        return sig in self._unsupported_sigs
 
     def _maybe_restore_ladder(self):
         """New UTC day: put demoted rungs back on probation."""
@@ -183,6 +246,11 @@ class Rpc:
             if err is None:
                 self._method_down.pop(method, None)
                 return res.get("result")
+            if err.get("code") == RPC_UNSUPPORTED_TX_VERSION:
+                # a version this client cannot read: not a quota, not a
+                # transient — no retry, no bench, a typed miss
+                self._note_unsupported(params, err)
+                return None
             if err.get("code") in (429, -32429):
                 capped = "max usage" in str(err.get("message", "")).lower()
                 if capped and url == self.url and self.fallback_url:
@@ -284,6 +352,9 @@ class Rpc:
                         self._method_down.pop(method, None)
                         vals[local_i] = item.get("result")
                         continue
+                    if err.get("code") == RPC_UNSUPPORTED_TX_VERSION:
+                        self._note_unsupported(chunk[local_i], err)
+                        continue                # typed miss, stays None
                     if err.get("code") in (429, -32429):
                         capped = capped or "max usage" in str(
                             err.get("message", "")).lower()
@@ -410,7 +481,7 @@ class Rpc:
     async def transaction(self, sig: str):
         return await self.call("getTransaction", [sig, {
             "encoding": "jsonParsed",
-            "maxSupportedTransactionVersion": 0,
+            "maxSupportedTransactionVersion": MAX_TX_VERSION,
             "commitment": "confirmed",
         }])
 
@@ -422,7 +493,7 @@ class Rpc:
         callers fall back to the classic walk."""
         opts: dict = {"limit": limit, "transactionDetails": "full",
                       "encoding": "jsonParsed",
-                      "maxSupportedTransactionVersion": 0,
+                      "maxSupportedTransactionVersion": MAX_TX_VERSION,
                       "commitment": "confirmed"}
         if pagination_token:
             opts["paginationToken"] = pagination_token
@@ -433,7 +504,7 @@ class Rpc:
 
     async def transactions(self, sigs: list[str], chunk_size: int = 20) -> list:
         params = [[sig, {"encoding": "jsonParsed",
-                         "maxSupportedTransactionVersion": 0,
+                         "maxSupportedTransactionVersion": MAX_TX_VERSION,
                          "commitment": "confirmed"}] for sig in sigs]
         return await self.batch_call("getTransaction", params, chunk_size)
 

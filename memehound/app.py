@@ -7595,6 +7595,17 @@ def build_parser() -> argparse.ArgumentParser:
                    help="with --loop, wait one interval before first check")
     p.add_argument("--no-changelog", action="store_true",
                    help="report only; do not append no-trade windows")
+    p = sub.add_parser(
+        "replay-irrecoverable",
+        help="re-queue signatures the tracker released as irrecoverable "
+             "(ingest/irrecoverable-sig, transaction-fetch-miss-cap) into "
+             "the durable owed rows of data/wallet-cursors.json so the next "
+             "daemon start fetches them; refuses while the daemon runs")
+    p.add_argument("--since", default="24h",
+                   help="look-back over the events db: 24h, 90m, 2d, or "
+                        "seconds (default 24h)")
+    p.add_argument("--dry-run", action="store_true",
+                   help="list the releases, write nothing")
     p = sub.add_parser("pulse", help="mission control: ghost A/B, wave radar, "
                                      "governors, experiments (passive)")
     p.add_argument("--once", action="store_true",
@@ -7776,6 +7787,14 @@ def main(argv=None):
                                    once=bool(getattr(args, "once", False))))
     if args.cmd == "wallet-control":
         raise SystemExit(asyncio.run(cmd_wallet_control(args)))
+    if args.cmd == "replay-irrecoverable":
+        # one-shot repair (2026-09-21, transaction version 1): reads the
+        # events db read-only; writes wallet-cursors.json only with the
+        # daemon stopped. No App, no lock, no store of its own.
+        from . import replay_irrecoverable
+        raise SystemExit(replay_irrecoverable.main(
+            config.load(args.config), since=args.since,
+            dry_run=bool(args.dry_run)))
 
     if args.cmd in ("wallet-add", "wallet-remove", "wallet-list"):
         from . import manual_wallets

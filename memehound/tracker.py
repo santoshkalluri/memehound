@@ -16,7 +16,7 @@ from collections import OrderedDict, deque
 from . import sources as S
 from .audit import NullAudit
 from .models import WalletEvent
-from .rpc import Rpc, parse_swaps
+from .rpc import MAX_TX_VERSION, Rpc, parse_swaps, unsupported_tx_version_error
 
 FEED_MAX = 200
 SEEN_MAX = 800
@@ -577,6 +577,22 @@ class Tracker:
                               "sig": sig},
                 )
 
+    @staticmethod
+    def _unsupported_version(rpc, sig: str, tx) -> bool:
+        """Was this fetch refused with -32015 (transaction version newer
+        than MAX_TX_VERSION)? Two shapes: the real Rpc answers None and
+        remembers the refused signature (unsupported_tx_version); a
+        provider-shaped stub may hand the error envelope back itself."""
+        if unsupported_tx_version_error(tx):
+            return True
+        if tx is not None:
+            return False
+        ask = getattr(rpc, "unsupported_tx_version", None)
+        try:
+            return bool(ask(sig)) if callable(ask) else False
+        except Exception:
+            return False
+
     def _retry_fetch(self, wallet: str, sig: str, *,
                      count_miss: bool = True) -> None:
         key = (wallet, sig)
@@ -953,7 +969,8 @@ class Tracker:
         try:
             try:
                 tx = await rpc.transaction(sig)
-                if tx is None:                     # confirmed-commitment lag
+                if (tx is None                     # confirmed-commitment lag
+                        and not self._unsupported_version(rpc, sig, tx)):
                     await asyncio.sleep(1.2)
                     tx = await rpc.transaction(sig)
             except Exception as exc:
@@ -972,6 +989,24 @@ class Tracker:
             if not self._membership_current(wallet, generation):
                 self.seen.pop((wallet, sig), None)
                 self._fetch_finished(wallet, sig)
+                return []
+            if self._unsupported_version(rpc, sig, tx):
+                # 2026-09-21: JSON-RPC -32015 — the chain moved to a
+                # transaction version this client does not ask for. A
+                # client bug, not chain truth: its own reason, never a
+                # miss toward the release cap, never irrecoverable; the
+                # fetch stays owed (durably) for the fixed client. The
+                # key is not benched either — it answered honestly.
+                self.seen.pop((wallet, sig), None)
+                self._retry_fetch(wallet, sig, count_miss=False)
+                self.audit.write(
+                    "ingest", "miss",
+                    wallet=wallet,
+                    decision="retry-later",
+                    reason="unsupported-tx-version",
+                    evidence={"sig": sig, "code": -32015,
+                              "max_supported": MAX_TX_VERSION},
+                )
                 return []
             if rung is not None:
                 rung.note_result(tx is not None)   # dead keys get benched
