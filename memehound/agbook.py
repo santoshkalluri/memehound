@@ -174,9 +174,15 @@ class Tail:
         self.on_shrink = on_shrink
         self._fp = None            # fingerprint of the bytes just before offset
 
-    def _window(self, offset: int) -> bytes:
-        """The up-to-_FP_WINDOW bytes immediately BEFORE `offset`. Empty when
-        offset == 0 or on any read error (treated as 'no fingerprint')."""
+    def _window(self, offset: int) -> bytes | None:
+        """The up-to-_FP_WINDOW bytes immediately BEFORE `offset`. Empty
+        when offset == 0. None when the bytes could not be read (EMFILE,
+        EIO, a permission blip): UNKNOWN, which is not the same as
+        "different" — audit 2026-09-21 finding 1B: one failed open used
+        to look like a rewrite, and the nominator (clamp) then jumped to
+        EOF and checkpointed the skip while the grader (reset) replayed
+        the whole file. Every caller treats None as "keep the old
+        fingerprint, do not move the offset, ask again next poll"."""
         if offset <= 0:
             return b""
         start = max(0, offset - self._FP_WINDOW)
@@ -185,7 +191,7 @@ class Tail:
                 f.seek(start)
                 return f.read(offset - start)
         except OSError:
-            return b""
+            return None
 
     def arm_to_eof(self) -> None:
         """Jump to the current EOF and seed the fingerprint (AgNominator's
@@ -196,6 +202,7 @@ class Tail:
             return
         self.offset = st.st_size
         self.inode = st.st_ino
+        # None (unreadable) = no fingerprint yet; the next poll seeds it
         self._fp = self._window(self.offset)
 
     def read(self):
@@ -212,28 +219,46 @@ class Tail:
                 self.offset = min(self.offset, st.st_size)
             else:
                 self.offset = 0
-        elif (self._fp is not None and self.offset > 0
-              and self._window(self.offset) != self._fp):
-            # (3) size did NOT drop below offset, but the content just before
-            # our offset changed underneath us = truncate-then-regrow-past.
-            if self.on_shrink == "clamp":
-                # nominator: jump to EOF, do NOT replay (flood-averse). A
-                # min(offset, size) clamp is meaningless here — offset <= size,
-                # so it would leave the stale offset unchanged.
-                self.offset = st.st_size
-            else:
-                # DEFAULT: replay from 0 (loss-averse); dedupe handles the
-                # re-read. Seeking forward from a stale offset would skip the
-                # records now sitting before it.
-                self.offset = 0
+        elif self._fp is not None and self.offset > 0:
+            before = self._window(self.offset)
+            if before is None:
+                # the bytes before the offset could not be read this poll:
+                # unknown is not a rewrite. Keep the offset and the old
+                # fingerprint; the next poll judges again (1B, 2026-09-21).
+                return
+            if before != self._fp:
+                # (3) size did NOT drop below offset, but the content just
+                # before our offset changed underneath us =
+                # truncate-then-regrow-past.
+                if self.on_shrink == "clamp":
+                    # nominator: jump to EOF, do NOT replay (flood-averse).
+                    # A min(offset, size) clamp is meaningless here —
+                    # offset <= size, so it would leave the stale offset
+                    # unchanged.
+                    self.offset = st.st_size
+                else:
+                    # DEFAULT: replay from 0 (loss-averse); dedupe handles
+                    # the re-read. Seeking forward from a stale offset
+                    # would skip the records now sitting before it.
+                    self.offset = 0
         self.inode = st.st_ino
         # rolling anchor: the last _FP_WINDOW bytes at/behind the live offset.
         # Maintained INSIDE the loop so it stays correct even when a caller
         # breaks early (AgNominator caps at NOMINATE_MAX_PER_SCAN) — otherwise a
         # stale fingerprint would fake a rewrite on the next poll.
         window = self._window(self.offset)
+        if window is None:
+            # anchor unreadable: nothing was consumed, so the old
+            # fingerprint still describes the bytes before the offset.
+            # Keep it (an empty anchor here made the NEXT healthy poll
+            # read real bytes != b"" and clamp: 1B placement v2).
+            return
         self._fp = window
-        with open(self.path, "r", encoding="utf-8", errors="replace") as f:
+        try:
+            f = open(self.path, "r", encoding="utf-8", errors="replace")
+        except OSError:
+            return              # nothing read, offset untouched: retry
+        with f:
             f.seek(self.offset)
             for line in f:
                 if not line.endswith("\n"):
@@ -282,10 +307,13 @@ class AgNominator:
         # and the inbox write replays the batch instead of losing it
         self._unacked = False
 
-    def _arm(self) -> None:
+    def _arm(self) -> bool:
         """First poll: resume the checkpointed cursor when the file is the
         one it was taken on; otherwise arm at EOF (history is never
-        replayed)."""
+        replayed). False when the fingerprint could not be READ this
+        poll (1B, 2026-09-21): unknown is not "different", so the
+        checkpoint is neither resumed nor abandoned — the next poll
+        tries again."""
         try:
             with open(self.state_path, encoding="utf-8") as fh:
                 saved = json.load(fh)
@@ -293,20 +321,26 @@ class AgNominator:
             offset = int(saved["offset"])
             fp = bytes.fromhex(str(saved["fp"]))
             if (int(saved["inode"]) == st.st_ino
-                    and 0 <= offset <= st.st_size
-                    and self.tail._window(offset) == fp):
-                self.tail.offset = offset
-                self.tail.inode = st.st_ino
-                self.tail._fp = fp
-                return
+                    and 0 <= offset <= st.st_size):
+                window = self.tail._window(offset)
+                if window is None:
+                    return False
+                if window == fp:
+                    self.tail.offset = offset
+                    self.tail.inode = st.st_ino
+                    self.tail._fp = fp
+                    return True
         except (OSError, ValueError, KeyError, TypeError):
             pass
         self.tail.arm_to_eof()
+        return True
 
     def _checkpoint(self) -> None:
         """Durable read cursor, written only when it moved (atomic)."""
         if self.tail.inode is None:
             return
+        if self.tail._fp is None and self.tail.offset > 0:
+            return          # fingerprint unknown this poll: not a checkpoint
         cur = (self.tail.inode, self.tail.offset, self.tail._fp or b"")
         if cur == self._checkpointed:
             return
@@ -324,8 +358,10 @@ class AgNominator:
         try:
             if not self._armed:
                 # resume the checkpoint or skip everything already on disk;
-                # either way the rewrite fingerprint is seeded
-                self._arm()
+                # either way the rewrite fingerprint is seeded. An
+                # unreadable fingerprint arms nothing: retry next scan.
+                if not self._arm():
+                    return []
                 self._armed = True
             now = time.time()
             out: list[str] = []

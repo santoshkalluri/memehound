@@ -1424,7 +1424,12 @@ CAT1_DB_FILE = "memehound.db"
 CAT1_DECISIONS_FILES = ("decisions.jsonl", "decisions.jsonl.old",
                         "decisions.jsonl.old.1")
 CAT1_TAIL_BYTES = 64 * 1024 * 1024     # ledger / alerts bounded reads
-CAT1_RANK = {"CLEAN": 0, "WATCH": 1, "LEAK": 2}
+# EVIDENCE-MISSING ranks ABOVE LEAK (audit 2026-09-21 finding 1E): the
+# owner's rule is that missing evidence never reads CLEAN, and the overall
+# word must never hide that the counts could not be read.
+CAT1_RANK = {"CLEAN": 0, "WATCH": 1, "LEAK": 2, "EVIDENCE-MISSING": 3}
+# the audit source must hold at least this share of the window (20 of 24 h)
+CAT1_MIN_COVERAGE = 20.0 / 24.0
 _CAT1_BLOCK_CLASSES = (
     ("creator-rugged", re.compile(r"^creator-rugged-\d+x$")),
     ("creator-dead-launches", re.compile(r"^creator-\d+-dead-launches$")),
@@ -1484,14 +1489,31 @@ def _read_jsonl_tail(path: str, max_bytes: int = CAT1_TAIL_BYTES) -> list:
 
 
 def _cat1_audit_rows(data_dir: str, since: float, now: float,
-                     stages: tuple) -> tuple[list, str]:
+                     stages: tuple, window_s: float = CAT1_WINDOW_S,
+                     ) -> tuple[list, str, dict]:
     """Audit rows (t, stage, action, decision, reason, wallet) for the
     window. Source 1: the events table in memehound.db (indexed on
     (stage, t); holds the whole day; opened read-only, short timeout).
     Source 2: the decisions.jsonl generations (the file rotates every ~40
     min at production rate, so the fallback says how much of the window
-    it covers). Returns (rows, source description)."""
+    it covers). Returns (rows, source description, evidence) where
+    evidence = {"ok", "covered_h", "reason", "db"}.
+
+    Audit 2026-09-21 finding 1E: zero rows used to mean CLEAN. Evidence
+    is NOT ok — and every area that counts rows says EVIDENCE-MISSING —
+    when no source could be read, when what was read covers less than
+    CAT1_MIN_COVERAGE of the window (the jsonl generations rotate away
+    inside ~3 h; a fresh db holds only what it was given), or when the db
+    is readable but holds no ingest row at all across the window (the
+    bot writes poll-health rows every few seconds while it runs, so an
+    empty day means the events writer was dead — the 08-17 disk-full
+    shape — or the daemon was down; neither is a clean day). ``reason``
+    names the source that failed and the hours covered."""
+    window_h = window_s / 3600.0
+    need_h = window_h * CAT1_MIN_COVERAGE
     db_path = os.path.join(data_dir, CAT1_DB_FILE)
+    db_note = f"{CAT1_DB_FILE} missing"
+    db_state = "missing"
     if os.path.exists(db_path):
         try:
             con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True,
@@ -1506,11 +1528,35 @@ def _cat1_audit_rows(data_dir: str, since: float, now: float,
                 rows = [dict(zip(("t", "stage", "action", "decision",
                                   "reason", "wallet"), r))
                         for r in cur.fetchall()]
+                oldest_row = con.execute(
+                    "select min(t) from events where stage = 'ingest'"
+                ).fetchone()
             finally:
                 con.close()
-            return rows, f"{CAT1_DB_FILE} events table"
-        except (sqlite3.Error, OSError, ValueError):
-            pass
+            if any(r.get("stage") == "ingest" for r in rows):
+                oldest = _num(oldest_row[0] if oldest_row else None)
+                covered = (min(window_h, max(0.0, now - oldest) / 3600.0)
+                           if oldest is not None else window_h)
+                src = f"{CAT1_DB_FILE} events table"
+                if covered < need_h:
+                    return rows, src, {
+                        "ok": False, "covered_h": round(covered, 1),
+                        "db": "short",
+                        "reason": (f"{src} covers {covered:.1f}h of "
+                                   f"{window_h:.0f}h (need {need_h:.0f}h)")}
+                return rows, src, {"ok": True,
+                                   "covered_h": round(covered, 1),
+                                   "db": "ok", "reason": None}
+            # readable, but not one ingest row in the window: the events
+            # writer was dead (or the daemon down). Fall through to the
+            # jsonl generations so the counts still come from what
+            # exists; the verdict stays EVIDENCE-MISSING either way.
+            db_state = "empty"
+            db_note = (f"{CAT1_DB_FILE} events table holds no ingest row "
+                       f"in the window (events writer dead)")
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            db_state = "unreadable"
+            db_note = f"{CAT1_DB_FILE} unreadable ({exc})"
     rows, oldest, seen = [], None, []
     for name in CAT1_DECISIONS_FILES:
         path = os.path.join(data_dir, name)
@@ -1528,11 +1574,21 @@ def _cat1_audit_rows(data_dir: str, since: float, now: float,
             if since < t <= now and row.get("stage") in stages:
                 rows.append(row)
     if not seen:
-        return [], "no audit source (memehound.db and decisions.jsonl missing)"
-    covered = (min(CAT1_WINDOW_S, now - oldest) / 3600.0
+        reason = f"{db_note}; decisions.jsonl missing"
+        return [], (f"no audit source ({CAT1_DB_FILE} and decisions.jsonl "
+                    "missing)"), {"ok": False, "covered_h": 0.0,
+                                  "db": db_state, "reason": reason}
+    covered = (min(window_h, max(0.0, now - oldest) / 3600.0)
                if oldest is not None else 0.0)
-    return rows, (f"{'+'.join(seen)} (covers {covered:.1f}h of "
-                  f"{CAT1_WINDOW_S / 3600:.0f}h)")
+    src = (f"{'+'.join(seen)} (covers {covered:.1f}h of "
+           f"{window_h:.0f}h)")
+    ok = covered >= need_h and db_state != "empty"
+    reason = None
+    if not ok:
+        reason = (f"{db_note}; {'+'.join(seen)} covers {covered:.1f}h of "
+                  f"{window_h:.0f}h (need {need_h:.0f}h)")
+    return rows, src, {"ok": ok, "covered_h": round(covered, 1),
+                       "db": db_state, "reason": reason}
 
 
 def _cat1_wallets(rows: list, key) -> list:
@@ -1546,7 +1602,24 @@ def _cat1_wallets(rows: list, key) -> list:
                                  key=lambda kv: (-kv[1], kv[0]))[:3]]
 
 
-def _cat1_wallet_area(rows: list, src: str) -> dict:
+def _evidence_verdict(verdict: str, evidence: dict | None) -> str:
+    """The counting areas' rule (1E): when the rows could not be read,
+    or cover too little of the window, the word is EVIDENCE-MISSING —
+    never CLEAN, and ranked above LEAK so it is never hidden."""
+    if evidence is not None and not evidence.get("ok", True):
+        return "EVIDENCE-MISSING"
+    return verdict
+
+
+def _evidence_block(evidence: dict | None) -> dict:
+    ev = evidence or {}
+    return {"ok": bool(ev.get("ok", True)),
+            "covered_h": ev.get("covered_h"),
+            "reason": ev.get("reason")}
+
+
+def _cat1_wallet_area(rows: list, src: str,
+                      evidence: dict | None = None) -> dict:
     ing = [r for r in rows if r.get("stage") == "ingest"]
 
     def pick(pred):
@@ -1573,8 +1646,10 @@ def _cat1_wallet_area(rows: list, src: str) -> dict:
             + len(baseline_nc))
     watch = len(strikes) + len(stale_ev) + len(proc_err)
     verdict = "LEAK" if leak else ("WATCH" if watch else "CLEAN")
+    verdict = _evidence_verdict(verdict, evidence)
     return {
         "verdict": verdict, "src": src,
+        "evidence": _evidence_block(evidence),
         "irrecoverable": len(irrecoverable),
         "stale_window": len(stale_window), "reset": len(reset),
         "owed_overflow": len(owed), "baseline_no_cursor": len(baseline_nc),
@@ -1593,15 +1668,19 @@ def _cat1_wallet_area(rows: list, src: str) -> dict:
     }
 
 
-def _cat1_dupes_area(rows: list, src: str) -> dict:
+def _cat1_dupes_area(rows: list, src: str,
+                     evidence: dict | None = None) -> dict:
     dupes = [r for r in rows if r.get("stage") == "wallet"
              and r.get("reason") == "duplicate-signature"]
-    return {"verdict": "WATCH" if dupes else "CLEAN", "src": src,
+    verdict = _evidence_verdict("WATCH" if dupes else "CLEAN", evidence)
+    return {"verdict": verdict, "src": src,
+            "evidence": _evidence_block(evidence),
             "count": len(dupes), "wallets": _cat1_wallets(dupes, None)}
 
 
 def _cat1_blocks_area(data_dir: str, rows: list, src: str,
-                      prev: dict | None, now: float) -> dict:
+                      prev: dict | None, now: float,
+                      evidence: dict | None = None) -> dict:
     gate = [r for r in rows if r.get("stage") == "trade"
             and r.get("action") == "entry_blocked_lineage"]
     gate_by: dict = {}
@@ -1644,8 +1723,12 @@ def _cat1_blocks_area(data_dir: str, rows: list, src: str,
         verdict = "WATCH"
     else:
         verdict = "CLEAN"
+    # the gate refusals are counted from the audit rows (1E): unreadable
+    # rows make this area's count unknown too, whatever the map says
+    verdict = _evidence_verdict(verdict, evidence)
     return {"verdict": verdict,
             "src": f"{src}; {blocked_path} (map, delta vs {CAT1_LATEST_FILE})",
+            "evidence": _evidence_block(evidence),
             "gate_refusals": len(gate), "gate_by_class": gate_by,
             "map_state": map_state, "map_total": map_total,
             "map_by_class": by_class, "map_delta": delta,
@@ -1775,15 +1858,18 @@ def cat1_truth(data_dir: str, *, now: float | None = None,
     now = time.time() if now is None else now
     since = now - window_s
     prev = _read_json(os.path.join(data_dir, CAT1_LATEST_FILE))
-    rows, src = _cat1_audit_rows(data_dir, since, now,
-                                 ("ingest", "wallet", "trade"))
+    rows, src, evidence = _cat1_audit_rows(
+        data_dir, since, now, ("ingest", "wallet", "trade"),
+        window_s=window_s)
     report = {
         "day": _cat1_day(now), "at": now, "window_h": window_s / 3600.0,
-        "wallet": _cat1_wallet_area(rows, src),
-        "dupes": _cat1_dupes_area(rows, src),
+        # 1E: the audit-row evidence verdict every counting area obeys
+        "evidence": {"src": src, **_evidence_block(evidence)},
+        "wallet": _cat1_wallet_area(rows, src, evidence),
+        "dupes": _cat1_dupes_area(rows, src, evidence),
         "blocks": _cat1_blocks_area(data_dir, rows, src,
                                     prev if isinstance(prev, dict) else None,
-                                    now),
+                                    now, evidence),
         "http": _cat1_http_area(data_dir, since, now),
         "trading": _cat1_trading_area(data_dir, since, now),
     }
@@ -1850,8 +1936,18 @@ def cat1_area_lines(report: dict) -> dict:
     trading = (f"opens {t['opens']} closes {t['closes']} realized "
                f"{t['realized_usd']:+.2f} USD positions "
                f"{_fmt_n(t['positions'])}")
-    return {"wallet": wallet, "dupes": dupes, "blocks": blocks,
-            "http": http, "trading": trading}
+    out = {"wallet": wallet, "dupes": dupes, "blocks": blocks,
+           "http": http, "trading": trading}
+    # 1E: an area whose rows could not be read leads with WHY (which
+    # source failed, hours covered) — the counts after it are what the
+    # readable remainder held, not the day
+    for area in ("wallet", "dupes", "blocks"):
+        block = report.get(area) or {}
+        if block.get("verdict") == "EVIDENCE-MISSING":
+            reason = ((block.get("evidence") or {}).get("reason")
+                      or "audit rows unreadable")
+            out[area] = f"evidence missing: {reason}; counts seen: {out[area]}"
+    return out
 
 
 def format_cat1_line(report: dict) -> str:

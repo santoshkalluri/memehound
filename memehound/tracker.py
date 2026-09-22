@@ -146,6 +146,11 @@ class Tracker:
         # poll (no cursor: committed "latest" without fetching the span);
         # cleared by a real cursor walk. A baseline is not replay.
         self._baseline_polled_at: dict[str, float] = {}
+        # audit 2026-09-21 finding 1D: wallet -> monotonic stamp of its
+        # last NON-baseline cursor commit. The gap sweep's fourth proof:
+        # a completed poll that moved nothing (an empty head page, the
+        # A3 head-rewalk reset) stamps polled_at but never this.
+        self._cursor_committed_at: dict[str, float] = {}
         self._poll_duration_total = 0.0
         self._poll_duration_count = 0
         self._poll_priority_burst = 0
@@ -217,6 +222,7 @@ class Tracker:
         self._wallet_generation.pop(addr, None)
         self._seen_restored.pop(addr, None)
         self._baseline_polled_at.pop(addr, None)
+        self._cursor_committed_at.pop(addr, None)
         self._fetch_retry_overflow.pop(addr, None)
         self._fetch_retry_gap.pop(addr, None)
         self._poll_gap_before.pop(addr, None)
@@ -321,6 +327,9 @@ class Tracker:
             self._baseline_polled_at[addr] = time.monotonic()
         else:
             self._baseline_polled_at.pop(addr, None)
+            # 1D (2026-09-21): the one stamp that says "the span behind
+            # this cursor was walked"; the gap sweep asks for it
+            self._cursor_committed_at[addr] = time.monotonic()
         if self.cursor_store is not None:
             self.cursor_store.note(
                 addr, sig, block_time=block_time,
@@ -442,6 +451,23 @@ class Tracker:
                     # error): positive "not replayed" evidence, 2026-09-10
                     out[wallet]["incomplete"] = incomplete
         return out
+
+    def cursor_uncommitted(self, wallets, since_mono: float) -> list[str]:
+        """Audit 2026-09-21 finding 1D: still-tracked wallets whose cursor
+        has NOT committed (non-baseline) since ``since_mono``. Two polls
+        complete without moving the cursor — an empty head page for a
+        wallet that has a cursor, and the A3 head-rewalk reset that
+        clears the backlog — and both left nothing for replay_pending()
+        to see, so the gap sweep wrote RECOVERED with 25-45 rows still
+        owed. A wallet that had nothing in the gap commits the head on
+        its first poll, so this proof is cheap; an untracked wallet owes
+        nothing. Baseline-only wallets are reported by baseline_only()
+        (the sweep marks those partial) and are not repeated here."""
+        since = float(since_mono)
+        return [wallet for wallet in wallets or ()
+                if wallet in self.wallets
+                and self._cursor_committed_at.get(wallet, -1.0) < since
+                and self._baseline_polled_at.get(wallet, -1.0) < since]
 
     def baseline_only(self, wallets, since_mono: float) -> list[str]:
         """K6: wallets whose only poll progress since ``since_mono`` was

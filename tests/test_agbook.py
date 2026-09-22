@@ -535,3 +535,133 @@ def test_nominator_restart_replay_is_age_bounded_and_rewrite_safe(tmp_path):
     third = agbook.AgNominator(p)
     assert third.mints() == []                 # fingerprint mismatch -> EOF
     assert third.tail.offset == p.stat().st_size
+
+
+# --------------------------------------------------------------------------
+# audit 2026-09-21 finding 1B: a fingerprint that could NOT be read is not
+# a fingerprint that DIFFERS. One transient open() failure (EMFILE, EIO)
+# used to be judged a rewrite: the nominator (clamp) jumped to EOF and
+# checkpointed the skip — an unread alert gone for good, restarts included —
+# and the grader Tail (reset) replayed the whole 6.8 GB file. Real Tail /
+# AgNominator; only builtins.open is faulted for chosen opens of ONE poll.
+
+class _OpenFault:
+    """Fail the listed (mode, nth) opens of `path` while active."""
+
+    def __init__(self, path, fails):
+        self.path, self.fails = str(path), set(fails)
+        self.n = {"rb": 0, "r": 0}
+        self.fired = []
+        self._real = None
+
+    def __enter__(self):
+        import builtins
+        self._real = real = builtins.open
+
+        def fake(file, mode="r", *a, **k):
+            if str(file) == self.path and mode in self.n:
+                self.n[mode] += 1
+                if (mode, self.n[mode]) in self.fails:
+                    self.fired.append((mode, self.n[mode]))
+                    raise OSError(24, "Too many open files")
+            return real(file, mode, *a, **k)
+        builtins.open = fake
+        return self
+
+    def __exit__(self, *a):
+        import builtins
+        builtins.open = self._real
+
+
+def _cursor_offset(p):
+    try:
+        return json.loads(open(str(p) + ".cursor.json").read())["offset"]
+    except OSError:
+        return None
+
+
+def _armed_nominator(tmp_path):
+    """History on disk, a nominator armed at EOF (checkpointed)."""
+    now = time.time()
+    p = tmp_path / "ag-alerts.jsonl"
+    p.write_text(json.dumps(row(key="old", mint=MINT2, t=now - 90000)) + "\n")
+    nom = agbook.AgNominator(p)
+    assert nom.mints() == [] and nom.tail.offset > 0 and nom.tail._fp
+    return now, p, nom
+
+
+@pytest.mark.parametrize("shape", ["rewrite-check", "rolling-anchor",
+                                   "all-opens"])
+def test_nominator_transient_read_fault_never_skips_an_unread_alert(
+        tmp_path, shape):
+    """Three placements of one failed open: the rewrite-check read with an
+    alert unread on disk, the rolling-anchor read on an empty poll (the
+    alert lands after), and every open of the poll. The alert must be
+    nominated on the next healthy poll and the on-disk cursor must never
+    move past it."""
+    now, p, nom = _armed_nominator(tmp_path)
+    armed_at = nom.tail.offset
+    if shape == "rolling-anchor":
+        with _OpenFault(p, {("rb", 2)}) as fault:
+            assert nom.mints() == []          # empty poll, anchor unreadable
+        assert fault.fired == [("rb", 2)]
+        assert nom.tail._fp, "the old fingerprint must be kept, not b''"
+        assert nom.tail.offset == armed_at
+        with p.open("a") as fh:
+            fh.write(json.dumps(row(key="A", mint=MINT, t=now)) + "\n")
+        got = nom.mints()                     # the NEXT poll is healthy
+    else:
+        with p.open("a") as fh:
+            fh.write(json.dumps(row(key="A", mint=MINT, t=now)) + "\n")
+        fails = ({("rb", 1)} if shape == "rewrite-check"
+                 else {("rb", 1), ("rb", 2), ("r", 1)})
+        with _OpenFault(p, fails) as fault:
+            assert nom.mints() == []          # the faulted poll: nothing
+        assert fault.fired, "the fault must have fired"
+        assert nom.tail.offset == armed_at, "offset moved on a failed read"
+        assert _cursor_offset(p) == armed_at, "skip checkpointed to disk"
+        got = nom.mints()                     # next healthy poll
+    assert got == [MINT], f"{shape}: the unread alert was skipped"
+    nom.ack()
+    assert nom.tail.offset == p.stat().st_size
+    assert _cursor_offset(p) == p.stat().st_size
+
+
+def test_grader_tail_transient_read_fault_does_not_replay_from_zero(tmp_path):
+    """The default (reset) consumer hits the same line with the opposite
+    poison: one failed fingerprint read reset the offset to 0 and re-read
+    the whole file (6.8 GB live). Unknown must keep the offset."""
+    now = time.time()
+    p = tmp_path / "ag-alerts.jsonl"
+    with p.open("w") as fh:
+        for i in range(5):
+            fh.write(json.dumps(row(key=f"old{i}", t=now - 90000)) + "\n")
+    t = Tail(p)
+    assert len(list(t.read())) == 5
+    consumed = t.offset
+    with p.open("a") as fh:
+        fh.write(json.dumps(row(key="new", mint=MINT2, t=now)) + "\n")
+    with _OpenFault(p, {("rb", 1)}) as fault:
+        faulted = list(t.read())
+    assert fault.fired == [("rb", 1)]
+    assert faulted == [], "a failed read must yield nothing"
+    assert t.offset == consumed, "offset reset: the whole file replays"
+    healthy = list(t.read())
+    assert [r["source_key"] for r in healthy] == ["new"]
+    assert t.offset == p.stat().st_size
+
+
+def test_nominator_arm_retries_when_the_checkpoint_fingerprint_is_unreadable(
+        tmp_path):
+    """A restart whose first fingerprint read fails must not abandon the
+    checkpoint for EOF (that skips the alert the checkpoint was kept
+    for); it arms nothing and tries again next scan."""
+    now, p, nom = _armed_nominator(tmp_path)
+    with p.open("a") as fh:
+        fh.write(json.dumps(row(key="A", mint=MINT, t=now)) + "\n")
+    again = agbook.AgNominator(p)             # the restart
+    with _OpenFault(p, {("rb", 1)}) as fault:
+        assert again.mints() == []
+    assert fault.fired == [("rb", 1)]
+    assert again._armed is False
+    assert again.mints() == [MINT]            # next scan: resumed, replayed

@@ -1420,6 +1420,10 @@ def test_wallet_gap_recovered_requires_drained_retry_set(cfg, tmp_path):
 
     app.tracker.wallets["W"] = "manual"
     app.tracker._wallet_polled_at["W"] = now_mono           # swept past gap
+    # audit 2026-09-21 finding 1D: a sweep that got past the gap also
+    # COMMITTED the cursor (the fourth proof); this test is about the
+    # retry proof, so the walk is modelled as done
+    app.tracker._cursor_committed_at["W"] = now_mono
     gap = app.gapstore.open_gap("wallet-ws", "primary", at=1000.0)
     app.gapstore.close_transport(gap.id, at=1060.0)
     app._wallet_gap_watch[gap.id] = {
@@ -1924,6 +1928,9 @@ def test_wallet_gap_recovered_requires_complete_cursor_replay(cfg, tmp_path):
     now_mono = time_mod.monotonic()
     app.tracker.wallets["W"] = "manual"
     app.tracker._wallet_polled_at["W"] = now_mono           # "polled" ...
+    # audit 2026-09-21 finding 1D: the cursor is modelled as committed
+    # (fourth proof) so this test keeps exercising the replay proof alone
+    app.tracker._cursor_committed_at["W"] = now_mono
     gap = app.gapstore.open_gap("wallet-ws", "primary", at=1000.0)
     app.gapstore.close_transport(gap.id, at=1060.0)
     app._wallet_gap_watch[gap.id] = {

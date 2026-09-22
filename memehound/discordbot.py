@@ -203,7 +203,8 @@ def embed_trade(row: dict, entry_price: float | None = None,
 COLOR_ALERT = 0xE67E22          # orange: insider-flow warning on a held coin
 
 
-_CAT1_COLORS = {"CLEAN": COLOR_WIN, "WATCH": COLOR_ALERT, "LEAK": COLOR_LOSS}
+_CAT1_COLORS = {"CLEAN": COLOR_WIN, "WATCH": COLOR_ALERT, "LEAK": COLOR_LOSS,
+                "EVIDENCE-MISSING": COLOR_LOSS}    # 1E: never a calm card
 
 
 def _embed_cat1_truth(report: dict) -> dict:

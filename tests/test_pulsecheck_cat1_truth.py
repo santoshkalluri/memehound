@@ -252,12 +252,17 @@ def test_torn_decisions_line_and_nul_ledger_line_are_tolerated(tmp_path):
 
 
 def test_missing_files_degrade_to_unknown_never_crash(tmp_path):
+    """Audit 2026-09-21 finding 1E: no audit source at all is UNKNOWN,
+    which is EVIDENCE-MISSING, never CLEAN (it used to read CLEAN for
+    the wallet and dupes areas)."""
     d = str(tmp_path / "empty")
     os.makedirs(d)
     rep = P.cat1_truth(d, now=NOW)
-    assert rep["overall"] in ("CLEAN", "WATCH", "LEAK")
+    assert rep["overall"] == "EVIDENCE-MISSING"
+    assert rep["wallet"]["verdict"] == "EVIDENCE-MISSING"
+    assert rep["dupes"]["verdict"] == "EVIDENCE-MISSING"
+    assert rep["blocks"]["verdict"] == "EVIDENCE-MISSING"
     assert rep["trading"]["verdict"] == "LEAK"      # ledger + state missing
-    assert rep["blocks"]["verdict"] == "WATCH"      # gate fails open unseen
     line = P.format_cat1_line(rep)
     assert "CAT-1 TRUTH" in line
 
@@ -455,3 +460,177 @@ def test_trading_watch_when_no_buys(tmp_path):
                                          ("23:59", True), ("00:05", False)])
 def test_gate_is_local_wall_clock(hm, expected):
     assert P._cat1_due(_local(DAY, hm)) is expected
+
+
+# ------------------------------------- (h) audit 2026-09-21 finding 1E
+# Missing or unreadable evidence used to print CLEAN: the areas counted
+# rows, zero rows meant CLEAN, and the source note ("covers 0.0h", "no
+# audit source") was the only place that said otherwise. The word the
+# owner reads must be EVIDENCE-MISSING, ranked above LEAK, with the
+# reason (which source failed, hours covered) on the line and the card.
+
+LEAK_W = "CEUA7zVoDRqRYoeHTP58UHU6TR8yvtVbeLrX1dppqoXJ"
+
+
+def _leak_rows(t):
+    return [_row(t, "ingest", "cursor-store", "defer", "owed-overflow",
+                 wallet=LEAK_W),
+            _row(t + 1, "ingest", "miss", "irrecoverable",
+                 "poll-gap-irrecoverable", wallet=LEAK_W),
+            _row(t + 2, "ingest", "poll-health", "observe",
+                 "rate-bound-fallback")]
+
+
+def _events_db(path, rows):
+    con = sqlite3.connect(path)
+    con.execute("""create table events (id integer primary key autoincrement,
+        t real not null, stage text not null, action text not null,
+        decision text, reason text, mint text, symbol text, wallet text,
+        side text, mode text, payload_json text not null)""")
+    con.execute("create index idx_events_stage_t on events(stage, t)")
+    con.executemany(
+        "insert into events (t, stage, action, decision, reason, wallet, "
+        "payload_json) values (?,?,?,?,?,?,'{}')",
+        [(r["t"], r["stage"], r["action"], r.get("decision"),
+          r.get("reason"), r.get("wallet")) for r in rows])
+    con.commit()
+    con.close()
+
+
+def _assert_evidence_missing(rep, *needles):
+    for area in ("wallet", "dupes", "blocks"):
+        assert rep[area]["verdict"] == "EVIDENCE-MISSING", (area, rep[area])
+        assert rep[area]["evidence"]["ok"] is False
+        reason = rep[area]["evidence"]["reason"]
+        for needle in needles:
+            assert needle in reason, (needle, reason)
+    assert rep["overall"] == "EVIDENCE-MISSING"
+    assert rep["evidence"]["ok"] is False
+    line = P.format_cat1_line(rep)
+    assert "WALLET EVIDENCE-MISSING" in line and "OVERALL EVIDENCE-MISSING" in line
+    assert "evidence missing:" in line
+    for needle in needles:
+        assert needle in line, (needle, line)
+    return line
+
+
+def test_unreadable_db_and_rotated_decisions_read_evidence_missing(tmp_path):
+    """Shape [2]: the db cannot be opened (corrupt header, the permission
+    or disk-full shape) and the jsonl generations rotated the day away;
+    what is left covers a minute. The leak that happened 6 h ago is not
+    CLEAN — it is unknown."""
+    d = _seed(tmp_path)
+    with open(os.path.join(d, "memehound.db"), "wb") as fh:
+        fh.write(b"not a database at all" + b"\x00" * 64)
+    _write_jsonl(os.path.join(d, "decisions.jsonl"),
+                 [_row(NOW - 60, "ingest", "poll-health", "observe")])
+    rep = P.cat1_truth(d, now=NOW)
+    _assert_evidence_missing(rep, "memehound.db unreadable",
+                             "covers 0.0h of 24h", "need 20h")
+    assert rep["wallet"]["evidence"]["covered_h"] == 0.0
+
+
+def test_no_audit_source_reads_evidence_missing(tmp_path):
+    d = _seed(tmp_path)
+    os.remove(os.path.join(d, "decisions.jsonl"))
+    rep = P.cat1_truth(d, now=NOW)
+    _assert_evidence_missing(rep, "memehound.db missing",
+                             "decisions.jsonl missing")
+    assert rep["http"]["verdict"] == "CLEAN"        # its own sources
+    assert rep["trading"]["verdict"] == "CLEAN"
+
+
+def test_locked_db_with_thin_decisions_reads_evidence_missing(tmp_path):
+    """Shape [3]: a writer holds EXCLUSIVE (rollback journal), the 2 s
+    busy timeout expires; the jsonl holds only the last minute."""
+    d = _seed(tmp_path)
+    db = os.path.join(d, "memehound.db")
+    _events_db(db, _leak_rows(NOW - 6 * H))
+    _write_jsonl(os.path.join(d, "decisions.jsonl"),
+                 [_row(NOW - 60, "ingest", "poll-health", "observe")])
+    lock = sqlite3.connect(db)
+    lock.execute("begin exclusive")
+    try:
+        rep = P.cat1_truth(d, now=NOW)
+    finally:
+        lock.rollback()
+        lock.close()
+    _assert_evidence_missing(rep, "memehound.db unreadable",
+                             "database is locked", "covers 0.0h of 24h")
+
+
+def test_readable_db_with_no_ingest_rows_reads_evidence_missing(tmp_path):
+    """Shape [4]: the db opens fine but holds no ingest row across the
+    window (the events writer was dead, the 08-17 shape) while the jsonl
+    still shows the leak. The counts seen are reported, the word is
+    EVIDENCE-MISSING."""
+    d = _seed(tmp_path)
+    _events_db(os.path.join(d, "memehound.db"), [])
+    _write_jsonl(os.path.join(d, "decisions.jsonl"),
+                 _leak_rows(NOW - 6 * H))
+    rep = P.cat1_truth(d, now=NOW)
+    line = _assert_evidence_missing(
+        rep, "no ingest row in the window", "events writer dead",
+        "covers 6.0h of 24h")
+    assert rep["wallet"]["owed_overflow"] == 1      # still counted, shown
+    assert rep["wallet"]["irrecoverable"] == 1
+    assert "owed-overflow 1 (CEUA7z)" in line
+
+
+def test_short_coverage_alone_reads_evidence_missing(tmp_path):
+    """No db; the jsonl generations cover 6 of 24 h: below the 20 h
+    floor. A leak inside those 6 h is still counted and still named."""
+    d = _seed(tmp_path)
+    _write_jsonl(os.path.join(d, "decisions.jsonl"),
+                 _leak_rows(NOW - 6 * H))
+    rep = P.cat1_truth(d, now=NOW)
+    _assert_evidence_missing(rep, "covers 6.0h of 24h", "need 20h")
+    assert rep["wallet"]["evidence"]["covered_h"] == 6.0
+    assert rep["wallet"]["owed_overflow"] == 1
+
+
+def test_intact_sources_keep_their_verdicts(tmp_path):
+    """The rule never touches a day whose evidence is there: a full day
+    of jsonl rows keeps CLEAN / LEAK; a db with a day of rows keeps LEAK
+    from the events table with covered_h = the window."""
+    d = _seed(tmp_path)                             # 30 h of jsonl rows
+    rep = P.cat1_truth(d, now=NOW)
+    assert rep["wallet"]["verdict"] == "CLEAN" and rep["overall"] == "CLEAN"
+    assert rep["wallet"]["evidence"] == {"ok": True, "covered_h": 24.0,
+                                         "reason": None}
+    assert "evidence missing" not in P.format_cat1_line(rep)
+    _write_jsonl(os.path.join(d, "decisions.jsonl"),
+                 _leak_rows(NOW - 6 * H)
+                 + [_row(NOW - 30 * H, "radar", "candidate", "reject", "x")])
+    rep = P.cat1_truth(d, now=NOW)
+    assert rep["wallet"]["verdict"] == "LEAK" and rep["overall"] == "LEAK"
+    _events_db(os.path.join(d, "memehound.db"),
+               _leak_rows(NOW - 6 * H)
+               + [_row(NOW - 30 * H, "ingest", "poll-health", "observe")])
+    rep = P.cat1_truth(d, now=NOW)
+    assert rep["wallet"]["src"] == "memehound.db events table"
+    assert rep["wallet"]["verdict"] == "LEAK" and rep["overall"] == "LEAK"
+    assert rep["wallet"]["evidence"] == {"ok": True, "covered_h": 24.0,
+                                         "reason": None}
+
+
+def test_evidence_missing_outranks_leak_and_the_card_shows_the_reason(
+        tmp_path):
+    """Trading LEAK (ledger gone) plus unreadable audit rows: the overall
+    word is EVIDENCE-MISSING, not LEAK; the Discord card carries the
+    reason in the wallet field and the alarm colour."""
+    d = _seed(tmp_path)
+    os.remove(os.path.join(d, "ledger.jsonl"))
+    os.remove(os.path.join(d, "decisions.jsonl"))
+    rep = P.cat1_truth(d, now=NOW)
+    assert rep["trading"]["verdict"] == "LEAK"
+    assert rep["overall"] == "EVIDENCE-MISSING"
+    assert P.CAT1_RANK["EVIDENCE-MISSING"] > P.CAT1_RANK["LEAK"]
+    card = embed_alert(P.cat1_alert_row(rep, now=NOW))
+    assert card["color"] == COLOR_LOSS
+    assert "OVERALL EVIDENCE-MISSING" in card["description"]
+    wallet_field = [f for f in card["fields"]
+                    if f["name"].startswith("WALLET")][0]
+    assert "EVIDENCE-MISSING" in wallet_field["name"]
+    assert "memehound.db missing" in wallet_field["value"]
+    assert "decisions.jsonl missing" in wallet_field["value"]

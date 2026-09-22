@@ -209,7 +209,15 @@ def test_failed_poll_is_not_polled_and_cannot_recover_the_gap(tmp_path,
     assert row["evidence"]["wallets_behind"] == 1
 
 
-def test_verified_empty_page_still_recovers(tmp_path):
+def test_verified_empty_page_is_not_recovery_until_the_cursor_commits(
+        tmp_path):
+    """Rewritten for audit 2026-09-21 finding 1D (it was
+    test_verified_empty_page_still_recovers). For a wallet that HAS a
+    cursor, an empty page is proof the provider showed nothing, not
+    proof the span behind the cursor was replayed: the poll completes,
+    nothing is pending, and the gap must stay pending until the cursor
+    commits. The next page that reaches the cursor commits it, and only
+    then is the gap recovered."""
     rpc = Rpc("http://offline.invalid")
     net = AsyncMock(return_value={"jsonrpc": "2.0", "id": 1, "result": []})
     tracker, store, gap, app, rows = _gap_world(tmp_path, rpc)
@@ -217,6 +225,19 @@ def test_verified_empty_page_still_recovers(tmp_path):
     assert net.await_count == 1
     assert "W" in tracker._wallet_polled_at
     assert tracker.replay_pending(["W"]) == {}
+    assert tracker.cursor["W"] == "OLD"
+    App._sweep_wallet_gap_watch(app, 21600)
+    assert store.get(gap.id).state is GapState.RECOVERY_PENDING
+    assert gap.id in app._wallet_gap_watch
+    (row,) = [k for a, k in rows if k.get("reason") == "replay-incomplete"]
+    assert row["evidence"]["cursor_uncommitted"] == ["W"]
+    # the head page now reaches the cursor: it commits (not a baseline)
+    tracker.poll_wallet = Tracker.poll_wallet.__get__(tracker)
+    head = AsyncMock(return_value={"jsonrpc": "2.0", "id": 1, "result": [
+        {"signature": "OLD", "blockTime": 1, "err": None}]})
+    asyncio.run(_one_poll(tracker, head))
+    assert tracker.cursor_uncommitted(["W"], app._wallet_gap_watch[gap.id][
+        "since_mono"]) == []
     App._sweep_wallet_gap_watch(app, 21600)
     assert store.get(gap.id).state is GapState.RECOVERED
 

@@ -2428,30 +2428,39 @@ class App:
         return refreshed
 
     def _sweep_wallet_gap_watch(self, wallet_max_age: float) -> None:
-        """Resolve wallet gaps under watch. RECOVERED demands THREE proofs:
+        """Resolve wallet gaps under watch. RECOVERED demands FOUR proofs:
         every behind wallet's exact cursor walker has swept past the
         boundary, none of the gap's wallets still owes a deferred
         transaction fetch to the bounded retry lane — a polled wallet with
         in-gap signatures parked in retry is not recovered evidence yet —
-        and (2026-09-09) no wallet's cursor replay is mid-flight: a poll
+        (2026-09-09) no wallet's cursor replay is mid-flight: a poll
         that loaded a partial signature page (old cursor not yet found)
         or still holds unfetched in-gap rows stamps the wallet polled but
-        proves nothing. The timeout marks the honest partial either way."""
+        proves nothing — and (audit 2026-09-21 finding 1D) every watched
+        wallet's cursor has actually COMMITTED since the drop: an empty
+        head page, or the head-rewalk reset that clears a draining
+        backlog, completes a poll and leaves nothing pending while the
+        cursor still sits below the gap. The timeout marks the honest
+        partial either way."""
         for gap_id, info in list(self._wallet_gap_watch.items()):
             gap = self.gapstore.get(gap_id)
             if gap is None or gap.terminal:
                 self._wallet_gap_watch.pop(gap_id, None)
                 continue
-            still = len(self.tracker.wallets_behind(info["since_mono"]))
-            retrying = self.tracker.gap_retry_pending(
-                info.get("wallets") or ())
-            pending = self.tracker.replay_pending(info.get("wallets") or ())
+            wallets = info.get("wallets") or ()
+            since = info["since_mono"]
+            still = len(self.tracker.wallets_behind(since))
+            retrying = self.tracker.gap_retry_pending(wallets)
+            pending = self.tracker.replay_pending(wallets)
+            uncommitted_fn = getattr(self.tracker, "cursor_uncommitted",
+                                     None)
+            uncommitted = (uncommitted_fn(wallets, since)
+                           if uncommitted_fn is not None else [])
             if still == 0 and retrying == 0 and not pending:
                 baseline_only = getattr(
                     self.tracker, "baseline_only", None)
-                unreplayed = (baseline_only(
-                    info.get("wallets") or (), info["since_mono"])
-                    if baseline_only is not None else [])
+                unreplayed = (baseline_only(wallets, since)
+                              if baseline_only is not None else [])
                 if unreplayed:
                     # K6 (2026-09-10): a never-polled wallet's first poll
                     # is a BASELINE — "latest" committed, the span before
@@ -2470,22 +2479,26 @@ class App:
                                       "wallets_behind": info["behind"]})
                     self._wallet_gap_watch.pop(gap_id, None)
                     continue
-                self.gapstore.mark_recovered(
-                    gap_id, rows=info["behind"],
-                    evidence={"wallets": info["behind"],
-                              "sweep": "cursor-walker",
-                              "replay": "complete"})
-                self._wallet_gap_watch.pop(gap_id, None)
-            elif (wallet_max_age
-                  and time.time() - gap.started_at > wallet_max_age):
+                if not uncommitted:
+                    self.gapstore.mark_recovered(
+                        gap_id, rows=info["behind"],
+                        evidence={"wallets": info["behind"],
+                                  "sweep": "cursor-walker",
+                                  "replay": "complete",
+                                  "cursor": "committed"})
+                    self._wallet_gap_watch.pop(gap_id, None)
+                    continue
+            if (wallet_max_age
+                    and time.time() - gap.started_at > wallet_max_age):
                 self.gapstore.mark_partial(
                     gap_id, reason="catchup-timeout",
                     rows=max(0, info["behind"] - still))
                 self._wallet_gap_watch.pop(gap_id, None)
-            elif pending:
-                # partial page / unfetched backlog: recovery stays pending.
-                # One bounded row per gap (5 min; this sweep runs every
-                # 2 s) says exactly what is still owed.
+            elif pending or uncommitted:
+                # partial page / unfetched backlog / cursor not yet past
+                # the gap: recovery stays pending. One bounded row per
+                # gap (5 min; this sweep runs every 2 s) says exactly
+                # what is still owed.
                 now_mono = time.monotonic()
                 last = info.get("pending_audit_mono")
                 if last is None or now_mono - last >= 300:
@@ -2497,7 +2510,9 @@ class App:
                             reason="replay-incomplete",
                             evidence={"gap": gap_id, "pending": pending,
                                       "wallets_behind": still,
-                                      "retry_pending": retrying})
+                                      "retry_pending": retrying,
+                                      "cursor_uncommitted":
+                                          sorted(uncommitted)})
 
     def _tape_critical_mints(self) -> list[str]:
         """Snapshot of the mints whose MISSED tape actually matters
