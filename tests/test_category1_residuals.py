@@ -447,3 +447,85 @@ def test_real_daemon_exception_out_of_watch_exits_promptly(tmp_path):
     assert "RuntimeError: boom-from-watch" in proc.stdout, proc.stdout[-2000:]
     assert proc.returncode == 1, proc.returncode
     assert took < 10.0, took
+
+
+# ----------------------------------------------------- 1D (review 2026-09-22)
+# A cursorless wallet's first poll is a BASELINE: "latest" committed, the
+# span before it never fetched — no proof of replay. K6 already marked that
+# partial when the baseline came AFTER the reconnect (the dispatch had seen
+# the wallet behind and the sweep asked baseline_only about it). The same
+# baseline DURING the outage stamped the wallet not-behind before the
+# dispatch looked, nobody asked, and the sweep wrote RECOVERED. A baseline
+# at or after the drop is no-proof either way.
+
+_HEAD_PAGE = {"jsonrpc": "2.0", "id": 1, "result": [
+    {"signature": "HEAD", "blockTime": 1, "err": None}]}
+
+
+def _cursorless_gap_world(path):
+    cfg = Section(deepcopy(DEFAULTS))
+    cfg._d["data_dir"] = str(path)
+    tracker = Tracker(cfg, Rpc("http://offline.invalid"))
+    tracker.track("W")                       # no cursor: first poll baselines
+    store = FeedGapStore(str(path / "gaps.json"))
+    rows = []
+    app = SimpleNamespace(
+        tracker=tracker, gapstore=store,
+        audit=SimpleNamespace(write=lambda *a, **k: rows.append((a, k))),
+        _wallet_gap_watch={})
+    return tracker, store, app, rows
+
+
+def _dispatch_wallet_gap(app, gap, since):
+    """The wallet-ws lines of App.watch's _dispatch_gap_recovery."""
+    behind = app.tracker.wallets_behind(float(since))
+    app._wallet_gap_watch[gap.id] = {"since_mono": float(since),
+                                     "behind": len(behind),
+                                     "wallets": tuple(behind)}
+    return behind
+
+
+@pytest.mark.parametrize("when", ["during-outage", "after-reconnect"])
+def test_first_baseline_at_or_after_the_drop_is_partial_either_way(
+        tmp_path, when):
+    tracker, store, app, rows = _cursorless_gap_world(tmp_path)
+    time.sleep(0.01)
+    since = time.monotonic()                                    # the drop
+    gap = store.open_gap("wallet-ws", "primary", disconnected_mono=since)
+    net = AsyncMock(return_value=_HEAD_PAGE)
+    if when == "during-outage":
+        asyncio.run(_one_poll(tracker, net))                    # baseline
+        behind = _dispatch_wallet_gap(app, gap, since)          # reconnect
+        store.close_transport(gap.id)
+        assert behind == []              # baselined: nothing to catch up
+    else:
+        store.close_transport(gap.id)
+        behind = _dispatch_wallet_gap(app, gap, since)          # reconnect
+        assert behind == ["W"]
+        asyncio.run(_one_poll(tracker, net))                    # baseline
+    assert tracker.cursor["W"] == "HEAD"
+    assert tracker.baseline_only(["W"], since) == ["W"]
+    App._sweep_wallet_gap_watch(app, 21600)
+    got = store.get(gap.id)
+    assert got.state is GapState.PARTIAL, (when, got.state)
+    assert got.reason == "baseline-no-cursor"
+    (row,) = [k for a, k in rows if k.get("reason") == "baseline-no-cursor"]
+    assert row["evidence"]["wallets"] == ["W"]
+    assert gap.id not in app._wallet_gap_watch
+
+
+def test_a_wallet_tracked_after_the_drop_baselines_without_owing_the_gap(
+        tmp_path):
+    """The fix must not turn every new wallet's first poll into a partial:
+    a wallet tracked after the drop owes the gap nothing."""
+    tracker, store, app, rows = _cursorless_gap_world(tmp_path)
+    tracker.untrack("W")
+    since = time.monotonic()
+    gap = store.open_gap("wallet-ws", "primary", disconnected_mono=since)
+    time.sleep(0.01)
+    tracker.track("W")                                          # after
+    asyncio.run(_one_poll(tracker, AsyncMock(return_value=_HEAD_PAGE)))
+    store.close_transport(gap.id)
+    assert _dispatch_wallet_gap(app, gap, since) == []
+    App._sweep_wallet_gap_watch(app, 21600)
+    assert store.get(gap.id).state is GapState.RECOVERED

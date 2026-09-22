@@ -123,11 +123,23 @@ def cursor_file_readable(path: str) -> tuple[bool, str]:
 
 
 def requeue(data_dir: str, rows: list[dict], *,
-            recent_max: int = 64) -> dict:
+            recent_max: int = 64, now: float | None = None,
+            max_age_s: float | None = None) -> dict:
     """Put each (wallet, sig) into the durable owed list, exactly as the
     tracker's _note_owed does, and checkpoint once. Returns a summary:
-    added, already_owed, anchored (wallets whose owed cap dropped an
-    older owed signature to the row's anchor), wallets, path."""
+    added, already_owed, skipped (the already-owed pairs), expired
+    (wallet, sig, age_s: refused, not written), anchored (wallets whose
+    owed cap dropped an older owed signature to the row's anchor),
+    wallets, path.
+
+    Review 2026-09-22 (1C): a wallet row older than ``max_age_s`` (the
+    tracker's cursor max age) is EXPIRED — the next daemon start skips
+    it as gap-older-than-max-age, owed list and all. Writing into it
+    would re-stamp updated_at and un-expire a stale cursor span the
+    policy calls irrecoverable, and counting its already-owed rows as
+    done said success for an obligation the start then discards. Such
+    rows are refused, never written."""
+    now = time.time() if now is None else float(now)
     path = os.path.join(data_dir, CURSOR_FILE)
     store = WalletCursorStore(path, recent_max=recent_max)
     if store.unreadable:
@@ -136,10 +148,16 @@ def requeue(data_dir: str, rows: list[dict], *,
             f"{store.unreadable}")
     added: list[tuple[str, str]] = []
     dup: list[tuple[str, str]] = []
+    expired: list[tuple[str, str, float]] = []
     anchored: list[str] = []
     for row in rows:
         wallet, sig = row["wallet"], row["sig"]
         before = store.restore(wallet) or {}
+        if before and max_age_s is not None:
+            age = now - float(before.get("updated_at") or 0.0)
+            if age > float(max_age_s):
+                expired.append((wallet, sig, age))
+                continue
         if sig in (before.get("owed") or []):
             dup.append((wallet, sig))
             continue
@@ -147,7 +165,9 @@ def requeue(data_dir: str, rows: list[dict], *,
         added.append((wallet, sig))
         if anchor:
             anchored.append(wallet)
-    if not store.flush(force=True) and added:
+    # nothing added = nothing to write: refused and skipped rows leave
+    # the file byte-for-byte as it was
+    if added and not store.flush(force=True):
         raise RuntimeError(f"checkpoint of {path} failed "
                            f"(failed_flushes={store.failed_flushes}); "
                            f"nothing re-queued on disk")
@@ -160,14 +180,16 @@ def requeue(data_dir: str, rows: list[dict], *,
                            f"re-queued signatures (owed cap?): "
                            f"{missing[:3]}")
     return {"path": path, "added": len(added), "already_owed": len(dup),
+            "skipped": dup, "expired": expired,
             "anchored": sorted(set(anchored)),
             "wallets": len({w for w, _ in added} | {w for w, _ in dup})}
 
 
 def main(cfg, *, since: str = "24h", dry_run: bool = True,
          daemon_check=None, out=print, now: float | None = None) -> int:
-    """CLI body. 0 = done (or nothing to do), 2 = refused, 1 = bad input
-    or a failed write."""
+    """CLI body. 0 = done (or nothing to do), 2 = refused (daemon running,
+    cursor file unreadable, expired rows, or nothing re-queued because
+    every row was already owed), 1 = bad input or a failed write."""
     daemon_check = daemon_check or daemon_active
     now = time.time() if now is None else float(now)
     try:
@@ -216,20 +238,41 @@ def main(cfg, *, since: str = "24h", dry_run: bool = True,
         out(f"refused: {cursor_path} is unreadable ({why}); a store would "
             f"quarantine it. Fix or move the file first.")
         return 2
-    recent_max = int(getattr(getattr(cfg, "recovery", None),
-                             "wallet_seen_persist_n", 64) or 0)
+    rcfg = getattr(cfg, "recovery", None)
+    recent_max = int(getattr(rcfg, "wallet_seen_persist_n", 64) or 0)
+    max_age_s = float(getattr(rcfg, "wallet_max_gap_age_s", 21600)
+                      or 21600)
     try:
-        summary = requeue(data_dir, rows, recent_max=recent_max)
+        summary = requeue(data_dir, rows, recent_max=recent_max, now=now,
+                          max_age_s=max_age_s)
     except RuntimeError as exc:
         out(f"replay-irrecoverable: {exc}")
         return 1
-    out(f"re-queued {summary['added']} signature(s) for {summary['wallets']} "
-        f"wallet(s) into {summary['path']} "
-        f"({summary['already_owed']} already owed"
-        + (f"; owed cap reached for {len(summary['anchored'])} wallet(s), "
-           f"oldest kept as anchor: {', '.join(summary['anchored'])}"
-           if summary["anchored"] else "")
-        + "). Start the daemon within its cursor max age "
-        "(recovery.wallet_max_gap_age_s) or the rows are skipped as too "
-        "old.")
-    return 0
+    for wallet, sig, age in summary["expired"]:
+        out(f"  refused {wallet} {sig}: the wallet's cursor row was last "
+            f"updated {age / 3600:.1f}h ago, older than "
+            f"recovery.wallet_max_gap_age_s ({max_age_s / 3600:.1f}h) — "
+            "the daemon's start discards that row as "
+            "gap-older-than-max-age, so the obligation is expired; nothing "
+            "was written to it")
+    for wallet, sig in summary["skipped"]:
+        out(f"  skipped {wallet} {sig}: already owed")
+    if summary["added"]:
+        out(f"re-queued {summary['added']} signature(s) for "
+            f"{summary['wallets']} wallet(s) into {summary['path']} "
+            f"({summary['already_owed']} already owed, skipped"
+            + (f"; owed cap reached for {len(summary['anchored'])} "
+               f"wallet(s), oldest kept as anchor: "
+               f"{', '.join(summary['anchored'])}"
+               if summary["anchored"] else "")
+            + "). Start the daemon within its cursor max age "
+            "(recovery.wallet_max_gap_age_s) or the rows are skipped as "
+            "too old.")
+    else:
+        out(f"nothing re-queued: {summary['already_owed']} already owed "
+            f"(skipped), {len(summary['expired'])} expired (refused)")
+    if summary["expired"]:
+        out(f"refused {len(summary['expired'])} signature(s) whose wallet "
+            "row is older than the cursor max age (see above)")
+        return 2
+    return 0 if summary["added"] else 2

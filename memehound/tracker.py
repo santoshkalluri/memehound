@@ -493,6 +493,23 @@ class Tracker:
                 if self._baseline_polled_at.get(wallet, -1.0)
                 >= float(since_mono)]
 
+    def baselined_since(self, since_mono: float) -> list[str]:
+        """Review 2026-09-22 (1D): every wallet tracked BEFORE
+        ``since_mono`` whose cursor was baselined at or after it — a
+        first poll, or a rebaseline, that set the cursor without walking
+        the span behind it. Such a wallet is not behind (nothing left to
+        catch up), so the reconnect dispatch never named it, and when
+        the baseline landed DURING the outage nobody asked baseline_only
+        about it and the sweep wrote RECOVERED; the same baseline after
+        the reconnect was (rightly) partial. A baseline at or after the
+        drop is no proof of replay either way. A wallet tracked after
+        the drop owes it nothing and is not listed."""
+        since = float(since_mono)
+        return [wallet for wallet in self.wallets
+                if self._wallet_tracked_at.get(wallet,
+                                               self._poll_started_at) < since
+                and self._baseline_polled_at.get(wallet, -1.0) >= since]
+
     async def _signatures_page(self, addr: str, **opts) -> list:
         """One signature page for the poller. A provider that can tell a
         failed call from an empty page (Rpc.signatures_page) makes a

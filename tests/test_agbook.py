@@ -665,3 +665,130 @@ def test_nominator_arm_retries_when_the_checkpoint_fingerprint_is_unreadable(
     assert fault.fired == [("rb", 1)]
     assert again._armed is False
     assert again.mints() == [MINT]            # next scan: resumed, replayed
+
+
+# --------------------------------------------------------------------------
+# outside review 2026-09-22 (1B): an alert is ACKed — offset advanced past
+# it in RAM, cursor checkpointed to disk — only after it has been handed to
+# the consumer. Two placements of one failure broke that: (a) a transient
+# open() failure on the CHECKPOINT file at arm time read as "no checkpoint"
+# and armed at EOF, skipping the alert the checkpoint was kept for; (b) an
+# OSError mid-read, after one full line was consumed, propagated out of
+# mints(), which threw the delivered alert away and let the next empty poll
+# checkpoint past it. Real Tail / AgNominator; only ONE open is faulted.
+
+MINT3 = MINT[:-1] + "3"
+
+
+class _LineFault:
+    """A text file whose iteration delivers one full line, then fails."""
+
+    def __init__(self, f):
+        self.f = f
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return self.f.__exit__(*a)
+
+    def seek(self, *a):
+        return self.f.seek(*a)
+
+    def __iter__(self):
+        yield next(iter(self.f))
+        raise OSError(5, "Input/output error")
+
+
+def test_nominator_checkpoint_open_failure_retries_instead_of_arming_at_eof(
+        tmp_path, monkeypatch):
+    import builtins
+    now, p, nom = _armed_nominator(tmp_path)
+    with p.open("a") as fh:
+        fh.write(json.dumps(row(key="A", mint=MINT, t=now)) + "\n")
+    again = agbook.AgNominator(p)             # restart, A unread on disk
+    real, fired = builtins.open, []
+
+    def fake(file, mode="r", *a, **k):
+        if str(file) == str(again.state_path) and not fired:
+            fired.append(mode)
+            raise OSError(24, "Too many open files")
+        return real(file, mode, *a, **k)
+    monkeypatch.setattr(builtins, "open", fake)
+    assert again.mints() == []                # this poll: unknown, not EOF
+    assert fired == ["r"]
+    assert again._armed is False, "a failed checkpoint read armed at EOF"
+    assert again.mints() == [MINT]            # next poll: resumed, owed
+    again.ack()
+    assert _cursor_offset(p) == p.stat().st_size
+
+
+def test_nominator_mid_read_failure_returns_the_delivered_alert(
+        tmp_path, monkeypatch):
+    import builtins
+    now, p, nom = _armed_nominator(tmp_path)
+    armed_at = nom.tail.offset
+    with p.open("a") as fh:
+        fh.write(json.dumps(row(key="A", mint=MINT, t=now)) + "\n")
+        fh.write(json.dumps(row(key="B", mint=MINT3, t=now)) + "\n")
+    real = builtins.open
+
+    def fake(file, mode="r", *a, **k):
+        f = real(file, mode, *a, **k)
+        return _LineFault(f) if (str(file) == str(p) and mode == "r") else f
+    monkeypatch.setattr(builtins, "open", fake)
+    got = nom.mints()                         # A consumed, then EIO
+    monkeypatch.setattr(builtins, "open", real)
+    assert got == [MINT], "the delivered alert was discarded"
+    assert _cursor_offset(p) == armed_at, "checkpointed before ack()"
+    assert nom.mints() == [MINT3]             # the poll ended at A; B next
+    nom.ack()
+    assert _cursor_offset(p) == p.stat().st_size
+
+
+def test_nominator_failed_checkpoint_write_keeps_offset_and_retries(
+        tmp_path, monkeypatch):
+    now, p, nom = _armed_nominator(tmp_path)
+    armed_at = nom.tail.offset
+    with p.open("a") as fh:
+        fh.write(json.dumps(row(key="A", mint=MINT, t=now)) + "\n")
+    assert nom.mints() == [MINT]
+    after_a = nom.tail.offset
+    real_replace = agbook.os.replace
+
+    def boom(*_a, **_k):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(agbook.os, "replace", boom)
+    nom.ack()                                 # the checkpoint write fails
+    assert nom.tail.offset == after_a, "in-memory offset lost"
+    assert _cursor_offset(p) == armed_at      # disk still before A
+    with p.open("a") as fh:
+        fh.write(json.dumps(row(key="B", mint=MINT3, t=now)) + "\n")
+    assert nom.mints() == [MINT3], "A re-nominated or B skipped"
+    monkeypatch.setattr(agbook.os, "replace", real_replace)
+    nom.ack()                                 # retried, now durable
+    assert _cursor_offset(p) == p.stat().st_size
+
+
+def test_grader_tail_mid_read_failure_ends_at_the_last_delivered_line(
+        tmp_path, monkeypatch):
+    import builtins
+    now = time.time()
+    p = tmp_path / "ag-alerts.jsonl"
+    p.write_text(json.dumps(row(key="old", t=now - 90000)) + "\n")
+    t = Tail(p)
+    assert len(list(t.read())) == 1
+    with p.open("a") as fh:
+        fh.write(json.dumps(row(key="new1", mint=MINT2, t=now)) + "\n")
+        fh.write(json.dumps(row(key="new2", mint=MINT3, t=now)) + "\n")
+    real = builtins.open
+
+    def fake(file, mode="r", *a, **k):
+        f = real(file, mode, *a, **k)
+        return _LineFault(f) if (str(file) == str(p) and mode == "r") else f
+    monkeypatch.setattr(builtins, "open", fake)
+    got = [r["source_key"] for r in t.read()]  # must not raise
+    monkeypatch.setattr(builtins, "open", real)
+    assert got == ["new1"]
+    assert [r["source_key"] for r in t.read()] == ["new2"]
+    assert t.offset == p.stat().st_size

@@ -904,3 +904,70 @@ def test_health_probe_exception_does_not_clear_its_findings(
     assert "disk" in r2["errors"]
     assert "disk-low" in r2["findings"]                   # carried
     assert r2["cleared"] == []
+
+
+# ------------------------ unstamped snapshots (review 2026-09-22, 1E)
+# A discovery-health.json whose generated_at is missing, NaN or a string
+# passed every age test (None compares with nothing), so a healthy-looking
+# block in it cleared live source / inbox / wallet-ws alarms with no fresh
+# evidence. Zero and far-future stamps were already carried (stale / clock
+# skew). Now: no valid stamp = not evidence; alarms carry; the file gets its
+# own soft finding until a valid, fresh snapshot lands.
+
+def _snapshot_doc(tmp_path, now, generated, *, healthy):
+    doc = {"version": 1, "generated_at": generated,
+           "sources": {"dex-lists": _source(now, failures=0 if healthy
+                                            else 9)},
+           "inbox": {"pending": 10, "max_items": 5000, "lost_total": 0,
+                     "oldest_age_s": 1.0 if healthy else 200 * HOUR,
+                     "retrying": 0},
+           "wallet_ws": {"connected": True, "generation": 1,
+                         "notifications": 5,
+                         "last_push_age_s": 1.0 if healthy else 5 * HOUR}}
+    if generated == "absent":
+        doc.pop("generated_at")
+    (tmp_path / "discovery-health.json").write_text(json.dumps(doc))
+    (tmp_path / "feed-gaps.json").write_text(json.dumps(
+        {"v": 1, "irrecoverable_total": 0, "gaps": []}))
+
+
+_ALARMS = ("discovery-source-stale", "discovery-inbox-pressure",
+           "wallet-ws-silent")
+
+
+@pytest.mark.parametrize("stamp", ["absent", float("nan"), 0, -1,
+                                   "yesterday"])
+def test_health_snapshot_without_a_valid_stamp_clears_nothing(
+        tmp_path, monkeypatch, stamp):
+    _quiet_probes(monkeypatch)
+    _snapshot_doc(tmp_path, NOW, NOW - 5.0, healthy=False)
+    state = {}
+    r1 = run_health_checks(str(tmp_path), now=NOW, runner=_HRunner(),
+                           state=state, opts=_healthy_opts())
+    assert all(k in r1["findings"] for k in _ALARMS)
+    _snapshot_doc(tmp_path, NOW + 60, stamp, healthy=True)   # looks fine
+    r2 = run_health_checks(str(tmp_path), now=NOW + 60, runner=_HRunner(),
+                           state=state, opts=_healthy_opts())
+    assert all(k in r2["findings"] for k in _ALARMS), r2["findings"]
+    assert r2["cleared"] == []
+    assert r2["new"] == ["health-snapshot-invalid"]
+    assert state["health"]["active"]["wallet-ws-silent"]["since"] == NOW
+    # a valid, fresh snapshot with the same healthy blocks clears them
+    _snapshot_doc(tmp_path, NOW + 120, NOW + 115.0, healthy=True)
+    r3 = run_health_checks(str(tmp_path), now=NOW + 120, runner=_HRunner(),
+                           state=state, opts=_healthy_opts())
+    assert r3["findings"] == {}
+    assert r3["cleared"] == sorted([*_ALARMS, "health-snapshot-invalid"])
+
+
+def test_health_unstamped_snapshot_does_not_count_as_a_valid_read(
+        tmp_path, monkeypatch):
+    """An unstamped file is not the "last valid read" the missing-file
+    finding reports."""
+    _quiet_probes(monkeypatch)
+    _snapshot_doc(tmp_path, NOW, "absent", healthy=True)
+    state = {}
+    r = run_health_checks(str(tmp_path), now=NOW, runner=_HRunner(),
+                          state=state, opts=_healthy_opts())
+    assert "health-snapshot-invalid" in r["findings"]
+    assert "discovery_health_seen_at" not in state["health"]["baseline"]

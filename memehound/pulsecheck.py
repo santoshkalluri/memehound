@@ -36,6 +36,8 @@ being done?". This one checks the job by its artifacts:
                                consecutive failures, or last success older
                                than 3x the source interval
     - discovery-health-stale   that file itself not rewritten (daemon side)
+    - health-snapshot-invalid  that file has no valid generated_at (missing,
+                               NaN, non-numeric, non-positive): not evidence
     - discovery-health-clock-skew  the file's stamp, or a source's last
                                success/attempt, is > clock_skew_s (60s) in
                                the FUTURE: never read as fresh (2026-09-09;
@@ -655,17 +657,20 @@ def _discovery_evidence(ctx: dict, *carry_keys: str) -> tuple[dict | None,
     """P1 (2026-09-10): ONE evidence rule for every probe that reads
     discovery-health.json. Returns (doc, carried): doc is None whenever
     nothing in the file may clear a finding — missing, unreadable,
-    future-dated or stale — and ``carried`` re-asserts the caller's
-    prior findings. The named file findings (missing/unreadable/skew/
-    stale) are owned by check_discovery_sources: one row, not four."""
+    unstamped (review 2026-09-22, 1E: a missing, NaN, non-numeric or
+    non-positive generated_at has no age, so nothing in it is known to
+    be fresh), future-dated or stale — and ``carried`` re-asserts the
+    caller's prior findings. The named file findings (missing/
+    unreadable/invalid/skew/stale) are owned by check_discovery_sources:
+    one row, not four."""
     opts, now = ctx["opts"], ctx["now"]
     doc, _status = _read_json_status(
         os.path.join(ctx["data_dir"], HEALTH_FILE))
     if doc is None:
         return None, _carry(ctx, *carry_keys)
     generated = _num(doc.get("generated_at"))
-    if generated is not None and (
-            generated > now + float(opts["clock_skew_s"])
+    if (generated is None or generated <= 0
+            or generated > now + float(opts["clock_skew_s"])
             or now - generated > float(opts["health_file_stale_s"])):
         return None, _carry(ctx, *carry_keys)
     return doc, {}
@@ -760,10 +765,24 @@ def check_discovery_sources(ctx: dict) -> dict:
                 "unknown; nothing is cleared until a valid snapshot lands",
                 **_carry(ctx, *_DISCOVERY_FILE_FINDINGS)}
     generated = _num(doc.get("generated_at"))
-    ctx["baseline"]["discovery_health_seen_at"] = now   # feature has run
+    if generated is None or generated <= 0:
+        # review 2026-09-22 (1E): a snapshot without a valid stamp has no
+        # age, so nothing in it is known to be fresh: it is not evidence.
+        # A missing, NaN or non-numeric stamp used to pass every age test
+        # (None compares with nothing) and a healthy-looking block then
+        # cleared live source / inbox / wallet-ws alarms. Its own soft
+        # finding; the prior findings carry.
+        raw = doc.get("generated_at")
+        return {"health-snapshot-invalid":
+                f"{HEALTH_FILE} has no valid generated_at stamp "
+                f"({str(raw)[:40]!r}) — its age is unknowable, so nothing "
+                "in it is fresh evidence; nothing is cleared until a valid, "
+                "fresh snapshot lands",
+                **_carry(ctx, *_DISCOVERY_FILE_FINDINGS)}
+    ctx["baseline"]["discovery_health_seen_at"] = now   # a valid read
     limit = float(opts["health_file_stale_s"])
     skew = float(opts["clock_skew_s"])
-    if generated is not None and generated > now + skew:
+    if generated > now + skew:
         # a snapshot stamped in the future is a lie about freshness: every
         # age computed from it would come out negative (= "healthy"), so
         # nothing in it is judged at all (diagnostics.py rejects the same
@@ -774,7 +793,7 @@ def check_discovery_sources(ctx: dict) -> dict:
                 "the daemon and this timer, or a corrupt stamp; nothing in "
                 "the file is trusted as fresh",
                 **_carry(ctx, "discovery-source-stale")}
-    if generated is not None and now - generated > limit:
+    if now - generated > limit:
         return {"discovery-health-stale":
                 f"{HEALTH_FILE} {(now - generated) / 60:.1f}m old "
                 f"(limit {limit / 60:.0f}m) — the daemon stopped "

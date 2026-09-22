@@ -260,20 +260,28 @@ class Tail:
             return              # nothing read, offset untouched: retry
         with f:
             f.seek(self.offset)
-            for line in f:
-                if not line.endswith("\n"):
-                    break  # partial write; re-read next pass
-                enc = line.encode("utf-8", "replace")
-                self.offset += len(enc)
-                window = (window + enc)[-self._FP_WINDOW:]
-                self._fp = window
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    yield json.loads(line)
-                except ValueError:
-                    continue
+            try:
+                for line in f:
+                    if not line.endswith("\n"):
+                        break  # partial write; re-read next pass
+                    enc = line.encode("utf-8", "replace")
+                    self.offset += len(enc)
+                    window = (window + enc)[-self._FP_WINDOW:]
+                    self._fp = window
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        yield json.loads(line)
+                    except ValueError:
+                        continue
+            except OSError:
+                # review 2026-09-22 (1B): a read that fails MID-file ends
+                # the poll at the last fully delivered line. The offset
+                # and fingerprint already describe that line, so the next
+                # poll continues right after it; raising here made the
+                # nominator throw away the lines it had been handed.
+                return
 
 
 class AgNominator:
@@ -317,21 +325,33 @@ class AgNominator:
         try:
             with open(self.state_path, encoding="utf-8") as fh:
                 saved = json.load(fh)
-            st = os.stat(self.tail.path)
-            offset = int(saved["offset"])
-            fp = bytes.fromhex(str(saved["fp"]))
-            if (int(saved["inode"]) == st.st_ino
-                    and 0 <= offset <= st.st_size):
-                window = self.tail._window(offset)
-                if window is None:
-                    return False
-                if window == fp:
-                    self.tail.offset = offset
-                    self.tail.inode = st.st_ino
-                    self.tail._fp = fp
-                    return True
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
+        except FileNotFoundError:
+            saved = None            # no checkpoint: history, arm at EOF
+        except OSError:
+            # review 2026-09-22 (1B): the checkpoint file could not be
+            # READ this poll (EMFILE, EIO, a permission blip). Unknown is
+            # not absent: arming at EOF here skipped the alert the
+            # checkpoint was kept for. Arm nothing, ask again next scan.
+            return False
+        except ValueError:
+            saved = None            # corrupt checkpoint: abandoned
+        if saved is not None:
+            try:
+                st = os.stat(self.tail.path)
+                offset = int(saved["offset"])
+                fp = bytes.fromhex(str(saved["fp"]))
+                if (int(saved["inode"]) == st.st_ino
+                        and 0 <= offset <= st.st_size):
+                    window = self.tail._window(offset)
+                    if window is None:
+                        return False
+                    if window == fp:
+                        self.tail.offset = offset
+                        self.tail.inode = st.st_ino
+                        self.tail._fp = fp
+                        return True
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
         self.tail.arm_to_eof()
         return True
 
@@ -365,25 +385,34 @@ class AgNominator:
                 self._armed = True
             now = time.time()
             out: list[str] = []
-            for row in self.tail.read():
-                mint = row.get("mint") or ""
-                if not B58.match(mint):
-                    continue
-                kind = classify(row)
-                if kind not in NOMINATE_KINDS:
-                    continue
-                # age guard: never nominate a stale call. Fences out reconciler
-                # backfill (old message_at, fresh capture t) and any other
-                # history that reaches the tail — see NOMINATE_MAX_AGE_S.
-                age = _alert_age_s(row, now)
-                if age is None or age > NOMINATE_MAX_AGE_S:
-                    continue
-                if now - self._last.get(mint, 0.0) < NOMINATE_COOLDOWN_S:
-                    continue
-                self._last[mint] = now
-                out.append(mint)
-                if len(out) >= NOMINATE_MAX_PER_SCAN:
-                    break
+            try:
+                for row in self.tail.read():
+                    mint = row.get("mint") or ""
+                    if not B58.match(mint):
+                        continue
+                    kind = classify(row)
+                    if kind not in NOMINATE_KINDS:
+                        continue
+                    # age guard: never nominate a stale call. Fences out
+                    # reconciler backfill (old message_at, fresh capture t)
+                    # and any other history that reaches the tail — see
+                    # NOMINATE_MAX_AGE_S.
+                    age = _alert_age_s(row, now)
+                    if age is None or age > NOMINATE_MAX_AGE_S:
+                        continue
+                    if now - self._last.get(mint, 0.0) < NOMINATE_COOLDOWN_S:
+                        continue
+                    self._last[mint] = now
+                    out.append(mint)
+                    if len(out) >= NOMINATE_MAX_PER_SCAN:
+                        break
+            except Exception:
+                # review 2026-09-22 (1B): a failure after some alerts were
+                # handed over ends the poll there. The tail's offset is
+                # already past them, so they are owed to the consumer:
+                # returned now, checkpointed only by ack() — never thrown
+                # away for an empty poll to checkpoint past.
+                pass
             if len(self._last) > 5000:
                 cutoff = now - NOMINATE_COOLDOWN_S
                 self._last = {m: t for m, t in self._last.items()

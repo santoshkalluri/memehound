@@ -139,11 +139,12 @@ def test_requeue_writes_owed_rows_the_tracker_restores(tmp_path):
     assert on_disk[W1]["recent"] == ["S_W1_SEEN"]         # window untouched
     assert on_disk[W1]["owed"] == ["S_W1_A", "S_W1_B"]
     assert on_disk[W2]["sig"] is None and on_disk[W2]["owed"] == ["S_W2_A"]
-    # a second run re-queues nothing twice
+    # a second run re-queues nothing twice — and says so as "skipped",
+    # not as success (outside review 2026-09-22, 1C)
     said.clear()
     rc = RI.main(_cfg(d), since="24h", dry_run=False,
                  daemon_check=lambda _d: None, out=said.append, now=NOW)
-    assert rc == 0 and "re-queued 0 signature(s)" in "\n".join(said)
+    assert rc == 2 and "nothing re-queued" in "\n".join(said)
     assert "3 already owed" in "\n".join(said)
     on_disk = json.load(open(os.path.join(d, RI.CURSOR_FILE)))["wallets"]
     assert on_disk[W1]["owed"] == ["S_W1_A", "S_W1_B"]
@@ -171,3 +172,103 @@ def test_requeue_writes_owed_rows_the_tracker_restores(tmp_path):
     assert not tr._fetch_miss
     assert tr._retries_owed(W1) and tr._retries_owed(W2)
     assert not asyncio.iscoroutine(tr._fetch_retry)   # sanity: plain state
+
+
+# ---------------------------------------------------------------------------
+# outside review 2026-09-22 (1C): the command said success for an obligation
+# the very next daemon start discards. A wallet row older than the cursor
+# max age (recovery.wallet_max_gap_age_s) is expired: the tracker's restore
+# skips it as gap-older-than-max-age. Re-running the command on such a row
+# answered "0 re-queued, N already owed" with rc 0, and writing a NEW owed
+# signature into an expired row would have re-stamped it (un-expiring a
+# stale cursor span the policy calls irrecoverable). Now: expired rows are
+# refused (rc 2, named, nothing written to them); already-owed fresh rows
+# are reported as skipped, and a run that re-queues nothing is not success.
+
+def _age_row(d, wallet, age_s):
+    p = os.path.join(d, RI.CURSOR_FILE)
+    doc = json.load(open(p))
+    doc["wallets"][wallet]["updated_at"] = NOW - age_s
+    json.dump(doc, open(p, "w"))
+
+
+def _cfg_max_age(d, max_age_s):
+    cfg = _cfg(d)
+    cfg.recovery.wallet_max_gap_age_s = max_age_s
+    return cfg
+
+
+def _restore_verdicts(d, max_age_s):
+    class _Rpc:
+        def unavailable(self, m):
+            return False
+
+    class Aud:
+        rows = []
+
+        def write(self, stage, action, **f):
+            self.rows.append({"stage": stage, "action": action, **f})
+    aud = Aud()
+    tr = T.Tracker(_cfg(d), _Rpc(), audit=aud)
+    tr.cursor_store = WalletCursorStore(os.path.join(d, RI.CURSOR_FILE))
+    tr.cursor_max_age_s = max_age_s
+    tr.track(W1, priority=0)
+    tr.track(W2, priority=0)
+    return {r["wallet"]: r["reason"] for r in aud.rows
+            if r["action"] == "cursor-restore"}, tr
+
+
+def test_repeat_run_on_an_expired_row_is_refused_not_success(tmp_path):
+    d = _data_dir(tmp_path)
+    cfg = _cfg_max_age(d, 6 * 3600.0)
+    assert RI.main(cfg, since="24h", dry_run=False,
+                   daemon_check=lambda _d: None, out=lambda _s: None,
+                   now=NOW) == 0
+    _age_row(d, W1, 8 * 3600.0)               # 8h pass; W2 stays fresh
+    before = _snapshot(d)
+    said = []
+    rc = RI.main(cfg, since="24h", dry_run=False,
+                 daemon_check=lambda _d: None, out=said.append, now=NOW)
+    text = "\n".join(said)
+    assert rc == 2, text
+    assert "refused" in text and "gap-older-than-max-age" in text
+    assert "S_W1_A" in text and "S_W1_B" in text     # the expired ones named
+    assert "skipped" in text and "S_W2_A" in text    # already owed = skipped
+    assert "nothing re-queued" in text
+    assert _snapshot(d) == before                     # nothing written
+    # what the command now says matches what the start does
+    verdicts, tr = _restore_verdicts(d, 6 * 3600.0)
+    assert verdicts[W1] == "gap-older-than-max-age"
+    assert {(w, s) for w, s in tr._fetch_retry} == {(W2, "S_W2_A")}
+
+
+def test_new_signature_is_never_written_into_an_expired_row(tmp_path):
+    """Writing would re-stamp the row and un-expire a stale cursor span."""
+    d = _data_dir(tmp_path)
+    _age_row(d, W1, 8 * 3600.0)               # the daemon's W1 row is stale
+    row_before = json.load(open(os.path.join(d, RI.CURSOR_FILE)))["wallets"][W1]
+    said = []
+    rc = RI.main(_cfg_max_age(d, 6 * 3600.0), since="24h", dry_run=False,
+                 daemon_check=lambda _d: None, out=said.append, now=NOW)
+    text = "\n".join(said)
+    assert rc == 2, text
+    on_disk = json.load(open(os.path.join(d, RI.CURSOR_FILE)))["wallets"]
+    assert on_disk[W1] == row_before                  # untouched, still expired
+    assert on_disk[W2]["owed"] == ["S_W2_A"]          # the fresh one landed
+    assert "re-queued 1 signature(s)" in text
+    assert "refused" in text and "S_W1_A" in text
+
+
+def test_all_already_owed_is_reported_as_skipped_not_success(tmp_path):
+    d = _data_dir(tmp_path)
+    cfg = _cfg_max_age(d, 6 * 3600.0)
+    assert RI.main(cfg, since="24h", dry_run=False,
+                   daemon_check=lambda _d: None, out=lambda _s: None,
+                   now=NOW) == 0
+    said = []
+    rc = RI.main(cfg, since="24h", dry_run=False,
+                 daemon_check=lambda _d: None, out=said.append, now=NOW)
+    text = "\n".join(said)
+    assert rc == 2, text
+    assert "skipped" in text and "3 already owed" in text
+    assert "nothing re-queued" in text

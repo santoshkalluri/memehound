@@ -2457,8 +2457,17 @@ class App:
             # dispatch saw — wallets_behind() now names a wallet whose
             # cursor has not committed since the drop whatever its poll
             # stamp says, so the pending row is honest about all of them
+            # review 2026-09-22 (1D): a wallet tracked before the drop
+            # whose first poll BASELINED during the outage is not behind
+            # (nothing to catch up) and was never named by the dispatch,
+            # so nobody asked baseline_only about it and the sweep wrote
+            # RECOVERED — while the same baseline after the reconnect
+            # was partial. Ask about every such wallet too.
+            baselined_fn = getattr(self.tracker, "baselined_since", None)
+            baselined = (baselined_fn(since) if baselined_fn is not None
+                         else [])
             wallets = tuple(sorted(set(info.get("wallets") or ())
-                                   | set(behind_now)))
+                                   | set(behind_now) | set(baselined)))
             retrying = self.tracker.gap_retry_pending(wallets)
             pending = self.tracker.replay_pending(wallets)
             uncommitted_fn = getattr(self.tracker, "cursor_uncommitted",
