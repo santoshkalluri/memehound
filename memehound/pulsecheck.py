@@ -53,8 +53,13 @@ being done?". This one checks the job by its artifacts:
                                than wallet_ws_silent_s (600s): an open but
                                dead stream never fires a disconnect, so the
                                gap ledger alone cannot see it (2026-09-09)
-    - feed-gap                 data/feed-gaps.json unrecovered gap count or
-                               irrecoverable_total grew since last tick
+    - feed-gap:<id>            a gap in data/feed-gaps.json is open or
+                               recovery-pending: one row when the id first
+                               shows up, holding after (#42, 2026-09-21)
+    - feed-gap-ended:<id>      that gap reached a terminal state (or left
+                               the ledger): said once, with its reason,
+                               never announced as "cleared"
+    - feed-gap                 irrecoverable_total grew since last tick
     - feed-gaps-corrupt        the ledger found its snapshot corrupt at
                                boot, quarantined it and rebuilt itself
                                from the WAL mirror (P2, 2026-09-10)
@@ -941,18 +946,44 @@ def check_inbox(ctx: dict) -> dict:
     return out
 
 
+GAP_PENDING_STATES = ("open", "recovery-pending")
+_FEED_GAP_ENDED_MEMORY = 400          # gap ids whose end was already said
+
+
+def _feed_gap_keys(ctx: dict) -> tuple[str, ...]:
+    """The probe's carry set: its aggregate keys plus every per-gap
+    pending key still active (the one-shot ended keys are never carried
+    — they were said once, on purpose)."""
+    active = ctx.get("active") or {}
+    return ("feed-gap", "feed-gaps-corrupt",
+            *sorted(k for k in active if k.startswith("feed-gap:")))
+
+
 def check_feed_gaps(ctx: dict) -> dict:
+    """Contract attack 2026-09-21 (record T, #42): the finding used to
+    fire only when the ALL-states "unrecovered" count rose; the 200-row
+    ledger is pinned by partial rows (every partial counted), so a new
+    gap evicted an old partial row and the count never moved — no
+    wallet-ws outage since 09-11 reached the human. Now the finding is
+    per gap id, by transition: ``feed-gap:<id>`` while a gap is open or
+    recovery-pending (one SOFT row when it first appears, holding after,
+    carried while the ledger is unreadable), and ``feed-gap-ended:<id>``
+    exactly once when a gap this probe reported pending reaches a
+    terminal state (with the reason) or leaves the ledger. Both are
+    event keys: their disappearance is never a "health-clear" row. The
+    irrecoverable total still alerts on a rise, under ``feed-gap``."""
     baseline = ctx["baseline"]
+    now = float(ctx.get("now") or time.time())
     doc, status = _read_json_status(
         os.path.join(ctx["data_dir"], GAPS_FILE))
     if doc is None:
         if status == "unreadable":
-            return _carry(ctx, "feed-gap", "feed-gaps-corrupt")
+            return _carry(ctx, *_feed_gap_keys(ctx))
         # K9 (2026-09-10): the same rule as the health file — "missing"
         # is "monitoring off" ONLY when nothing ever proved the ledger
         # existed; after a prior read (baseline) or a prior finding the
         # evidence was LOST, and a lost ledger clears nothing.
-        carried = _carry(ctx, "feed-gap", "feed-gaps-corrupt")
+        carried = _carry(ctx, *_feed_gap_keys(ctx))
         seen = ("unrecovered_gaps" in baseline
                 or "irrecoverable_total" in baseline)
         if not carried and not seen:
@@ -975,22 +1006,66 @@ def check_feed_gaps(ctx: dict) -> dict:
             f"{int(_num(marker.get('salvaged_rows')) or 0)} rows salvaged "
             f"from the torn text, {int(_num(marker.get('rows')) or 0)} "
             "rows live after the WAL replay — inspect the quarantined file")
-    gaps = doc.get("gaps") or []
-    unrecovered = sum(1 for g in gaps if isinstance(g, dict)
-                      and str(g.get("state")) not in GAP_DONE_STATES)
+    gaps = [g for g in (doc.get("gaps") or [])
+            if isinstance(g, dict) and g.get("id") is not None]
+    by_id = {str(g.get("id")): g for g in gaps}
+    pending = {gid: g for gid, g in by_id.items()
+               if str(g.get("state")) in GAP_PENDING_STATES}
+    events = ctx.setdefault("events", set())
+    for gid, g in sorted(pending.items()):
+        started = _num(g.get("started_at"))
+        age = (f"{max(0.0, now - started) / 60:.0f}m ago"
+               if started is not None else "start unknown")
+        boundary = g.get("boundary") if isinstance(
+            g.get("boundary"), dict) else {}
+        behind = _num(boundary.get("wallets"))
+        key = f"feed-gap:{gid}"
+        out[key] = (
+            f"{str(g.get('feed') or '?')[:32]} gap {gid[:96]} "
+            f"({str(g.get('shard') or '?')[:48]}) is "
+            f"{str(g.get('state'))[:24]}, started {age}"
+            + (f", {int(behind)} wallets behind" if behind is not None
+               else "")
+            + " — replay owed until a terminal state is recorded")
+        events.add(key)
+    # gaps this probe once reported pending that are pending no more:
+    # said once, terminal reason and all, then never again
+    was_pending = baseline.get("feed_gap_pending")
+    was_pending = [str(x) for x in was_pending] if isinstance(
+        was_pending, list) else []
+    ended_said = baseline.get("feed_gap_ended")
+    ended_said = [str(x) for x in ended_said] if isinstance(
+        ended_said, list) else []
+    for gid in was_pending:
+        if gid in pending or gid in ended_said:
+            continue
+        key = f"feed-gap-ended:{gid}"
+        g = by_id.get(gid)
+        if g is None:
+            out[key] = (f"gap {gid[:96]} left the ledger while it was "
+                        "still pending — no terminal state was recorded "
+                        "for it (evicted or rewritten)")
+        else:
+            rows = int(_num(g.get("recovered_rows")) or 0)
+            started = _num(g.get("started_at"))
+            took = (f" after {max(0.0, now - started) / 3600:.1f}h"
+                    if started is not None else "")
+            out[key] = (
+                f"{str(g.get('feed') or '?')[:32]} gap {gid[:96]} ended "
+                f"{str(g.get('state'))[:24]}/"
+                f"{str(g.get('reason') or '-')[:64]}{took}, "
+                f"{rows} rows replayed")
+        events.add(key)
+        ended_said.append(gid)
+    baseline["feed_gap_pending"] = sorted(pending)
+    baseline["feed_gap_ended"] = ended_said[-_FEED_GAP_ENDED_MEMORY:]
+    baseline["unrecovered_gaps"] = len(pending)
     irrecoverable = int(_num(doc.get("irrecoverable_total")) or 0)
-    parts = []
-    prev = _num(baseline.get("unrecovered_gaps"))
-    if prev is not None and unrecovered > prev:
-        parts.append(f"unrecovered {int(prev)}->{unrecovered}")
     prev = _num(baseline.get("irrecoverable_total"))
     if prev is not None and irrecoverable > prev:
-        parts.append(f"irrecoverable {int(prev)}->{irrecoverable}")
-    baseline["unrecovered_gaps"] = unrecovered
+        out["feed-gap"] = (f"irrecoverable {int(prev)}->{irrecoverable} "
+                           f"(of {len(gaps)} gaps on file)")
     baseline["irrecoverable_total"] = irrecoverable
-    if parts:
-        out["feed-gap"] = (", ".join(parts)
-                           + f" (of {len(gaps)} gaps on file)")
     return out
 
 
@@ -1106,7 +1181,10 @@ def run_health_checks(data_dir: str, *, now: float, runner, state: dict,
     if not isinstance(active, dict):
         active = {}
     ctx = {"data_dir": data_dir, "now": now, "runner": runner, "opts": opts,
-           "baseline": baseline, "active": active}
+           "baseline": baseline, "active": active,
+           # #42 (2026-09-21): keys a probe names here are EVENTS — said
+           # when they appear, never announced as "cleared" when they go
+           "events": set()}
     findings: dict[str, str] = {}
     errors: dict[str, str] = {}
     owner: dict[str, str] = {}
@@ -1129,7 +1207,9 @@ def run_health_checks(data_dir: str, *, now: float, runner, state: dict,
     due = [k for k in findings if k in active and
            now - float((active[k] or {}).get("last_alert_at") or 0)
            >= realert_s]
-    cleared = sorted(k for k in active if k not in findings)
+    events = set(ctx["events"])
+    cleared = sorted(k for k in active if k not in findings
+                     and not (active[k] or {}).get("event"))
     alert_kinds = sorted(new + due)
     rows = []
     if alert_kinds:
@@ -1152,6 +1232,8 @@ def run_health_checks(data_dir: str, *, now: float, runner, state: dict,
                               else prev.get("last_alert_at", now)),
             "detail": msg,
             "probe": owner.get(k, prev.get("probe"))}
+        if k in events or prev.get("event"):
+            next_active[k]["event"] = True
     hstate["active"] = next_active
     hstate["last_run_at"] = now
     return {"findings": findings, "errors": errors, "rows": rows,

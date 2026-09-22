@@ -1333,6 +1333,18 @@ class Tracker:
                 # it let the cursor commit past a fetch that then missed,
                 # stranding its retry forever (audit 2026-09-21 finding 1)
                 backlog.pop(sig, None)
+        # contract attack 2026-09-21 (record T, #39): rows the WS lane had
+        # already settled stayed in the backlog whenever they were not
+        # among the <= max_tx_per_poll selected above, so a wallet adding
+        # more than that many signatures per poll never drained, its
+        # cursor never re-committed, and no wallet-ws gap could reach
+        # RECOVERED (live: 0 of 29). Settle every backlog row the WS lane
+        # finished — the same "seen and not in flight" test the loop
+        # above applies; owed retries still hold the commit below.
+        for sig in list(backlog):
+            if ((addr, sig) in self.seen
+                    and (addr, sig) not in self._fetch_in_flight):
+                backlog.pop(sig, None)
         if (not backlog and self._membership_current(addr, generation)
                 and not self._retries_owed(addr)):
             latest = self._poll_gap_latest.pop(addr)

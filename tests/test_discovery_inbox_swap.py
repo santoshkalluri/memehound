@@ -173,7 +173,11 @@ def test_migration_expires_aged_rows_with_audit_not_silence(
 def test_armed_empty_examination_never_consumes_then_market_row_acks(
         inbox_cfg, monkeypatch):
     """Ack-after-examination on the store: the empty look retries, the
-    anchored market row acknowledges exactly once — via the authority."""
+    anchored market row acknowledges exactly once — via the authority.
+    #15 (2026-09-21): the empty look now DEFERS the row under the bounded
+    backoff (it used to stay due and be re-asked every full epoch); the
+    backoff here is a millisecond so the next scan finds it due again."""
+    inbox_cfg._d["discovery"]["retry_base_s"] = 0.001
     requests = []
     attempt = 0
 
@@ -209,8 +213,12 @@ def test_armed_empty_examination_never_consumes_then_market_row_acks(
 
     run(scanner.scan())
     assert set(requests[0]) == expected
-    # the empty look consumed nothing: all six survive as due work
-    assert set(scanner.discovery_work.snapshot()) == expected
+    # the empty look consumed nothing: all six survive, owed under backoff
+    rows = scanner.discovery_work.snapshot()
+    assert set(rows) == expected
+    assert all(row.attempts == 1 and row.last_error == "empty-market-row"
+               for row in rows.values())
+    time.sleep(0.01)                       # past the millisecond backoff
 
     run(scanner.scan())
     assert set(requests[1]) == expected

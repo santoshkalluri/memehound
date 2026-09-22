@@ -712,3 +712,141 @@ def test_typed_gmgn_collectors_use_the_one_classifier(
     assert market.outcome is expected
     assert flow.outcome is expected
     assert market.ok == (expected is SourceOutcome.EMPTY)
+
+
+# ---------------------------------------------------------------- #15
+# Contract attack 2026-09-21 (record T, #15 / #1): every 30 s FULL epoch
+# offered every non-parked inbox row (~1,700 mints, ~85 Dex requests)
+# regardless of next_attempt_at, and a row the Dex answer left empty was
+# never deferred — so the bounded backoff the incremental path honours
+# was bypassed every 30 s and the scanner stage ate the whole cadence.
+
+
+def _fill_inbox(scanner, count, *, now):
+    scanner.discovery_work._receipt_clock = lambda: now
+    results = scanner.discovery_work.nominate_many([
+        DiscoveryNomination(mint=_mint(f"inbox-{i}"), source="x-wave",
+                            source_at=now, received_at=now, kind="social")
+        for i in range(count)])
+    assert all(r.name != "REJECTED" for r in results), Counter(
+        r.name for r in results)
+
+
+def _park_in_backoff(scanner, mints, *, now):
+    store = scanner.discovery_work
+    rows = [store.get(m) for m in mints]
+    _acked, deferred = store.settle(
+        rows, now=now, defer_errors={m: "empty-market-row" for m in mints})
+    assert len(deferred) == len(mints)
+
+
+def test_p15_full_epoch_offers_only_rows_whose_backoff_is_due(
+        cfg, monkeypatch):
+    """2,000-row inbox, 1,900 rows in backoff: the full epoch may offer
+    at most the 100 due rows (it offered all 2,000)."""
+    cfg._d["discovery"]["retry_base_s"] = 600
+    cfg._d["discovery"]["retry_cap_s"] = 600
+    scanner = Scanner(cfg, rpc=object())
+    scanner._source_schedule.due = lambda now: set()     # inbox only
+    now = time.time()
+    _fill_inbox(scanner, 2000, now=now)
+    all_mints = sorted(scanner.discovery_work.snapshot())
+    _park_in_backoff(scanner, all_mints[:1900], now=now)
+    due = {w.mint for w in scanner.discovery_work.due(now=now + 1,
+                                                       limit=10_000)}
+    assert len(due) == 100
+
+    found = run(scanner._discover_source_aware())
+    assert len(found) <= 100, len(found)
+    assert set(found) == due
+
+
+def test_p15_full_epoch_defers_rows_the_dex_answer_left_empty(
+        cfg, monkeypatch):
+    """A row offered by the full epoch and answered with no market row
+    is deferred under the existing backoff (it stayed due forever); a
+    row answered with a usable pair is acknowledged exactly as before;
+    a row the fairness selector did not serve is left untouched."""
+    cfg._d["discovery"]["retry_base_s"] = 600
+    cfg._d["discovery"]["retry_cap_s"] = 600
+    scanner = Scanner(cfg, rpc=object())
+    scanner._source_schedule.due = lambda now: set()
+    scanner.v2hot.mints = lambda: {}
+    scanner._radar_ok = lambda *_args: False
+    now = time.time()
+    _fill_inbox(scanner, 50, now=now)
+    mints = sorted(scanner.discovery_work.snapshot())
+    answered, unanswered = mints[0], mints[1:]
+    batches = []
+
+    async def pairs(requested):
+        batches.append(tuple(sorted(requested)))
+        return {answered: {"price_usd": 1.0, "liquidity_usd": 50_000.0,
+                           "pair_address": _mint("pair-answered"),
+                           "dex": "test"}}
+    monkeypatch.setattr(scanner_module.S, "dex_token_pairs", pairs)
+
+    run(scanner.scan())
+    assert batches == [tuple(mints)]
+    store = scanner.discovery_work
+    assert store.get(answered) is None                  # acked
+    for m in unanswered:
+        row = store.get(m)
+        assert row is not None and row.attempts == 1
+        assert row.next_attempt_at > now + 500         # pushed by backoff
+        assert row.last_error == "empty-market-row"
+
+    # the next full epoch offers nothing: every row is in backoff
+    assert run(scanner._discover_source_aware()) == {}
+    run(scanner.scan())
+    assert batches[1] == ()             # asked for nothing: no HTTP request
+    # and the incremental path picks them up when they are due
+    assert len(store.due(now=now + 601, limit=100)) == 49
+
+
+def test_p15_full_epoch_timeout_defers_the_offered_rows(cfg, monkeypatch):
+    cfg._d["discovery"]["retry_base_s"] = 600
+    cfg._d["discovery"]["retry_cap_s"] = 600
+    monkeypatch.setattr(scanner_module, "PAIR_RESOLUTION_TIMEOUT_S", 0.01)
+    scanner = Scanner(cfg, rpc=object())
+    scanner._source_schedule.due = lambda now: set()
+    scanner.v2hot.mints = lambda: {}
+    scanner._radar_ok = lambda *_args: False
+    now = time.time()
+    _fill_inbox(scanner, 5, now=now)
+
+    async def pairs(requested):
+        await asyncio.sleep(1.0)
+        return {}
+    monkeypatch.setattr(scanner_module.S, "dex_token_pairs", pairs)
+    run(scanner.scan())
+    rows = list(scanner.discovery_work.snapshot().values())
+    assert len(rows) == 5
+    assert all(r.attempts == 1 and r.last_error == "timeout"
+               and r.next_attempt_at > now + 500 for r in rows)
+
+
+def test_p15_legacy_inbox_branch_honours_backoff_too(cfg, monkeypatch):
+    """Flag-off `_discover` keeps the inbox merge; it must skip rows in
+    backoff the same way."""
+    cfg._d["discovery"]["source_aware_enabled"] = False
+    cfg._d["discovery"]["retry_base_s"] = 600
+    cfg._d["discovery"]["retry_cap_s"] = 600
+
+    async def nothing(*_a, **_k):
+        return {}
+
+    async def nothing_list(*_a, **_k):
+        return []
+    monkeypatch.setattr(scanner_module.S, "dex_profile_mints", nothing_list)
+    monkeypatch.setattr(scanner_module.S, "dex_boosted_mints", nothing)
+    monkeypatch.setattr(scanner_module.S, "gecko_pools", nothing)
+    monkeypatch.setattr(scanner_module.S, "gmgn_market_tokens", nothing)
+    scanner = Scanner(cfg, rpc=object())
+    scanner.v2hot.mints = lambda: {}
+    now = time.time()
+    _fill_inbox(scanner, 30, now=now)
+    mints = sorted(scanner.discovery_work.snapshot())
+    _park_in_backoff(scanner, mints[:20], now=now)
+    found = run(scanner._discover())
+    assert set(found) == set(mints[20:])

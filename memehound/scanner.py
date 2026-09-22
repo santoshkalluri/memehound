@@ -1222,18 +1222,44 @@ class Scanner:
             return
         staged_acks[mint] = (current, result)
 
-    def _settle_work_acks(self, staged_acks: dict, now: float) -> None:
-        """Acknowledge one scan's genuine examinations in one durable
+    def _stage_work_defer(self, mint: str, snapshot_work,
+                          staged_defers: dict, reason: str) -> None:
+        """#15: the full epoch's counterpart of the incremental defer —
+        only the generation this epoch actually asked about is pushed;
+        a row a newer nomination replaced mid-flight stays due as it is."""
+        if snapshot_work is None:
+            return
+        current = self.discovery_work.current_generation(snapshot_work)
+        if current is None:
+            return
+        staged_defers[mint] = (current, reason)
+
+    def _settle_work_acks(self, staged_acks: dict, now: float,
+                          staged_defers: dict | None = None) -> None:
+        """Acknowledge one scan's genuine examinations — and defer (#15)
+        the rows it asked about and got nothing for — in one durable
         mutation, with the same ledger counts and audit receipts the
         legacy per-claim ack produced."""
-        if not staged_acks:
+        staged_defers = staged_defers or {}
+        if not staged_acks and not staged_defers:
             return
         works = [work for work, _result in staged_acks.values()]
+        works += [work for work, _reason in staged_defers.values()]
         try:
-            acknowledged, _deferred = self.discovery_work.settle(
-                works, now=now, acknowledgements=list(staged_acks))
+            acknowledged, deferred = self.discovery_work.settle(
+                works, now=now, acknowledgements=list(staged_acks),
+                defer_errors={mint: reason for mint, (_work, reason)
+                              in staged_defers.items()})
         except (OSError, DiscoveryWorkLoadError):
             return              # rows stay owed; the store retries
+        if deferred:
+            reasons = sorted({staged_defers[m][1] for m in deferred})
+            self.audit.write(
+                "radar", "pair-resolution", decision="defer",
+                reason="full-epoch-backoff",
+                evidence={"mints": len(deferred), "reasons": reasons,
+                          "pending_claims": self._registry_pending()},
+            )
         for mint in acknowledged:
             work, result = staged_acks[mint]
             self._work_counters_drop(work)
@@ -2203,6 +2229,9 @@ class Scanner:
             if work.parked or not work.candidate_sources:
                 continue          # parked: owed, not offered; pure
                                   # evidence: provenance, never work
+            if work.next_attempt_at > wall_now:
+                continue          # #15 (2026-09-21): in backoff — owed,
+                                  # retried when due, not every 30 s
             found.setdefault(mint, set()).update(work.candidate_sources)
 
         if "event-drains" in due:
@@ -2363,6 +2392,8 @@ class Scanner:
                 if work.parked or not work.candidate_sources:
                     continue          # parked: owed, not offered; pure
                                       # evidence: provenance, never work
+                if work.next_attempt_at > now:
+                    continue          # #15: in backoff, not due yet
                 found.setdefault(mint, set()).update(work.candidate_sources)
             staged: dict[str, dict] = {}
             self._staged_claims = staged
@@ -2966,6 +2997,7 @@ class Scanner:
             examined_works = self.discovery_work.snapshot()
             examined_claims: dict[str, float] = {}
             staged_acks: dict[str, tuple] = {}
+            staged_defers: dict[str, tuple] = {}
         else:
             examined_claims = {
                 mint: claim["claimed_at"]
@@ -3013,6 +3045,7 @@ class Scanner:
             self._pair_served_at[mint] = sel_now
 
         # DexScreener pair data for the mints served this round
+        defer_reason = "empty-market-row"
         try:
             fields_by_mint = await asyncio.wait_for(
                 S.dex_token_pairs(resolve),
@@ -3020,6 +3053,7 @@ class Scanner:
             )
         except asyncio.TimeoutError:
             fields_by_mint = {}
+            defer_reason = "timeout"
             self.audit.write(
                 "radar", "pair-resolution", decision="defer",
                 reason="timeout",
@@ -3028,6 +3062,7 @@ class Scanner:
                           "pending_claims": self._registry_pending()},
             )
         now = time.time()
+        served = set(resolve)
         for mint, srcs in found.items():
             tok = self.tokens.get(mint) or Token(mint=mint)
             tok.sources |= srcs
@@ -3045,12 +3080,20 @@ class Scanner:
                     self._ack_discovery_claim(
                         mint, examined_at=examined_claims.get(mint),
                         now=now, result=result)
+            elif self.inbox_enabled and mint in served:
+                # #15 (2026-09-21): an inbox row this epoch asked about
+                # and got no usable market row for stays owed — under the
+                # SAME bounded backoff the incremental path applies, so
+                # the next full epoch does not ask again 30 s later. A
+                # row the selector did not serve is untouched.
+                self._stage_work_defer(mint, examined_works.get(mint),
+                                       staged_defers, defer_reason)
             self.note_first_seen(tok)
             self.note_graduation(tok)
             self.tokens[mint] = tok
 
         if self.inbox_enabled:
-            self._settle_work_acks(staged_acks, now)
+            self._settle_work_acks(staged_acks, now, staged_defers)
         else:
             self._save_discovery_claims()
 

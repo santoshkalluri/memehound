@@ -455,29 +455,137 @@ def test_health_inbox_pressure_numbers(tmp_path, monkeypatch):
 
 
 def test_health_feed_gap_growth(tmp_path, monkeypatch):
+    """Contract attack 2026-09-21 (record T, #42): a NEW pending gap is
+    its own finding (keyed by gap id), whatever the all-states count does;
+    the irrecoverable total still alerts on a rise, as before."""
     _quiet_probes(monkeypatch)
     gaps = [{"id": "g1", "state": "recovered"}, {"id": "g2", "state": "partial"}]
     _health_files(tmp_path, NOW, gaps=gaps)
     state = {}
     out = run_health_checks(str(tmp_path), now=NOW, runner=_HRunner(),
                             state=state, opts=_healthy_opts())
-    assert "feed-gap" not in out["findings"]  # baseline tick
+    assert not [k for k in out["findings"] if k.startswith("feed-gap")]
 
-    gaps.append({"id": "g3", "state": "open"})
+    gaps.append({"id": "g3", "state": "open", "feed": "wallet-ws",
+                 "shard": "wallet feed", "started_at": NOW + 200})
     _health_files(tmp_path, NOW + 300, gaps=gaps)
     out = run_health_checks(str(tmp_path), now=NOW + 300, runner=_HRunner(),
                             state=state, opts=_healthy_opts())
-    assert "unrecovered 1->2" in out["findings"]["feed-gap"]
+    assert "feed-gap:g3" in out["findings"] and "feed-gap:g3" in out["new"]
+    assert "wallet-ws" in out["findings"]["feed-gap:g3"]
 
     _health_files(tmp_path, NOW + 600, gaps=gaps, irrecoverable=1)
     out = run_health_checks(str(tmp_path), now=NOW + 600, runner=_HRunner(),
                             state=state, opts=_healthy_opts())
     assert "irrecoverable 0->1" in out["findings"]["feed-gap"]
+    assert "feed-gap:g3" not in out["new"]         # still pending: holding
 
     _health_files(tmp_path, NOW + 900, gaps=gaps, irrecoverable=1)
     out = run_health_checks(str(tmp_path), now=NOW + 900, runner=_HRunner(),
                             state=state, opts=_healthy_opts())
     assert "feed-gap" not in out["findings"]
+
+
+def _partial(i, feed="tape"):
+    return {"id": f"{feed}:s{i}", "feed": feed, "shard": f"s{i}",
+            "started_at": 1000.0 + i, "reconnected_at": 1001.0 + i,
+            "state": "partial", "reason": "tape-backfill-off",
+            "recovered_rows": 0, "boundary": {}}
+
+
+def test_p42_new_pending_gap_alerts_once_and_its_terminal_state_once(
+        tmp_path, monkeypatch):
+    """Attack a10: the live ledger is capped at 200 rows and 198 are
+    partial, so opening a gap evicts one old partial row and the
+    all-states "unrecovered" count never moves — the finding was
+    structurally dead. Transition contract: one SOFT row when a gap id
+    first shows up pending, none while it stays pending, one when it
+    goes terminal (with the reason), and no clear row for either."""
+    _quiet_probes(monkeypatch)
+    gaps = [_partial(i) for i in range(200)]
+    _health_files(tmp_path, NOW, gaps=gaps)
+    state = {}
+    out = run_health_checks(str(tmp_path), now=NOW, runner=_HRunner(),
+                            state=state, opts=_healthy_opts())
+    assert out["rows"] == []                       # baseline tick
+
+    # today's wallet-ws drop: open, then reconnected -> recovery-pending;
+    # the 200-cap evicts the oldest partial row, the count stays 200
+    gaps = gaps[1:] + [{
+        "id": "wallet-ws:wallet feed:99", "feed": "wallet-ws",
+        "shard": "wallet feed", "started_at": NOW + 250,
+        "reconnected_at": NOW + 254, "state": "recovery-pending",
+        "reason": "", "recovered_rows": 0,
+        "boundary": {"generation": 3, "wallets": 25}}]
+    assert len(gaps) == 200
+    _health_files(tmp_path, NOW + 300, gaps=gaps)
+    out = run_health_checks(str(tmp_path), now=NOW + 300, runner=_HRunner(),
+                            state=state, opts=_healthy_opts())
+    key = "feed-gap:wallet-ws:wallet feed:99"
+    assert out["new"] == [key]
+    assert len(out["rows"]) == 1 and out["rows"][0]["failures"] == [key]
+    msg = out["findings"][key]
+    assert "wallet-ws" in msg and "recovery-pending" in msg
+    assert "25" in msg                             # wallets behind
+
+    # still pending 5 min later: holding, no second row
+    _health_files(tmp_path, NOW + 600, gaps=gaps)
+    out = run_health_checks(str(tmp_path), now=NOW + 600, runner=_HRunner(),
+                            state=state, opts=_healthy_opts())
+    assert out["rows"] == [] and key in out["findings"]
+
+    # unreadable ledger: the pending finding is carried, not cleared
+    (tmp_path / "feed-gaps.json").write_text("{torn")
+    out = run_health_checks(str(tmp_path), now=NOW + 900, runner=_HRunner(),
+                            state=state, opts=_healthy_opts())
+    assert key in out["findings"] and out["cleared"] == []
+
+    # the 6 h axe: terminal partial/catchup-timeout -> ONE row, with the
+    # reason, and no "health-clear" row for the pending key
+    gaps[-1] = dict(gaps[-1], state="partial", reason="catchup-timeout")
+    _health_files(tmp_path, NOW + 1200, gaps=gaps)
+    out = run_health_checks(str(tmp_path), now=NOW + 1200, runner=_HRunner(),
+                            state=state, opts=_healthy_opts())
+    ended = "feed-gap-ended:wallet-ws:wallet feed:99"
+    assert out["new"] == [ended]
+    assert [r["failures"] for r in out["rows"]] == [[ended]]
+    assert "partial/catchup-timeout" in out["findings"][ended]
+    assert key not in out["findings"]
+
+    # next tick: nothing more about this gap, ever — no clear row either
+    _health_files(tmp_path, NOW + 1500, gaps=gaps)
+    out = run_health_checks(str(tmp_path), now=NOW + 1500, runner=_HRunner(),
+                            state=state, opts=_healthy_opts())
+    assert out["rows"] == [] and out["cleared"] == []
+    assert not [k for k in out["findings"] if k.startswith("feed-gap")]
+    _health_files(tmp_path, NOW + 1800, gaps=gaps)
+    out = run_health_checks(str(tmp_path), now=NOW + 1800, runner=_HRunner(),
+                            state=state, opts=_healthy_opts())
+    assert out["rows"] == []
+    # the persisted baseline is plain JSON (the pulse saves it)
+    json.dumps(state)
+
+
+def test_p42_gap_evicted_while_pending_is_reported_not_forgotten(
+        tmp_path, monkeypatch):
+    _quiet_probes(monkeypatch)
+    gaps = [_partial(i) for i in range(3)] + [{
+        "id": "wallet-ws:wallet feed:7", "feed": "wallet-ws",
+        "shard": "wallet feed", "started_at": NOW - 10,
+        "reconnected_at": None, "state": "open", "reason": "",
+        "recovered_rows": 0, "boundary": {}}]
+    _health_files(tmp_path, NOW, gaps=gaps)
+    state = {}
+    out = run_health_checks(str(tmp_path), now=NOW, runner=_HRunner(),
+                            state=state, opts=_healthy_opts())
+    key = "feed-gap:wallet-ws:wallet feed:7"
+    assert out["new"] == [key]
+    _health_files(tmp_path, NOW + 300, gaps=gaps[:3])     # row gone
+    out = run_health_checks(str(tmp_path), now=NOW + 300, runner=_HRunner(),
+                            state=state, opts=_healthy_opts())
+    ended = "feed-gap-ended:wallet-ws:wallet feed:7"
+    assert out["new"] == [ended] and out["cleared"] == []
+    assert "left the ledger" in out["findings"][ended]
 
 
 def test_health_failed_units_listed(tmp_path, monkeypatch):
