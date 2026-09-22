@@ -2450,7 +2450,15 @@ class App:
                 self._wallet_gap_watch.pop(gap_id, None)
                 continue
             since = info["since_mono"]
-            behind_now = self.tracker.wallets_behind(since)
+            # re-attack V (2026-09-22, E8): a commit is replay evidence
+            # only when it landed at-or-after the reconnect DISPATCH — a
+            # poll that committed during the outage walked what was on
+            # chain then; rows that landed after it and before the
+            # reconnect were delivered by nobody, and the first sweep
+            # wrote RECOVERED with them unemitted. Membership (who owes
+            # the gap) stays keyed on the drop.
+            dispatched = info.get("dispatch_mono", since)
+            behind_now = self.tracker.wallets_behind(since, dispatched)
             still = len(behind_now)
             # residual 1D (2026-09-22): the proofs below ask about every
             # wallet still behind the drop, not only the ones the
@@ -2472,7 +2480,7 @@ class App:
             pending = self.tracker.replay_pending(wallets)
             uncommitted_fn = getattr(self.tracker, "cursor_uncommitted",
                                      None)
-            uncommitted = (uncommitted_fn(wallets, since)
+            uncommitted = (uncommitted_fn(wallets, since, dispatched)
                            if uncommitted_fn is not None else [])
             if still == 0 and retrying == 0 and not pending:
                 baseline_only = getattr(
@@ -5374,7 +5382,13 @@ class App:
                     self.gapstore.mark_partial(
                         gap.id, reason="no-monotonic-boundary")
                     return
-                behind = self.tracker.wallets_behind(float(since))
+                # re-attack V (2026-09-22, E8): the dispatch's own clock
+                # is the instant a cursor commit must be at-or-after to
+                # count as replay; every wallet tracked before the drop
+                # is behind until then (a commit during the outage walked
+                # only what was on chain at that moment)
+                dispatched = time.monotonic()
+                behind = self.tracker.wallets_behind(float(since), dispatched)
                 if wallet_catchup and behind:
                     self.tracker.enqueue_gap_catchup(behind, gap.boundary)
                 # recovery is proven by the sweep, not by the reconnect:
@@ -5383,7 +5397,7 @@ class App:
                 # deferred tx-fetch retries have drained
                 self._wallet_gap_watch[gap.id] = {
                     "since_mono": float(since), "behind": len(behind),
-                    "wallets": tuple(behind)}
+                    "wallets": tuple(behind), "dispatch_mono": dispatched}
             elif feed_name == "tape":
                 if self.tapereconciler is not None:
                     snapshot = self._gap_snapshots.pop(

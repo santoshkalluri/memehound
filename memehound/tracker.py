@@ -46,6 +46,13 @@ OVERFLOW_PER_WALLET_MAX = 25
 POLL_PRIORITY_BURST_MAX = 5
 POLL_BACKGROUND_PRIORITY_MIN = 50
 POLL_GAP_MAX = 5000
+# re-attack V (2026-09-22, E1.30/E1.60): pages the A3 head refresh may
+# read in ONE poll while looking for the head its walk started from. A
+# busy wallet lands more than one 25-row page between the start of the
+# walk and the end of the drain, so one page never found it and the walk
+# restarted from a head that moves faster than a page a poll. Past this
+# bound (or POLL_GAP_MAX rows) the walker takes over from a FIXED point.
+POLL_GAP_HEAD_PAGES = 40
 # P6 (2026-09-10): after this many CONSECUTIVE too-large verdicts for one
 # wallet the walk is abandoned as irrecoverable (audited, counted), the
 # cursor is rebaselined to the latest page head (baseline: never counts
@@ -374,7 +381,8 @@ class Tracker:
         if stale:
             del stale[:]
 
-    def wallets_behind(self, since_mono: float) -> list[str]:
+    def wallets_behind(self, since_mono: float,
+                       progress_since: float | None = None) -> list[str]:
         """Wallets whose cursor progress predates the gap: their cursors
         may be missing events. A wallet that COMMITTED its cursor since
         the drop (mirror leg, polling) needs nothing. Residual 1D
@@ -386,8 +394,24 @@ class Tracker:
         wallet tracked before the drop is behind until its cursor has
         committed (or baselined) since it, whatever its poll stamp says.
         A wallet tracked after the drop owes the gap nothing. Priority
-        order, copy tiers first."""
+        order, copy tiers first.
+
+        Re-attack V (2026-09-22, E8): a commit DURING the outage is not
+        progress either — a poll that ran while the socket was down
+        walked the rows on chain at that moment and committed; rows that
+        landed after it and before the reconnect were delivered by
+        nobody. ``progress_since`` is the instant a COMMIT must be
+        at-or-after to count (the reconnect dispatch passes its own
+        clock; the sweep carries it in the watch). Membership — who owes
+        the gap — stays keyed on the drop, ``since_mono``, and so does a
+        BASELINE: it is never replay (baseline_only reports it, the
+        sweep marks the gap partial), and it is not "behind" either —
+        the wallet's next real commit pops the baseline stamp, so
+        waiting for that commit would forget the baseline ever happened
+        and write RECOVERED over a span nobody fetched."""
         since = float(since_mono)
+        progress = (since if progress_since is None
+                    else max(since, float(progress_since)))
         out = []
         for wallet in self.wallets:
             tracked = self._wallet_tracked_at.get(wallet,
@@ -396,7 +420,7 @@ class Tracker:
             if polled < since:
                 out.append(wallet)
             elif (tracked < since
-                  and self._cursor_committed_at.get(wallet, -1.0) < since
+                  and self._cursor_committed_at.get(wallet, -1.0) < progress
                   and self._baseline_polled_at.get(wallet, -1.0) < since):
                 out.append(wallet)
         out.sort(key=lambda wallet: (self.priorities.get(wallet, 100),
@@ -467,7 +491,8 @@ class Tracker:
                     out[wallet]["incomplete"] = incomplete
         return out
 
-    def cursor_uncommitted(self, wallets, since_mono: float) -> list[str]:
+    def cursor_uncommitted(self, wallets, since_mono: float,
+                           progress_since: float | None = None) -> list[str]:
         """Audit 2026-09-21 finding 1D: still-tracked wallets whose cursor
         has NOT committed (non-baseline) since ``since_mono``. Two polls
         complete without moving the cursor — an empty head page for a
@@ -477,18 +502,29 @@ class Tracker:
         owed. A wallet that had nothing in the gap commits the head on
         its first poll, so this proof is cheap; an untracked wallet owes
         nothing. Baseline-only wallets are reported by baseline_only()
-        (the sweep marks those partial) and are not repeated here."""
+        (the sweep marks those partial) and are not repeated here.
+        ``progress_since`` (re-attack V, E8): the instant the commit must
+        be at-or-after — the reconnect dispatch, not the drop, so a
+        commit made during the outage does not count. The baseline
+        clause stays on the drop (see wallets_behind)."""
         since = float(since_mono)
+        progress = (since if progress_since is None
+                    else max(since, float(progress_since)))
         return [wallet for wallet in wallets or ()
                 if wallet in self.wallets
-                and self._cursor_committed_at.get(wallet, -1.0) < since
+                and self._cursor_committed_at.get(wallet, -1.0) < progress
                 and self._baseline_polled_at.get(wallet, -1.0) < since]
 
     def baseline_only(self, wallets, since_mono: float) -> list[str]:
         """K6: wallets whose only poll progress since ``since_mono`` was
         a BASELINE (no cursor: "latest" committed, the span before it
         never fetched). Such a wallet is polled, but nothing in the gap
-        was replayed — the gap sweep must not read it as recovered."""
+        was replayed — the gap sweep must not read it as recovered.
+        Keyed on the DROP on purpose (re-attack V, E8): a baseline at or
+        after the drop is no replay whichever side of the reconnect
+        dispatch it landed on; asking about the dispatch instant would
+        let an outage-time baseline (9deb4be: partial, not recovered)
+        pass as a commit."""
         return [wallet for wallet in wallets or ()
                 if self._baseline_polled_at.get(wallet, -1.0)
                 >= float(since_mono)]
@@ -1357,42 +1393,111 @@ class Tracker:
 
     async def _refresh_gap_head(self, addr: str, generation,
                                 backlog: OrderedDict) -> bool:
-        """A3: one head page for a wallet whose walk is already complete.
+        """A3: the chain head for a wallet whose walk is already complete.
         Rows above the walk's head join the FRONT of the backlog (newest
         first, like the walk left it). True = go on to fetch this poll's
         selection; False = nothing to do this poll (membership lost, no
-        page) or the span was handed back to the exact walker because
-        more than a page arrived since the walk's head."""
+        page) or the rest of the span was handed to the exact walker.
+
+        Re-attack V (2026-09-22, E1.30/E1.60/E1.threshold): in a real
+        outage the in-gap rows are the rows the WS lane did NOT deliver,
+        so the drain fetches them max_tx_per_poll at a time over several
+        polls, and a busy wallet lands more than one page above the old
+        head meanwhile. One head page then never found it; this method
+        cleared the drained backlog and restarted the walk from the
+        (moving) head — silently, and it never caught up (live: every
+        gap-watch row for 7 days "pending", backlogs to 866). Now it
+        pages DOWN with ``before`` until the old head is found (bounded
+        by POLL_GAP_HEAD_PAGES pages / POLL_GAP_MAX rows), prepends what
+        it passed, and keeps the drained backlog. Reaching the cursor
+        instead (the old head is gone from this provider's history) is a
+        complete walk: the backlog is rebuilt from what was read, in
+        order, and the drain settles it as usual. Past the bound the
+        walker resumes BELOW the last page read — a fixed continuation,
+        never the moving head — and its own strike rules (too large,
+        cursor not found) judge the rest. Both hand-offs write one audit
+        row. The cursor still never commits while anything is owed (the
+        caller's owed/in-flight/strike guards are untouched)."""
         latest = self._poll_gap_latest.get(addr)
-        sigs = await self._signatures_page(addr, limit=POLL_SIGNATURE_PAGE)
+        last = self.cursor.get(addr)
+        anchor = self._fetch_retry_gap.get(addr) if last is None else None
+        boundary = anchor or last
+        try:
+            sigs = await self._signatures_page(addr, limit=POLL_SIGNATURE_PAGE)
+        except TypeError:
+            return False
         if not self._membership_current(addr, generation):
             return False
         if not sigs or sigs[0]["signature"] == latest:
             return True                 # nothing new above the head
+        head = sigs[0]
         fresh: list[dict] = []
-        found = False
-        for row in sigs:
-            if row["signature"] == latest:
-                found = True
+        found = at_cursor = False
+        pages = 1
+        last_below = None
+        while True:
+            for row in sigs:
+                signature = row["signature"]
+                if signature == latest:
+                    found = True
+                    break
+                if boundary is not None and signature == boundary:
+                    if anchor is not None and row.get("err") is None:
+                        fresh.append(row)
+                    at_cursor = True
+                    break
+                fresh.append(row)
+            if found or at_cursor or not sigs:
                 break
-            fresh.append(row)
-        if not found or len(backlog) + len(fresh) > POLL_GAP_MAX:
-            # more than a page above the old head (or a span the walker
-            # must judge too large): re-walk from the head down to the
-            # cursor; settled rows are skipped by the seen window
-            self._poll_gap_ready.discard(addr)
-            self._poll_gap_before.pop(addr, None)
-            self._poll_gap_latest.pop(addr, None)
-            self._poll_gap_latest_bt.pop(addr, None)
-            backlog.clear()
-            return False
-        for row in reversed(fresh):
+            last_below = sigs[-1]["signature"]
+            if (pages >= POLL_GAP_HEAD_PAGES
+                    or len(backlog) + len(fresh) > POLL_GAP_MAX):
+                break
+            try:
+                sigs = await self._signatures_page(
+                    addr, limit=POLL_SIGNATURE_PAGE, before=last_below)
+            except TypeError:
+                sigs = []
+            pages += 1
+            if not self._membership_current(addr, generation):
+                return False
+        if found:
+            for row in reversed(fresh):
+                if row.get("err") is None:
+                    backlog.setdefault(row["signature"], None)
+                    backlog.move_to_end(row["signature"], last=False)
+            self._poll_gap_latest[addr] = head["signature"]
+            self._poll_gap_latest_bt[addr] = head.get("blockTime")
+            return True
+        # the old head is gone or beyond the bound: what was read is the
+        # top of the span, in order. Rebuild the backlog from it (settled
+        # rows are popped again by the seen test, owed ones stay owed) and
+        # either finish here (the cursor was reached: a complete walk) or
+        # let the walker continue from the fixed point this read reached.
+        self.audit.write(
+            "ingest", "miss", wallet=addr,
+            decision="defer", reason="poll-gap-head-rewalk",
+            evidence={"old_head": latest, "new_head": head["signature"],
+                      "fresh": len(fresh), "pages": pages,
+                      "backlog": len(backlog), "cursor_found": at_cursor,
+                      "continue_below": None if at_cursor else last_below,
+                      "page_limit": POLL_GAP_HEAD_PAGES,
+                      "limit": POLL_GAP_MAX},
+        )
+        backlog.clear()
+        for row in fresh:
             if row.get("err") is None:
                 backlog.setdefault(row["signature"], None)
-                backlog.move_to_end(row["signature"], last=False)
-        self._poll_gap_latest[addr] = sigs[0]["signature"]
-        self._poll_gap_latest_bt[addr] = sigs[0].get("blockTime")
-        return True
+        self._poll_gap_latest[addr] = head["signature"]
+        self._poll_gap_latest_bt[addr] = head.get("blockTime")
+        if at_cursor:
+            return True
+        self._poll_gap_ready.discard(addr)
+        if last_below is not None:
+            self._poll_gap_before[addr] = last_below
+        else:
+            self._poll_gap_before.pop(addr, None)
+        return False
 
     def _resync_irrecoverable_gap(self, addr: str, boundary: str,
                                   strikes: int, generation, *,

@@ -363,6 +363,16 @@ def embed_alert(row: dict) -> dict | None:
         # (status hard, restart) and from the trade watchdog (status soft,
         # one row after N empty windows, one when buys resume). They get
         # their own titles so nine days of soft rows cannot hide them.
+        if "pulse-state-unsavable" in failures:
+            # re-attack V (2026-09-22, B2.5): the pulse's own memory file
+            # cannot be saved (one row when it starts, one when it saves
+            # again) — not a quiet ledger, not a dead daemon
+            cleared = row.get("status") == "clear"
+            return {"title": ("PULSE — STATE FILE SAVED AGAIN" if cleared
+                              else "PULSE — STATE FILE UNSAVABLE"),
+                    "color": COLOR_WIN if cleared else COLOR_ALERT,
+                    "description": _clip("\n".join(lines), EMBED_DESC),
+                    "fields": []}
         if "trading-resumed" in failures:
             return {"title": "PULSE — TRADING RESUMED",
                     "color": COLOR_WIN,

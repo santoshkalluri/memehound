@@ -148,6 +148,14 @@ MARKET_SILENT_STAMP_PREFIX = "memehound-pulse-silent-"
 # cold attack D3.2 (round 4): HARD rows neither the alerts file nor the
 # webhook took wait here (tmpfs) and are appended at the next tick
 ALERT_SPOOL_PREFIX = "memehound-pulse-spool-"
+# re-attack V (2026-09-22, B2.5): when pulse-state.json cannot be saved
+# the whole state (dedupe memory: which findings were said, which feed
+# gaps were pending) waits on tmpfs and is loaded back while it is newer
+# than the file, so a tick never re-announces what the last one said and
+# the ended row of a pending gap is still said. The failure itself is
+# logged every tick and told to the human once (this key remembers).
+STATE_SPOOL_PREFIX = "memehound-pulse-state-"
+STATE_UNSAVABLE_KEY = "state_unsavable_since"
 # cold attack D-1 (2026-09-21), third evidence of the last restart: a tiny
 # stamp on tmpfs, OUTSIDE the data dir, keyed by the data dir's absolute
 # path. A full or read-only data disk (the 08-17 incident shape) does not
@@ -251,17 +259,23 @@ def _load_state(path: str) -> dict:
         return {}
 
 
+_last_save_error = ""
+
+
 def _save_state(path: str, state: dict) -> bool:
     """True when the state landed; False when it could not (the caller
     keeps its RAM copy and says so — cold attack D4.1, round 5). Never
-    raises."""
+    raises. The OS's reason is kept in ``_last_save_error`` for the log."""
+    global _last_save_error
     tmp = f"{path}.tmp-{os.getpid()}"
     try:
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(state, fh, sort_keys=True)
         os.replace(tmp, path)
+        _last_save_error = ""
         return True
-    except OSError:
+    except OSError as e:
+        _last_save_error = f"{type(e).__name__}: {e}"
         try:
             os.unlink(tmp)
         except OSError:
@@ -593,6 +607,125 @@ def _fmt_age(age: float | None) -> str:
 # They are looked up through HEALTH_CHECKS at call time (tests swap one for
 # a bomb) and never touch the daemon.
 # ---------------------------------------------------------------------------
+
+def _state_spool_path(data_dir: str) -> str:
+    return os.path.join(RESTART_STAMP_DIR,
+                        f"{STATE_SPOOL_PREFIX}{_stamp_key(data_dir)}.json")
+
+
+def _write_state_spool(data_dir: str, state: dict,
+                       saved_at: float | None = None) -> bool:
+    """Re-attack V (B2.5): the state on tmpfs, for a data disk that cannot
+    take pulse-state.json. Never raises; False when tmpfs refused too."""
+    path = _state_spool_path(data_dir)
+    tmp = f"{path}.tmp-{os.getpid()}"
+    try:
+        os.makedirs(RESTART_STAMP_DIR, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"saved_at": (time.time() if saved_at is None
+                                    else saved_at),
+                       "data_dir": os.path.abspath(data_dir),
+                       "state": state}, fh, sort_keys=True)
+        os.replace(tmp, path)
+        return True
+    except (OSError, TypeError, ValueError):
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return False
+
+
+def _read_state_spool(data_dir: str) -> tuple[dict, float] | None:
+    """(state, saved_at) from tmpfs, or None when missing, unreadable,
+    malformed or written for another data dir."""
+    try:
+        with open(_state_spool_path(data_dir), encoding="utf-8") as fh:
+            doc = json.load(fh)
+        if (not isinstance(doc, dict)
+                or doc.get("data_dir") != os.path.abspath(data_dir)
+                or not isinstance(doc.get("state"), dict)):
+            return None
+        saved_at = _num(doc.get("saved_at"))
+        if saved_at is None:
+            return None
+        return doc["state"], saved_at
+    except (OSError, ValueError):
+        return None
+
+
+def _drop_state_spool(data_dir: str) -> None:
+    try:
+        os.unlink(_state_spool_path(data_dir))
+    except OSError:
+        pass
+
+
+def _load_state_with_spool(data_dir: str, state_path: str) -> dict:
+    """The newer of pulse-state.json and its tmpfs spool. A successful
+    save deletes the spool, so a spool that exists is normally the
+    newer copy; the timestamps decide when both are there."""
+    state = _load_state(state_path)
+    spooled = _read_state_spool(data_dir)
+    if spooled is None:
+        return state
+    try:
+        file_at = os.stat(state_path).st_mtime
+    except OSError:
+        file_at = None
+    spool_state, saved_at = spooled
+    if file_at is None or saved_at >= file_at:
+        return spool_state
+    return state
+
+
+def _settle_state(data_dir: str, now: float, state_path: str,
+                  state: dict) -> bool:
+    """Re-attack V (2026-09-22, B2.5): save the state, and when the disk
+    refuses, do not drop it on the floor — run_check ignored the False
+    and every tick then loaded the OLD state: each pending feed gap was
+    "new" again (one soft row per tick, all gaps re-announced), the
+    was-pending memory never persisted so the ended row was never said,
+    and nothing named the failure. Now: the state is spooled to tmpfs
+    (loaded back by the next tick while it is newer than the file), the
+    log names the failure every tick, and the human hears it once — one
+    soft row when it starts, one clear row when the file saves again.
+    Returns True when pulse-state.json itself landed."""
+    since = _num(state.pop(STATE_UNSAVABLE_KEY, None))
+    if _save_state(state_path, state):
+        _drop_state_spool(data_dir)
+        if since is not None:
+            msg = (f"{STATE_FILE} saved again after "
+                   f"{max(0.0, now - since) / 60:.0f}m unsavable")
+            _log(data_dir, now, "pulse-state-unsavable cleared: " + msg)
+            _alert(data_dir, {
+                "kind": "pulse", "status": "clear", "at": now,
+                "failures": ["pulse-state-unsavable"],
+                "detail": {"pulse-state-unsavable": msg},
+                "action": "alert-only"})
+        return True
+    first = since is None
+    since = now if first else since
+    state[STATE_UNSAVABLE_KEY] = since
+    spooled = _write_state_spool(data_dir, state)
+    error = _last_save_error or "unknown error"
+    msg = (f"{STATE_FILE} could not be saved ({error}); dedupe memory "
+           + ("kept on tmpfs" if spooled
+              else "LOST (tmpfs write failed too: findings may repeat)")
+           + f" — unsavable since {_iso(since)}")
+    _log(data_dir, now, "pulse-state-unsavable: " + msg)
+    if first:
+        # said once; the spooled state remembers that it was said. Plain
+        # append, no webhook fallback: when the whole data dir is
+        # unwritable (the D-1 shape) the HARD row already reaches the
+        # human by webhook, and this row is the same sick disk
+        _alert(data_dir, {
+            "kind": "pulse", "status": "soft", "at": now,
+            "failures": ["pulse-state-unsavable"],
+            "detail": {"pulse-state-unsavable": msg},
+            "action": "alert-only"})
+    return False
+
 
 def health_options(**over) -> dict:
     opts = dict(HEALTH_DEFAULTS)
@@ -2209,7 +2342,7 @@ def run_check(data_dir: str, *,
             stage runs after the verdict and never changes it."""
     now = time.time() if now is None else now
     state_path = os.path.join(data_dir, STATE_FILE)
-    state = _load_state(state_path)
+    state = _load_state_with_spool(data_dir, state_path)   # re-attack V
     _replay_spooled_alerts(data_dir, now)          # cold attack D3.2
 
     failures: list[str] = []
@@ -2325,7 +2458,8 @@ def run_check(data_dir: str, *,
         _health_stage(data_dir, now, runner, state, health, result)
         if cat1_truth:
             _cat1_stage(data_dir, now, state, result)
-        _save_state(state_path, state)
+        result["state_saved"] = _settle_state(data_dir, now, state_path,
+                                              state)
         return result
 
     # SOFT: only judged when the hard checks pass — a stale radar already
@@ -2355,7 +2489,7 @@ def run_check(data_dir: str, *,
     _health_stage(data_dir, now, runner, state, health, result)
     if cat1_truth:
         _cat1_stage(data_dir, now, state, result)
-    _save_state(state_path, state)
+    result["state_saved"] = _settle_state(data_dir, now, state_path, state)
     return result
 
 

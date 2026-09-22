@@ -406,7 +406,10 @@ def test_d1_cap_holds_via_tmpfs_stamp_when_systemd_and_state_say_nothing(
         f"restarts in 15 minutes: {len(runner.restarts)} actions={actions}")
     assert actions == ["restart", "restart-capped", "restart-capped",
                        "restart-capped"]
-    stamps = list(run.glob("memehound-pulse-*.json"))
+    # re-attack V (2026-09-22): the unsavable state is spooled to the
+    # same directory (memehound-pulse-state-*.json); count restart stamps
+    stamps = [p for p in run.glob("memehound-pulse-*.json")
+              if not p.name.startswith(pulsecheck.STATE_SPOOL_PREFIX)]
     assert len(stamps) == 1
     doc = json.loads(stamps[0].read_text())
     assert doc["last_restart_at"] == NOW

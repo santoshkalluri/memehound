@@ -175,9 +175,14 @@ def test_empty_head_page_is_not_recovery_until_the_cursor_commits(world):
 
 def test_head_rewalk_reset_is_not_recovery(world):
     """Shape [B]: the walk found the cursor, the backlog drains, then
-    more than a page of new rows lands above the head. The A3 refresh
-    hands the span back to the walker (backlog cleared, nothing
-    pending) — the cursor is still OLD and 45 rows are owed."""
+    more than a page of new rows lands above the head. Until re-attack
+    V (2026-09-22) the A3 refresh handed the span back to the walker
+    (backlog cleared, nothing pending, cursor still OLD) and this test
+    pinned that the sweep still did not write RECOVERED. Now the
+    refresh pages down to the old head and keeps the drained backlog,
+    so the poll goes on fetching; the cursor is still OLD, the backlog
+    is pending, and the gap is recovered only once every row is
+    delivered."""
     w = world
     assert asyncio.run(_poll(w.tr)) == 0          # page walk to OLD
     assert _sweep(w) is GapState.RECOVERY_PENDING
@@ -185,13 +190,14 @@ def test_head_rewalk_reset_is_not_recovery(world):
     assert _sweep(w) is GapState.RECOVERY_PENDING
     fresh = [f"N{i}" for i in range(1, 27)]       # > one 25-row page
     w.rpc.push(W, fresh, w.now)
-    assert asyncio.run(_poll(w.tr)) == 0          # _refresh_gap_head False
+    assert asyncio.run(_poll(w.tr)) == 6          # paged refresh, drain on
     assert w.tr.cursor[W] == "OLD"
-    assert w.tr.replay_pending((W,)) == {}
+    assert w.tr.replay_pending((W,))[W]["backlog"] == 51 - 12
+    assert w.tr._poll_gap_latest[W] == "N26"
     undelivered = [s for s in S + fresh if s not in w.got]
-    assert len(undelivered) == 45
+    assert len(undelivered) == 51 - 12
     assert _sweep(w) is GapState.RECOVERY_PENDING, (
-        "recovered with 45 rows undelivered and the cursor at OLD")
+        f"recovered with {len(undelivered)} rows undelivered and the cursor at OLD")
     for _ in range(20):
         asyncio.run(_poll(w.tr))
         if _sweep(w) is GapState.RECOVERED:
