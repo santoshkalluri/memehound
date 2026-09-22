@@ -153,7 +153,9 @@ def test_empty_head_page_is_not_recovery_until_the_cursor_commits(world):
     w.rpc.chain[W] = chain                        # history is back
     assert w.tr.cursor[W] == "OLD"
     assert w.tr.replay_pending((W,)) == {}
-    assert w.tr.wallets_behind(w.since) == []
+    # residual 1D (2026-09-22): the poll stamp is no longer progress —
+    # W is behind until its cursor commits past the drop
+    assert w.tr.wallets_behind(w.since) == [W]
     state = _sweep(w)
     assert state is GapState.RECOVERY_PENDING, (
         f"recovered with the cursor at OLD and {len(S)} rows undelivered")
@@ -232,3 +234,58 @@ def test_untracked_wallet_and_nothing_in_gap_wallet_do_not_block(world):
     w.tr.untrack(W)                               # W leaves the roster
     assert w.tr.cursor_uncommitted((W, W2), w.since) == []
     assert _sweep(w) is GapState.RECOVERED
+
+
+def test_wallet_polled_during_the_outage_is_still_watched(world):
+    """Residual 1D (2026-09-22): a poll that ran DURING the outage and
+    reached nothing (empty page, cursor still OLD, 25 rows owed) stamps
+    the wallet polled AFTER the drop. wallets_behind() read that stamp
+    as progress, so the reconnect dispatch watched nobody, queued no
+    urgent catch-up, and the very first sweep wrote RECOVERED with the
+    cursor at OLD. A wallet whose cursor has not committed since the
+    drop is behind, whatever its poll stamp says."""
+    w = world
+    chain = w.rpc.chain[W]
+    w.rpc.chain[W] = []                           # the outage-time poll
+    assert asyncio.run(_poll(w.tr)) == 0
+    w.rpc.chain[W] = chain
+    assert w.tr._wallet_polled_at[W] > w.since    # polled after the drop
+    assert w.tr.cursor[W] == "OLD"
+    # reconnect: app.py _dispatch_gap_recovery, wallet-ws branch, again
+    behind = w.tr.wallets_behind(w.since)
+    assert behind == [W], "polled during the outage but the cursor never moved"
+    assert w.tr.enqueue_gap_catchup(behind, w.gap.boundary) == 1
+    w.app._wallet_gap_watch[w.gap.id] = {"since_mono": float(w.since),
+                                         "behind": len(behind),
+                                         "wallets": tuple(behind)}
+    assert _sweep(w) is GapState.RECOVERY_PENDING, (
+        f"recovered with the cursor at OLD and {len(S)} rows undelivered")
+    (row,) = [r for r in w.app.audit.rows
+              if r.get("reason") == "replay-incomplete"]
+    assert row["evidence"]["cursor_uncommitted"] == [W]
+    assert row["evidence"]["wallets_behind"] == 1
+    for _ in range(12):
+        asyncio.run(_poll(w.tr))
+        if _sweep(w) is GapState.RECOVERED:
+            break
+    assert w.gs.get(w.gap.id).state is GapState.RECOVERED
+    assert w.tr.cursor[W] == "S25"
+    assert sorted(w.got) == sorted(S)
+
+
+def test_wallet_that_falls_behind_after_dispatch_is_named_by_the_sweep(world):
+    """The sweep's pending row names every wallet still behind the drop,
+    not only the ones the dispatch saw: W2 was tracked before the drop
+    and its outage-time poll never moved the cursor either."""
+    w = world
+    w.tr.track(W2, "manual", 0)
+    w.tr._wallet_tracked_at[W2] = w.since - 1      # tracked before the drop
+    w.tr.cursor[W2] = "OLD2"
+    w.rpc.chain[W2] = []
+    assert asyncio.run(_poll(w.tr, W2)) == 0       # empty page, no commit
+    assert w.tr.cursor[W2] == "OLD2"
+    assert _sweep(w) is GapState.RECOVERY_PENDING
+    (row,) = [r for r in w.app.audit.rows
+              if r.get("reason") == "replay-incomplete"]
+    assert row["evidence"]["wallets_behind"] == 2
+    assert row["evidence"]["cursor_uncommitted"] == sorted([W, W2])

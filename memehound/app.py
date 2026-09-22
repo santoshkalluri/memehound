@@ -2440,16 +2440,25 @@ class App:
         wallet's cursor has actually COMMITTED since the drop: an empty
         head page, or the head-rewalk reset that clears a draining
         backlog, completes a poll and leaves nothing pending while the
-        cursor still sits below the gap. The timeout marks the honest
-        partial either way."""
+        cursor still sits below the gap. Residual 1D (2026-09-22): the
+        watch covers every wallet behind the drop, including one whose
+        outage-time poll stamped it polled without moving the cursor.
+        The timeout marks the honest partial either way."""
         for gap_id, info in list(self._wallet_gap_watch.items()):
             gap = self.gapstore.get(gap_id)
             if gap is None or gap.terminal:
                 self._wallet_gap_watch.pop(gap_id, None)
                 continue
-            wallets = info.get("wallets") or ()
             since = info["since_mono"]
-            still = len(self.tracker.wallets_behind(since))
+            behind_now = self.tracker.wallets_behind(since)
+            still = len(behind_now)
+            # residual 1D (2026-09-22): the proofs below ask about every
+            # wallet still behind the drop, not only the ones the
+            # dispatch saw — wallets_behind() now names a wallet whose
+            # cursor has not committed since the drop whatever its poll
+            # stamp says, so the pending row is honest about all of them
+            wallets = tuple(sorted(set(info.get("wallets") or ())
+                                   | set(behind_now)))
             retrying = self.tracker.gap_retry_pending(wallets)
             pending = self.tracker.replay_pending(wallets)
             uncommitted_fn = getattr(self.tracker, "cursor_uncommitted",

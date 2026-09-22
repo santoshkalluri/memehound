@@ -1403,7 +1403,13 @@ def _trading_dead(data_dir: str, now: float, state: dict, *,
 #            WATCH blocked.json missing or unreadable (the gate fails
 #                  open unseen), or the map SHRANK since the last snapshot
 #            CLEAN otherwise
-#   http     LEAK  trading-dead fired (pulsecheck HARD or the trade
+#   http     EVIDENCE-MISSING  discovery-health.json missing, unreadable,
+#                  without an http block or older than CAT1_HEALTH_STALE_S,
+#                  or pulse.log missing/unreadable (residual 1E,
+#                  2026-09-22: a gone source used to count as zero and the
+#                  area read CLEAN); the alerts file is written only when
+#                  there is something to say, so its absence is a quiet day
+#            LEAK  trading-dead fired (pulsecheck HARD or the trade
 #                  watchdog), evidence-unavailable, spooled HARD rows
 #                  replayed, or the watchdog's state-unsavable row
 #            WATCH the layer healed itself: rebuilds, phantoms, timeouts
@@ -1430,6 +1436,10 @@ CAT1_TAIL_BYTES = 64 * 1024 * 1024     # ledger / alerts bounded reads
 CAT1_RANK = {"CLEAN": 0, "WATCH": 1, "LEAK": 2, "EVIDENCE-MISSING": 3}
 # the audit source must hold at least this share of the window (20 of 24 h)
 CAT1_MIN_COVERAGE = 20.0 / 24.0
+# residual 1E (2026-09-22): an http block the daemon has not rewritten for
+# this long is not evidence for the day's http verdict (the daemon writes
+# it every discovery tick; the watchdog's own stale limit is 30 min)
+CAT1_HEALTH_STALE_S = 10 * 60.0
 _CAT1_BLOCK_CLASSES = (
     ("creator-rugged", re.compile(r"^creator-rugged-\d+x$")),
     ("creator-dead-launches", re.compile(r"^creator-\d+-dead-launches$")),
@@ -1739,9 +1749,28 @@ def _cat1_blocks_area(data_dir: str, rows: list, src: str,
 
 
 def _cat1_http_area(data_dir: str, since: float, now: float) -> dict:
-    doc = _read_json(os.path.join(data_dir, HEALTH_FILE))
-    http = (doc or {}).get("http") if isinstance(doc, dict) else None
-    http = http if isinstance(http, dict) else {}
+    """Residual 1E (2026-09-22): the three http sources were read
+    separately and a source that was gone counted as zero, so removing
+    them turned LEAK into CLEAN. Each missing, unreadable or stale source
+    is named in ``missing`` and the verdict is EVIDENCE-MISSING."""
+    missing: list[str] = []
+    health_path = os.path.join(data_dir, HEALTH_FILE)
+    doc, status = _read_json_status(health_path)
+    http: dict = {}
+    if doc is None:
+        missing.append(f"{HEALTH_FILE} {status}")
+    else:
+        block = doc.get("http")
+        if isinstance(block, dict) and block:
+            http = block
+        else:
+            missing.append(f"{HEALTH_FILE} has no http block")
+        stamp = _num(doc.get("generated_at"))
+        age = (now - stamp if stamp is not None
+               else _file_age(health_path, now))
+        if age is not None and age > CAT1_HEALTH_STALE_S:
+            missing.append(f"{HEALTH_FILE} stale ({_fmt_age(age)} old, "
+                           f"limit {_fmt_age(CAT1_HEALTH_STALE_S)})")
 
     def n(key):
         v = _num(http.get(key))
@@ -1751,13 +1780,17 @@ def _cat1_http_area(data_dir: str, since: float, now: float) -> dict:
     timeouts, saturated = n("total_timeouts"), n("host_saturated")
     # pulse.log: this watchdog's own lines, stamped ISO-8601 UTC
     dead = restarts = evidence = spooled = 0
+    log_path = os.path.join(data_dir, LOG_FILE)
     try:
-        with open(os.path.join(data_dir, LOG_FILE), "rb") as fh:
+        with open(log_path, "rb") as fh:
             size = os.fstat(fh.fileno()).st_size
             fh.seek(max(0, size - 8 * 1024 * 1024))
             text = fh.read().decode("utf-8", "replace")
     except OSError:
         text = ""
+        missing.append(f"{LOG_FILE} "
+                       + ("unreadable" if os.path.exists(log_path)
+                          else "missing"))
     for line in text.splitlines():
         stamp, _, msg = line.partition(" ")
         try:
@@ -1794,7 +1827,9 @@ def _cat1_http_area(data_dir: str, since: float, now: float) -> dict:
             wd_resumed += 1
         if "trade-watchdog-state-unsavable" in failures:
             wd_unsavable += 1
-    if dead or evidence or spooled or wd_dead or wd_unsavable:
+    if missing:
+        verdict = "EVIDENCE-MISSING"
+    elif dead or evidence or spooled or wd_dead or wd_unsavable:
         verdict = "LEAK"
     elif any((v or 0) > 0 for v in (rebuilds, phantoms, timeouts, saturated)):
         verdict = "WATCH"
@@ -1803,6 +1838,8 @@ def _cat1_http_area(data_dir: str, since: float, now: float) -> dict:
     return {"verdict": verdict,
             "src": f"{HEALTH_FILE} http block; {LOG_FILE}; {ALERTS_FILE} "
                    "trade-watchdog rows",
+            "evidence": {"ok": not missing,
+                         "reason": "; ".join(missing) or None},
             "http_block": bool(http),
             "rebuilds": rebuilds, "phantoms": phantoms, "timeouts": timeouts,
             "host_saturated": saturated,
@@ -1941,7 +1978,7 @@ def cat1_area_lines(report: dict) -> dict:
     # 1E: an area whose rows could not be read leads with WHY (which
     # source failed, hours covered) — the counts after it are what the
     # readable remainder held, not the day
-    for area in ("wallet", "dupes", "blocks"):
+    for area in ("wallet", "dupes", "blocks", "http"):
         block = report.get(area) or {}
         if block.get("verdict") == "EVIDENCE-MISSING":
             reason = ((block.get("evidence") or {}).get("reason")

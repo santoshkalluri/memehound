@@ -634,3 +634,96 @@ def test_evidence_missing_outranks_leak_and_the_card_shows_the_reason(
     assert "EVIDENCE-MISSING" in wallet_field["name"]
     assert "memehound.db missing" in wallet_field["value"]
     assert "decisions.jsonl missing" in wallet_field["value"]
+
+
+# ------------------------------------------ (g) http evidence missing (1E)
+def _http_leak_day(tmp_path):
+    """A day whose http area reads LEAK from the watchdog log and the
+    alerts file, with a healing http block in the health file."""
+    d = _seed(tmp_path)
+    json.dump({"generated_at": NOW - 10,
+               "http": {"rebuilds": 2, "phantoms": 1, "total_timeouts": 7,
+                        "host_saturated": 0}},
+              open(os.path.join(d, "discovery-health.json"), "w"))
+    with open(os.path.join(d, "pulse.log"), "a") as fh:
+        fh.write(f"{P._iso(NOW - 3 * H)} HARD trading-dead: no market-source "
+                 f"success for 999m\n")
+    _write_jsonl(os.path.join(d, P.ALERTS_FILE), [
+        {"kind": "pulse", "status": "soft", "at": NOW - 5 * H,
+         "failures": ["trading-dead"], "detail": {}, "action": "alert-only",
+         "source": "trade-watchdog"}])
+    assert P.cat1_truth(d, now=NOW)["http"]["verdict"] == "LEAK"
+    return d
+
+
+def _health(d, doc):
+    json.dump(doc, open(os.path.join(d, "discovery-health.json"), "w"))
+
+
+_HTTP_BLOCK = {"rebuilds": 2, "phantoms": 1, "total_timeouts": 7,
+               "host_saturated": 0}
+
+
+@pytest.mark.parametrize("shape,needle", [
+    ("health-missing", "discovery-health.json missing"),
+    ("health-corrupt", "discovery-health.json unreadable"),
+    ("health-no-http-block", "no http block"),
+    ("health-stale", "discovery-health.json stale"),
+    ("pulse-log-missing", "pulse.log missing"),
+    ("all-gone", "pulse.log missing"),
+])
+def test_missing_http_evidence_reads_evidence_missing_never_clean(
+        tmp_path, shape, needle):
+    """Residual 1E (2026-09-22): the http area read its three sources
+    separately and a source that was gone counted as zero. With every
+    http source removed the area — and the overall word — went from
+    LEAK to CLEAN inside the same window. Missing, unreadable or stale
+    http evidence is EVIDENCE-MISSING with the reason, ranked above LEAK."""
+    d = _http_leak_day(tmp_path)
+    health = os.path.join(d, "discovery-health.json")
+    if shape == "health-missing":
+        os.remove(health)
+    elif shape == "health-corrupt":
+        open(health, "w").write("{torn")
+    elif shape == "health-no-http-block":
+        _health(d, {"generated_at": NOW - 10, "sources": {}})
+    elif shape == "health-stale":
+        _health(d, {"generated_at": NOW - P.CAT1_HEALTH_STALE_S - 60,
+                    "http": _HTTP_BLOCK})
+    elif shape == "pulse-log-missing":
+        os.remove(os.path.join(d, "pulse.log"))
+    else:
+        for name in ("discovery-health.json", "pulse.log", P.ALERTS_FILE):
+            os.remove(os.path.join(d, name))
+    rep = P.cat1_truth(d, now=NOW)
+    assert rep["http"]["verdict"] == "EVIDENCE-MISSING", rep["http"]
+    assert rep["http"]["evidence"]["ok"] is False
+    assert needle in rep["http"]["evidence"]["reason"], rep["http"]
+    assert rep["overall"] == "EVIDENCE-MISSING"
+    line = P.format_cat1_line(rep)
+    assert "HTTP EVIDENCE-MISSING: evidence missing: " in line
+    assert needle in line
+    assert "OVERALL EVIDENCE-MISSING" in line
+    card = embed_alert(P.cat1_alert_row(rep, now=NOW))
+    http_field = [f for f in card["fields"] if f["name"].startswith("HTTP")][0]
+    assert "EVIDENCE-MISSING" in http_field["name"]
+    assert needle in http_field["value"]
+
+
+def test_fresh_http_evidence_keeps_its_verdicts(tmp_path):
+    """The rule never touches a day whose http evidence is there: a
+    health file just inside the freshness limit with a LEAK keeps LEAK;
+    a clean, fresh day keeps CLEAN; a missing alerts file alone is a day
+    without alerts, not missing evidence."""
+    d = _http_leak_day(tmp_path)
+    _health(d, {"generated_at": NOW - P.CAT1_HEALTH_STALE_S + 60,
+                "http": _HTTP_BLOCK})
+    rep = P.cat1_truth(d, now=NOW)
+    assert rep["http"]["verdict"] == "LEAK"
+    assert rep["http"]["evidence"] == {"ok": True, "reason": None}
+    os.remove(os.path.join(d, P.ALERTS_FILE))
+    assert P.cat1_truth(d, now=NOW)["http"]["verdict"] == "LEAK"
+    clean = _seed(tmp_path / "clean")
+    rep = P.cat1_truth(clean, now=NOW)
+    assert rep["http"]["verdict"] == "CLEAN" and rep["overall"] == "CLEAN"
+    assert "evidence missing" not in P.format_cat1_line(rep)

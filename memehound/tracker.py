@@ -375,15 +375,30 @@ class Tracker:
             del stale[:]
 
     def wallets_behind(self, since_mono: float) -> list[str]:
-        """Wallets whose poll progress predates the gap: their cursors may
-        be missing events. Wallets that progressed during the gap (mirror
-        leg, polling) need nothing. Priority order, copy tiers first."""
-        out = [
-            wallet for wallet in self.wallets
-            if self._wallet_polled_at.get(
-                wallet, self._wallet_tracked_at.get(
-                    wallet, self._poll_started_at)) < since_mono
-        ]
+        """Wallets whose cursor progress predates the gap: their cursors
+        may be missing events. A wallet that COMMITTED its cursor since
+        the drop (mirror leg, polling) needs nothing. Residual 1D
+        (2026-09-22): a poll stamp after the drop is not progress — a
+        poll that ran during the outage and reached nothing (empty head
+        page, partial walk, fetches parked in the retry lane) stamps the
+        wallet polled with the cursor still below the gap, and the
+        reconnect dispatch then watched nobody and wrote RECOVERED. So a
+        wallet tracked before the drop is behind until its cursor has
+        committed (or baselined) since it, whatever its poll stamp says.
+        A wallet tracked after the drop owes the gap nothing. Priority
+        order, copy tiers first."""
+        since = float(since_mono)
+        out = []
+        for wallet in self.wallets:
+            tracked = self._wallet_tracked_at.get(wallet,
+                                                  self._poll_started_at)
+            polled = self._wallet_polled_at.get(wallet, tracked)
+            if polled < since:
+                out.append(wallet)
+            elif (tracked < since
+                  and self._cursor_committed_at.get(wallet, -1.0) < since
+                  and self._baseline_polled_at.get(wallet, -1.0) < since):
+                out.append(wallet)
         out.sort(key=lambda wallet: (self.priorities.get(wallet, 100),
                                      wallet))
         return out
