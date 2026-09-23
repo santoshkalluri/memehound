@@ -727,6 +727,29 @@ class Tracker:
         except Exception:
             return False
 
+    def _settle_dropped(self, wallet: str, sig: str) -> None:
+        """Record AA (2026-09-23): a signature the bot decided NOT to
+        fetch — the burst guard, a full signature queue, a sensor cap —
+        is a decided row. It stays audited as dropped, and it is settled
+        like a processed one: the live set, the wallet's window (A1) and
+        the durable window (K5), so the poll's walk counts it, never
+        spends one of its max_tx_per_poll slots on it, and a restart does
+        not resurrect it. The guard used to ``return`` before any of
+        this: a dropped row was neither seen nor fetched, the walk found
+        it unsettled and fetched it six a poll — live, DdwfjfVu (~100
+        drops a poll) never committed, and CEUA7zVo's cursor sat below
+        151 rows dropped in one 5-minute burst for five hours, every
+        drained row a ten-swap dust transaction the bot had already
+        decided to skip. A fetch this wallet is still OWED (a miss on
+        the retry lane) is not decided: the guard only shed a duplicate
+        frame of it, and the obligation stands."""
+        key = (wallet, sig)
+        overflow = self._fetch_retry_overflow.get(wallet)
+        if key in self._fetch_retry or (overflow and sig in overflow):
+            return
+        self._claim(key)
+        self._note_processed(wallet, sig)
+
     def _retry_fetch(self, wallet: str, sig: str, *,
                      count_miss: bool = True) -> None:
         key = (wallet, sig)
@@ -864,8 +887,13 @@ class Tracker:
         """Non-blocking intake for the WebSocket feed.
 
         Flood guard: a hyperactive wallet (MEV bot doing 4 tx/s) must not
-        monopolize the rate-limited fetch workers — past 12 sigs/min it is
-        demoted to polling pace and everyone else stays realtime.
+        monopolize the rate-limited fetch workers — past 12 sigs/min its
+        further signatures are dropped for good (one audit row each) and
+        everyone else stays realtime. Record AA: a dropped signature is
+        a decided row, settled like a processed one, so the poll never
+        spends its fetch slots on it either (the guard's budget saving
+        used to be undone six rows a poll by the walk, and a wallet
+        dropping more than that a poll never committed its cursor).
         """
         current_generation = self._wallet_generation.get(wallet)
         if generation is None:
@@ -885,6 +913,7 @@ class Tracker:
                 evidence={"sig": sig, "window_s": 60,
                           "max_sigs": burst.maxlen},
             )
+            self._settle_dropped(wallet, sig)
             return
         burst.append(now)
         try:
@@ -898,7 +927,7 @@ class Tracker:
                 reason="signature-queue-full",
                 evidence={"sig": sig},
             )
-            pass                                   # polling will catch it
+            self._settle_dropped(wallet, sig)      # decided, not deferred
 
     # ------------------------------------------------ sensor fetch budget
 
@@ -1123,6 +1152,7 @@ class Tracker:
                           "count": self._wallet_counts.get(wallet, 0)},
             )
             self._fetch_finished(wallet, sig)
+            self._settle_dropped(wallet, sig)     # record AA: decided
             return []
         rpc, rung = self.rpc, None
         if not self._sensor_fetch_ok(wallet):
@@ -1143,6 +1173,7 @@ class Tracker:
                                          else "off")},
                 )
                 self._fetch_finished(wallet, sig)
+                self._settle_dropped(wallet, sig)  # record AA: decided
                 return []
             rpc = rung.rpc
         # the claim is "in flight" until it is settled: fetched AND
