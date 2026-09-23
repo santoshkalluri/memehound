@@ -890,7 +890,7 @@ class Scanner:
                 for source in row["sources"]:
                     self._claims_by_source[source] = \
                         self._claims_by_source.get(source, 0) + 1
-        self.enricher = safety.Enricher(rpc, cfg)
+        self.enricher = safety.Enricher(rpc, cfg, audit=self.audit)
         # refusal-conflict retention: the ring is the EXACT attribute the
         # 2G shadow probes (evidence_shadow reads scanner.conflict_ring),
         # the ledger is disk-bounded at 2x its cap forever (one rotation),

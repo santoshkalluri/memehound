@@ -1855,11 +1855,17 @@ async def jup_quote(in_mint: str, out_mint: str, amount_raw: int,
 
 async def roundtrip_pct(mint: str, probe_sol: float = 0.05, *,
                         lane: str = DEVELOPER,
-                        priority: str = "normal_position") -> float | None:
+                        priority: str = "normal_position",
+                        outcome: dict | None = None) -> float | None:
     """Honeypot probe using quotes only (nothing is traded, nothing is signed).
 
     Returns % of SOL retained after a hypothetical instant buy+sell.
-    None = token not routable yet (unknown), 0 = you could buy but NOT sell.
+    None = unknown (token not routable yet, or Jupiter never decided the
+    sell leg: 429 / 5xx / transport / bad payload), 0 = you could buy but
+    NOT sell — only the server's own `no_route` on the sell leg says so
+    (audit-2026-09-21 Category 2 item 1: a rate-limited sell quote used
+    to be booked as a fresh 0% and hard-rejected / force-closed the coin).
+    Pass `outcome={}` to learn the sell leg's kind when None comes back.
     """
     lamports = int(probe_sol * 1e9)
     buy = await jup_quote(
@@ -1867,9 +1873,11 @@ async def roundtrip_pct(mint: str, probe_sol: float = 0.05, *,
     out_amount = int(_f((buy or {}).get("outAmount")))
     if not out_amount:
         return None
+    sell_outcome: dict = outcome if outcome is not None else {}
     sell = await jup_quote(
-        mint, SOL_MINT, out_amount, lane=lane, priority=priority)
+        mint, SOL_MINT, out_amount, lane=lane, priority=priority,
+        outcome=sell_outcome)
     back = int(_f((sell or {}).get("outAmount")))
     if not back:
-        return 0.0
+        return 0.0 if sell_outcome.get("kind") == "no_route" else None
     return 100.0 * back / lamports

@@ -741,3 +741,18 @@ def test_recent_rows_come_from_live_ledger_after_rotation(cfg):
     # sum-based reader still counts every generation
     total, _today = t._ledger_realized_totals()
     assert total == 4.0
+
+
+def test_unknown_roundtrip_keeps_open_position(cfg):
+    # audit-2026-09-21 Category 2 item 1: a probe that could not decide
+    # (sell quote 429 / 5xx / transport -> None) is unknown, never a rug
+    t = Trader(cfg, cfg.data_dir)
+    run(t.open(make_tok(), 0.1, "test", "", 80.0))
+    tok = make_tok(price=1.2)
+    tok.roundtrip_pct = None
+
+    run(t.refresh({"MINT1": 1.2}, {"MINT1": tok}, 80.0))
+
+    assert "MINT1" in t.positions
+    assert "bad-roundtrip" not in t.positions["MINT1"].risk_flags
+    assert not t.closed

@@ -171,6 +171,15 @@ def write_fields(tok, values, *, source, received_at, provider_at=None,
     return accepted
 
 
+def zero_is_reading(field) -> bool:
+    """Does the field's contract treat a zero as a real reading (rug_ratio
+    0 = clean) rather than as unknown? Callers that pre-filter falsy values
+    ask here instead of reading the contract themselves (the policy pin in
+    test_evidence_provenance keeps FIELD_CONTRACTS inside this module)."""
+    row = FIELD_CONTRACTS.get(field)
+    return bool(row is not None and row.zero_valid)
+
+
 def _mark_partial(tok, field):
     partial = getattr(tok, '_field_partial_lineage', None)
     if partial is None:

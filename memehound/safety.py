@@ -11,8 +11,9 @@ import os
 import time
 
 from . import gmgn_cache, marketstructure, sources as S, tape
+from .audit import NullAudit
 from .discovery_contract import PAIR_MARKET_FIELDS, MarketObservation
-from .field_provenance import write_fields, write_union
+from .field_provenance import write_fields, write_union, zero_is_reading
 from .jupiter_priority import FREE_CANDIDATES
 from .models import Token
 from .rpc import Rpc
@@ -157,7 +158,11 @@ def _apply_gmgn_deep(tok: Token, gmgn: dict | None, fetched_at: float,
         if key == "gmgn_signal_types":
             write_union(tok, key, value, source="gmgn-deep",
                         received_at=fetched_at, now=now)
-        elif value or isinstance(value, bool):
+        elif value or isinstance(value, bool) or zero_is_reading(key):
+            # audit-2026-09-21 Category 2 item 2: a fresh 0 on a field whose
+            # contract says zero is a reading (rug_ratio 0 = clean) reaches
+            # the writer and replaces the older risk with the new stamp;
+            # a "" / 0 on a zero-means-unknown field is dropped as before
             if (key in _GMGN_DEEP_IDENTITY and canonical_held
                     and not _identity_slot_open(tok, key)):
                 continue     # canonical-pair-held: fill-only, never displace
@@ -197,7 +202,8 @@ def combine(tok: Token):
 
 
 class Enricher:
-    def __init__(self, rpc: Rpc, cfg):
+    def __init__(self, rpc: Rpc, cfg, audit=None):
+        self.audit = audit or NullAudit()   # safety/* rows (probe outcomes)
         self.rpc = rpc
         self.cfg = cfg
         # holder-concentration reads ride a dedicated free key when one is
@@ -367,11 +373,25 @@ class Enricher:
 
             at, trip = self._trip.get(tok.mint, (0.0, None))
             if now - at > TRIP_TTL:
+                probe: dict = {}
                 trip = await S.roundtrip_pct(
                     tok.mint, self.cfg.honeypot.probe_sol,
-                    lane=FREE_CANDIDATES, priority="candidate_enrichment")
+                    lane=FREE_CANDIDATES, priority="candidate_enrichment",
+                    outcome=probe)
                 at = time.time()
                 self._trip[tok.mint] = (at, trip)
+                kind = probe.get("kind")
+                if trip is None and kind and kind != "no_route":
+                    # the sell leg failed for a reason that is not "no
+                    # route": unknown, so the daily numbers can count how
+                    # often the probe could not decide
+                    self.audit.write(
+                        "safety", "roundtrip-unknown",
+                        mint=tok.mint, symbol=tok.symbol,
+                        decision="defer", reason=kind,
+                        evidence={"kind": kind,
+                                  "status": probe.get("status"),
+                                  "error_code": probe.get("error_code")})
             # 2H ts:roundtrip_pct — the probe's fetch time from the cache
             # (same law as rug), following the value to unknown: a wiped
             # probe result must not keep a stamp vouching for it
