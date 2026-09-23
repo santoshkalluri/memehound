@@ -34,6 +34,12 @@ Durability rules:
   poll's retry). They lived in RAM only, so a restart between the miss
   and the retry lost the swap for good. Bounded per wallet
   (``owed_max``); absent in older files = no obligation.
+- record X (2026-09-23): beside ``owed`` the row keeps ``owed_since``
+  (signature -> epoch of the FIRST miss). The tracker's miss/age clock
+  lived in RAM, so a restart restarted it and a rarely attempted row
+  never reached the age cap; the persisted first miss applies at
+  restore. Older files without the map still load (first miss
+  unknown: bounded by the row's last write).
 - Cold attack A4(c) (2026-09-21): a SECOND store on the same file (a
   passive command's tracker) used to rewrite the whole file from its own
   stale snapshot — the daemon's newer cursors and seen windows rolled
@@ -145,6 +151,17 @@ class WalletCursorStore:
             anchor = row.get("anchor")
             if not isinstance(anchor, str) or not anchor:
                 anchor = None
+            # record X (2026-09-23): epoch of each owed row's FIRST miss;
+            # absent in older files = unknown (the tracker bounds it by
+            # the row's last write)
+            owed_since: dict[str, float] = {}
+            if isinstance(row.get("owed_since"), dict):
+                for s, t in row["owed_since"].items():
+                    if isinstance(s, str) and s in owed:
+                        try:
+                            owed_since[s] = float(t)
+                        except (TypeError, ValueError):
+                            continue
             if not isinstance(wallet, str) or not wallet:
                 continue
             if not isinstance(sig, str) or not sig:
@@ -161,6 +178,7 @@ class WalletCursorStore:
                     "updated_at": float(row.get("updated_at") or 0.0),
                     "recent": recent,
                     "owed": owed,
+                    "owed_since": owed_since,
                     "anchor": anchor,
                 }
             except (TypeError, ValueError):
@@ -337,6 +355,7 @@ class WalletCursorStore:
             "updated_at": at,
             "recent": recent,
             "owed": list(previous.get("owed") or []),
+            "owed_since": dict(previous.get("owed_since") or {}),
             # A4.1: a committed cursor means the span was walked; the
             # overflow episode (if any) is over
             "anchor": None,
@@ -357,7 +376,8 @@ class WalletCursorStore:
         if row is None:
             row = self._rows[str(wallet)] = {
                 "sig": None, "block_time": None, "generation": None,
-                "updated_at": at, "recent": [], "owed": []}
+                "updated_at": at, "recent": [], "owed": [],
+                "owed_since": {}}
         recent = row.setdefault("recent", [])
         if sig in recent:
             return
@@ -395,21 +415,27 @@ class WalletCursorStore:
             row = self._rows[str(wallet)] = {
                 "sig": None, "block_time": None, "generation": None,
                 "updated_at": at, "recent": [], "owed": [],
-                "anchor": None}
+                "owed_since": {}, "anchor": None}
         lst = row.setdefault("owed", [])
+        since = row.setdefault("owed_since", {})
         new_anchor = None
         if owed:
             if sig in lst:
                 return None
             lst.append(str(sig))
+            # record X: the first miss is the age clock a restart keeps
+            since.setdefault(str(sig), at)
             dropped = lst[:-self.owed_max]
             del lst[:-self.owed_max]
+            for old in dropped:
+                since.pop(old, None)
             if dropped and not row.get("anchor"):
                 row["anchor"] = new_anchor = dropped[0]
         else:
             if sig not in lst:
                 return None
             lst.remove(sig)
+            since.pop(sig, None)
         row["updated_at"] = at
         self._touched.add(str(wallet))
         self._dirty += 1
@@ -483,6 +509,7 @@ class WalletCursorStore:
         out = dict(row)
         out["recent"] = list(row.get("recent") or [])
         out["owed"] = list(row.get("owed") or [])
+        out["owed_since"] = dict(row.get("owed_since") or {})
         return out
 
     def stats(self, now: float | None = None) -> dict:

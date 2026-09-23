@@ -1420,10 +1420,11 @@ def test_wallet_gap_recovered_requires_drained_retry_set(cfg, tmp_path):
 
     app.tracker.wallets["W"] = "manual"
     app.tracker._wallet_polled_at["W"] = now_mono           # swept past gap
-    # audit 2026-09-21 finding 1D: a sweep that got past the gap also
-    # COMMITTED the cursor (the fourth proof); this test is about the
-    # retry proof, so the walk is modelled as done
-    app.tracker._cursor_committed_at["W"] = now_mono
+    # record X (2026-09-23): the retry proof is asked of a wallet whose
+    # cursor has NOT committed a head read since the dispatch (a
+    # committed head proves the span; what its walk still owes above
+    # it is a later span's business). W's last commit is BEFORE the gap.
+    app.tracker._cursor_committed_at["W"] = now_mono - 20
     gap = app.gapstore.open_gap("wallet-ws", "primary", at=1000.0)
     app.gapstore.close_transport(gap.id, at=1060.0)
     app._wallet_gap_watch[gap.id] = {
@@ -1433,6 +1434,8 @@ def test_wallet_gap_recovered_requires_drained_retry_set(cfg, tmp_path):
     app._sweep_wallet_gap_watch(0.0)
     assert app.gapstore.get(gap.id).state is GapState.RECOVERY_PENDING
     assert gap.id in app._wallet_gap_watch                  # kept watching
+    (row,) = [r for r in app.audit.rows if r["action"] == "gap-watch"]
+    assert row["evidence"]["retry_pending"] == 1
 
     app.tracker._fetch_retry.clear()
     app.tracker._fetch_retry_overflow["W"] = {"SIG2": None}  # overflow owed
@@ -1441,6 +1444,9 @@ def test_wallet_gap_recovered_requires_drained_retry_set(cfg, tmp_path):
 
     app.tracker._fetch_retry_overflow.clear()
     app.tracker._fetch_retry[("OTHER", "SIG9")] = None      # unrelated
+    app._sweep_wallet_gap_watch(0.0)
+    assert app.gapstore.get(gap.id).state is GapState.RECOVERY_PENDING
+    app.tracker._cursor_committed_at["W"] = time_mod.monotonic()  # commits
     app._sweep_wallet_gap_watch(0.0)
     row = app.gapstore.get(gap.id)
     assert row.state is GapState.RECOVERED
@@ -1928,9 +1934,10 @@ def test_wallet_gap_recovered_requires_complete_cursor_replay(cfg, tmp_path):
     now_mono = time_mod.monotonic()
     app.tracker.wallets["W"] = "manual"
     app.tracker._wallet_polled_at["W"] = now_mono           # "polled" ...
-    # audit 2026-09-21 finding 1D: the cursor is modelled as committed
-    # (fourth proof) so this test keeps exercising the replay proof alone
-    app.tracker._cursor_committed_at["W"] = now_mono
+    # record X (2026-09-23): the replay proof is asked of a wallet whose
+    # cursor has NOT committed a head read since the dispatch; W's last
+    # commit is BEFORE the gap, so its continuation / backlog are named
+    app.tracker._cursor_committed_at["W"] = now_mono - 20
     gap = app.gapstore.open_gap("wallet-ws", "primary", at=1000.0)
     app.gapstore.close_transport(gap.id, at=1060.0)
     app._wallet_gap_watch[gap.id] = {
@@ -1952,6 +1959,9 @@ def test_wallet_gap_recovered_requires_complete_cursor_replay(cfg, tmp_path):
     assert app.gapstore.get(gap.id).state is GapState.RECOVERY_PENDING
 
     app.tracker._poll_gap_rows.pop("W")
+    app._sweep_wallet_gap_watch(0.0)
+    assert app.gapstore.get(gap.id).state is GapState.RECOVERY_PENDING
+    app.tracker._cursor_committed_at["W"] = time_mod.monotonic()  # commits
     app._sweep_wallet_gap_watch(0.0)
     row = app.gapstore.get(gap.id)
     assert row.state is GapState.RECOVERED

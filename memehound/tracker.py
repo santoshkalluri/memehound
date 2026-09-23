@@ -120,6 +120,30 @@ class Tracker:
         self._poll_gap_before: dict[str, str] = {}
         self._poll_gap_latest: dict[str, str] = {}
         self._poll_gap_latest_bt: dict[str, float | None] = {}
+        # record X (2026-09-23): wallet -> monotonic instant the walk's
+        # current head was READ from the chain. A commit at that head
+        # proves the chain was read to the cursor at that instant, so
+        # it is the stamp the gap sweep compares with its dispatch —
+        # not the instant the last row drained (the same thing while
+        # the walk chased the head; different now that it commits head
+        # by head under continuous inflow).
+        self._poll_gap_latest_at: dict[str, float] = {}
+        # record X: wallet -> the heads a walk has read, oldest first,
+        # each with the backlog rows read under it ({head, bt, at,
+        # sigs}). The cursor commits at the newest head whose rows (and
+        # every older head's rows) are all settled; rows above it are
+        # the next head's business. A busy wallet whose WS lane keeps
+        # missing rows never has an EMPTY backlog, and "commit when the
+        # backlog is empty" never committed (live: 0 gaps recovered).
+        self._poll_gap_segments: dict[str, list[dict]] = {}
+        # record X: wallet -> block time of its cursor (committed or
+        # restored); a head page OLDER than it is a lagging provider
+        # view, not a walk
+        self._cursor_bt: dict[str, float | None] = {}
+        # record X: (wallet, sig) -> epoch of the FIRST miss, restored
+        # from the durable row so the age cap counts from the miss, not
+        # from the restart (five rows stayed owed >6 h live)
+        self._owed_since: dict[tuple[str, str], float] = {}
         self._poll_gap_rows: dict[str, OrderedDict[str, None]] = {}
         self._poll_gap_ready: set[str] = set()
         self._poll_gap_too_large: dict[str, int] = {}   # P6 strikes
@@ -155,8 +179,12 @@ class Tracker:
         self._baseline_polled_at: dict[str, float] = {}
         # audit 2026-09-21 finding 1D: wallet -> monotonic stamp of its
         # last NON-baseline cursor commit. The gap sweep's fourth proof:
-        # a completed poll that moved nothing (an empty head page, the
-        # A3 head-rewalk reset) stamps polled_at but never this.
+        # a completed poll that moved nothing (an empty head page for a
+        # wallet with a cursor, a lagging head page) stamps polled_at
+        # but never this. Record X (2026-09-23): the stamp is the
+        # instant the committed head was READ from the chain, and a
+        # cursorless wallet whose history is empty stamps it too (the
+        # chain was read to its end: nothing in the gap).
         self._cursor_committed_at: dict[str, float] = {}
         self._poll_duration_total = 0.0
         self._poll_duration_count = 0
@@ -236,6 +264,9 @@ class Tracker:
         self._poll_gap_latest.pop(addr, None)
         self._poll_incomplete.pop(addr, None)
         self._poll_gap_latest_bt.pop(addr, None)
+        self._poll_gap_latest_at.pop(addr, None)
+        self._poll_gap_segments.pop(addr, None)
+        self._cursor_bt.pop(addr, None)
         self._poll_gap_rows.pop(addr, None)
         self._poll_gap_ready.discard(addr)
         self._poll_gap_too_large.pop(addr, None)
@@ -244,6 +275,8 @@ class Tracker:
             self._fetch_retry.pop(key, None)
         for key in [key for key in self._fetch_miss if key[0] == addr]:
             self._fetch_miss.pop(key, None)
+        for key in [key for key in self._owed_since if key[0] == addr]:
+            self._owed_since.pop(key, None)
         try:
             current = asyncio.current_task()
         except RuntimeError:
@@ -288,6 +321,7 @@ class Tracker:
             return
         if row.get("sig"):
             self.cursor[addr] = row["sig"]
+            self._cursor_bt[addr] = row.get("block_time")
             self.audit.write(
                 "ingest", "cursor-restore", wallet=addr,
                 decision="restore", reason="durable-cursor",
@@ -295,8 +329,27 @@ class Tracker:
                           "owed": len(owed)},
             )
         # A5: fetches the previous process still owed this wallet rejoin
-        # the retry lane; a restart no longer forgets them
+        # the retry lane; a restart no longer forgets them.
+        # record X (2026-09-23): each owed row carries the epoch of its
+        # FIRST miss (an older file without it: the row's last write,
+        # which bounds the miss from above). The age cap applies from
+        # that instant here — a row already past it is released with
+        # the audited irrecoverable row instead of restarting its clock
+        # in this process (live: five rows owed for more than the cap,
+        # attempted too rarely to reach the miss count).
+        owed_since = row.get("owed_since") or {}
+        now = time.time()
         for sig in owed:
+            first = owed_since.get(sig)
+            if first is None:
+                first = float(row.get("updated_at") or now)
+            self._owed_since[(addr, sig)] = float(first)
+            owed_age = max(0.0, now - float(first))
+            if owed_age > float(self.cursor_max_age_s or 0.0):
+                self._release_irrecoverable_sig(
+                    addr, sig, 0, owed_age, restored=True,
+                    first_miss_at=round(float(first), 1))
+                continue
             self._retry_fetch(addr, sig, count_miss=False)
         anchor = row.get("anchor")
         if anchor and not row.get("sig"):
@@ -316,13 +369,19 @@ class Tracker:
 
     def _commit_cursor(self, addr: str, sig: str,
                        block_time: float | None = None, *,
-                       baseline: bool = False) -> None:
+                       baseline: bool = False,
+                       read_at: float | None = None) -> None:
         """The ONE place a poll-committed cursor advances. Mirrors the
         boundary into the durable store when one is attached; a failed
         store write freezes durable advancement, never the live sweep.
         ``baseline`` marks a cursorless first poll (K6): the span before
-        it was never fetched, so it cannot count as gap replay."""
+        it was never fetched, so it cannot count as gap replay.
+        ``read_at`` (record X): the monotonic instant the head ``sig``
+        was read from the chain — the walk's proof instant; the gap
+        sweep compares it with its dispatch. None = now (a head read
+        and committed in the same poll)."""
         self.cursor[addr] = sig
+        self._cursor_bt[addr] = block_time
         self._seen_restored.pop(addr, None)     # K5: window now behind us
         window = self._seen_window.get(addr)
         if window is not None:
@@ -335,8 +394,10 @@ class Tracker:
         else:
             self._baseline_polled_at.pop(addr, None)
             # 1D (2026-09-21): the one stamp that says "the span behind
-            # this cursor was walked"; the gap sweep asks for it
-            self._cursor_committed_at[addr] = time.monotonic()
+            # this cursor was walked"; the gap sweep asks for it.
+            # record X: keyed on the instant the head was READ
+            self._cursor_committed_at[addr] = (
+                time.monotonic() if read_at is None else float(read_at))
         if self.cursor_store is not None:
             self.cursor_store.note(
                 addr, sig, block_time=block_time,
@@ -501,7 +562,12 @@ class Tracker:
         to see, so the gap sweep wrote RECOVERED with 25-45 rows still
         owed. A wallet that had nothing in the gap commits the head on
         its first poll, so this proof is cheap; an untracked wallet owes
-        nothing. Baseline-only wallets are reported by baseline_only()
+        nothing. Record X (2026-09-23): the stamp is the instant the
+        committed head was read, so a walk that started before the
+        dispatch and commits after it is still uncommitted here — its
+        next head, read after the dispatch, is the proof. A wallet with
+        no history at all stamps on the poll that read its empty page.
+        Baseline-only wallets are reported by baseline_only()
         (the sweep marks those partial) and are not repeated here.
         ``progress_since`` (re-attack V, E8): the instant the commit must
         be at-or-after — the reconnect dispatch, not the drop, so a
@@ -664,10 +730,21 @@ class Tracker:
     def _retry_fetch(self, wallet: str, sig: str, *,
                      count_miss: bool = True) -> None:
         key = (wallet, sig)
+        # record X: the first miss is remembered in epoch time beside the
+        # owed row (durably through _note_owed) so a restart keeps the
+        # age clock running
+        self._owed_since.setdefault(key, time.time())
         if count_miss:
             # A3: a fetch that keeps missing is released after the cap
             # (audited) instead of owing the wallet forever
-            count, first = self._fetch_miss.get(key, (0, time.monotonic()))
+            count, first = self._fetch_miss.get(key, (0, None))
+            if first is None:
+                # the RAM clock starts at the first miss THIS process
+                # saw — or, for a row restored from disk, at the
+                # persisted first miss (record X)
+                known = self._owed_since.get(key)
+                first = time.monotonic() - (
+                    max(0.0, time.time() - known) if known else 0.0)
             count += 1
             self._fetch_miss[key] = (count, first)
             age = time.monotonic() - first
@@ -705,13 +782,47 @@ class Tracker:
         self._fetch_retry[key] = None
         self._fetch_retry.move_to_end(key)
 
-    def _retries_owed(self, wallet: str) -> bool:
+    def _retries_owed(self, wallet: str, backlog=None) -> bool:
         """A cursor never commits past a fetch this wallet is still owed
         (bounded retry lane or its overflow): committing would put the
-        retry below the cursor, where nothing selects it again."""
+        retry below the cursor, where nothing selects it again.
+        ``backlog`` (record X): an owed row that is still IN the walk's
+        backlog sits under a head the walk has not settled, so a commit
+        at an older head does not pass it; only owed rows the backlog
+        does not hold (stranded below the cursor, or a WS claim above
+        the head the walk has not read yet) block the commit."""
         if wallet in self._fetch_retry_overflow:
             return True
-        return any(w == wallet for w, _sig in self._fetch_retry)
+        if backlog is None:
+            return any(w == wallet for w, _sig in self._fetch_retry)
+        return any(w == wallet and sig not in backlog
+                   for w, sig in self._fetch_retry)
+
+    def _settled(self, wallet: str, sig: str) -> bool:
+        """record X (2026-09-23): is this backlog row done? The drain used
+        to ask only the shared ``seen`` set (SEEN_MAX entries for every
+        wallet together — live, 300 wallets cycle it within minutes), so
+        a row the WS lane delivered an hour ago was no longer "seen" and
+        was re-selected as one of the max_tx_per_poll rows a poll (a
+        window hit, no fetch, one slot). A wallet with hundreds of
+        delivered rows above its cursor drained six a poll for hours and
+        its cursor never moved. A row in the wallet's own window (A1) or
+        the restored window (K5) is settled too; it rejoins the live
+        set so the walk's other bookkeeping sees it. A claim still in
+        flight is never settled (finding 1)."""
+        key = (wallet, sig)
+        if key in self._fetch_in_flight:
+            return False
+        if key in self.seen:
+            return True
+        window = self._seen_window.get(wallet)
+        restored = self._seen_restored.get(wallet)
+        if ((window is not None and sig in window)
+                or (restored is not None and sig in restored)):
+            self._claim(key)
+            self._remember(wallet, sig)
+            return True
+        return False
 
     def _fetch_finished(self, wallet: str, sig: str) -> None:
         self._fetch_retry.pop((wallet, sig), None)
@@ -721,15 +832,19 @@ class Tracker:
             if not overflow:
                 self._fetch_retry_overflow.pop(wallet, None)
         self._fetch_miss.pop((wallet, sig), None)
+        self._owed_since.pop((wallet, sig), None)
         self._note_owed(wallet, sig, False)
 
     def _release_irrecoverable_sig(self, wallet: str, sig: str,
-                                   misses: int, age: float) -> None:
+                                   misses: int, age: float,
+                                   **extra) -> None:
         """A3: honest terminal verdict for one signature whose transaction
         never came back (pruned history, dropped tx): the obligation is
         released, the signature is marked settled so the poll's backlog
         bookkeeping and cursor can move past it, and ONE audit row names
-        it. Nothing here pretends the swap was seen."""
+        it. Nothing here pretends the swap was seen. ``extra`` (record
+        X): more evidence, e.g. ``restored=True`` for a row released at
+        restore because its persisted first miss is past the age cap."""
         self._fetch_finished(wallet, sig)
         self._claim((wallet, sig))
         self._remember(wallet, sig)
@@ -741,7 +856,7 @@ class Tracker:
                       "age_s": round(age, 1),
                       "max_misses": FETCH_MISS_MAX,
                       "max_age_s": self.cursor_max_age_s,
-                      "total": self.irrecoverable_sig_total},
+                      "total": self.irrecoverable_sig_total, **extra},
         )
 
     def enqueue_sig(self, wallet: str, sig: str,
@@ -1197,7 +1312,18 @@ class Tracker:
         if last is None and recovery_anchor is None:
             sigs = await self._signatures_page(
                 addr, limit=POLL_SIGNATURE_PAGE)
-            if not self._membership_current(addr, generation) or not sigs:
+            if not self._membership_current(addr, generation):
+                return []
+            if not sigs:
+                # record X (2026-09-23): a wallet with no signature on
+                # chain has nothing to baseline and nothing to commit;
+                # it used to hold every gap to the catch-up timeout.
+                # Reading its history to the end IS the proof that
+                # nothing landed in the gap: the progress stamp, no
+                # cursor. A wallet that HAS a cursor never takes this
+                # path (an empty page for it proves nothing).
+                if not self._retries_owed(addr):
+                    self._cursor_committed_at[addr] = time.monotonic()
                 return []
             latest = sigs[0]["signature"]
             latest_bt = sigs[0].get("blockTime")
@@ -1236,100 +1362,166 @@ class Tracker:
             # cold attack A3: the walk reached the cursor on an earlier
             # poll but the wallet still owes fetches (or drains a long
             # backlog). Keep looking at the chain head every poll so what
-            # the WS lane misses meanwhile joins the backlog; the cursor
-            # still never commits while anything is owed.
+            # the WS lane misses meanwhile joins the backlog under its
+            # own head (record X); the cursor still never commits past
+            # anything owed.
             if not await self._refresh_gap_head(addr, generation, backlog):
                 return []
         if addr not in self._poll_gap_ready:
-            before = self._poll_gap_before.get(addr)
-            try:
-                sigs = await self._signatures_page(
-                    addr, limit=POLL_SIGNATURE_PAGE, **(
-                        {"before": before} if before else {}))
-            except TypeError:
-                # A nonstandard provider without pagination cannot prove gap
-                # recovery. Keep the cursor frozen rather than skip history.
-                return []
-            if not self._membership_current(addr, generation):
-                return []
-            if not sigs:
-                if before is None:
-                    return []
-                # cold attack A3.3 (round 4): an EMPTY page below the
-                # cursor means this provider's history ran out before the
-                # cursor was found (a cursor from another provider or a
-                # dropped fork). Returning here froze the walk forever:
-                # every later poll asked the same page, the head was
-                # never re-read, nothing was audited. It is a strike like
-                # a too-large gap; three in a row release the span (the
-                # rows the walk gathered above the empty page are NOT
-                # emitted: an audited irrecoverable release, A4.2(a)) and
-                # rebaseline at the head the walk started from, so the
-                # wallet polls normally again from there.
-                strikes = self._poll_gap_too_large.get(addr, 0) + 1
-                self._poll_gap_too_large[addr] = strikes
-                if strikes >= POLL_GAP_RESYNC_AFTER:
-                    self._resync_irrecoverable_gap(
-                        addr, boundary, strikes, generation,
-                        reason="poll-gap-cursor-not-found")
-                    return []
-                self.audit.write(
-                    "ingest", "miss", wallet=addr,
-                    decision="defer", reason="poll-gap-cursor-not-found",
-                    evidence={"boundary": boundary, "below": before,
-                              "backlog": len(backlog),
-                              "strikes": strikes,
-                              "resync_after": POLL_GAP_RESYNC_AFTER},
-                )
-                return []
-            if addr not in self._poll_gap_latest:
-                self._poll_gap_latest[addr] = sigs[0]["signature"]
-                self._poll_gap_latest_bt[addr] = sigs[0].get("blockTime")
+            # record X (2026-09-23): the walk reads up to
+            # POLL_GAP_HEAD_PAGES pages in ONE poll. It read one page a
+            # poll, so a cursor 1,450 rows down (a restored 27 h old
+            # cursor, live) needed 58 polls — a day at the sensor
+            # cadence — before a single row could drain. The per-page
+            # rules are unchanged: an empty page below the cursor is a
+            # consecutive strike, a page that moves the walk resets the
+            # strikes, too many rows is a strike, a failed page leaves
+            # the continuation at the last row read.
             cursor_found = False
-            for row in sigs:
-                signature = row["signature"]
-                if signature == boundary:
-                    cursor_found = True
-                    if recovery_anchor is not None and row.get("err") is None:
-                        backlog.setdefault(signature, None)
-                    break
-                if row.get("err") is None:
-                    backlog.setdefault(signature, None)
-                if len(backlog) > POLL_GAP_MAX:
-                    backlog.popitem(last=True)
+            pages = 0
+            while not cursor_found and pages < POLL_GAP_HEAD_PAGES:
+                before = self._poll_gap_before.get(addr)
+                try:
+                    sigs = await self._signatures_page(
+                        addr, limit=POLL_SIGNATURE_PAGE, **(
+                            {"before": before} if before else {}))
+                except TypeError:
+                    # A nonstandard provider without pagination cannot
+                    # prove gap recovery. Keep the cursor frozen rather
+                    # than skip history.
+                    return []
+                pages += 1
+                if not self._membership_current(addr, generation):
+                    return []
+                if not sigs:
+                    if before is None:
+                        return []
+                    # cold attack A3.3 (round 4): an EMPTY page below the
+                    # cursor means this provider's history ran out before
+                    # the cursor was found (a cursor from another provider
+                    # or a dropped fork). Returning here froze the walk
+                    # forever: every later poll asked the same page, the
+                    # head was never re-read, nothing was audited. It is
+                    # a strike like a too-large gap; three in a row
+                    # release the span (the rows the walk gathered above
+                    # the empty page are NOT emitted: an audited
+                    # irrecoverable release, A4.2(a)) and rebaseline at
+                    # the head the walk started from, so the wallet polls
+                    # normally again from there.
                     strikes = self._poll_gap_too_large.get(addr, 0) + 1
                     self._poll_gap_too_large[addr] = strikes
                     if strikes >= POLL_GAP_RESYNC_AFTER:
                         self._resync_irrecoverable_gap(
-                            addr, boundary, strikes, generation)
+                            addr, boundary, strikes, generation,
+                            reason="poll-gap-cursor-not-found")
                         return []
                     self.audit.write(
                         "ingest", "miss", wallet=addr,
-                        decision="defer", reason="poll-gap-too-large",
-                        evidence={"limit": POLL_GAP_MAX,
-                                  "boundary": boundary,
+                        decision="defer", reason="poll-gap-cursor-not-found",
+                        evidence={"boundary": boundary, "below": before,
+                                  "backlog": len(backlog),
                                   "strikes": strikes,
                                   "resync_after": POLL_GAP_RESYNC_AFTER},
                     )
                     return []
-            if cursor_found:
-                self._poll_gap_before.pop(addr, None)
-                self._poll_gap_ready.add(addr)
-                self._poll_gap_too_large.pop(addr, None)
-            else:
-                self._poll_gap_before[addr] = sigs[-1]["signature"]
-                # cold attack A4.2(b) (round 5): a page that arrived and
-                # moved the walk is not a strike. Strikes must be
-                # CONSECUTIVE: three transient empties spread over a long
-                # walk (each answered on the next poll) used to add up and
-                # release a span whose cursor was reachable all along. The
-                # too-large path returns before this line, so its own
-                # consecutive-strike rule is untouched.
-                self._poll_gap_too_large.pop(addr, None)
-                return []
+                if (before is None and recovery_anchor is None
+                        and self._head_behind_cursor(addr, sigs)):
+                    # record X (2026-09-23): the page's newest row is
+                    # OLDER than the cursor this process holds — a
+                    # provider view behind our own commit, or a cursor
+                    # from a dropped fork. The cursor cannot be on this
+                    # page or below it, so paging the whole history
+                    # down (one page a poll, the old path) could only
+                    # end in the same cursor-not-found release hours
+                    # later. It is that strike NOW, consecutive like
+                    # the empty page: a caught-up head resets it, three
+                    # in a row release the span (audited) and
+                    # rebaseline at this head. No progress stamp: a
+                    # lagging view proves nothing about the gap.
+                    self._poll_gap_latest[addr] = sigs[0]["signature"]
+                    self._poll_gap_latest_bt[addr] = sigs[0].get("blockTime")
+                    self._poll_gap_latest_at[addr] = time.monotonic()
+                    strikes = self._poll_gap_too_large.get(addr, 0) + 1
+                    self._poll_gap_too_large[addr] = strikes
+                    if strikes >= POLL_GAP_RESYNC_AFTER:
+                        self._resync_irrecoverable_gap(
+                            addr, boundary, strikes, generation,
+                            reason="poll-gap-cursor-not-found")
+                        return []
+                    self.audit.write(
+                        "ingest", "miss", wallet=addr,
+                        decision="defer", reason="poll-gap-cursor-not-found",
+                        evidence={"boundary": boundary, "below": None,
+                                  "head_behind_cursor": True,
+                                  "head": sigs[0]["signature"],
+                                  "head_block_time": sigs[0].get("blockTime"),
+                                  "cursor_block_time": self._cursor_bt.get(addr),
+                                  "backlog": len(backlog),
+                                  "strikes": strikes,
+                                  "resync_after": POLL_GAP_RESYNC_AFTER},
+                    )
+                    return []
+                if addr not in self._poll_gap_latest:
+                    self._poll_gap_latest[addr] = sigs[0]["signature"]
+                    self._poll_gap_latest_bt[addr] = sigs[0].get("blockTime")
+                    self._poll_gap_latest_at[addr] = time.monotonic()
+                for row in sigs:
+                    signature = row["signature"]
+                    if signature == boundary:
+                        cursor_found = True
+                        if (recovery_anchor is not None
+                                and row.get("err") is None):
+                            backlog.setdefault(signature, None)
+                        break
+                    if row.get("err") is None:
+                        backlog.setdefault(signature, None)
+                    if len(backlog) > POLL_GAP_MAX:
+                        backlog.popitem(last=True)
+                        strikes = self._poll_gap_too_large.get(addr, 0) + 1
+                        self._poll_gap_too_large[addr] = strikes
+                        if strikes >= POLL_GAP_RESYNC_AFTER:
+                            self._resync_irrecoverable_gap(
+                                addr, boundary, strikes, generation)
+                            return []
+                        self.audit.write(
+                            "ingest", "miss", wallet=addr,
+                            decision="defer", reason="poll-gap-too-large",
+                            evidence={"limit": POLL_GAP_MAX,
+                                      "boundary": boundary,
+                                      "strikes": strikes,
+                                      "resync_after": POLL_GAP_RESYNC_AFTER},
+                        )
+                        return []
+                if cursor_found:
+                    self._poll_gap_before.pop(addr, None)
+                    self._poll_gap_ready.add(addr)
+                    self._poll_gap_too_large.pop(addr, None)
+                else:
+                    self._poll_gap_before[addr] = sigs[-1]["signature"]
+                    # cold attack A4.2(b) (round 5): a page that arrived
+                    # and moved the walk is not a strike. Strikes must be
+                    # CONSECUTIVE: three transient empties spread over a
+                    # long walk (each answered on the next poll) used to
+                    # add up and release a span whose cursor was reachable
+                    # all along. The too-large path returns before this
+                    # line, so its own consecutive-strike rule is
+                    # untouched.
+                    self._poll_gap_too_large.pop(addr, None)
+            if not cursor_found:
+                return []               # the next poll pages on from here
+            # record X: the walk's rows belong to the head it started from
+            self._attach_heads(addr, backlog)
 
         events: list[WalletEvent] = []
         limit = self.cfg.tracker.max_tx_per_poll
+        # record X: rows the WS lane already settled (live set, the
+        # wallet's window, the restored window) leave the backlog BEFORE
+        # the selection, so a settled row never costs a fetch slot; the
+        # settle after the fetches catches what the WS lane finished
+        # meanwhile (record T, #39). Owed and in-flight rows stay.
+        for sig in list(backlog):
+            if self._settled(addr, sig):
+                backlog.pop(sig, None)
         # Pages arrive newest-first, but copy semantics require the leader's
         # earliest transaction first. Collect through the old cursor before
         # fetching, then drain the durable per-wallet backlog oldest-first.
@@ -1375,21 +1567,86 @@ class Tracker:
         # more than that many signatures per poll never drained, its
         # cursor never re-committed, and no wallet-ws gap could reach
         # RECOVERED (live: 0 of 29). Settle every backlog row the WS lane
-        # finished — the same "seen and not in flight" test the loop
-        # above applies; owed retries still hold the commit below.
+        # finished; owed retries still hold the commit below.
         for sig in list(backlog):
-            if ((addr, sig) in self.seen
-                    and (addr, sig) not in self._fetch_in_flight):
+            if self._settled(addr, sig):
                 backlog.pop(sig, None)
-        if (not backlog and self._membership_current(addr, generation)
-                and not self._retries_owed(addr)):
-            latest = self._poll_gap_latest.pop(addr)
-            latest_bt = self._poll_gap_latest_bt.pop(addr, None)
-            self._poll_gap_rows.pop(addr, None)
-            self._poll_gap_ready.discard(addr)
-            self._fetch_retry_gap.pop(addr, None)
-            self._commit_cursor(addr, latest, latest_bt)
+        if self._membership_current(addr, generation):
+            self._commit_settled_heads(addr, backlog)
         return events
+
+    def _head_behind_cursor(self, addr: str, sigs: list) -> bool:
+        """record X: is the head page's newest row older than the cursor
+        this process holds? Judged by block time, only when both are
+        known and the cursor row is not on the page."""
+        cursor = self.cursor.get(addr)
+        cursor_bt = self._cursor_bt.get(addr)
+        head_bt = sigs[0].get("blockTime") if sigs else None
+        if cursor is None or cursor_bt is None or head_bt is None:
+            return False
+        try:
+            behind = float(head_bt) < float(cursor_bt)
+        except (TypeError, ValueError):
+            return False
+        return behind and not any(row.get("signature") == cursor
+                                  for row in sigs)
+
+    def _attach_heads(self, addr: str, backlog: OrderedDict) -> list[dict]:
+        """record X: every backlog row belongs to the head under which it
+        was read. Rows not yet assigned (the walk's own rows, or the
+        walker's rows after a head hand-off) join the newest head; a
+        wallet without one gets a head for its current walk top."""
+        segments = self._poll_gap_segments.setdefault(addr, [])
+        if not segments:
+            segments.append({
+                "head": self._poll_gap_latest.get(addr),
+                "bt": self._poll_gap_latest_bt.get(addr),
+                "at": self._poll_gap_latest_at.get(addr, time.monotonic()),
+                "sigs": set()})
+        assigned: set[str] = set()
+        for seg in segments:
+            assigned |= seg["sigs"]
+        segments[-1]["sigs"].update(
+            sig for sig in backlog if sig not in assigned)
+        return segments
+
+    def _commit_settled_heads(self, addr: str, backlog: OrderedDict) -> None:
+        """record X (2026-09-23): commit at the newest head whose rows —
+        and every older head's rows — have all left the backlog, and
+        nothing owed sits outside it. The walk used to commit only when
+        the WHOLE backlog was empty, and under continuous WS-missed
+        inflow (a burst-guarded wallet lands more rows a poll than the
+        drain fetches) it never was: the cursor never moved and the gap
+        never recovered. Rows above the committed head are the next
+        head's business — the walk never chases the moving head. The
+        stamp is the instant that head was READ (the proof instant the
+        gap sweep compares with its dispatch). When no head remains the
+        walk is over and its state is cleared as before."""
+        segments = self._attach_heads(addr, backlog)
+        done = -1
+        for i, seg in enumerate(segments):
+            if any(sig in backlog for sig in seg["sigs"]):
+                break
+            done = i
+        if done < 0 or self._retries_owed(addr, backlog):
+            return
+        seg = segments[done]
+        if not seg.get("head"):
+            return
+        del segments[:done + 1]
+        self._fetch_retry_gap.pop(addr, None)     # the anchor is consumed
+        if segments:
+            # newer heads still drain: the walk stays ready at its top
+            self._commit_cursor(addr, seg["head"], seg.get("bt"),
+                                read_at=seg.get("at"))
+            return
+        latest = self._poll_gap_latest.pop(addr, seg["head"])
+        latest_bt = self._poll_gap_latest_bt.pop(addr, seg.get("bt"))
+        self._poll_gap_latest_at.pop(addr, None)
+        self._poll_gap_segments.pop(addr, None)
+        self._poll_gap_rows.pop(addr, None)
+        self._poll_gap_ready.discard(addr)
+        self._commit_cursor(addr, latest, latest_bt, read_at=seg.get("at"))
 
     async def _refresh_gap_head(self, addr: str, generation,
                                 backlog: OrderedDict) -> bool:
@@ -1422,6 +1679,7 @@ class Tracker:
         last = self.cursor.get(addr)
         anchor = self._fetch_retry_gap.get(addr) if last is None else None
         boundary = anchor or last
+        read_at = time.monotonic()
         try:
             sigs = await self._signatures_page(addr, limit=POLL_SIGNATURE_PAGE)
         except TypeError:
@@ -1462,12 +1720,23 @@ class Tracker:
             if not self._membership_current(addr, generation):
                 return False
         if found:
+            # record X: the rows read under this head are its own; the
+            # older heads commit as their rows settle, whatever lands
+            # above them meanwhile (attach the walk's rows to their
+            # head BEFORE the new rows join the backlog)
+            self._attach_heads(addr, backlog)
             for row in reversed(fresh):
                 if row.get("err") is None:
                     backlog.setdefault(row["signature"], None)
                     backlog.move_to_end(row["signature"], last=False)
+            self._poll_gap_segments[addr].append({
+                "head": head["signature"], "bt": head.get("blockTime"),
+                "at": read_at,
+                "sigs": {row["signature"] for row in fresh
+                         if row.get("err") is None}})
             self._poll_gap_latest[addr] = head["signature"]
             self._poll_gap_latest_bt[addr] = head.get("blockTime")
+            self._poll_gap_latest_at[addr] = read_at
             return True
         # the old head is gone or beyond the bound: what was read is the
         # top of the span, in order. Rebuild the backlog from it (settled
@@ -1490,6 +1759,12 @@ class Tracker:
                 backlog.setdefault(row["signature"], None)
         self._poll_gap_latest[addr] = head["signature"]
         self._poll_gap_latest_bt[addr] = head.get("blockTime")
+        self._poll_gap_latest_at[addr] = read_at
+        # record X: one head for everything read from it; the walker's
+        # rows below (when it continues) join this head too
+        self._poll_gap_segments[addr] = [{
+            "head": head["signature"], "bt": head.get("blockTime"),
+            "at": read_at, "sigs": set(backlog)}]
         if at_cursor:
             return True
         self._poll_gap_ready.discard(addr)
@@ -1519,6 +1794,8 @@ class Tracker:
                     if reason == "poll-gap-irrecoverable" else backlog)
         latest = self._poll_gap_latest.pop(addr, None)
         latest_bt = self._poll_gap_latest_bt.pop(addr, None)
+        self._poll_gap_latest_at.pop(addr, None)
+        self._poll_gap_segments.pop(addr, None)
         self._poll_gap_before.pop(addr, None)
         self._poll_gap_ready.discard(addr)
         self._poll_gap_too_large.pop(addr, None)

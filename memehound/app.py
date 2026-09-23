@@ -2476,12 +2476,22 @@ class App:
                          else [])
             wallets = tuple(sorted(set(info.get("wallets") or ())
                                    | set(behind_now) | set(baselined)))
-            retrying = self.tracker.gap_retry_pending(wallets)
-            pending = self.tracker.replay_pending(wallets)
             uncommitted_fn = getattr(self.tracker, "cursor_uncommitted",
                                      None)
             uncommitted = (uncommitted_fn(wallets, since, dispatched)
                            if uncommitted_fn is not None else [])
+            # record X (2026-09-23): the retry and replay proofs ask
+            # only about wallets whose cursor has NOT committed a head
+            # read since the dispatch. A wallet that has committed such
+            # a head proved the span; whatever its walk still holds
+            # (rows under a newer head, a fetch owed above it) belongs
+            # to a later span, not to this gap — under continuous
+            # inflow a busy wallet is never idle, and waiting for that
+            # held every gap to the catch-up timeout.
+            probe = (tuple(w for w in wallets if w in set(uncommitted))
+                     if uncommitted_fn is not None else wallets)
+            retrying = self.tracker.gap_retry_pending(probe)
+            pending = self.tracker.replay_pending(probe)
             if still == 0 and retrying == 0 and not pending:
                 baseline_only = getattr(
                     self.tracker, "baseline_only", None)

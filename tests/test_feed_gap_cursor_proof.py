@@ -180,11 +180,15 @@ def test_head_rewalk_reset_is_not_recovery(world):
     (backlog cleared, nothing pending, cursor still OLD) and this test
     pinned that the sweep still did not write RECOVERED. Now the
     refresh pages down to the old head and keeps the drained backlog,
-    so the poll goes on fetching; the cursor is still OLD, the backlog
-    is pending, and the gap is recovered only once every row is
-    delivered."""
+    so the poll goes on fetching; the cursor is still OLD and the
+    backlog is pending. Record X (2026-09-23): the walk reads its
+    pages in ONE poll (so the first poll already fetches), and the
+    cursor commits at the in-gap head S25 once every row under it is
+    delivered — the gap is recovered THEN, with the N rows still
+    draining under their own head (they are the next span's job);
+    the cursor reaches N26 afterwards, every row once."""
     w = world
-    assert asyncio.run(_poll(w.tr)) == 0          # page walk to OLD
+    assert asyncio.run(_poll(w.tr)) == 6          # walk to OLD + 6 fetched
     assert _sweep(w) is GapState.RECOVERY_PENDING
     assert asyncio.run(_poll(w.tr)) == 6          # backlog drains
     assert _sweep(w) is GapState.RECOVERY_PENDING
@@ -192,10 +196,10 @@ def test_head_rewalk_reset_is_not_recovery(world):
     w.rpc.push(W, fresh, w.now)
     assert asyncio.run(_poll(w.tr)) == 6          # paged refresh, drain on
     assert w.tr.cursor[W] == "OLD"
-    assert w.tr.replay_pending((W,))[W]["backlog"] == 51 - 12
+    assert w.tr.replay_pending((W,))[W]["backlog"] == 51 - 18
     assert w.tr._poll_gap_latest[W] == "N26"
     undelivered = [s for s in S + fresh if s not in w.got]
-    assert len(undelivered) == 51 - 12
+    assert len(undelivered) == 51 - 18
     assert _sweep(w) is GapState.RECOVERY_PENDING, (
         f"recovered with {len(undelivered)} rows undelivered and the cursor at OLD")
     for _ in range(20):
@@ -203,6 +207,12 @@ def test_head_rewalk_reset_is_not_recovery(world):
         if _sweep(w) is GapState.RECOVERED:
             break
     assert w.gs.get(w.gap.id).state is GapState.RECOVERED
+    assert w.tr.cursor[W] == "S25"                # the in-gap head
+    assert sorted(s for s in w.got if s in S) == sorted(S)
+    for _ in range(20):
+        asyncio.run(_poll(w.tr))
+        if w.tr.cursor[W] == "N26":
+            break
     assert w.tr.cursor[W] == "N26"
     assert sorted(w.got) == sorted(S + fresh)
 
