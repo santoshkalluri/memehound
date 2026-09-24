@@ -1,6 +1,7 @@
 """Config loading: config.yaml deep-merged over safe defaults + env overrides."""
 from __future__ import annotations
 
+import logging
 import math
 import os
 from copy import deepcopy
@@ -1456,6 +1457,38 @@ class Section:
 _WALLET_SEEN_MIN = 25       # tracker.POLL_SIGNATURE_PAGE (not imported:
                             # config must stay dependency-free)
 
+# category2.evidence_shadow_max_bytes floor (record Y #9). The runtime
+# raises the EFFECTIVE rotations up to the cap so the kept window covers
+# evidence_shadow_min_minutes; a segment too small for that at the
+# reference write rate, or smaller than one record, can never reach the
+# floor health prints. Such a value is clamped up at load, logged, and
+# noted on the section. The cap mirrors evidence_shadow.MAX_SHADOW_ROTATIONS
+# (not imported: config must stay dependency-free; pinned by a test).
+EVIDENCE_SHADOW_MAX_ROTATIONS = 48
+EVIDENCE_SHADOW_REFERENCE_RATE_BPS = 50_000   # live 42-52 KB/s (record Y)
+EVIDENCE_SHADOW_RECORD_BYTES = 65_536         # one record's upper bound
+
+
+def _clamp_evidence_shadow_max_bytes(category2_cfg: dict) -> None:
+    """Record Y #9: the segment must let the rotation cap keep the floor
+    at the reference rate, and must hold one record; smaller is clamped
+    up, logged and noted (never refused: the floor is the promise)."""
+    max_bytes = category2_cfg["evidence_shadow_max_bytes"]
+    minutes = float(category2_cfg["evidence_shadow_min_minutes"])
+    floor = max(EVIDENCE_SHADOW_RECORD_BYTES, math.ceil(
+        EVIDENCE_SHADOW_REFERENCE_RATE_BPS * 60.0 * minutes
+        / EVIDENCE_SHADOW_MAX_ROTATIONS))
+    if max_bytes >= floor:
+        return
+    note = (f"category2.evidence_shadow_max_bytes {max_bytes} clamped to "
+            f"{floor}: {EVIDENCE_SHADOW_MAX_ROTATIONS} x {max_bytes} B "
+            f"cannot keep {minutes:g} min at "
+            f"{EVIDENCE_SHADOW_REFERENCE_RATE_BPS} B/s, or one record "
+            f"({EVIDENCE_SHADOW_RECORD_BYTES} B)")
+    category2_cfg["evidence_shadow_max_bytes"] = floor
+    category2_cfg["evidence_shadow_max_bytes_note"] = note
+    logging.getLogger("memehound.config").warning(note)
+
 
 def _validate_recovery(recovery_cfg: dict) -> None:
     """P4/P5 (2026-09-10): the seen window is 0 (off) or at least one
@@ -1509,7 +1542,7 @@ def load(path: str = "config.yaml") -> Section:
         if type(category2_cfg.get(flag)) is not bool:
             raise ValueError(f"category2.{flag} must be boolean")
     for key in ("evidence_shadow_rotations", "class_idle_alert_s",
-                "evidence_shadow_min_minutes"):
+                "evidence_shadow_min_minutes", "evidence_shadow_max_bytes"):
         value = category2_cfg.get(key)
         if isinstance(value, bool) or not isinstance(value, (int, float)) \
                 or not value > 0 or value != value or value == float("inf"):
@@ -1517,6 +1550,7 @@ def load(path: str = "config.yaml") -> Section:
     # cold re-attack 2026-09-10 (S3): a floor under one minute is no floor
     if category2_cfg["evidence_shadow_min_minutes"] < 1:
         raise ValueError("category2.evidence_shadow_min_minutes must be >= 1")
+    _clamp_evidence_shadow_max_bytes(category2_cfg)
     if category2_cfg["enrichment_offloaded"] and not category2_cfg["enabled"]:
         raise ValueError(
             "category2.enrichment_offloaded requires category2.enabled "

@@ -972,6 +972,14 @@ def _gmgn_market_cap(row: dict) -> float:
     return _f(row.get("market_cap") or row.get("usd_market_cap"))
 
 
+def _gmgn_fdv(row: dict, price: float) -> float | None:
+    """price x TOTAL supply when GMGN carries one, else None (no claim).
+    GMGN's market_cap is price x circulating — the adapters used to copy
+    it into fdv, a derivation the merge authority forbids (record Y #3)."""
+    total = _f(row.get("total_supply"))
+    return price * total if price > 0 and total > 0 else None
+
+
 def _rank_fields(row: dict, source: str, interval: str = "") -> dict:
     price = row.get("price")
     if isinstance(price, dict):
@@ -986,7 +994,7 @@ def _rank_fields(row: dict, source: str, interval: str = "") -> dict:
         "name": row.get("name") or "",
         "price_usd": _f(price),
         "liquidity_usd": _f(row.get("liquidity")),
-        "fdv": _f(row.get("market_cap") or row.get("usd_market_cap")),
+        "fdv": _gmgn_fdv(row, _f(price)),
         "market_cap_usd": _gmgn_market_cap(row),
         "pair_created_ms": int(created * 1000) if created else 0,
         "pair_address": (row.get("biggest_pool_address")
@@ -1152,7 +1160,9 @@ async def _gmgn_signals(gcfg, outcomes: list | None = None
         sig_type = int(_f(row.get("signal_type")))
         fields = _rank_fields(data, "gmgn-signal", "") if data else {}
         _update_present(fields, {
-            "fdv": _f(row.get("market_cap") or row.get("trigger_mc")),
+            "market_cap_usd": (0.0 if _gmgn_virtual_curve(data)
+                               else _f(row.get("market_cap")
+                                       or row.get("trigger_mc")) or None),
             "liquidity_usd": _f(cur.get("liquidity")),
             "gmgn_signal_count": int(_f(row.get("signal_times"), 1)),
             "gmgn_signal_types": {sig_type} if sig_type else set(),
@@ -1172,6 +1182,13 @@ async def gmgn_track_trades(gcfg, outcomes: list | None = None
     at, cached = _gmgn_track_cache
     ttl = float(_cfg(gcfg, "track_ttl_s", 60))
     if time.time() - at < ttl:
+        if outcomes is not None:
+            # Cat-2 finding 4 (record Y): a cache hit is an observation
+            # made at the FILL time, not at this poll. The typed result
+            # carries that receipt, so an older cached row can never
+            # wear a fresh stamp and beat a newer source.
+            outcomes.append(SourceResult(SourceOutcome.SUCCESS, cached,
+                                         at, at, "cache"))
         return cached
     rows: list[dict] = []
     limit = int(_cfg(gcfg, "track_limit", 100))
@@ -1364,7 +1381,10 @@ async def gmgn_flow_result(gcfg) -> SourceResult:
     outcomes: list[SourceResult] = []
     flow = await _gmgn_track_tokens(gcfg, outcomes=outcomes)
     outcome, code = _combined_outcome(outcomes)
-    return SourceResult(outcome, flow, attempted, time.time(), code)
+    # the receipt is the oldest call's (a cache hit: the fill time)
+    received_at = min((result.received_at for result in outcomes),
+                      default=time.time())
+    return SourceResult(outcome, flow, attempted, received_at, code)
 
 
 def _apply_info_fields(row: dict) -> dict:
@@ -1385,12 +1405,14 @@ def _apply_info_fields(row: dict) -> dict:
                        or row.get("creation_timestamp"))
     market_cap = _f(price.get("price")) * _f(row.get("circulating_supply"))
     display_market_cap = 0.0 if _gmgn_virtual_curve(row) else market_cap
+    # Cat-2 finding 3 (record Y): price x circulating IS the market cap;
+    # fdv is price x TOTAL supply and is claimed only when GMGN gives one
     return {
         "symbol": row.get("symbol") or "?",
         "name": row.get("name") or "",
         "price_usd": _f(price.get("price")),
         "liquidity_usd": _f(_first(row.get("liquidity"), pool.get("liquidity"))),
-        "fdv": market_cap,
+        "fdv": _gmgn_fdv(row, _f(price.get("price"))),
         "market_cap_usd": display_market_cap,
         "vol_m5": _f(price.get("volume_5m")),
         "vol_h1": _f(price.get("volume_1h")),

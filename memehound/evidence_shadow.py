@@ -218,6 +218,16 @@ class EvidenceShadow:
             self._artifact_path, max_bytes=max_bytes,
             rotations=min(MAX_SHADOW_ROTATIONS,
                           max(MIN_SHADOW_ROTATIONS, rotations)))
+        # Cat-2 finding 7 (record Y): the effective count a previous
+        # process had grown to is on disk as its generations. Derive it
+        # (never below the configured floor, never above the cap) so a
+        # restart shifts and counts every generation it inherits; files
+        # beyond the cap are removed, so what health counts is what du
+        # sees.
+        inherited = max((n for n in self._generations_on_disk()
+                         if n <= MAX_SHADOW_ROTATIONS), default=0)
+        self.ledger.rotations = max(self.ledger.rotations, inherited)
+        self.artifact_files_cleaned = self._clean_beyond(self.ledger.rotations)
         self.artifact_bytes_written = 0
         self.rate_started_at = time.time()
         self._oldest_first_at: dict[int, float | None] = {}   # inode ->
@@ -379,8 +389,13 @@ class EvidenceShadow:
                 # Rate samples still represent complete cycles, not rows.
                 self._adjust_retention(now, incoming_bytes=incoming_bytes,
                                        record_sample=False)
+            rotate_errors = self.ledger.rotate_errors
             if not self.ledger.append(row):
-                self.artifact_refused += 1  # one record larger than the cap
+                if self.ledger.rotate_errors > rotate_errors:
+                    self.artifact_errors += 1   # a failed shift; row refused
+                    self.last_error = self.ledger.last_rotate_error
+                else:
+                    self.artifact_refused += 1  # one record larger than the cap
             else:
                 self.artifact_bytes_written += self.ledger.last_line_bytes
         except Exception as exc:
@@ -557,8 +572,37 @@ class EvidenceShadow:
 
     # ------------------------------------------------------------- health
 
+    def _generations_on_disk(self) -> list:
+        """Generation numbers (``.1`` .. ``.N``) present beside the
+        artifact, ascending — the disk is the record of what is kept."""
+        directory = os.path.dirname(self._artifact_path) or "."
+        prefix = os.path.basename(self._artifact_path) + "."
+        found = []
+        try:
+            names = os.listdir(directory)
+        except OSError:
+            return found
+        for name in names:
+            tail = name[len(prefix):] if name.startswith(prefix) else ""
+            if tail.isdigit() and tail == str(int(tail)) and int(tail) >= 1:
+                found.append(int(tail))
+        return sorted(found)
+
+    def _clean_beyond(self, rotations: int) -> int:
+        """Delete generations past ``rotations`` (a previous process's
+        deeper window, or anything above the cap); returns the count."""
+        removed = 0
+        for n in self._generations_on_disk():
+            if n > rotations:
+                try:
+                    os.remove(f"{self._artifact_path}.{n}")
+                    removed += 1
+                except OSError as exc:
+                    self.last_error = self._err(exc)
+        return removed
+
     def _artifact_suffixes(self) -> tuple:
-        return ("",) + tuple(f".{n}" for n in range(1, self.ledger.rotations + 1))
+        return ("",) + tuple(f".{n}" for n in self._generations_on_disk())
 
     def _artifact_files(self) -> list:
         sizes = []
@@ -682,6 +726,11 @@ class EvidenceShadow:
             "last_cycle_ms": self.last_cycle_ms,
             "artifact_bytes": self._artifact_bytes(),
             "artifact_files": len(self._artifact_files()),
+            "artifact_files_beyond": sum(
+                1 for n in self._generations_on_disk()
+                if n > self.ledger.rotations),
+            "artifact_files_cleaned": self.artifact_files_cleaned,
+            "artifact_rotate_errors": self.ledger.rotate_errors,
             "artifact_rotations": self.ledger.rotations,
             "configured_rotations": self.configured_rotations,
             "effective_rotations": self.ledger.rotations,

@@ -749,14 +749,29 @@ class ConflictLedger:
         self.rotations = max(1, int(rotations))
         self._size: int | None = None    # measured lazily on first append
         self.last_line_bytes = 0
+        self.rotate_errors = 0
+        self.last_rotate_error = ""
+        self._rotate_from: int | None = None   # a failed shift resumes here
 
-    def _rotate(self) -> None:
-        for n in range(self.rotations, 0, -1):
+    def _rotate(self) -> bool:
+        """Shift the generations down by one. A missing source is a
+        generation not on disk yet; ANY other rename failure stops the
+        shift at that step, is counted, and reports False — the next
+        append resumes at that step, so no generation is ever shifted
+        twice and none is overwritten by its neighbour (record Y #6)."""
+        for n in range(self._rotate_from or self.rotations, 0, -1):
             src = self._path if n == 1 else f"{self._path}.{n - 1}"
             try:
                 os.replace(src, f"{self._path}.{n}")
-            except OSError:
-                pass                     # that generation not on disk yet
+            except FileNotFoundError:
+                continue                 # that generation not on disk yet
+            except OSError as exc:
+                self.rotate_errors += 1
+                self.last_rotate_error = f"{type(exc).__name__}: {exc}"[:200]
+                self._rotate_from = n
+                return False
+        self._rotate_from = None
+        return True
 
     def append(self, record: Mapping) -> bool:
         line = (json.dumps(record, default=str, separators=(",", ":"))
@@ -769,7 +784,8 @@ class ConflictLedger:
             except OSError:
                 self._size = 0
         if self._size + len(line) > self._max_bytes:
-            self._rotate()
+            if not self._rotate():
+                return False             # never a write past the cap
             self._size = 0
         directory = os.path.dirname(self._path)
         if directory:
