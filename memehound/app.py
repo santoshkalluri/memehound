@@ -1722,6 +1722,28 @@ def grade_line(meta: dict) -> str:
 
 # ------------------------------------------------------------------ the app
 
+def _gap_sampled(tracker, info: dict, wallets, uncommitted):
+    """record AB: (sampled sensor wallets, over-budget leaders) among
+    the wallets whose cursor has not committed since the dispatch,
+    each wallet -> {drops, by, polls, budget, tier}. The snapshot of
+    every watched wallet's counters is taken the first time the
+    sweep sees it (the dispatch's first sweep, 2 s later at most)
+    and kept in the watch, so the rule reads only what happened
+    since. A tracker without the counters classifies nothing."""
+    state_fn = getattr(tracker, "fetch_budget_state", None)
+    sampled_fn = getattr(tracker, "sampled_since", None)
+    if state_fn is None or sampled_fn is None:
+        return {}, {}
+    base = info.setdefault("budget_base", {})
+    for wallet in wallets:
+        if wallet not in base:
+            base[wallet] = state_fn(wallet)
+    over = sampled_fn(tuple(uncommitted), base)
+    sampled = {w: d for w, d in over.items() if d.get("tier") == "sensor"}
+    leaders = {w: d for w, d in over.items() if w not in sampled}
+    return sampled, leaders
+
+
 class App:
     def __init__(self, cfg, live_flag: bool = False, extra_wallets=(),
                  headless: bool = False, page: str = "trade",
@@ -2488,6 +2510,22 @@ class App:
             # to a later span, not to this gap — under continuous
             # inflow a busy wallet is never idle, and waiting for that
             # held every gap to the catch-up timeout.
+            # record AB (2026-09-24): a SAMPLED wallet — policy drops
+            # (burst guard, sensor caps) since the dispatch beyond the
+            # fetch budget the poll had, max_tx_per_poll x polls since
+            # the dispatch, at least one poll — is by definition never
+            # caught up. A sensor-tier one leaves the four proofs and is
+            # named in the gap's evidence; the gap ends RECOVERED with
+            # ``sampled`` listed, never PARTIAL for it alone (live: one
+            # such wallet held eight gaps to the timeout). A copy-lane
+            # LEADER over the same budget is money missed: it is never
+            # excluded and blocks under its own reason, over-budget-leader.
+            sampled, leaders = _gap_sampled(self.tracker, info, wallets,
+                                            uncommitted)
+            if sampled:
+                uncommitted = [w for w in uncommitted if w not in sampled]
+                behind_now = [w for w in behind_now if w not in sampled]
+                still = len(behind_now)
             probe = (tuple(w for w in wallets if w in set(uncommitted))
                      if uncommitted_fn is not None else wallets)
             retrying = self.tracker.gap_retry_pending(probe)
@@ -2516,19 +2554,52 @@ class App:
                     self._wallet_gap_watch.pop(gap_id, None)
                     continue
                 if not uncommitted:
+                    evidence = {"wallets": info["behind"],
+                                "sweep": "cursor-walker",
+                                "replay": "complete",
+                                "cursor": "committed"}
+                    if sampled:
+                        # the ledger keeps scalar anchors: the count and
+                        # a short line per wallet; the audit row below
+                        # carries the per-reason detail
+                        evidence["sampled_count"] = len(sampled)
+                        evidence["sampled"] = ", ".join(
+                            f"{w[:8]} drops={d['drops']}/budget={d['budget']}"
+                            for w, d in sorted(sampled.items()))
                     self.gapstore.mark_recovered(
-                        gap_id, rows=info["behind"],
-                        evidence={"wallets": info["behind"],
-                                  "sweep": "cursor-walker",
-                                  "replay": "complete",
-                                  "cursor": "committed"})
+                        gap_id, rows=max(0, info["behind"] - len(sampled)),
+                        evidence=evidence)
+                    if sampled:
+                        audit = getattr(self, "audit", None)
+                        if audit is not None:
+                            audit.write(
+                                "ingest", "gap-watch", decision="recovered",
+                                reason="sampled",
+                                evidence={"gap": gap_id,
+                                          "wallets_behind": info["behind"],
+                                          "sampled": sampled})
                     self._wallet_gap_watch.pop(gap_id, None)
                     continue
             if (wallet_max_age
                     and time.time() - gap.started_at > wallet_max_age):
+                # record AB: a leader over its fetch budget is the named
+                # reason when it is among what still blocks
+                blocked_by_leader = any(w in set(uncommitted) for w in leaders)
                 self.gapstore.mark_partial(
-                    gap_id, reason="catchup-timeout",
+                    gap_id, reason=("over-budget-leader" if blocked_by_leader
+                                    else "catchup-timeout"),
                     rows=max(0, info["behind"] - still))
+                if blocked_by_leader:
+                    audit = getattr(self, "audit", None)
+                    if audit is not None:
+                        audit.write(
+                            "ingest", "gap-watch", decision="partial",
+                            reason="over-budget-leader",
+                            evidence={"gap": gap_id,
+                                      "wallets_behind": info["behind"],
+                                      "over_budget_leader": leaders,
+                                      "cursor_uncommitted":
+                                          sorted(uncommitted)})
                 self._wallet_gap_watch.pop(gap_id, None)
             elif pending or uncommitted:
                 # partial page / unfetched backlog / cursor not yet past
@@ -2541,14 +2612,19 @@ class App:
                     info["pending_audit_mono"] = now_mono
                     audit = getattr(self, "audit", None)
                     if audit is not None:
+                        evidence = {"gap": gap_id, "pending": pending,
+                                    "wallets_behind": still,
+                                    "retry_pending": retrying,
+                                    "cursor_uncommitted":
+                                        sorted(uncommitted)}
+                        if sampled:
+                            evidence["sampled"] = sampled
+                        if leaders:
+                            evidence["over_budget_leader"] = leaders
                         audit.write(
                             "ingest", "gap-watch", decision="pending",
-                            reason="replay-incomplete",
-                            evidence={"gap": gap_id, "pending": pending,
-                                      "wallets_behind": still,
-                                      "retry_pending": retrying,
-                                      "cursor_uncommitted":
-                                          sorted(uncommitted)})
+                            reason="replay-incomplete", evidence=evidence)
+
 
     def _tape_critical_mints(self) -> list[str]:
         """Snapshot of the mints whose MISSED tape actually matters

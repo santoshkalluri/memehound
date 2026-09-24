@@ -144,10 +144,25 @@ class Tracker:
         # from the durable row so the age cap counts from the miss, not
         # from the restart (five rows stayed owed >6 h live)
         self._owed_since: dict[tuple[str, str], float] = {}
-        self._poll_gap_rows: dict[str, OrderedDict[str, None]] = {}
+        # record AB: each backlog row keeps the block time it was read
+        # with (None when the provider gave none): the age release needs it
+        self._poll_gap_rows: dict[str, OrderedDict[str, float | None]] = {}
         self._poll_gap_ready: set[str] = set()
         self._poll_gap_too_large: dict[str, int] = {}   # P6 strikes
         self.poll_gap_irrecoverable_total = 0           # P6 counter
+        # record AB (2026-09-24): backlog rows older than cursor_max_age_s
+        # (by the head's block time) are released by policy, never
+        # fetched — the bar the restore path and the owed-row release
+        # already apply. Live, DdwfjfVu's cursor sat below ~340 rows no
+        # process had decided, drained six a poll, every one 17 h old
+        # and marked stale on arrival; 8 gaps timed out on it.
+        self.poll_gap_aged_total = 0
+        # record AB: wallet -> {drop reason: count} for rows the bot
+        # decided NOT to fetch, and wallet -> completed polls. The gap
+        # sweep reads both to tell a SAMPLED wallet (policy drops beyond
+        # its fetch budget since the dispatch) from one that is behind.
+        self._policy_drops: dict[str, dict[str, int]] = {}
+        self._wallet_polls: dict[str, int] = {}
         # P4: the seen-window checkpoint at a WS batch boundary lands at
         # most this often (an fsync'd rewrite of wallet-cursors.json);
         # a crash therefore loses at most one second of pushes
@@ -370,7 +385,8 @@ class Tracker:
     def _commit_cursor(self, addr: str, sig: str,
                        block_time: float | None = None, *,
                        baseline: bool = False,
-                       read_at: float | None = None) -> None:
+                       read_at: float | None = None,
+                       trim: bool = True) -> None:
         """The ONE place a poll-committed cursor advances. Mirrors the
         boundary into the durable store when one is attached; a failed
         store write freezes durable advancement, never the live sweep.
@@ -379,16 +395,26 @@ class Tracker:
         ``read_at`` (record X): the monotonic instant the head ``sig``
         was read from the chain — the walk's proof instant; the gap
         sweep compares it with its dispatch. None = now (a head read
-        and committed in the same poll)."""
+        and committed in the same poll). ``trim`` (record AB, 2026-09-24):
+        False for a commit BELOW rows already settled — record X's commit
+        at an older head while newer heads still drain, and the resync
+        rebaseline at a walk-start head hours old — where the window,
+        the restored window and the durable window must keep every mark
+        above the committed head. Trimming there un-settled hundreds of
+        delivered rows (live: a third of DdwfjfVu's debt), which the next
+        walk fetched six a poll and emitted a second time. The bounded
+        tail is cut only at a commit at the newest head, where everything
+        settled is behind it."""
         self.cursor[addr] = sig
         self._cursor_bt[addr] = block_time
-        self._seen_restored.pop(addr, None)     # K5: window now behind us
-        window = self._seen_window.get(addr)
-        if window is not None:
-            # A-1: everything settled so far is behind the cursor; keep
-            # only the bounded tail
-            while len(window) > SEEN_WALLET_MAX:
-                window.popitem(last=False)
+        if trim:
+            self._seen_restored.pop(addr, None)  # K5: window now behind us
+            window = self._seen_window.get(addr)
+            if window is not None:
+                # A-1: everything settled so far is behind the cursor;
+                # keep only the bounded tail
+                while len(window) > SEEN_WALLET_MAX:
+                    window.popitem(last=False)
         if baseline:
             self._baseline_polled_at[addr] = time.monotonic()
         else:
@@ -401,7 +427,7 @@ class Tracker:
         if self.cursor_store is not None:
             self.cursor_store.note(
                 addr, sig, block_time=block_time,
-                generation=self._wallet_generation.get(addr))
+                generation=self._wallet_generation.get(addr), trim=trim)
             self._audit_store_resets()
 
     def _audit_store_resets(self) -> None:
@@ -516,6 +542,63 @@ class Tracker:
                                                          bool))}},
             )
         return accepted
+
+    def _note_polled(self, addr: str) -> None:
+        """One COMPLETED poll of ``addr`` (a page came back, membership
+        held): the rotation stamp, and (record AB) the poll count the
+        sampled-wallet rule measures the fetch budget by."""
+        self._wallet_polled_at[addr] = time.monotonic()
+        self._wallet_polls[addr] = self._wallet_polls.get(addr, 0) + 1
+
+    def fetch_budget_state(self, wallet: str) -> dict:
+        """record AB: this wallet's policy-drop counters and completed
+        polls so far (monotonic; the sweep keeps the snapshot it takes
+        at the dispatch and reads the difference)."""
+        by = dict(self._policy_drops.get(wallet) or {})
+        return {"drops": sum(by.values()), "by": by,
+                "polls": int(self._wallet_polls.get(wallet, 0))}
+
+    def sampled_since(self, wallets, base: dict) -> dict[str, dict]:
+        """record AB (2026-09-24): which of ``wallets`` are SAMPLED since
+        the snapshot in ``base`` (wallet -> fetch_budget_state at the
+        dispatch)? A wallet whose inflow exceeds what the bot chooses to
+        fetch is never "caught up": the rows the burst guard and the
+        sensor caps drop by policy outnumber the slots the poll has had
+        since the dispatch. The rule:
+
+            drops since dispatch > max_tx_per_poll x polls since dispatch,
+            with at least one completed poll since the dispatch
+
+        (no poll yet = no evidence either way). Returns wallet -> {drops,
+        by (per reason), polls, budget, tier}; ``tier`` is "sensor" for a
+        watch-only wallet (priority >= POLL_BACKGROUND_PRIORITY_MIN, the
+        tier the sensor caps apply to) and "copy" for a copy-lane
+        leader. The sweep excludes a sampled SENSOR wallet from the four
+        proofs and names it in the gap's evidence; a sampled LEADER is
+        never excluded (its missed trades are money) and blocks under
+        its own reason, over-budget-leader."""
+        limit = int(getattr(self.cfg.tracker, "max_tx_per_poll", 0) or 0)
+        out: dict[str, dict] = {}
+        for wallet in wallets or ():
+            start = (base or {}).get(wallet) or {}
+            now = self.fetch_budget_state(wallet)
+            polls = max(0, now["polls"] - int(start.get("polls", 0) or 0))
+            if polls < 1:
+                continue
+            start_by = dict(start.get("by") or {})
+            by = {reason: n - int(start_by.get(reason, 0) or 0)
+                  for reason, n in now["by"].items()}
+            by = {reason: n for reason, n in by.items() if n > 0}
+            drops = sum(by.values())
+            budget = limit * polls
+            if drops <= budget:
+                continue
+            sensor = (self.priorities.get(wallet, 0)
+                      >= POLL_BACKGROUND_PRIORITY_MIN)
+            out[wallet] = {"drops": drops, "by": by, "polls": polls,
+                           "budget": budget,
+                           "tier": "sensor" if sensor else "copy"}
+        return out
 
     def gap_retry_pending(self, wallets) -> int:
         """Deferred transaction fetches still owed for these wallets — the
@@ -727,7 +810,8 @@ class Tracker:
         except Exception:
             return False
 
-    def _settle_dropped(self, wallet: str, sig: str) -> None:
+    def _settle_dropped(self, wallet: str, sig: str,
+                        reason: str | None = None) -> None:
         """Record AA (2026-09-23): a signature the bot decided NOT to
         fetch — the burst guard, a full signature queue, a sensor cap —
         is a decided row. It stays audited as dropped, and it is settled
@@ -742,7 +826,12 @@ class Tracker:
         drained row a ten-swap dust transaction the bot had already
         decided to skip. A fetch this wallet is still OWED (a miss on
         the retry lane) is not decided: the guard only shed a duplicate
-        frame of it, and the obligation stands."""
+        frame of it, and the obligation stands. ``reason`` (record AB) is
+        the drop's audit reason, counted per wallet for the gap sweep's
+        sampled-wallet rule."""
+        if reason:
+            by = self._policy_drops.setdefault(wallet, {})
+            by[reason] = by.get(reason, 0) + 1
         key = (wallet, sig)
         overflow = self._fetch_retry_overflow.get(wallet)
         if key in self._fetch_retry or (overflow and sig in overflow):
@@ -913,7 +1002,7 @@ class Tracker:
                 evidence={"sig": sig, "window_s": 60,
                           "max_sigs": burst.maxlen},
             )
-            self._settle_dropped(wallet, sig)
+            self._settle_dropped(wallet, sig, "wallet-burst-guard")
             return
         burst.append(now)
         try:
@@ -927,7 +1016,7 @@ class Tracker:
                 reason="signature-queue-full",
                 evidence={"sig": sig},
             )
-            self._settle_dropped(wallet, sig)      # decided, not deferred
+            self._settle_dropped(wallet, sig, "signature-queue-full")
 
     # ------------------------------------------------ sensor fetch budget
 
@@ -1152,7 +1241,7 @@ class Tracker:
                           "count": self._wallet_counts.get(wallet, 0)},
             )
             self._fetch_finished(wallet, sig)
-            self._settle_dropped(wallet, sig)     # record AA: decided
+            self._settle_dropped(wallet, sig, "sensor-wallet-cap")
             return []
         rpc, rung = self.rpc, None
         if not self._sensor_fetch_ok(wallet):
@@ -1173,7 +1262,7 @@ class Tracker:
                                          else "off")},
                 )
                 self._fetch_finished(wallet, sig)
-                self._settle_dropped(wallet, sig)  # record AA: decided
+                self._settle_dropped(wallet, sig, "sensor-fetch-cap")
                 return []
             rpc = rung.rpc
         # the claim is "in flight" until it is settled: fetched AND
@@ -1502,10 +1591,10 @@ class Tracker:
                         cursor_found = True
                         if (recovery_anchor is not None
                                 and row.get("err") is None):
-                            backlog.setdefault(signature, None)
+                            backlog.setdefault(signature, row.get("blockTime"))
                         break
                     if row.get("err") is None:
-                        backlog.setdefault(signature, None)
+                        backlog.setdefault(signature, row.get("blockTime"))
                     if len(backlog) > POLL_GAP_MAX:
                         backlog.popitem(last=True)
                         strikes = self._poll_gap_too_large.get(addr, 0) + 1
@@ -1553,6 +1642,9 @@ class Tracker:
         for sig in list(backlog):
             if self._settled(addr, sig):
                 backlog.pop(sig, None)
+        # record AB: rows older than the age cap are released by policy,
+        # never fetched (one audit row a poll)
+        self._release_aged_rows(addr, backlog)
         # Pages arrive newest-first, but copy semantics require the leader's
         # earliest transaction first. Collect through the old cursor before
         # fetching, then drain the durable per-wallet backlog oldest-first.
@@ -1605,6 +1697,70 @@ class Tracker:
         if self._membership_current(addr, generation):
             self._commit_settled_heads(addr, backlog)
         return events
+
+    def _release_aged_rows(self, addr: str, backlog: OrderedDict) -> int:
+        """record AB (2026-09-24): a backlog row more than cursor_max_age_s
+        older than the newest head this walk has read is released by
+        policy — settled (live, window, durable), popped, counted, one
+        audit row a poll — instead of fetched. The bar is the one the
+        restore path applies to a whole span ("older than max age is
+        irrecoverable by policy, marked, never silent") and the owed-row
+        release applies to a fetch that keeps missing; the walk's own
+        rows had no such bar, so a cursor below hundreds of rows nobody
+        decided (an old process's unsettled drops, marks a rebaseline
+        trimmed) was held for ceil(rows / max_tx_per_poll) polls — live,
+        20..30 h at the sensor cadence, every row 17 h old when fetched
+        and marked stale on arrival, every gap meanwhile PARTIAL. Judged
+        by block time against the head (chain time, not the wall clock:
+        a lagging provider view releases less, never more). A row the
+        wallet is still OWED keeps its own age clock (record X); an
+        in-flight claim and a row without a block time are left alone."""
+        max_age = float(self.cursor_max_age_s or 0.0)
+        head_bt = self._poll_gap_latest_bt.get(addr)
+        if max_age <= 0 or head_bt is None or not backlog:
+            return 0
+        try:
+            head_bt = float(head_bt)
+        except (TypeError, ValueError):
+            return 0
+        overflow = self._fetch_retry_overflow.get(addr) or {}
+        aged: list[tuple[str, float]] = []
+        for sig, bt in backlog.items():
+            if bt is None:
+                continue
+            try:
+                age = head_bt - float(bt)
+            except (TypeError, ValueError):
+                continue
+            if age <= max_age:
+                continue
+            key = (addr, sig)
+            if (key in self._fetch_retry or sig in overflow
+                    or key in self._fetch_in_flight):
+                continue
+            aged.append((sig, float(bt)))
+        if not aged:
+            return 0
+        for sig, _bt in aged:
+            self._claim((addr, sig))
+            self._note_processed(addr, sig)
+            backlog.pop(sig, None)
+        self.poll_gap_aged_total += len(aged)
+        times = [bt for _sig, bt in aged]
+        self.audit.write(
+            "ingest", "miss", wallet=addr,
+            decision="irrecoverable", reason="poll-gap-rows-older-than-max-age",
+            evidence={"released": len(aged),
+                      "oldest_block_time": min(times),
+                      "newest_block_time": max(times),
+                      "head_block_time": head_bt,
+                      "max_age_s": max_age,
+                      "boundary": (self.cursor.get(addr)
+                                   or self._fetch_retry_gap.get(addr)),
+                      "backlog_left": len(backlog),
+                      "total": self.poll_gap_aged_total},
+        )
+        return len(aged)
 
     def _head_behind_cursor(self, addr: str, sigs: list) -> bool:
         """record X: is the head page's newest row older than the cursor
@@ -1667,9 +1823,11 @@ class Tracker:
         del segments[:done + 1]
         self._fetch_retry_gap.pop(addr, None)     # the anchor is consumed
         if segments:
-            # newer heads still drain: the walk stays ready at its top
+            # newer heads still drain: the walk stays ready at its top,
+            # and (record AB) the settled rows above this head keep
+            # their marks — nothing is trimmed below the newest head
             self._commit_cursor(addr, seg["head"], seg.get("bt"),
-                                read_at=seg.get("at"))
+                                read_at=seg.get("at"), trim=False)
             return
         latest = self._poll_gap_latest.pop(addr, seg["head"])
         latest_bt = self._poll_gap_latest_bt.pop(addr, seg.get("bt"))
@@ -1758,7 +1916,7 @@ class Tracker:
             self._attach_heads(addr, backlog)
             for row in reversed(fresh):
                 if row.get("err") is None:
-                    backlog.setdefault(row["signature"], None)
+                    backlog.setdefault(row["signature"], row.get("blockTime"))
                     backlog.move_to_end(row["signature"], last=False)
             self._poll_gap_segments[addr].append({
                 "head": head["signature"], "bt": head.get("blockTime"),
@@ -1787,7 +1945,7 @@ class Tracker:
         backlog.clear()
         for row in fresh:
             if row.get("err") is None:
-                backlog.setdefault(row["signature"], None)
+                backlog.setdefault(row["signature"], row.get("blockTime"))
         self._poll_gap_latest[addr] = head["signature"]
         self._poll_gap_latest_bt[addr] = head.get("blockTime")
         self._poll_gap_latest_at[addr] = read_at
@@ -1849,7 +2007,11 @@ class Tracker:
                       "total": self.poll_gap_irrecoverable_total},
         )
         if latest and self._membership_current(addr, generation):
-            self._commit_cursor(addr, latest, latest_bt, baseline=True)
+            # record AB: the walk-start head is hours old by now and the
+            # rows the WS lane delivered above it are settled; a trim
+            # here forgot them and the next walk fetched them again
+            self._commit_cursor(addr, latest, latest_bt, baseline=True,
+                                trim=False)
 
     def poll_pace(self, n_wallets: int, ws_live: bool) -> float:
         """Seconds between sweep polls. The floor binds once the roster is
@@ -1994,7 +2156,7 @@ class Tracker:
                         pass                       # one bad wallet never kills the loop
                     else:
                         if self._membership_current(addr, poll_generation):
-                            self._wallet_polled_at[addr] = time.monotonic()
+                            self._note_polled(addr)
                     finally:
                         self._poll_duration_total += max(
                             0.0, time.monotonic() - poll_started)

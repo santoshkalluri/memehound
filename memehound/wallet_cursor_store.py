@@ -335,8 +335,12 @@ class WalletCursorStore:
 
     def note(self, wallet: str, sig: str, *, generation: int | None = None,
              block_time: float | None = None,
-             at: float | None = None) -> None:
-        """Record one poll-committed cursor boundary. Batched to disk."""
+             at: float | None = None, trim: bool = True) -> None:
+        """Record one poll-committed cursor boundary. Batched to disk.
+        ``trim`` False (record AB, 2026-09-24): a commit below rows already
+        settled (an older head while newer heads drain, a resync
+        rebaseline) keeps the whole window — the marks above the
+        committed head are still needed by the next process's walk."""
         if not wallet or not sig:
             return
         at = time.time() if at is None else float(at)
@@ -345,7 +349,7 @@ class WalletCursorStore:
         # it; the window shrinks back to its bounded tail (late WS
         # duplicates of just-committed rows are still caught)
         recent = list(previous.get("recent") or [])
-        if self.recent_max:
+        if self.recent_max and trim:
             del recent[:-self.recent_max]
         self._rows[str(wallet)] = {
             "sig": str(sig),
