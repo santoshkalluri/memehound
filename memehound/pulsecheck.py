@@ -1325,13 +1325,14 @@ def check_fomo(ctx: dict) -> dict:
     file_age = max(0.0, now - generated)
     auth = block.get("fomo_auth")
     auth = auth if isinstance(auth, dict) else {}
+    auth_status = auth.get("status")
+    sockets = _num(block.get("feed_connected_sockets"))
     reasons = []
-    if auth.get("status") == "auth-error":
+    if auth_status == "auth-error":
         age = _num(auth.get("age_s"))
         said = (f" (its reading {(age + file_age) / 60:.1f}m old)"
                 if age is not None else "")
         reasons.append("the HTTP collector reports auth-error" + said)
-    sockets = _num(block.get("feed_connected_sockets"))
     if sockets is not None and sockets <= 0:
         since = _num(baseline.get(FOMO_ZERO_SINCE_KEY))
         if since is None or since > generated:
@@ -1343,9 +1344,19 @@ def check_fomo(ctx: dict) -> dict:
             reasons.append(
                 f"the WS feed has 0 connected sockets for "
                 f"{zero_for / 60:.1f}m (limit {limit / 60:.0f}m)")
-    else:
-        baseline.pop(FOMO_ZERO_SINCE_KEY, None)
+    elif sockets is not None:
+        baseline.pop(FOMO_ZERO_SINCE_KEY, None)   # a socket was SEEN
+    # record AE (2026-09-24): a null socket count (feed snapshot missing)
+    # leaves the zero-since clock alone — an outage's age never restarts
+    # because one tick could not count
     if not reasons:
+        # record AE: a fresh file with a fomo block can still say nothing
+        # about the units — collector reading "unknown" (its health file
+        # missing / torn) or absent, or a null socket count. Recovery is
+        # only confirmed by a full reading: login ok / auth-error AND a
+        # numeric socket count. Anything less carries the prior finding.
+        if auth_status not in ("ok", "auth-error") or sockets is None:
+            return _carry(ctx, "fomo-dead")
         return {}
     store = block.get("store") if isinstance(block.get("store"), dict) \
         else {}
