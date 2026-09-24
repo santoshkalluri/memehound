@@ -47,6 +47,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import logging
 import math
 import os
 import time
@@ -56,6 +57,8 @@ from dataclasses import dataclass
 from .discovery_contract import ConflictLedger
 from .evidence_record import EvidenceRecord
 from .field_provenance import snapshot_fields, age_snapshot
+
+log = logging.getLogger(__name__)
 
 EVIDENCE_SHADOW_FILE = "evidence-shadow.jsonl"
 DEFAULT_SHADOW_MAX_BYTES = 4_000_000
@@ -227,12 +230,26 @@ class EvidenceShadow:
         inherited = max((n for n in self._generations_on_disk()
                          if n <= MAX_SHADOW_ROTATIONS), default=0)
         self.ledger.rotations = max(self.ledger.rotations, inherited)
+        # Cat-2 recheck 2026-09-24 (record AD, C2-H4): the error
+        # formatter and the error state exist BEFORE any fallible
+        # cleanup — a delete that fails is counted and logged, never an
+        # exception out of the constructor (the runtime builds this
+        # unguarded), and nothing below erases what it recorded.
+        self._err = err_fn or (
+            lambda exc: f"{type(exc).__name__}: {exc}"[:200])
+        self.last_error = ""
+        self.artifact_errors = 0
         self.artifact_files_cleaned = self._clean_beyond(self.ledger.rotations)
         self.artifact_bytes_written = 0
         self.rate_started_at = time.time()
+        # Cat-2 recheck 2026-09-24 (record AD, C2-H2): the generations a
+        # restart inherits are RECENT evidence, not only a file count.
+        # Each is carried as (newest_bound, bytes) and its bytes stay in
+        # the retention window until that bound ages past the floor, so
+        # post-restart writes reserve room for what they inherited
+        # instead of rotating it away while the new window rebuilds.
+        self._inherited: list = self._inherited_window(self.rate_started_at)
         self._oldest_first_at: dict[int, float | None] = {}   # inode ->
-        self._err = err_fn or (
-            lambda exc: f"{type(exc).__name__}: {exc}"[:200])
         # the runtime's shadow loop sleeps on this; enqueue() sets it so
         # assembly starts within one scheduler turn of the scan's seam
         self.wake = asyncio.Event()
@@ -246,11 +263,9 @@ class EvidenceShadow:
         self.build_failures = 0
         self.expired = 0
         self.artifact_refused = 0
-        self.artifact_errors = 0
         self.stamps_missing = 0
         self.mismatch = {"score": 0, "verdict": 0, "generation": 0}
         self.last_cycle_ms: float | None = None
-        self.last_error = ""
 
     # ------------------------------------------------------- scan-side hook
 
@@ -594,12 +609,52 @@ class EvidenceShadow:
         removed = 0
         for n in self._generations_on_disk():
             if n > rotations:
+                path = f"{self._artifact_path}.{n}"
                 try:
-                    os.remove(f"{self._artifact_path}.{n}")
+                    os.remove(path)
                     removed += 1
                 except OSError as exc:
+                    # counted testimony (health: artifact_errors,
+                    # artifact_files_beyond, last_error), never a raise
+                    self.artifact_errors += 1
                     self.last_error = self._err(exc)
+                    log.warning("evidence shadow: could not remove %s: %s",
+                                path, self.last_error)
         return removed
+
+    def _inherited_window(self, now: float) -> list:
+        """(newest_bound, bytes) per generation on disk at startup, newest
+        first. A generation's records are no newer than the FIRST stamp of
+        the next-newer generation (the base file: boot time), so that
+        stamp is an upper bound on its youngest record — conservative:
+        a generation counts in the retention window until it is certain
+        to be older than the floor. One bounded first-line read per
+        file, never more than the cap."""
+        entries = []
+        bound = float(now)
+        for suffix in self._artifact_suffixes():
+            path = self._artifact_path + suffix
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                continue
+            if size > 0:
+                entries.append((bound, int(size)))
+            first = self._first_assembled_at(path)
+            if first is not None:
+                bound = min(bound, first)
+        return entries
+
+    def _inherited_bytes_in_window(self, window_start: float) -> int:
+        """The inherited generations that may still lie inside the window,
+        at the model's worst case: one full segment each — a generation
+        holds a whole slot however tightly it was packed, so the slots
+        the previous process had reserved are reserved again exactly.
+        Entries certain to be older are dropped for good (the floor only
+        moves forward)."""
+        self._inherited = [(bound, size) for bound, size in self._inherited
+                           if bound >= window_start]
+        return len(self._inherited) * self.ledger._max_bytes
 
     def _artifact_suffixes(self) -> tuple:
         return ("",) + tuple(f".{n}" for n in self._generations_on_disk())
@@ -639,8 +694,9 @@ class EvidenceShadow:
 
     def _bytes_in_retention_window(self, now: float) -> int:
         """Bytes written inside the last retention_min_s, plus the last
-        cycle's bytes: a file can fill (and drop the oldest) any time
-        before the next adjustment."""
+        cycle's bytes (a file can fill and drop the oldest any time
+        before the next adjustment), plus the inherited generations that
+        may still lie inside the window (record AD)."""
         window_start = now - self.retention_min_s
         anchor = (self.rate_started_at, 0)
         for stamp, total in self._rate_samples:
@@ -652,7 +708,8 @@ class EvidenceShadow:
         in_window = max(0, self.artifact_bytes_written - anchor[1])
         last = self._rate_samples[-1][1] if self._rate_samples else 0
         last_cycle = max(0, self.artifact_bytes_written - last)
-        return in_window + last_cycle
+        return (in_window + last_cycle
+                + self._inherited_bytes_in_window(window_start))
 
     def _adjust_retention(self, now: float, *, incoming_bytes: int = 0,
                           record_sample: bool = True) -> None:

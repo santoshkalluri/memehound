@@ -53,6 +53,15 @@ being done?". This one checks the job by its artifacts:
                                than wallet_ws_silent_s (600s): an open but
                                dead stream never fires a disconnect, so the
                                gap ledger alone cannot see it (2026-09-09)
+    - fomo-dead                data/category2-health.json fomo block: the
+                               Fomo HTTP collector reports auth-error, or
+                               the WS feed has had 0 connected sockets for
+                               more than fomo_dead_s (15 min). Alert only:
+                               a restart cannot log in — the Fomo units
+                               are the owner's to re-login (record AD,
+                               2026-09-24). Carried while that file is
+                               missing, unreadable, stale or has no fomo
+                               block.
     - feed-gap:<id>            a gap in data/feed-gaps.json is open or
                                recovery-pending: one row when the id first
                                shows up, holding after (#42, 2026-09-21)
@@ -166,6 +175,10 @@ RESTART_STAMP_PREFIX = "memehound-pulse-"
 RESTART_STAMP_MAX_AGE_S = 2 * 86400        # prune older stamps on write
 
 HEALTH_FILE = "discovery-health.json"
+CATEGORY2_HEALTH_FILE = "category2-health.json"
+# health baseline key: as-of stamp of the first snapshot that showed the
+# Fomo feed with no connected socket (cleared when one is back)
+FOMO_ZERO_SINCE_KEY = "fomo_sockets_zero_since"
 GAPS_FILE = "feed-gaps.json"
 GAP_DONE_STATES = ("recovered", "closed")
 HEALTH_DEFAULTS = {
@@ -181,6 +194,7 @@ HEALTH_DEFAULTS = {
     "inbox_lost_window_s": 1800.0,    # pulsecheck.inbox_lost_window_min
     "clock_skew_s": 60.0,             # pulsecheck.clock_skew_s
     "wallet_ws_silent_s": 600.0,      # pulsecheck.wallet_ws_silent_s
+    "fomo_dead_s": 900.0,             # no knob: 0 Fomo sockets this long
     "disk_min_free_gb": 100.0,        # pulsecheck.disk_min_free_gb
     "memory_max_gb": 6.0,             # pulsecheck.memory_max_gb
     "memory_services": ("memehound.service",
@@ -1285,10 +1299,70 @@ def check_wallet_ws(ctx: dict) -> dict:
             "but silent stream; polling is the only wallet coverage"}
 
 
+def check_fomo(ctx: dict) -> dict:
+    """Cat-2 recheck 2026-09-24 (record AD): the Fomo sidecars log in
+    themselves; the daemon only reads their files and relays the
+    collector's own authentication reading and the feed's socket count
+    into category2-health.json. A collector on auth-error, or a feed
+    with no connected socket for longer than fomo_dead_s, is a dead
+    evidence source that bouncing a unit cannot fix (a bounce cannot log
+    in): alert only, by transition, and the prior finding carries while
+    the file is missing, unreadable, unstamped, future-dated, stale or
+    has no fomo block — clearing needs a valid, fresh reading."""
+    opts, now, baseline = ctx["opts"], ctx["now"], ctx["baseline"]
+    doc, _status = _read_json_status(
+        os.path.join(ctx["data_dir"], CATEGORY2_HEALTH_FILE))
+    if doc is None:
+        return _carry(ctx, "fomo-dead")
+    generated = _num(doc.get("generated_at"))
+    if (generated is None or generated <= 0
+            or generated > now + float(opts["clock_skew_s"])
+            or now - generated > float(opts["health_file_stale_s"])):
+        return _carry(ctx, "fomo-dead")
+    block = doc.get("fomo")
+    if not isinstance(block, dict) or not block:
+        return _carry(ctx, "fomo-dead")     # flag dark / older daemon
+    file_age = max(0.0, now - generated)
+    auth = block.get("fomo_auth")
+    auth = auth if isinstance(auth, dict) else {}
+    reasons = []
+    if auth.get("status") == "auth-error":
+        age = _num(auth.get("age_s"))
+        said = (f" (its reading {(age + file_age) / 60:.1f}m old)"
+                if age is not None else "")
+        reasons.append("the HTTP collector reports auth-error" + said)
+    sockets = _num(block.get("feed_connected_sockets"))
+    if sockets is not None and sockets <= 0:
+        since = _num(baseline.get(FOMO_ZERO_SINCE_KEY))
+        if since is None or since > generated:
+            since = generated
+            baseline[FOMO_ZERO_SINCE_KEY] = since
+        zero_for = now - since
+        limit = float(opts["fomo_dead_s"])
+        if limit > 0 and zero_for > limit:
+            reasons.append(
+                f"the WS feed has 0 connected sockets for "
+                f"{zero_for / 60:.1f}m (limit {limit / 60:.0f}m)")
+    else:
+        baseline.pop(FOMO_ZERO_SINCE_KEY, None)
+    if not reasons:
+        return {}
+    store = block.get("store") if isinstance(block.get("store"), dict) \
+        else {}
+    newest = _num(store.get("newest_row_age_s"))
+    tail = (f"; newest store row {(newest + file_age) / 3600:.1f}h old"
+            if newest is not None else "")
+    return {"fomo-dead":
+            "Fomo evidence is dead: " + "; ".join(reasons) + tail
+            + " — alert only, bouncing a unit cannot log in; the Fomo "
+            "units need the owner's re-login"}
+
+
 HEALTH_CHECKS = {
     "discovery-sources": check_discovery_sources,
     "inbox": check_inbox,
     "wallet-ws": check_wallet_ws,
+    "fomo": check_fomo,
     "feed-gaps": check_feed_gaps,
     "units": check_failed_units,
     "disk": check_disk,
