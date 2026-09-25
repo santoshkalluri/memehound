@@ -4701,6 +4701,10 @@ class Trader:
             # >=10/hr is the study's proven top-marker; the stamp grows
             # that n=12 sample toward a possible exit-evidence leg
             "x_heat": self.xheat.snapshot(tok.mint) or None,
+            # Category 3 part 2b (record-only): the KOL list and the
+            # insider tag as the record knew them at entry
+            "kol_in": list(getattr(tok, "kol_in", None) or ()),
+            "insider_in": getattr(tok, "insider_in", "not available"),
         }
         if entry_quote is not None:
             evidence["entry_quote"] = entry_quote

@@ -111,13 +111,16 @@ class Bench:
         return wallet in self.wallets
 
     def add(self, wallet: str, source: str, veteran: bool = False,
-            now: float | None = None) -> None:
+            now: float | None = None, next_due: float | None = None) -> None:
         """A grading reject or a tier demotion joins the bench.
 
         Idempotent: a wallet already benched keeps its row (since, strikes,
         clock) — repeated demotion signals must not reset a monthly-cadence
         wallet back to the fast lane. The veteran tag only ever ratchets
-        on (career memory, plan item 2)."""
+        on (career memory, plan item 2). `next_due` (Category 3 part 2):
+        a governor drop is parked here to be retried NEXT DAY, so an
+        explicit clock earlier than the row's pulls the re-test in; it
+        never pushes one out."""
         now = time.time() if now is None else now
         row = self.wallets.get(wallet)
         if row is None:
@@ -128,12 +131,20 @@ class Bench:
                 "cadence": "normal",
                 "from": source,
                 "veteran": bool(veteran),
-                "next_due": now + cadence_days(wallet) * 86400.0,
+                "next_due": (float(next_due) if next_due is not None
+                             else now + cadence_days(wallet) * 86400.0),
             }
-        elif veteran and not row.get("veteran"):
-            row["veteran"] = True
         else:
-            return
+            changed = False
+            if veteran and not row.get("veteran"):
+                row["veteran"] = True
+                changed = True
+            if (next_due is not None
+                    and float(next_due) < float(row.get("next_due") or 0.0)):
+                row["next_due"] = float(next_due)
+                changed = True
+            if not changed:
+                return
         self._dirty = True
 
     def tag_veteran(self, wallet: str) -> None:

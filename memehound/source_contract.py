@@ -252,6 +252,10 @@ FIELD_CONTRACTS: dict[str, FieldContract] = {c.field: c for c in (
     _social("in_watch", "count", True, (DISPLAY,)),
     _social("confluence", "count", True, (ENTRY_SCORING, EVIDENCE_CARD)),
     _social("confl", "text", True, (ENTRY_SCORING, EVIDENCE_CARD)),
+    # part 2b: evidence only — the consumer tuple is the machine-readable
+    # proof that no entry path reads these
+    _social("kol_in", "list", True, (EVIDENCE_CARD,)),
+    _social("insider_in", "text", True, (EVIDENCE_CARD,)),
     # -------- gmgn evidence (normalized signals only; counts merge
     # monotonically across lanes inside one scan via _merge_gmgn)
     _gmgn("gmgn_rank", "rank-1-best", False, (DISPLAY,),

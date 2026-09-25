@@ -518,6 +518,38 @@ def self_audit_line(cfg, now: float | None = None) -> str:
         return "**self-audit**: no report"
 
 
+def roster_line(cfg, now: float | None = None) -> str | None:
+    """Category 3 part 3: counts per tier from data/roster.json, today's
+    moves by rule, leaks against the membership files. No roster file =
+    no line (before the migration)."""
+    from .pulsecheck import _cat1_roster_area, _cat1_roster_line
+    now = now or time.time()
+    try:
+        area = _cat1_roster_area(cfg.data_dir, now)
+    except Exception:
+        return None
+    if area.get("state") == "off":
+        return None
+    return (f"**Roster** ({area.get('verdict', '?')}): "
+            f"{_cat1_roster_line(area)}")
+
+
+def discovery_line(cfg, now: float | None = None) -> str | None:
+    """Category 3 part 2: per source today, proposals in = graded +
+    benched + refused + dropped; a mismatch names the source. No tally
+    file = no line."""
+    from .pulsecheck import _cat1_discovery_area, _cat1_discovery_line
+    now = now or time.time()
+    try:
+        area = _cat1_discovery_area(cfg.data_dir, now)
+    except Exception:
+        return None
+    if area.get("state") == "off":
+        return None
+    return (f"**Discovery** ({area.get('verdict', '?')}): "
+            f"{_cat1_discovery_line(area)}")
+
+
 def render_brief(cfg, today: str | None = None) -> str:
     today = today or date.today().isoformat()
     data_dir = cfg.data_dir
@@ -541,6 +573,9 @@ def render_brief(cfg, today: str | None = None) -> str:
     _bench = bench_line(cfg)
     if _bench:
         lines += [_bench, ""]
+    for _extra in (roster_line(cfg), discovery_line(cfg)):
+        if _extra:
+            lines += [_extra, ""]
     # no Experiments block and no Cohorts line: the owner switched the
     # experiments OFF on 2026-09-23 (Category 3 part 0) — the registry
     # (python -m memehound.experiments) is their record now

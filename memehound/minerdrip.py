@@ -181,6 +181,9 @@ class Drip:
         picks: list[tuple[str, int]] = []
         picked: set[str] = set()
         deduped = 0
+        # part 2: the deduped rows are proposals too — each is refused
+        # with its reason by the sweep (never a call, never a mystery)
+        self.last_deduped: list[tuple[str, str]] = []
         pos = self.offset()
         try:
             fh = open(self.library_path, "rb")
@@ -202,6 +205,11 @@ class Drip:
                 if (w in picked or w in graded or w in seen
                         or w in seated):
                     deduped += 1
+                    self.last_deduped.append((w, (
+                        "already-tracked" if w in seated
+                        else "already-graded" if w in graded
+                        else "in-history" if w in seen
+                        else "duplicate-in-batch")))
                     continue
                 picks.append((w, pos))
                 picked.add(w)
@@ -233,6 +241,17 @@ async def sweep(cfg, store, progress=None, audit=None,
     gov = gradegovernor.for_cfg(cfg)
     picks, scanned_to, out["deduped"] = drip.candidates(store, chunk)
     consumed = drip.offset()
+    ledger = getattr(store, "discovery", None)
+    if ledger is not None:
+        ledger.audit = audit
+        for w, why in getattr(drip, "last_deduped", ()):
+            ledger.propose_and_settle(w, "miner", "refused", why, via="miner")
+    props = {w: ledger.propose(w, "miner", via="miner") for w, _ in picks} \
+        if ledger is not None else {}
+
+    def _end(w, outcome, reason, passed=None):
+        if ledger is not None and w in props:
+            ledger.settle(props[w], outcome, reason, passed=passed)
     # miner walks never see the paid key: spare rung first, alchemy
     # grader overflow second (classic walk), else the sweep waits
     _alch = getattr(cfg, "alchemy", None)
@@ -253,14 +272,18 @@ async def sweep(cfg, store, progress=None, audit=None,
     store._stamp_seats = bool(getattr(scfg, "cohort_tagging", False))
     cache = walletcache.for_cfg(cfg)
     from . import scout as scout_mod
-    for w, after in picks:
+    for i, (w, after) in enumerate(picks):
         if gov is not None and not gov.allow("miner"):
             say("miner drip: master governor out of ration — the drip "
                 "sheds first, always; rest of the batch waits")
+            for left, _ in picks[i:]:        # retried: the cursor rewinds
+                _end(left, "dropped", "governor")
             break
         grpc = pool.pick() or overflow
         if grpc is None:
             say("miner drip: spare-key rations dry — the drip waits")
+            for left, _ in picks[i:]:
+                _end(left, "dropped", "spare-pool-dry")
             break
         drip.spend(1, now=time.time())      # persisted BEFORE the verdict
         depth = scfg.swaps_per_wallet * 2
@@ -279,6 +302,8 @@ async def sweep(cfg, store, progress=None, audit=None,
         out["checked"] += 1
         out["passed" if ok else "near" if near else "failed"] += 1
         consumed = after
+        _end(w, "graded", "passed" if ok else "near-miss" if near
+             else "below-bar", passed=ok)
         audit.write(
             "scout", "grade",
             wallet=w,
@@ -292,6 +317,8 @@ async def sweep(cfg, store, progress=None, audit=None,
                else "rejected (never re-spent: history dedupe)"))
     if out["checked"]:
         store.save()
+    if ledger is not None:
+        ledger.flush()
     if out["checked"] == len(picks):
         # every pick judged (or none existed): the whole scanned stretch —
         # trailing dupes included — is consumed; a cut-short sweep instead

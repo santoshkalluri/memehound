@@ -489,6 +489,30 @@ def build_sync_plan(
     return plan
 
 
+def record_unplaced(plan: "SyncPlan", roster, live: "LiveList",
+                    data_dir, now: float | None = None
+                    ) -> list[tuple[str, str]]:
+    """Category 3 part 2: every rostered wallet the plan could NOT seat
+    on Cielo this run is a proposal that ends refused, with the reason —
+    "no-seat-list-truncated" when /list hid part of the tracked set (the
+    5 wallets stuck at 45/50), else "no-seat". Written to the discovery
+    ledger under data_dir; nothing else changes."""
+    from .wallet_discovery import Ledger
+    wanted = list(dict.fromkeys(roster))
+    missing = [w for w in wanted if w not in live.wallets]
+    unplaced = [w for w in missing if w not in set(plan.adds)]
+    why = ("no-seat-list-truncated" if (live.truncated or live.hidden_count)
+           else "no-seat")
+    out = [(w, why) for w in unplaced]
+    if out and data_dir:
+        led = Ledger(str(data_dir))
+        for w, reason in out:
+            led.propose_and_settle(w, "cielo", "refused", reason,
+                                   via="cielo", now=now)
+        led.flush()
+    return out
+
+
 def plan_payload(
     plan: SyncPlan, live: LiveList, roster: Sequence[str]
 ) -> dict[str, Any]:
@@ -761,6 +785,11 @@ async def run_sync(
             )
             payload = plan_payload(plan, live, roster)
             payload["streamed_count"] = len(streamed)
+            try:
+                payload["unplaced"] = len(record_unplaced(
+                    plan, roster, live, data_dir))
+            except Exception as exc:             # the ledger never blocks
+                payload["unplaced_error"] = str(exc)
             if record.get("streamed_error"):
                 payload["streamed_error"] = record["streamed_error"]
             payload["applied"] = False

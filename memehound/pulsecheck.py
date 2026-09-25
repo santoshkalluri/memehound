@@ -1750,6 +1750,23 @@ def _trading_dead(data_dir: str, now: float, state: dict, *,
 #                  built before this part)
 #            CLEAN otherwise, and when there is no book at all (the
 #                  governor is off: nothing to judge)
+#   roster   (Category 3 part 3, 2026-09-25) one roster row per wallet:
+#                  counts per tier, today's moves by rule name, leaks
+#            LEAK  a wallet in a membership file (tracked / sensors /
+#                  slow / watch-tier / own-ws / manual-wallets) or in the
+#                  daemon's last leak check with no LIVE roster row;
+#                  roster.json missing while membership files exist
+#            WATCH any move today named "save-reconcile:*" (a tier change
+#                  no site named — the safety net caught it)
+#            EVIDENCE-MISSING roster.json unreadable
+#            CLEAN otherwise, and when there is no roster and no
+#                  membership file at all (nothing to judge)
+#   discovery (Category 3 part 2, 2026-09-25) per source, today (UTC):
+#                  proposals in = graded + benched + refused + dropped
+#            LEAK  any source whose proposals did not all end (missing
+#                  > 0), or ended more than once (missing < 0)
+#            EVIDENCE-MISSING the tally unreadable
+#            CLEAN otherwise, and when no proposal was made today
 #   overall  the worst area (LEAK > WATCH > CLEAN)
 # ---------------------------------------------------------------------------
 
@@ -1764,6 +1781,10 @@ CAT1_DECISIONS_FILES = ("decisions.jsonl", "decisions.jsonl.old",
 CAT1_TAIL_BYTES = 64 * 1024 * 1024     # ledger / alerts bounded reads
 CAT1_BUDGET_FILE = "grading-spent.json"    # the grading governor's day book
 CAT1_BUDGET_GAP_PCT = 5.0                  # real vs charged: WATCH past this
+CAT1_ROSTER_FILE = "roster.json"           # part 3: one row per wallet
+CAT1_MEMBERSHIP_FILES = ("tracked.json", "sensors.json", "slow-tracked.json",
+                         "watch-tier.json", "manual-wallets.json",
+                         "v2/own-ws-wallets.txt")
 # EVIDENCE-MISSING ranks ABOVE LEAK (audit 2026-09-21 finding 1E): the
 # owner's rule is that missing evidence never reads CLEAN, and the overall
 # word must never hide that the counts could not be read.
@@ -2280,6 +2301,150 @@ def _cat1_budget_area(data_dir: str, now: float) -> dict:
     return out
 
 
+def _cat1_membership(data_dir: str) -> dict[str, set]:
+    """{file: wallets} for every membership file that exists."""
+    out: dict[str, set] = {}
+    for name in CAT1_MEMBERSHIP_FILES:
+        path = os.path.join(data_dir, name)
+        if not os.path.exists(path):
+            continue
+        if name.endswith(".txt"):
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    out[name] = {ln.strip() for ln in fh
+                                 if ln.strip() and len(ln.strip()) > 30}
+            except OSError:
+                out[name] = set()
+            continue
+        doc = _read_json(path)
+        if not isinstance(doc, dict):
+            out[name] = set()
+        elif name == "watch-tier.json":
+            out[name] = {str(w) for w in (doc.get("watch") or [])}
+        else:
+            out[name] = {str(w) for w in doc}
+    return out
+
+
+def _cat1_roster_area(data_dir: str, now: float) -> dict:
+    """Category 3 part 3: counts per tier, today's moves by rule, leaks.
+    Leaks are read two ways: the membership files against the roster's
+    live rows (this process), and the daemon's own last leak check
+    against its in-RAM tracker (roster.json meta). Read-only."""
+    from .roster import LIVE_TIERS, TIERS
+    day = time.strftime("%Y-%m-%d", time.gmtime(now))
+    day_start = float(calendar.timegm(time.strptime(day, "%Y-%m-%d")))
+    out: dict = {"src": (f"{CAT1_ROSTER_FILE} rows and meta vs "
+                         + ", ".join(CAT1_MEMBERSHIP_FILES)),
+                 "day_utc": day, "state": "on", "counts": {},
+                 "moves": {}, "moves_total": 0, "unnamed": 0,
+                 "leaks": [], "leaks_total": 0, "daemon_leaks": 0,
+                 "reason": None, "evidence": {"ok": True, "reason": None}}
+    members = _cat1_membership(data_dir)
+    doc, status = _read_json_status(os.path.join(data_dir, CAT1_ROSTER_FILE))
+    if doc is None and status == "missing":
+        tracked = set().union(*members.values()) if members else set()
+        if not tracked:
+            out.update(state="off", verdict="CLEAN",
+                       reason=f"{CAT1_ROSTER_FILE} missing and no "
+                              f"membership file: nothing to judge")
+            return out
+        out.update(verdict="LEAK", leaks=sorted(tracked)[:50],
+                   leaks_total=len(tracked),
+                   reason=f"{CAT1_ROSTER_FILE} missing: {len(tracked)} "
+                          f"tracked wallet(s) without a roster row (run "
+                          f"roster-migrate)")
+        return out
+    if doc is None or not isinstance(doc.get("wallets"), dict):
+        out.update(verdict="EVIDENCE-MISSING",
+                   reason=f"{CAT1_ROSTER_FILE} unreadable",
+                   evidence={"ok": False,
+                             "reason": f"{CAT1_ROSTER_FILE} unreadable"})
+        return out
+    rows = doc["wallets"]
+    counts = {t: 0 for t in TIERS}
+    live: set[str] = set()
+    moves: dict[str, int] = {}
+    unnamed = 0
+    for w, row in rows.items():
+        if not isinstance(row, dict):
+            continue
+        tier = row.get("tier")
+        counts[tier] = counts.get(tier, 0) + 1
+        if tier in LIVE_TIERS:
+            live.add(str(w))
+        for m in row.get("moves") or ():
+            if not isinstance(m, dict) or float(m.get("ts") or 0) < day_start:
+                continue
+            rule = str(m.get("rule") or "?")
+            moves[rule] = moves.get(rule, 0) + 1
+            if rule.startswith("save-reconcile"):
+                unnamed += 1
+    leaks: set[str] = set()
+    for name, ws in members.items():
+        leaks |= {w for w in ws if w not in live}
+    meta = doc.get("meta") if isinstance(doc.get("meta"), dict) else {}
+    daemon = meta.get("leak_check") if isinstance(meta.get("leak_check"),
+                                                  dict) else {}
+    daemon_leaks = [str(w) for w in (daemon.get("leaks") or [])]
+    leaks |= set(daemon_leaks)
+    out.update(counts=counts, moves=moves, moves_total=sum(moves.values()),
+               unnamed=unnamed, leaks=sorted(leaks)[:50],
+               leaks_total=len(leaks), daemon_leaks=len(daemon_leaks),
+               daemon_check_at=daemon.get("ts"))
+    if leaks:
+        out.update(verdict="LEAK",
+                   reason=f"{len(leaks)} tracked wallet(s) with no live "
+                          f"roster row")
+    elif unnamed:
+        out.update(verdict="WATCH",
+                   reason=f"{unnamed} tier change(s) no site named "
+                          f"(save-reconcile)")
+    else:
+        out["verdict"] = "CLEAN"
+    return out
+
+
+def _cat1_discovery_area(data_dir: str, now: float) -> dict:
+    """Category 3 part 2: per source today, proposals in = graded +
+    benched + refused + dropped; a difference is a leak with the source
+    named. Read-only from the discovery tally."""
+    from . import wallet_discovery as WD
+    day = time.strftime("%Y-%m-%d", time.gmtime(now))
+    out: dict = {"src": f"{WD.TALLY_FILE} (per source, UTC day {day}); "
+                        f"rows in {WD.LEDGER_FILE}",
+                 "day_utc": day, "state": "on", "sources": {}, "leaks": [],
+                 "reason": None, "evidence": {"ok": True, "reason": None}}
+    path = os.path.join(data_dir, WD.TALLY_FILE)
+    doc, status = _read_json_status(path)
+    if doc is None and status == "missing":
+        out.update(state="off", verdict="CLEAN",
+                   reason=f"{WD.TALLY_FILE} missing: no proposal recorded")
+        return out
+    if doc is None:
+        out.update(verdict="EVIDENCE-MISSING",
+                   reason=f"{WD.TALLY_FILE} unreadable",
+                   evidence={"ok": False,
+                             "reason": f"{WD.TALLY_FILE} unreadable"})
+        return out
+    counts = WD.day_counts(data_dir, day)
+    out["sources"] = counts
+    if not counts:
+        out.update(verdict="CLEAN", reason="no proposal today")
+        return out
+    leaks = WD.leaks(counts)
+    out["leaks"] = leaks
+    out["line"] = WD.summary_line(counts)
+    out["top_reasons"] = WD.top_reasons(counts)
+    if leaks:
+        out.update(verdict="LEAK",
+                   reason="; ".join(f"{lk['source']} {lk['missing']:+d}"
+                                    for lk in leaks))
+    else:
+        out["verdict"] = "CLEAN"
+    return out
+
+
 def _cat1_trading_area(data_dir: str, since: float, now: float) -> dict:
     ledger_path = os.path.join(data_dir, LEDGER_FILE)
     ledger_ok = os.path.exists(ledger_path)
@@ -2341,10 +2506,13 @@ def cat1_truth(data_dir: str, *, now: float | None = None,
         "http": _cat1_http_area(data_dir, since, now),
         "trading": _cat1_trading_area(data_dir, since, now),
         "budget": _cat1_budget_area(data_dir, now),
+        "roster": _cat1_roster_area(data_dir, now),
+        "discovery": _cat1_discovery_area(data_dir, now),
     }
     report["overall"] = max(
         (report[a]["verdict"] for a in ("wallet", "dupes", "blocks", "http",
-                                        "trading", "budget")),
+                                        "trading", "budget", "roster",
+                                        "discovery")),
         key=lambda v: CAT1_RANK.get(v, 2))
     return report
 
@@ -2407,7 +2575,9 @@ def cat1_area_lines(report: dict) -> dict:
                f"{_fmt_n(t['positions'])}")
     out = {"wallet": wallet, "dupes": dupes, "blocks": blocks,
            "http": http, "trading": trading,
-           "budget": _cat1_budget_line(report.get("budget"))}
+           "budget": _cat1_budget_line(report.get("budget")),
+           "roster": _cat1_roster_line(report.get("roster")),
+           "discovery": _cat1_discovery_line(report.get("discovery"))}
     # 1E: an area whose rows could not be read leads with WHY (which
     # source failed, hours covered) — the counts after it are what the
     # readable remainder held, not the day
@@ -2440,11 +2610,46 @@ def _cat1_budget_line(b) -> str:
     return "real/charged " + "; ".join(bits)
 
 
+def _cat1_roster_line(b) -> str:
+    """counts per tier; moves today by rule; leaks (named up to five)."""
+    if not isinstance(b, dict):
+        return "n/a"
+    if b.get("state") == "off" or not b.get("counts"):
+        return str(b.get("reason") or "n/a")
+    c = b.get("counts") or {}
+    tiers = " ".join(f"{t} {c.get(t, 0)}" for t in
+                     ("leader", "sensor", "slow", "watch", "own-ws", "bench",
+                      "retired"))
+    mv = b.get("moves") or {}
+    moves = ", ".join(f"{r} {n}" for r, n in sorted(mv.items(),
+                                                   key=lambda kv: -kv[1])[:8])
+    line = (f"{tiers}; moves today {b.get('moves_total', 0)}"
+            + (f" ({moves})" if moves else "")
+            + (f"; unnamed {b['unnamed']}" if b.get("unnamed") else "")
+            + f"; leaks {b.get('leaks_total', 0)}")
+    if b.get("leaks"):
+        line += " (" + " ".join(w[:6] + "…" for w in b["leaks"][:5]) + ")"
+    return line
+
+
+def _cat1_discovery_line(b) -> str:
+    if not isinstance(b, dict):
+        return "n/a"
+    if b.get("state") == "off" or not b.get("sources"):
+        return str(b.get("reason") or "n/a")
+    line = str(b.get("line") or "n/a")
+    top = b.get("top_reasons") or []
+    if top:
+        line += "; top reasons " + ", ".join(top)
+    return line
+
+
 def format_cat1_line(report: dict) -> str:
     parts = cat1_area_lines(report)
     areas = ["wallet", "dupes", "blocks", "http", "trading"]
-    if isinstance(report.get("budget"), dict):
-        areas.append("budget")
+    for extra in ("budget", "roster", "discovery"):
+        if isinstance(report.get(extra), dict):
+            areas.append(extra)
     return (f"CAT-1 TRUTH {report['day']} ({report['window_h']:.0f}h) — "
             + " | ".join(f"{a.upper()} {report[a]['verdict']}: {parts[a]}"
                          for a in areas)

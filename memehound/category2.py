@@ -356,7 +356,8 @@ class Category2Runtime:
         from .evidence_context import prepare_social_context
         self.context_stats["errors"] += prepare_social_context(
             self.scanner, self.trader, self.kolbook,
-            getattr(self.scanner, "audit", None), self.log)
+            getattr(self.scanner, "audit", None), self.log,
+            kol_presence=getattr(self, "kol_presence", None))
         self.context_stats["cycles"] += 1
         self.context_stats["last_prepared_at"] = time.time()
         entries, self._context_entries = self._context_entries, None

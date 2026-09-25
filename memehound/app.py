@@ -24,8 +24,8 @@ from rich.text import Text
 from . import (__version__, bench as bench_mod, brief, cohort, config,
                confluence,
                diagnostics as diag_mod, gradegovernor, minerdrip, revalpool,
-               safety, scout as scout_mod, selfreload, sources as S, ui,
-               wallet_control, walletcache)
+               roster as roster_mod, safety, scout as scout_mod, selfreload,
+               sources as S, ui, wallet_control, walletcache)
 from .audit import AuditTrail, token_snapshot
 from .clusters import Clusters
 from .discovery_work import (DiscoveryNomination, NominationResult,
@@ -1886,6 +1886,7 @@ class App:
         # own snapshot; item 11: nor the daemon's gmgn-spent.json, which
         # is a whole-file rewrite from a per-process snapshot
         self.store.read_only = self.passive
+        self.store.roster.read_only = self.passive     # part 3: same rule
         if self.passive:
             from . import gmgn_meter, revalpool
             gmgn_meter.READ_ONLY_PATH = gmgn_meter.STATE_PATH
@@ -1946,6 +1947,14 @@ class App:
         # category 2 worker spine (2J): constructed only when armed — flag
         # absent/false builds NOTHING and scanner.category2 stays None, so
         # the scan path is exactly today's (dark parity)
+        # Category 3 part 2b: KOL / insider presence per coin, evidence
+        # only — fed by the GMGN KOL buy feed (a hook on the fetch the
+        # scout already makes) and our own tracker's events
+        from .kolpresence import KolPresence, install_feed_hook
+        self.kol_presence = KolPresence(
+            is_kol=lambda w: ((self.store.graded.get(w) or {}).get(
+                "first_via") == "gmgn-kol"))
+        install_feed_hook(self.kol_presence)
         self.category2 = None
         if getattr(getattr(cfg, "category2", None),
                    "enabled", False) is True:
@@ -1959,6 +1968,7 @@ class App:
                 log=self.log)
             self.scanner.category2 = self.category2
             self.category2.defer_shadow_context = True
+            self.category2.kol_presence = self.kol_presence
         # priority-fee calibration (fees.priority_estimate): the recommended
         # Helius fee rides every paper fill's ledger row — live fills will
         # inherit a measured fee policy instead of a guess
@@ -2029,10 +2039,16 @@ class App:
         self._coin_wallets: dict[str, dict] = {}
         self.sensor_wallets: set[str] = set()
         self.gmgn_watch_wallets: set[str] = set()
+        # part 3: the roster audits through the app's trail from here on
+        self.store.roster.audit = self.audit
         for w in cfg.tracked_wallets or []:
             self.tracker.track(w, "config", priority=0)
+            self.store.roster.move(w, "leader", "config-tracked",
+                                   source="config", by="app")
         for w in extra_wallets:
             self.tracker.track(w, "cli", priority=0)
+            self.store.roster.move(w, "leader", "cli-tracked",
+                                   source="cli", by="app")
         for w, meta in self.store.wallets.items():
             self.tracker.track(w, grade_line(meta), priority=0)
         for w, meta in self.store.sensors.items():
@@ -2057,6 +2073,7 @@ class App:
         # nearly free. They don't trigger solo copies; they feed the signal.
         self.watch_wallets: set[str] = set()
         self.refresh_watch_tier()
+        self._roster_housekeeping()
 
         def _leader_row(w: str):
             # live view over the in-process store: rosters first (freshest
@@ -2194,6 +2211,20 @@ class App:
             watch_on_helius=bool(getattr(
                 cfg.tracker, "watch_on_helius", True)),
         )
+        # part 3: a watch seat is a roster tier (app-owned rows); a
+        # wallet the Store seats keeps its Store tier
+        ro = getattr(getattr(self, "store", None), "roster", None)
+        if ro is not None:
+            graded = getattr(self.store, "graded", {}) or {}
+            for w in result.get("added") or ():
+                if ro.tier(w) not in ("leader", "sensor", "slow"):
+                    ro.move(w, "watch", "watch-tier-select",
+                            source=(graded.get(w) or {}).get("first_via"),
+                            by="app")
+            for w in result.get("removed") or ():
+                if ro.tier(w) == "watch":
+                    ro.move(w, "retired", "watch-tier-evict", by="app")
+            ro.save()
 
         # cold attack F-1 (2026-09-21): both exports are the daemon's —
         # the v2 bridge reads watch-tier.json as the truth of what v1
@@ -2226,6 +2257,29 @@ class App:
             self.log(f"👁 watch-tier refreshed: {len(self.watch_wallets)} "
                      f"seats (+{len(result['added'])}/-{len(result['removed'])})")
         return result
+
+    def _roster_housekeeping(self) -> None:
+        """Category 3 part 3: after every membership change — copy the
+        cursor boundary of each live wallet onto its row, check the
+        tracker's live membership for wallets with no live roster row
+        (leaks, audited once a day each), and write the roster. A
+        passive command holds the roster read-only, so this is RAM
+        only there."""
+        ro = getattr(getattr(self, "store", None), "roster", None)
+        tr = getattr(self, "tracker", None)
+        if ro is None or tr is None:
+            return
+        try:
+            ro.refresh_cursors(getattr(tr, "cursor_store", None))
+            leaks = ro.check_leaks(list(getattr(tr, "wallets", {}) or ()))
+            ro.save()
+        except Exception as exc:
+            self.log(f"⚠ roster housekeeping failed: {exc!r}")
+            return
+        if leaks:
+            self.log(f"⚠ roster leak: {len(leaks)} tracked wallet(s) with "
+                     f"no live roster row: "
+                     + ", ".join(w[:6] + "…" for w in leaks[:5]))
 
     def log(self, msg: str):
         line = f"{time.strftime('%H:%M:%S')} {msg}"
@@ -2292,6 +2346,7 @@ class App:
         # mirrors the constructor — book read-only, budget file read-only,
         # GMGN meter never flushed
         self.store.read_only = True
+        self.store.roster.read_only = True
         self.rpc.read_only = True
         from . import gmgn_meter, revalpool
         gmgn_meter.READ_ONLY_PATH = gmgn_meter.STATE_PATH
@@ -3480,6 +3535,12 @@ class App:
         self.log(f"👁{label_part} {ev.wallet} {ev.side} {sym} "
                  f"{ev.sol_amount:.2f} SOL")
         self._note_coin_wallet(ev)
+        _ro = getattr(getattr(self, "store", None), "roster", None)
+        if _ro is not None:
+            _ro.note_event(ev.wallet, ev.ts)
+        _kp = getattr(self, "kol_presence", None)
+        if _kp is not None:
+            _kp.note_event(ev)
         if ev.side == "BUY":
             # mooner flag: every tracked buy feeds the pile counter
             self.moonerflag.note_buy(ev.mint, ev.wallet, ev.ts or time.time(),
@@ -5775,6 +5836,7 @@ class App:
                         if w not in self.store.wallets and w not in self.store.sensors:
                             self.tracker.untrack(w)
                     self.refresh_watch_tier()
+                    self._roster_housekeeping()
                     if not new:
                         self.log(f"🔭 auto-scout: none passed the bar "
                                  f"({len(self.store.graded)} wallets graded all-time)")
@@ -5937,15 +5999,22 @@ class App:
             while not stop.is_set():
                 try:
                     want = roster.wallets()
+                    ro = self.store.roster
                     for w in want - mine:
                         if w not in self.tracker.priorities:
                             self.tracker.track(w, "v2:own-ws", priority=50)
                             self.sensor_wallets.add(w)
                             mine.add(w)
+                            ro.move(w, "own-ws", "own-ws-export",
+                                    source="own-ws", by="app")
                     for w in mine - want:
                         self.tracker.untrack(w)
                         self.sensor_wallets.discard(w)
                         mine.discard(w)
+                        if ro.tier(w) == "own-ws":
+                            ro.move(w, "retired", "own-ws-export-dropped",
+                                    by="app")
+                    ro.save()
                 except Exception:
                     pass
                 try:
@@ -6116,16 +6185,23 @@ class App:
             while not stop.is_set():
                 try:
                     want = roster.wallets()
+                    ro = self.store.roster
                     for w in want - mine:
                         if w not in self.tracker.priorities:
                             self.tracker.track(w, "manual", priority=0)
                         mine.add(w)
+                        ro.move(w, "leader", "manual-wallet", source="manual",
+                                by="app")
                     for w in mine - want:
                         # only drop what we added and the scout/config don't own
                         if (w not in self.store.wallets
                                 and w not in (self.cfg.tracked_wallets or [])):
                             self.tracker.untrack(w)
+                            if (ro.get(w) or {}).get("by") == "app":
+                                ro.move(w, "retired", "manual-removed",
+                                        by="app")
                         mine.discard(w)
+                    ro.save()
                 except Exception:
                     pass
                 try:
@@ -7133,6 +7209,34 @@ async def grade_wallets(app, wallets: list[str], *, rpc=None, progress=None,
     tx_chunk_size = max(1, int(getattr(gcfg, "tx_batch_size", 5)))
     fresh = [w for w in wallets
              if not app.store.graded_recently(w, scfg.regrade_after_h)]
+    # Category 3 part 2: every wallet in the batch is a proposal with
+    # exactly one ending (the passive/CLI fakes carry no ledger)
+    ledger = getattr(app.store, "discovery", None)
+    source = roster_mod.source_of_via(via)
+    props: dict[str, dict] = {}
+    if ledger is not None:
+        fresh_set = set(fresh)
+        for w in wallets:
+            props[w] = ledger.propose(w, source, via=via)
+            if w not in fresh_set:
+                ledger.settle(props[w], "refused", "graded-recently")
+
+    def _end(w, outcome, reason, passed=None, **ev):
+        if ledger is not None and w in props:
+            ledger.settle(props[w], outcome, reason, passed=passed,
+                          evidence=ev or None)
+
+    def _park(w, why):
+        # a governor / dry-pool drop waits on the bench with a next-day
+        # clock instead of on an operator rerun
+        b = getattr(app.store, "_bench", None)
+        if b is None:
+            return
+        now = time.time()
+        b.add(w, why, now=now, next_due=now + 86400.0)
+        ro = getattr(app.store, "roster", None)
+        if ro is not None:
+            ro.move(w, "bench", f"dropped-{why}", source=via, by="store")
     stats = {
         "requested": len(wallets),
         "fresh": len(fresh),
@@ -7154,6 +7258,10 @@ async def grade_wallets(app, wallets: list[str], *, rpc=None, progress=None,
             stats["shed"] = len(fresh) - i
             say(f"  master grading governor out of ration ({line}) — "
                 f"{stats['shed']} wallet(s) wait; rerun safely resumes")
+            for left in fresh[i:]:
+                _park(left, "governor")
+                _end(left, "dropped", "governor", line=line,
+                     retry="bench-next-day")
             break
         grpc = rpc
         if spares:
@@ -7162,6 +7270,10 @@ async def grade_wallets(app, wallets: list[str], *, rpc=None, progress=None,
                 stats["shed"] = len(fresh) - i
                 say(f"  spare grading keys dry — {stats['shed']} wallet(s) "
                     f"wait (the paid key is never routine); rerun resumes")
+                for left in fresh[i:]:
+                    _park(left, "spare-pool-dry")
+                    _end(left, "dropped", "spare-pool-dry",
+                         retry="bench-next-day")
                 break
         depth = scfg.swaps_per_wallet * 2
         try:
@@ -7210,7 +7322,13 @@ async def grade_wallets(app, wallets: list[str], *, rpc=None, progress=None,
                     and w not in app.store.sensors
                     and w not in app.store.slow):
                 _bench_b1.add(w, "grade")
+                _ro = getattr(app.store, "roster", None)
+                if _ro is not None:
+                    _ro.move(w, "bench", "grade-fail-benched", source=via,
+                             by="store")
             app.store.save()
+            _end(w, "graded", "passed" if ok else "near-miss" if near
+                 else "below-bar", passed=ok)
             stats["graded"] += 1
             stats["positive"] += int(g.net_sol > 0 and g.closed_trades)
             stats["passed"] += int(ok)
@@ -7224,10 +7342,14 @@ async def grade_wallets(app, wallets: list[str], *, rpc=None, progress=None,
             stats["failures"].append((w, "timeout"))
             final_cap = retry_timeout_s if timeout_retries else timeout_s
             say(f"  timeout {w[:6]}... after {final_cap:.0f}s")
+            _end(w, "dropped", "timeout")
         except Exception as e:
             stats["failed"] += 1
             stats["failures"].append((w, f"{type(e).__name__}: {e}"))
             say(f"  error {w[:6]}… {type(e).__name__}: {e}")
+            _end(w, "dropped", "error", error=type(e).__name__)
+    if ledger is not None:
+        ledger.flush()
     stats["keepers"].sort(key=lambda g: g.net_sol, reverse=True)
     return stats
 
@@ -7734,6 +7856,18 @@ def build_parser() -> argparse.ArgumentParser:
                         "seconds (default 24h)")
     p.add_argument("--dry-run", action="store_true",
                    help="list the releases, write nothing")
+    p = sub.add_parser(
+        "roster-migrate",
+        help="build the first data/roster.json (Category 3 part 3) from "
+             "tracked/sensors/slow/watch-tier/own-ws/bench/manual + config; "
+             "dry-run by default, --write needs the daemon stopped")
+    p.add_argument("--dry-run", action="store_true", default=True,
+                   help="print what would be written (the default)")
+    p.add_argument("--write", action="store_true",
+                   help="write data/roster.json (refused while the daemon "
+                        "runs)")
+    p.add_argument("--force", action="store_true",
+                   help="replace an existing roster.json")
     p = sub.add_parser("pulse", help="mission control: ghost A/B, wave radar, "
                                      "governors, experiments (passive)")
     p.add_argument("--once", action="store_true",
@@ -7915,6 +8049,13 @@ def main(argv=None):
                                    once=bool(getattr(args, "once", False))))
     if args.cmd == "wallet-control":
         raise SystemExit(asyncio.run(cmd_wallet_control(args)))
+    if args.cmd == "roster-migrate":
+        # Category 3 part 3: the first roster.json from today's files;
+        # dry-run by default, --write only with the daemon stopped
+        from . import roster_migrate
+        raise SystemExit(roster_migrate.main(
+            config.load(args.config), dry_run=not bool(args.write),
+            force=bool(args.force)))
     if args.cmd == "replay-irrecoverable":
         # one-shot repair (2026-09-21, transaction version 1): reads the
         # events db read-only; writes wallet-cursors.json only with the

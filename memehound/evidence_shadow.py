@@ -111,6 +111,7 @@ _SOCIAL_FIELDS = (
     "gmgn_smart_buyers", "gmgn_kol_buyers",
     "gmgn_smart_buy_count", "gmgn_kol_buy_count",
     "gmgn_smart_buy_usd", "gmgn_kol_buy_usd", "gmgn_signal_count",
+    "kol_in", "insider_in",             # part 2b: KOL / insider presence
 )
 # 2H fomo stamps exactly as Phase C's attacher writes them; the record
 # carries whichever exist, under short names (source/generation/...)

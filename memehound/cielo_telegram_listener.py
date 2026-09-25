@@ -502,6 +502,21 @@ def _unmapped_label_only_alert(
     return label
 
 
+_LEDGERS: dict[str, Any] = {}
+
+
+def _discovery_ledger(jsonl: str | Path):
+    """One discovery ledger per data dir (the dir the adapter jsonl
+    lives in); the listener has no audit trail, so the ledger's own
+    file is its record."""
+    from .wallet_discovery import Ledger
+    d = os.path.dirname(os.fspath(jsonl)) or "."
+    led = _LEDGERS.get(d)
+    if led is None:
+        led = _LEDGERS[d] = Ledger(d)
+    return led
+
+
 def process_cielo_message(
     message: Any,
     *,
@@ -535,6 +550,12 @@ def process_cielo_message(
             label=label,
             message_id=message_id,
         )
+        # Category 3 part 2: the dropped alert is a wallet proposal from
+        # the Cielo list that ends refused, named — never a silent drop
+        _led = _discovery_ledger(jsonl)
+        _led.propose_and_settle(label, "cielo", "refused", "unmapped-label",
+                                via="cielo")
+        _led.flush()                        # low volume: the tally lands now
         if _log_sample(count):
             logger(json.dumps({
                 "status": "unmapped_cielo_label_alert",

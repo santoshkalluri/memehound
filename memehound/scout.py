@@ -23,6 +23,8 @@ import time
 
 from . import sources as S
 from . import bench as benchmod
+from . import roster as roster_mod
+from . import wallet_discovery
 from . import career
 from . import gradegovernor
 from . import insider
@@ -479,6 +481,13 @@ class Store:
         # (last writer wins; the graded merge does not cover tracked.json).
         self.read_only = False
         self.wallets: dict[str, dict] = self._read(self.path)
+        # Category 3 part 3: one roster row per wallet. The tier dicts
+        # below stay the payload views; the roster says which tier a
+        # wallet is in and why, and every tier change goes through
+        # roster.move (the save reconciles and names anything missed).
+        self.roster = roster_mod.Roster(data_dir)
+        # Category 3 part 2: every wallet proposal and its one ending
+        self.discovery = wallet_discovery.Ledger(data_dir)
         self.graded: dict[str, dict] = self._read(self.graded_path)
         self.sensors: dict[str, dict] = self._read(self.sensors_path)
         self.slow: dict[str, dict] = self._read(self.slow_path)
@@ -525,6 +534,8 @@ class Store:
 
     def save(self):
         if self.read_only:             # cold attack F-1: viewer never writes
+            self.roster.read_only = True
+            self.discovery.read_only = True
             return
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
         # merge-on-save: the daemon and a CLI one-shot (grade/scout) each
@@ -566,15 +577,17 @@ class Store:
                 del self.slow[w]
                 if self._bench is not None:     # style-kicked = demoted (B1)
                     self._bench.add(w, "slow")
+                self._demote(w, "slow-style-door")
         if self._slow_cap is not None and len(self.slow) > self._slow_cap:
             ranked = sorted(self.slow.items(),
                             key=lambda kv: kv[1].get("net_sol", 0),
                             reverse=True)
             keep = dict(ranked[:self._slow_cap])
-            if self._bench is not None:
-                for w in self.slow:
-                    if w not in keep:           # cap-evicted = demoted (B1)
+            for w in self.slow:
+                if w not in keep:               # cap-evicted = demoted (B1)
+                    if self._bench is not None:
                         self._bench.add(w, "slow")
+                    self._demote(w, "cap-evicted-slow")
             self.slow = keep
         if self._sensor_cap is not None and len(self.sensors) > self._sensor_cap:
             ranked = sorted(self.sensors.items(),
@@ -582,11 +595,18 @@ class Store:
                                             kv[1].get("closed_trades", 0)),
                             reverse=True)
             keep = dict(ranked[:self._sensor_cap])
-            if self._bench is not None:
-                for w in self.sensors:
-                    if w not in keep:           # cap-evicted = demoted (B1)
+            for w in self.sensors:
+                if w not in keep:               # cap-evicted = demoted (B1)
+                    if self._bench is not None:
                         self._bench.add(w, "sensors")
+                    self._demote(w, "cap-evicted-sensor")
             self.sensors = keep
+        # part 3: the roster must agree with the tier dicts after every
+        # cap above; a difference no named site explained is moved here
+        # and named "save-reconcile:*" (the daily line counts those)
+        self.roster.reconcile(
+            leader=self.wallets, sensor=self.sensors, slow=self.slow,
+            bench=(self._bench.wallets if self._bench is not None else ()))
         if len(self.graded) > 5000:            # keep the freshest verdicts
             keep = dict(sorted(self.graded.items(),
                                key=lambda kv: kv[1].get("at", 0))[-5000:])
@@ -604,6 +624,14 @@ class Store:
             os.replace(tmp, path)
         if self._bench is not None:
             self._bench.save()      # batched: no-op unless something changed
+        self.roster.save()          # batched too: no-op unless a row moved
+
+    def _demote(self, wallet: str, rule: str) -> None:
+        """A wallet leaving a Store tier: benched when the bench holds
+        it (or will), else retired — through the one move function."""
+        to = ("bench" if self._bench is not None and wallet in self._bench
+              else "retired")
+        self.roster.move(wallet, to, rule, by="store")
 
     def graded_recently(self, wallet: str, ttl_h: float) -> bool:
         row = self.graded.get(wallet)
@@ -639,6 +667,8 @@ class Store:
         if self._stamp_seats and (prev.get("near") or prev.get("was_near")):
             row["was_near"] = True
         self.graded[g.wallet] = row
+        self.roster.note_grade(g.wallet, ts=row["at"], passed=bool(passed),
+                               via=via, numbers=roster_mod.grade_numbers(row))
         # bench landings (B1): ANY pass fully re-enters — a comeback toward
         # the adoption path, wherever the grade came from. A near-miss lands
         # in the watch-tier candidate pool (the `near` mark on this very
@@ -665,7 +695,8 @@ class Store:
         except (OSError, ValueError, TypeError):
             pass
 
-    def add(self, g: WalletGrade, max_wallets: int, via: str = ""):
+    def add(self, g: WalletGrade, max_wallets: int, via: str = "",
+            rule: str = "seat-leader"):
         was_sensor = g.wallet in self.sensors
         self.sensors.pop(g.wallet, None)
         was_benched = False
@@ -690,18 +721,25 @@ class Store:
                     via, prevg.get("first_via"), was_benched,
                     was_sensor or bool(prevg.get("was_near")))
         self.wallets[g.wallet] = row
+        prevg = self.graded.get(g.wallet) or {}
+        self.roster.move(g.wallet, "leader", rule,
+                         source=prevg.get("first_via") or via, by="store")
+        self.roster.note_grade(g.wallet, ts=time.time(), passed=True, via=via,
+                               numbers=roster_mod.grade_numbers(g))
         if len(self.wallets) > max_wallets:      # keep the best, drop the rest
             ranked = sorted(self.wallets.items(),
                             key=lambda kv: self._rank(kv[1]), reverse=True)
             keep = dict(ranked[:max_wallets])
-            if self._bench is not None:
-                for w in self.wallets:
-                    if w not in keep:           # cap-evicted = demoted (B1)
+            for w in self.wallets:
+                if w not in keep:               # cap-evicted = demoted (B1)
+                    if self._bench is not None:
                         self._bench.add(w, "roster")
+                    self._demote(w, "cap-evicted-leader")
             self.wallets = keep
         self.save()
 
-    def add_sensor(self, g: WalletGrade, max_sensors: int, via: str = ""):
+    def add_sensor(self, g: WalletGrade, max_sensors: int, via: str = "",
+                   rule: str = "seat-sensor"):
         if g.wallet in self.wallets:
             return
         self._sensor_cap = max_sensors
@@ -710,16 +748,20 @@ class Store:
         self.sensors[g.wallet] = {**g.as_dict(), "via": via,
                                   "label": sensor_label_for(g, via),
                                   "at": time.time()}
+        prevg = self.graded.get(g.wallet) or {}
+        self.roster.move(g.wallet, "sensor", rule,
+                         source=prevg.get("first_via") or via, by="store")
         if len(self.sensors) > max_sensors:
             ranked = sorted(self.sensors.items(),
                             key=lambda kv: (kv[1].get("net_sol", 0),
                                             kv[1].get("closed_trades", 0)),
                             reverse=True)
             keep = dict(ranked[:max_sensors])
-            if self._bench is not None:
-                for w in self.sensors:
-                    if w not in keep:           # cap-evicted = demoted (B1)
+            for w in self.sensors:
+                if w not in keep:               # cap-evicted = demoted (B1)
+                    if self._bench is not None:
                         self._bench.add(w, "sensors")
+                    self._demote(w, "cap-evicted-sensor")
             self.sensors = keep
         self.save()
 
@@ -769,6 +811,7 @@ async def revalidate(cfg, rpc: Rpc, store: Store,
     store._stamp_seats = bool(getattr(scfg, "cohort_tagging", False))
     # B1: demotions land on the bench (None when scout.bench_enabled is off)
     store._bench = benchmod.for_cfg(cfg)
+    store.roster.audit = audit
     now = time.time()
     pool = revalpool.for_cfg(cfg)
     eff_h = (pool.effective_reval_h(scfg.revalidate_after_h,
@@ -831,6 +874,7 @@ async def revalidate(cfg, rpc: Rpc, store: Store,
                 store._bench.add(w, "roster",
                                  veteran=career.is_career(cfg, w,
                                                           cache=cache))
+            store._demote(w, "revalidate-demoted")
     if due:
         store.save()
     return out
@@ -872,6 +916,9 @@ async def bench_sweep(cfg, store: Store, progress=None, audit=None,
     if b is None:
         return out
     store._bench = b
+    store.roster.audit = audit
+    store.discovery.audit = audit
+    ledger = store.discovery
     store._keep_entry_mcap = bool(getattr(scfg, "preserve_entry_mcap", False))
     # C5: seatings record their provenance while cohort tagging is on
     store._stamp_seats = bool(getattr(scfg, "cohort_tagging", False))
@@ -891,14 +938,19 @@ async def bench_sweep(cfg, store: Store, progress=None, audit=None,
     # C1: the bench rides the master governor one rung below roster
     # re-checks — it goes quiet before they do, never after
     gov = gradegovernor.for_cfg(cfg)
+    props = {w: ledger.propose(w, "bench", via="bench") for w in due}
     for w in due:
         if gov is not None and not gov.allow("bench"):
             say("bench: master grading governor out of ration — sweep "
                 "waits for the allowance to re-accrue")
+            for left in due[due.index(w):]:   # stays benched, own clock
+                ledger.settle(props[left], "dropped", "governor")
             break
         grpc = pool.pick()
         if grpc is None:
             say("bench: spare-key rations dry — sweep waits for tomorrow")
+            for left in due[due.index(w):]:
+                ledger.settle(props[left], "dropped", "spare-pool-dry")
             break
         depth = scfg.swaps_per_wallet * 2
         # charged per call SENT, as the walk sends it (Category 3 part 1)
@@ -912,6 +964,9 @@ async def bench_sweep(cfg, store: Store, progress=None, audit=None,
         veteran = bool(b.wallets.get(w, {}).get("veteran"))
         b.spend(1, now=time.time())     # persisted BEFORE the verdict lands
         store.record(g, ok, "bench", near=near)   # pops the row on pass/near
+        ledger.settle(props[w], "graded",
+                      "passed" if ok else "near-miss" if near else "below-bar",
+                      passed=ok)
         row_g = store.graded.get(g.wallet)
         if row_g is not None:
             row_g["size_class"] = wallet_class(events)
@@ -945,6 +1000,7 @@ async def bench_sweep(cfg, store: Store, progress=None, audit=None,
     if out["checked"]:
         store.save()
     b.save()
+    ledger.flush()
     return out
 
 
@@ -970,6 +1026,9 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
     # B1 (scout.bench_enabled): judged-and-rejected wallets and tier
     # evictions keep a scheduled re-test instead of vanishing
     store._bench = benchmod.for_cfg(cfg)
+    store.roster.audit = audit
+    store.discovery.audit = audit
+    ledger = store.discovery
     # flag-gated (scout.grade_live_sol_price): entry-mcap conversions use
     # the live SOL/USD the app already maintains, one read per run — the
     # daemon's price marks keep sources' cache warm. None = legacy $160.
@@ -1051,7 +1110,11 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
     if (getattr(gcfg, "enabled", False) and len(cands) < budget
             and time.time() - _last_gmgn > scfg.gmgn_every_min * 60):
         _last_gmgn = time.time()
-        rows = await S.gmgn_track_wallets(gcfg)
+        gmgn_refused: list = []
+        rows = await S.gmgn_track_wallets(gcfg, refused=gmgn_refused)
+        for w, src, why in gmgn_refused:      # part 2: a rule's no is a row
+            ledger.propose_and_settle(w, roster_mod.source_of_via(src),
+                                      "refused", why, via=src)
         fresh = [(w, src) for w, src in rows if w not in via]
         say(f"gmgn nominates {len(fresh)} smart/KOL wallet(s) — "
             "chain grader decides")
@@ -1066,7 +1129,13 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
                 via[w] = "hot-pair"
                 cands.append(w)
     skipped = 0
+    # part 2: one proposal row per nomination; a known wallet is refused
+    # (named), the tail past the run budget is dropped (named), and the
+    # rest end in grade_one — nothing leaves without an ending
+    props: dict[str, dict] = {}
     for w in cands:
+        props[w] = ledger.propose(w, roster_mod.source_of_via(via.get(w)),
+                                  via=via.get(w, ""))
         known = w in store.wallets or store.graded_recently(
             w, scfg.regrade_after_h)
         skipped += int(known)
@@ -1078,10 +1147,16 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
             evidence={"via": via.get(w, ""),
                       "already_tracked": w in store.wallets},
         )
-    cands = [w for w in cands
-             if w not in store.wallets
-             and not store.graded_recently(w, scfg.regrade_after_h)
-             ][: budget]
+        if known:
+            ledger.settle(props[w], "refused",
+                          "already-tracked" if w in store.wallets
+                          else "graded-recently")
+    fresh_cands = [w for w in cands
+                   if w not in store.wallets
+                   and not store.graded_recently(w, scfg.regrade_after_h)]
+    for w in fresh_cands[budget:]:
+        ledger.settle(props[w], "dropped", "over-budget")
+    cands = fresh_cands[: budget]
     wide_set = set(cands[scfg.grade_per_run:])
     say(f"grading {len(cands)} candidates in parallel "
         f"({skipped} already known)…")
@@ -1102,6 +1177,9 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
             audit.write("scout", "nomination", wallet=w, decision="skip",
                         reason="grading-governor",
                         evidence={"line": line, "via": via.get(w, "")})
+            _park_dropped(store, w, "governor", via.get(w, ""))
+            ledger.settle(props[w], "dropped", "governor",
+                          evidence={"line": line, "retry": "bench-next-day"})
             done += 1
             say(f"[{done}/{len(cands)}] {w[:6]}… ({via.get(w, '?')}) "
                 f"shed by the master grading governor ({line})")
@@ -1126,6 +1204,10 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
                     audit.write("scout", "nomination", wallet=w,
                                 decision="skip", reason="spare-pool-dry",
                                 evidence={"via": via.get(w, "")})
+                    _park_dropped(store, w, "spare-pool-dry",
+                                  via.get(w, ""))
+                    ledger.settle(props[w], "dropped", "spare-pool-dry",
+                                  evidence={"retry": "bench-next-day"})
                     done += 1
                     say(f"[{done}/{len(cands)}] {w[:6]}… "
                         f"({via.get(w, '?')}) shed — spare grading keys "
@@ -1171,14 +1253,17 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
                 insider.stamp(row_g, verdict, vdetail)
         rostered = ok and verdict == "clean"
         if rostered:
-            store.add(g, scfg.max_wallets, via.get(w, ""))
+            store.add(g, scfg.max_wallets, via.get(w, ""), rule="grade-pass")
         elif ok and insider.is_sensor_only(verdict):
             # sniper: an informative eye we can never fill behind — sensor,
             # never a leader
-            store.add_sensor(g, scfg.max_sensors, via.get(w, ""))
+            store.add_sensor(g, scfg.max_sensors, via.get(w, ""),
+                             rule="sensor-insider-only")
         elif not ok and (sensor_candidate(g, scfg)
                          or (slow and passes(g, scfg))):
-            store.add_sensor(g, scfg.max_sensors, via.get(w, ""))
+            store.add_sensor(g, scfg.max_sensors, via.get(w, ""),
+                             rule=("sensor-position-grade" if slow
+                                   else "sensor-near-miss"))
         # bench intake (B1): a wallet that failed the bar and seated no tier
         # keeps a scheduled re-test instead of vanishing. Near-misses are
         # NOT benched — they live in the watch-tier candidate pool (the
@@ -1192,6 +1277,8 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
                 and g.wallet not in store.sensors
                 and g.wallet not in store.slow):
             store._bench.add(g.wallet, "grade")
+            store.roster.move(g.wallet, "bench", "grade-fail-benched",
+                              source=via.get(w, ""), by="store")
         decision = ("track" if rostered else
                     "reject" if ok and insider.is_reject(verdict) else
                     "sensor" if g.wallet in store.sensors else
@@ -1209,6 +1296,7 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
             evidence={"via": via.get(w, ""),
                       **wallet_grade_snapshot(g, events)},
         )
+        ledger.settle(props[w], "graded", reason, passed=passes(g, scfg))
         done += 1
         say(f"[{done}/{len(cands)}] {w[:6]}… ({via.get(w, '?')}) "
             f"{g.closed_trades} closed, "
@@ -1232,7 +1320,23 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
     adopt_slow_passers(store, scfg, say=say, audit=audit, screen=screener)
     sweep_roster_insiders(store, scfg, say=say, audit=audit, screen=screener)
     store.save()
+    ledger.flush()
     return grades
+
+
+def _park_dropped(store: Store, wallet: str, why: str, via: str) -> None:
+    """Category 3 part 2: a wallet the governor (or a dry key pool)
+    shed is not lost — it is parked on the bench with a NEXT-DAY clock
+    and re-proposed by the bench sweep. No bench (flag off) = today's
+    drop-and-forget, byte for byte."""
+    b = getattr(store, "_bench", None)
+    if b is None or wallet in store.wallets or wallet in store.sensors \
+            or wallet in store.slow:
+        return
+    now = time.time()
+    b.add(wallet, why, now=now, next_due=now + 86400.0)
+    store.roster.move(wallet, "bench", f"dropped-{why}", source=via,
+                      by="store")
 
 
 IMPORT_VIAS = ("import", "tg-ear")
@@ -1374,11 +1478,18 @@ def adopt_slow_passers(store: Store, scfg, say=None, audit=None,
                                          best_multiple=float(row.get("best_multiple") or 0.0),
                                          bags_held=int(row.get("bags_held") or 0)),
                              row.get("via", ""))}
+        store.roster.move(w, "slow", "adopt-slow",
+                          source=row.get("first_via") or row.get("via"),
+                          by="store")
         if len(store.slow) > cap:
             ranked = sorted(store.slow.items(),
                             key=lambda kv: kv[1].get("net_sol", 0),
                             reverse=True)
-            store.slow = dict(ranked[:cap])
+            keep = dict(ranked[:cap])
+            for lost in store.slow:
+                if lost not in keep:
+                    store._demote(lost, "cap-evicted-slow")
+            store.slow = keep
         if w not in store.slow:
             continue
         adopted += 1
@@ -1455,7 +1566,8 @@ def adopt_import_passers(store: Store, scfg, say=None, audit=None,
         if insider.is_sensor_only(verdict):
             g_s = WalletGrade(wallet=w, closed_trades=closed, wins=wins,
                               net_sol=net)
-            store.add_sensor(g_s, scfg.max_sensors, row.get("via", "import"))
+            store.add_sensor(g_s, scfg.max_sensors, row.get("via", "import"),
+                             rule="adopt-import-sensor-only")
             continue
         g = WalletGrade(wallet=w, closed_trades=closed, wins=wins,
                         net_sol=net,
@@ -1466,13 +1578,17 @@ def adopt_import_passers(store: Store, scfg, say=None, audit=None,
                         oldest_bag_h=float(row.get("oldest_bag_h") or 0.0),
                         entry_mcap_med=row.get("entry_mcap_med"),
                         swaps_seen=int(row.get("swaps_seen") or 0))
-        store.add(g, scfg.max_wallets, "import")
+        # part 3 (2026-09-25): the seat keeps the wallet's ORIGIN tag —
+        # a Dune passer used to be stamped `via: import` here, which
+        # read as 0 Dune leaders on the roster against 70 by origin
+        origin = row.get("first_via") or row.get("via") or "import"
+        store.add(g, scfg.max_wallets, origin, rule="adopt-import")
         adopted += 1
         audit.write("scout", "adopt-import", wallet=w, decision="track",
                     reason="import-passer-a-tier",
-                    evidence=wallet_grade_snapshot(g))
+                    evidence={"via": origin, **wallet_grade_snapshot(g)})
         say(f"import passer {w[:6]} joins the roster "
-            f"({label_for(g, 'import')})")
+            f"({label_for(g, origin)})")
     return adopted
 
 
@@ -1530,9 +1646,11 @@ def adopt_graded_passers(store: Store, scfg, say=None, audit=None,
                         swaps_seen=int(row.get("swaps_seen") or 0))
         if insider.is_sensor_only(verdict):
             # sniper: an informative eye we can never fill behind
-            store.add_sensor(g, scfg.max_sensors, row.get("via", ""))
+            store.add_sensor(g, scfg.max_sensors, row.get("via", ""),
+                             rule="adopt-graded-sensor-only")
             continue
-        store.add(g, scfg.max_wallets, row.get("via", ""))
+        store.add(g, scfg.max_wallets, row.get("via", ""),
+                  rule="adopt-graded")
         adopted += 1
         audit.write("scout", "adopt-graded", wallet=w, decision="track",
                     reason="stranded-passer",

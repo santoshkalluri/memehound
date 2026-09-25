@@ -116,6 +116,12 @@ class Token:
                               # wave/kol/tghot — confluence.py); recorded
                               # feature, never a gate until the ledger says so
     confl: str = ""           # the families themselves, e.g. "whale+kol"
+    # Category 3 part 2b (owner 2026-09-24): KOL / insider presence is
+    # EVIDENCE only — [{wallet, name, bought_at, still_in}] from the GMGN
+    # KOL buy feed + our tracker; never read by any entry or sizing path
+    kol_in: list = field(default_factory=list)
+    insider_in: object = "not available"   # list of wallets once a
+                                           # source carries the tag
 
     # GMGN enrichment. These are normalized signals only; raw provider payloads
     # stay out of the model and the audit trail.
@@ -412,6 +418,27 @@ def evidence_card(p, price: float | None = None) -> list[str]:
     bits.append("in " + (f"{fb_h}/{fb_t}" if fb_t and fb_h is not None
                          else "·unknown"))
     bits.append("quorum " + _unk(ev.get("quorum")))
+    # part 2b: who of the KOL list is in (name or wallet; in / out / ?)
+    kols = ev.get("kol_in")
+    if kols is None:
+        bits.append("kol ·unknown")
+    elif not kols:
+        bits.append("kol none")
+    else:
+        def _k(r):
+            if not isinstance(r, dict):
+                return str(r)[:6] + "…"
+            who = ("@" + r["name"]) if r.get("name") else \
+                str(r.get("wallet") or "?")[:5] + "…"
+            state = ("in" if r.get("still_in") is True
+                     else "out" if r.get("still_in") is False else "?")
+            return f"{who} {state}"
+        bits.append(f"kol {len(kols)} (" + ", ".join(_k(r) for r in
+                                                      kols[:3]) + ")")
+    ins = ev.get("insider_in")
+    if ins is not None:
+        bits.append("insider " + (ins if isinstance(ins, str)
+                                  else f"{len(ins)}" if ins else "none"))
     lines.append(" · ".join(bits))
     return lines
 

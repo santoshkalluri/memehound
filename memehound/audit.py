@@ -282,6 +282,9 @@ def token_snapshot(tok) -> dict:
         "phase": tok.phase,
         "confluence": tok.confluence,
         "confl": tok.confl,
+        # part 2b: evidence only
+        "kol_in": list(getattr(tok, "kol_in", None) or ()),
+        "insider_in": getattr(tok, "insider_in", "not available"),
         "whale_net_sol": tok.whale_net_sol,
         "dolphin_net_sol": tok.dolphin_net_sol,
         "large_buyers": tok.large_buyers,

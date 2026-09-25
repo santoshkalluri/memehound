@@ -1174,6 +1174,11 @@ async def _gmgn_signals(gcfg, outcomes: list | None = None
     return out
 
 
+# Category 3 part 2b: callables fed the track rows after every FRESH fetch
+# (never a cache hit, never an extra call) — the KOL presence book
+KOL_FEED_HOOKS: list = []
+
+
 async def gmgn_track_trades(gcfg, outcomes: list | None = None
                             ) -> list[dict]:
     global _gmgn_track_cache
@@ -1201,10 +1206,21 @@ async def gmgn_track_trades(gcfg, outcomes: list | None = None
             if isinstance(row, dict):
                 rows.append({**row, "_source": src})
     _gmgn_track_cache = (time.time(), rows)
+    for hook in list(KOL_FEED_HOOKS):
+        try:
+            hook(rows)
+        except Exception:
+            pass
     return rows
 
 
-async def gmgn_track_wallets(gcfg) -> list[tuple[str, str]]:
+async def gmgn_track_wallets(gcfg, refused: list | None = None
+                             ) -> list[tuple[str, str]]:
+    """(maker, source) nominations from the smart-money / KOL buy feeds.
+    `refused` (Category 3 part 2), when given, collects the wallets a
+    rule turned away as (maker, source, reason) — a quote-asset leg or a
+    buy under track_min_usd — so the discovery ledger can name them; a
+    row with no maker or a repeat maker is not a proposal."""
     min_usd = float(_cfg(gcfg, "track_min_usd", 100.0))
     out: list[tuple[str, str]] = []
     seen = set()
@@ -1216,11 +1232,19 @@ async def gmgn_track_wallets(gcfg) -> list[tuple[str, str]]:
         amount_usd = _f(_first(row.get("amount_usd"), row.get("usd_amount"),
                                row.get("quote_amount_usd"), row.get("cost_usd"),
                                row.get("total_usd"), row.get("value_usd")))
-        if (not maker or maker in seen or base in QUOTE_MINTS
-                or amount_usd < min_usd):
+        if not maker or maker in seen:
+            continue
+        src = row.get("_source") or "gmgn"
+        if base in QUOTE_MINTS:
+            if refused is not None:
+                refused.append((maker, src, "quote-mint"))
+            continue
+        if amount_usd < min_usd:
+            if refused is not None:
+                refused.append((maker, src, "below-min-usd"))
             continue
         seen.add(maker)
-        out.append((maker, row.get("_source") or "gmgn"))
+        out.append((maker, src))
     return out
 
 
