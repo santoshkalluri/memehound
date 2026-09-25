@@ -5,7 +5,6 @@ of it may gate or size anything (there is nothing here to gate with)."""
 import json
 import time
 
-from memehound import brief
 from memehound.devintel import DevIntel
 from memehound.kolbook import KolBook
 
@@ -155,20 +154,3 @@ def test_x_first_clock_file_written_once(tmp_path):
     time.sleep(0.01)
     kb.arm_x_first()                          # idempotent: clock keeps t0
     assert json.loads(p.read_text())["started_at"] == first
-
-
-# ------------------------------------------------------------- brief line
-
-
-def test_brief_line_covers_new_experiments(cfg):
-    import os
-    data = cfg.data_dir
-    os.makedirs(data, exist_ok=True)
-    for name, day in (("dev-stamps-started.json", "2026-08-04"),
-                      ("x-first-started.json", "2026-08-04")):
-        with open(os.path.join(data, name), "w") as fh:
-            json.dump({"started_at": time.mktime(
-                time.strptime(day, "%Y-%m-%d"))}, fh)
-    line = brief.experiments_line(cfg)
-    assert "dev-stamps verdict 2026-08-11" in line
-    assert "x-first verdict 2026-08-11" in line

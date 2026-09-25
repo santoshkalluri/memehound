@@ -3,9 +3,10 @@ round-trip, instrument health, verdict enforcement, and the wiring into
 selfaudit and the morning brief.
 
 Times are pinned relative to 2026-08-10 12:00 local: every registered
-verdict date (ag/dev 08-11, x-first 08-17, whale 08-18, cohort 09-09) is
-in that moment's future, so the healthy fixture is healthy in any decade
-and any timezone."""
+verdict date (ag/dev 08-11) is in that moment's future, so the healthy
+fixture is healthy in any decade and any timezone. whale-ab, x-first and
+grader-cohort were switched OFF on 2026-09-25 (Category 3 part 0) — their
+files in the fixture are dead weight the registry must ignore."""
 import json
 import os
 import time
@@ -109,13 +110,13 @@ def test_record_verdict_refuses_typos_and_empty_rulings(tmp_path):
 
 def test_registry_covers_the_mandated_set():
     active = {e["name"] for e in experiments.ACTIVE}
-    assert {"whale-ab", "x-first", "grader-cohort", "second-chance",
-            "dune-transfer", "mooner-capture", "ag-stamps",
-            "dev-stamps"} == active
+    assert {"second-chance", "dune-transfer", "mooner-capture",
+            "ag-stamps", "dev-stamps"} == active
     grave = {e["name"] for e in experiments.GRAVEYARD}
     assert {"ghost-stage-ladder", "ghost-moonshot-ladder",
             "ghost-diamond-vault", "wallet-day-grader", "mooner-composite",
-            "x-first-v1", "relook-ab"} == grave
+            "x-first-v1", "relook-ab",
+            "whale-ab", "x-first", "grader-cohort"} == grave
     for e in experiments.ACTIVE:
         assert e["hypothesis"] and e["instrument"] and e["probes"]
         assert e["criteria"]["metric"] and e["criteria"]["bar"]
@@ -130,22 +131,23 @@ def test_health_all_green_on_live_shaped_data(tmp_path):
     report = experiments.health(data, NOW)
     assert report["faults"] == []
     by_name = {e["name"]: e for e in report["active"]}
-    assert by_name["whale-ab"]["status"] == "running"
-    assert by_name["whale-ab"]["age_h"] == 0.5
+    assert by_name["second-chance"]["status"] == "running"
+    assert by_name["second-chance"]["age_h"] == 9.0
+    assert "whale-ab" not in by_name and "x-first" not in by_name
     # informal quiet cadence never reads as running silence
     assert by_name["dune-transfer"]["faults"] == []
 
 
 def test_health_catches_a_dead_instrument(tmp_path):
     data = healthy_data_dir(tmp_path)
-    # x-first's log stops landing rows: the experiment LOOKS armed (clock
-    # and spent file still on disk) but records nothing — x-first v1's
-    # exact failure mode, simulated
-    _jsonl(tmp_path / "x-first-log.jsonl", [
-        {"event": "nominate", "mint": "M3", "handle": "kol",
-         "t": NOW - 30 * 3600, "day": "2026-08-09", "spent": 1}])
+    # the scoreboard stops landing rows: the tripwire LOOKS armed (state
+    # file still on disk) but records nothing — x-first v1's exact
+    # failure mode, simulated on a live experiment
+    _jsonl(tmp_path / "second-chance-scoreboard.jsonl", [
+        {"d": "2026-08-09", "t": NOW - 30 * 3600, "n": 5,
+         "harsh_sum": -1.0}])
     faults = experiments.health(data, NOW)["faults"]
-    assert any(f.startswith("x-first:") and "recorded nothing" in f
+    assert any(f.startswith("second-chance:") and "recorded nothing" in f
                for f in faults)
     # a missing state file is its own fault, even when rows are fresh
     os.remove(tmp_path / "second-chance-scorer-state.json")
@@ -156,9 +158,9 @@ def test_health_catches_a_dead_instrument(tmp_path):
 
 def test_health_catches_an_unparsable_state_file(tmp_path):
     data = healthy_data_dir(tmp_path)
-    (tmp_path / "x-first-spent.json").write_text("{truncated")
+    (tmp_path / "second-chance-scorer-state.json").write_text("{truncated")
     faults = experiments.health(data, NOW)["faults"]
-    assert any(f.startswith("x-first:") and "does not parse" in f
+    assert any(f.startswith("second-chance:") and "does not parse" in f
                for f in faults)
 
 
@@ -203,7 +205,7 @@ def test_selfaudit_registry_check_alarms_and_clears(tmp_path):
     data = healthy_data_dir(tmp_path)
     chk = selfaudit.check_experiment_registry(data, NOW)
     assert chk.ok and not chk.alarm
-    assert "all 8 registered experiments are healthy" in chk.result
+    assert "all 5 registered experiments are healthy" in chk.result
     assert chk.detail["graveyard"][0] == "x-first-v1"
 
 
@@ -232,43 +234,58 @@ def test_old_integrity_check_stops_crying_over_ruled_clocks(tmp_path):
 
 # --------------------------------------------------------- morning brief
 
-def test_brief_block_renders_from_registry(tmp_path):
+# ------------------------------------- Category 3 part 0 (owner 09-23):
+# experiments are switched OFF, not managed. whale-ab, x-first and
+# grader-cohort leave ACTIVE for the graveyard, the brief loses its
+# Experiments block, and the loader discards the config keys that armed
+# them — so nothing in config.yaml can switch them back on.
+
+OFF = ("whale-ab", "x-first", "grader-cohort")
+
+
+def test_switched_off_experiments_are_in_the_graveyard():
+    active = {e["name"] for e in experiments.ACTIVE}
+    grave = {e["name"]: e for e in experiments.GRAVEYARD}
+    for name in OFF:
+        assert name not in active
+        assert not experiments.is_active(name)
+        assert grave[name]["buried"] == "2026-09-25"
+        assert grave[name]["verdict"] and grave[name]["ruled_by"]
+    assert experiments.is_active("second-chance")
+    # the brief block is gone from the registry too, not just hidden
+    assert not hasattr(experiments, "brief_lines")
+
+
+def test_load_forces_ended_experiment_keys_off(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "exits:\n  whale_contract: true\n  whale_b_key: true\n"
+        "scout:\n  cohort_tagging: true\n"
+        "mooner:\n  x_first_per_day: 20\n")
+    cfg = config.load(str(path))
+    assert cfg.exits.whale_contract is False
+    assert cfg.exits.whale_b_key is False
+    assert cfg.scout.cohort_tagging is False
+    assert cfg.mooner.x_first_per_day == 0
+    # and the defaults say the same without a file
+    bare = config.load(str(tmp_path / "none.yaml"))
+    assert (bare.exits.whale_contract, bare.exits.whale_b_key,
+            bare.scout.cohort_tagging, bare.mooner.x_first_per_day) \
+        == (False, False, False, 0)
+
+
+def test_render_brief_has_no_experiments_block(tmp_path):
     cfg = _cfg(tmp_path)
     healthy_data_dir(tmp_path)
-    lines = brief.experiments_block(cfg, NOW)
-    assert lines[0].startswith("**Experiments** (registry")
-    text = "\n".join(lines)
-    assert "whale-ab: verdict 2026-08-18" in text
-    assert "x-first: verdict 2026-08-17" in text
-    assert ("grader-cohort: checkpoint 2026-08-26, verdict 2026-09-09"
-            in text)
-    assert "mooner-capture: scoreboard" in text
-    assert "dune-transfer: informal" in text
-    assert "graveyard: 7 ruled" in text
-    # overdue reads as overdue, a recorded ruling reads as the ruling
-    later_text = "\n".join(brief.experiments_block(cfg, LATER))
-    assert "ag-stamps: verdict OVERDUE since 2026-08-11" in later_text
-    experiments.record_verdict(str(tmp_path), "ag-stamps", "ruled",
-                               now=LATER)
-    ruled_text = "\n".join(brief.experiments_block(cfg, LATER))
-    assert "ag-stamps: VERDICTED 2026-08-14 — ruled" in ruled_text
-
-
-def test_brief_block_degrades_to_legacy_line(tmp_path, monkeypatch):
-    cfg = _cfg(tmp_path)
-
-    def boom(*a, **k):
-        raise RuntimeError("registry bug")
-
-    monkeypatch.setattr(experiments, "brief_lines", boom)
-    lines = brief.experiments_block(cfg, NOW)
-    assert lines == [brief.experiments_line(cfg, NOW)]
-    assert lines[0].startswith("**Experiments**")
-
-
-def test_render_brief_carries_the_registry_block(tmp_path):
-    cfg = _cfg(tmp_path)
-    healthy_data_dir(tmp_path)
-    text = brief.render_brief(cfg, today="2026-08-10")
-    assert "**Experiments** (registry" in text
-    assert "graveyard: 7 ruled" in text
+    # cohort-stamped closes on disk must not resurrect the cohort line
+    _jsonl(tmp_path / "ledger.jsonl", [
+        {"t": NOW - 1700, "kind": "close", "mint": "M2", "cohort": "plan",
+         "pnl_usd": 1.0, "booked_full": True},
+        {"t": NOW - 1600, "kind": "close", "mint": "M3",
+         "cohort": "incumbent", "pnl_usd": -1.0, "booked_full": True}])
+    text = brief.render_brief(cfg, today="2026-09-25")
+    assert "**Experiments**" not in text
+    assert "**Cohorts**" not in text
+    assert "graveyard:" not in text
+    for gone in ("experiments_block", "experiments_line", "cohort_line"):
+        assert not hasattr(brief, gone)

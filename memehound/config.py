@@ -360,7 +360,8 @@ DEFAULTS = {
                                     # master governor's day (~50% -> 15%,
                                     # plan §5). Binds only with the master
                                     # governor armed.
-        "cohort_tagging": False,    # C5: every copy open/close row gets
+        "cohort_tagging": False,    # ENDED 2026-09-25 (load() pins False).
+                                    # C5: every copy open/close row gets
                                     # its leader's source cohort stamped
                                     # ("incumbent" = seated before the
                                     # overhaul deployed / "plan" = bench
@@ -635,7 +636,8 @@ DEFAULTS = {
         "discord_per_hour": 6,
         "voice_per_handle_day": 0,     # trusted-voice flags per handle/day
                                        # (0=off; deploy 3)
-        "x_first_per_day": 0,          # exp 5: forced looks/day when X
+        "x_first_per_day": 0,          # ENDED 2026-09-25 (load() pins 0).
+                                       # exp 5: forced looks/day when X
                                        # speaks before any tracked wallet
                                        # (0=off; deploy 20)
     },
@@ -788,6 +790,8 @@ DEFAULTS = {
         # entry; rug-class + route-stop exits always close full in both
         # contracts. False = off/legacy (deploy true; verdict 2026-08-18,
         # aligned with the pre-registered mooner re-run).
+        # ENDED 2026-09-25: whale-ab ruled "no W advantage" — load() pins
+        # whale_contract and whale_b_key False whatever config.yaml says.
         "whale_contract": False,
         "whale_min_score": 4,        # mooner FULL bar: score 4 = 36.5%
                                      # >=5x on 9,708 outcome mints
@@ -1505,12 +1509,28 @@ def _validate_recovery(recovery_cfg: dict) -> None:
         raise ValueError("recovery.spill_max_rows must be a positive integer")
 
 
+# ENDED experiments (Category 3 part 0, owner 2026-09-23: "switched off,
+# not managed"). These keys stay parseable so an old config.yaml still
+# loads, but load() discards whatever the file says and pins the off value
+# — no config.yaml key re-arms whale-ab, grader-cohort or x-first. Their
+# rulings live in memehound/experiments.py (GRAVEYARD) and
+# research/cat3/part0-experiments-final.md. Re-running one is a code change.
+ENDED_EXPERIMENT_KEYS = (
+    ("exits", "whale_contract", False),      # whale-ab: the two-contract exit A/B
+    ("exits", "whale_b_key", False),         # whale-ab: its B-key promotion door
+    ("scout", "cohort_tagging", False),      # grader-cohort: plan|incumbent stamps
+    ("mooner", "x_first_per_day", 0),        # x-first: forced looks per day
+)
+
+
 def load(path: str = "config.yaml") -> Section:
     user = {}
     if os.path.exists(path):
         with open(path, encoding="utf-8") as f:
             user = yaml.safe_load(f) or {}
     cfg = _merge(DEFAULTS, user)
+    for section, key, off in ENDED_EXPERIMENT_KEYS:
+        cfg.setdefault(section, {})[key] = off
     # category 1B port: staged discovery flags must be booleans, and the
     # later stages cannot arm without the inbox swap under them — a config
     # that asks for schedules or wakes over the legacy registry is a

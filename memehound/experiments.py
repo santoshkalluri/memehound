@@ -101,80 +101,6 @@ TIME_FIELDS = ("t", "at", "noted_at", "t0")
 
 ACTIVE = (
     {
-        "name": "whale-ab",
-        "kind": "experiment",
-        "hypothesis": "Positions that earn promotion (mooner score >= 4, or "
-                      "the B whale-tape/holder-growth key, while priced above "
-                      "entry) make more per qualifying position under the "
-                      "whale contract than under normal exits.",
-        "instrument": "whale_arm w|c stamps on whale_qualify and close "
-                      "ledger rows (promotion key a|b stamped alongside); "
-                      "clock data/whale-ab-started.json",
-        "probes": (
-            {"kind": "ledger", "field": "whale_arm"},
-            {"kind": "json", "path": "whale-ab-started.json", "fresh": False},
-        ),
-        "criteria": {"metric": "net $ per qualifying position, W vs C, "
-                               "stratified per promotion key a|b",
-                     "bar": "W > C", "min_n": "30 per arm; thin n = extend, "
-                                              "owner decides at the sitting"},
-        "verdict_date": "2026-08-18",
-        "brief": "net $/qualifying position W vs C, n>=30/arm",
-        "quiet_ok": None,
-    },
-    {
-        "name": "x-first",
-        "kind": "experiment",
-        "hypothesis": "A KOL's first-ever call on a coin unknown to the "
-                      "radar, force-examined within 24h, surfaces runners "
-                      "the roster cannot see.",
-        "instrument": "fsync'd nominate/examined/expired rows in "
-                      "data/x-first-log.jsonl; day governor "
-                      "data/x-first-spent.json; durable x_first stamps on "
-                      "ledger open/close rows; clock data/x-first-started.json "
-                      "(rebuild 2, pinned verdict)",
-        "probes": (
-            {"kind": "jsonl", "path": "x-first-log.jsonl"},
-            # the day governor must exist and parse, but its mtime must not
-            # vouch for the experiment: the fsync'd log is the instrument
-            {"kind": "json", "path": "x-first-spent.json", "fresh": False},
-            {"kind": "json", "path": "x-first-started.json", "fresh": False},
-        ),
-        "criteria": {"metric": "shadow-mark outcomes (p60/p240) of forced "
-                               "examinations, plus any stamped entries, vs "
-                               "base rate",
-                     "bar": "owner rules at the sitting — rebuild 2 must "
-                            "first prove 3 days of durable collection",
-                     "min_n": "3 days at the 20 looks/day cap"},
-        "verdict_date": "2026-08-17",
-        "brief": "durable rebuild 2 — 3 days at 20 looks/day",
-        "quiet_ok": None,
-    },
-    {
-        "name": "grader-cohort",
-        "kind": "experiment",
-        "hypothesis": "Wallets admitted by the overhauled grader (plan "
-                      "cohort) out-earn the 126 incumbents per copy under "
-                      "identical market, fees and pricing.",
-        "instrument": "cohort plan|incumbent|other stamps on close ledger "
-                      "rows (stamped at write time, never archaeology); "
-                      "incumbent freeze data/plan-deploy-marker.json",
-        "probes": (
-            {"kind": "ledger", "field": "cohort"},
-            {"kind": "json", "path": "plan-deploy-marker.json",
-             "fresh": False},
-        ),
-        "criteria": {"metric": "$/copy, plan cohort vs incumbent cohort "
-                               "(cohort-stamped close rows only)",
-                     "bar": "plan >= incumbent",
-                     "min_n": "pre-registered clock: checkpoint deploy+14d, "
-                              "verdict deploy+28d"},
-        "checkpoint_date": "2026-08-26",
-        "verdict_date": "2026-09-09",
-        "brief": "$/copy plan vs incumbent",
-        "quiet_ok": None,
-    },
-    {
         "name": "ag-stamps",
         "kind": "experiment",
         "hypothesis": "AG fresh-call attention stamped on entries predicts "
@@ -293,6 +219,9 @@ ACTIVE = (
 
 # --------------------------------------------------------------------------
 # the registry — GRAVEYARD. Ruled, buried, never re-run out of amnesia.
+# 2026-09-25: whale-ab, x-first and grader-cohort joined it on the owner's
+# 09-23 ruling (experiments are switched off, not managed); their config
+# keys are discarded by config.load, their brief block is gone.
 # --------------------------------------------------------------------------
 
 GRAVEYARD = (
@@ -369,6 +298,42 @@ GRAVEYARD = (
                    "never run. No decision authority, never a standalone "
                    "driver.",
     },
+    {
+        "name": "whale-ab",
+        "buried": "2026-09-25",
+        "ruled_by": "owner 2026-09-23 (Category 3 part 0: experiments are "
+                    "switched OFF, not managed); data: audit "
+                    "2026-09-21 B-project-state section 5",
+        "hypothesis": "(two-contract exit system) qualifying positions "
+                      "make more under the whale contract than under "
+                      "normal exits.",
+        "verdict": "no W advantage — control did better per close and "
+                   "the difference is not significant; switched off. "
+                   "Numbers: research/cat3/part0-experiments-final.md.",
+    },
+    {
+        "name": "x-first",
+        "buried": "2026-09-25",
+        "ruled_by": "owner 2026-09-23 (Category 3 part 0); data: audit "
+                    "2026-09-21 B-project-state section 5",
+        "hypothesis": "(rebuild 2) a KOL's first-ever call on a coin unknown "
+                      "to the radar surfaces runners the roster cannot see.",
+        "verdict": "not testable — the lane never reached volume; "
+                   "switched off. Numbers: "
+                   "research/cat3/part0-experiments-final.md.",
+    },
+    {
+        "name": "grader-cohort",
+        "buried": "2026-09-25",
+        "ruled_by": "owner 2026-09-23 (Category 3 part 0); data: audit "
+                    "2026-09-21 B-project-state section 5",
+        "hypothesis": "wallets admitted by the overhauled grader out-earn "
+                      "the incumbents per copy.",
+        "verdict": "not distinguishable from the incumbents — both lose "
+                   "per copy and the incumbent sample is too small to "
+                   "separate them; switched off. Numbers: "
+                   "research/cat3/part0-experiments-final.md.",
+    },
 )
 
 
@@ -404,6 +369,13 @@ def save_state(data_dir: str, blob: dict) -> None:
 
 def known_names() -> set[str]:
     return ({e["name"] for e in ACTIVE} | {e["name"] for e in GRAVEYARD})
+
+
+def is_active(name: str) -> bool:
+    """Registered and still running. A buried experiment is OFF: nothing
+    reads its config keys (config.load discards them) and nothing renders
+    it in the brief — Category 3 part 0, owner 2026-09-23."""
+    return any(e["name"] == name for e in ACTIVE)
 
 
 def record_verdict(data_dir: str, name: str, verdict: str,
@@ -674,45 +646,6 @@ def health(data_dir: str, now: float | None = None) -> dict:
     faults = [f for entry in active for f in entry["faults"]]
     return {"active": active, "faults": faults,
             "graveyard": [dict(e) for e in GRAVEYARD]}
-
-
-# --------------------------------------------------------------------------
-# the morning brief's compact block
-# --------------------------------------------------------------------------
-
-def brief_lines(data_dir: str, now: float | None = None) -> list[str]:
-    """The Experiments block, rendered FROM the registry — cheap on purpose
-    (dates and rulings only; instrument freshness is the nightly self-audit
-    check's job and reaches the brief through the self-audit line)."""
-    now = time.time() if now is None else now
-    ruled = recorded_verdicts(data_dir)
-    lines = ["**Experiments** (registry — python -m memehound.experiments):"]
-    for exp in ACTIVE:
-        name = exp["name"]
-        ruling = ruled.get(name)
-        if ruling:
-            lines.append(f"- {name}: VERDICTED {ruling.get('date', '?')} — "
-                         f"{ruling.get('verdict', '')}")
-            continue
-        vdate = exp.get("verdict_date")
-        epoch = _verdict_epoch(vdate)
-        if epoch and now - epoch > VERDICT_GRACE_S:
-            status = (f"verdict OVERDUE since {vdate} "
-                      f"({(now - epoch) / 86400.0:.1f}d) — record a ruling")
-        elif vdate and exp.get("checkpoint_date"):
-            status = (f"checkpoint {exp['checkpoint_date']}, "
-                      f"verdict {vdate}")
-        elif vdate:
-            status = f"verdict {vdate}"
-        else:
-            # tripwire/informal/scoreboard: the brief text already names
-            # what it is — no status prefix to stutter
-            lines.append(f"- {name}: {exp['brief']}")
-            continue
-        lines.append(f"- {name}: {status} · {exp['brief']}")
-    names = ", ".join(e["name"] for e in GRAVEYARD)
-    lines.append(f"- graveyard: {len(GRAVEYARD)} ruled — {names}")
-    return lines
 
 
 # --------------------------------------------------------------------------

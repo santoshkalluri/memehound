@@ -1096,6 +1096,31 @@ class Trader:
         wallets = getattr(self.cfg.copy, "banned_leaders", None) or ()
         return bool(wallet) and wallet in wallets
 
+    def _leader_copy_gate(self, wallet: str) -> tuple[str, str, float]:
+        """ONE safety check for every lane that books an entry in a
+        leader's name (Category 3 part 4c, owner 2026-09-25). Returns
+        (reason, detail, size_mult): ("", "", 1.0) = clean;
+        ("transfer-test", why, 0.0) = refuse, no size compromise;
+        ("leader-muted", why, m) = ride at m (0 = refuse). Until 09-25 the
+        transfer test and the mute ran only `if not convergence:` —
+        convergence was 3,814 of 5,360 copied positions and 93% of the
+        losses, at 3x stake, and only the hand-written banned_leaders list
+        (the owner's manual override, still checked first) covered it."""
+        failed = self._transfer_test_failed(wallet)
+        if failed:
+            return "transfer-test", failed, 0.0
+        muted = self._leader_muted(wallet)
+        if muted:
+            return ("leader-muted", muted,
+                    float(getattr(self.cfg.copy, "muted_size_mult", 0.5)))
+        return "", "", 1.0
+
+    def _leader_can_book(self, wallet: str) -> bool:
+        """A booking name a lane may pick when several roster wallets are
+        in the window: not banned, not past the transfer test."""
+        return (not self._leader_banned(wallet)
+                and not self._transfer_test_failed(wallet))
+
     def _quarantine_state(self, path: str, detail: str,
                           status: TraderStateStatus,
                           dropped_rows: int = 0) -> TraderStateLoad:
@@ -2895,8 +2920,28 @@ class Trader:
                 )
                 continue
             del self.second_look[mint]
+            # 4c: the entry books in the leader's name, so the leader's
+            # copy gate applies here exactly as on the live copy path
+            gate, detail, gate_mult = self._leader_copy_gate(rec["wallet"])
+            if gate and gate_mult <= 0:
+                self.shadow.mark("copy-muted", tok)
+                self.audit.write(
+                    "strategy", "second-look", mint=mint,
+                    decision="shadow-only", reason=gate,
+                    evidence={"detail": detail, "wallet": rec["wallet"],
+                              "token": token_snapshot(tok)})
+                continue
             self.shadow.mark("second-look", tok)
-            sol = round(self._size_sol(tok, False, sol_price) * 0.5, 4)
+            sol = round(self._size_sol(tok, False, sol_price) * 0.5
+                        * gate_mult, 4)
+            if gate:
+                self.shadow.mark("copy-muted", tok)
+                self.audit.write(
+                    "strategy", "second-look", mint=mint,
+                    decision="reduce", reason=gate,
+                    evidence={"detail": detail, "wallet": rec["wallet"],
+                              "size_mult": gate_mult,
+                              "token": token_snapshot(tok)})
             if sol < 0.01:
                 self.audit.write(
                     "strategy", "second-look",
@@ -3231,11 +3276,11 @@ class Trader:
             if convergence:
                 # copy under the roster leader's name so leader-keep and the
                 # follow-out track a real proven wallet, not the sensor.
-                # A banned leader keeps its quorum vote but never the
-                # booking: prefer a clean roster wallet when one is here
-                # (all-banned falls through to the ban gate below).
+                # A banned or transfer-failed leader keeps its quorum vote
+                # but never the booking: prefer a clean roster wallet when
+                # one is here (none clean falls through to the gates below).
                 pool = {w: rec for w, rec in roster.items()
-                        if not self._leader_banned(w)} or roster
+                        if self._leader_can_book(w)} or roster
                 leader_wallet = max(pool, key=pool.get)
             elif conviction and not gmgn_vote:
                 # a sensor buy may TRIP the pile-in; the entry books under
@@ -3245,7 +3290,7 @@ class Trader:
                 # and the transfer test like any leader.
                 if conv_roster:
                     pool = {w: rec for w, rec in conv_roster.items()
-                            if not self._leader_banned(w)} or conv_roster
+                            if self._leader_can_book(w)} or conv_roster
                     leader_wallet = max(pool, key=pool.get)
                 conviction_used.append("sensor-watch-only")
             else:
@@ -3558,45 +3603,55 @@ class Trader:
             # copy profit comes from runners). Plain solo copies ride at
             # reduced stake; convergence/pile-in/S💎-led keep full size.
             size_mult *= float(getattr(c, "solo_copy_size_mult", 1.0))
-        if not convergence:
-            failed = self._transfer_test_failed(leader_wallet)
-            if failed:
-                # hard stop — measured on our own money, so no override
-                # (pile-in included) and no reduced-size compromise
-                self.shadow.mark("copy-muted", tok)  # comeback evidence
-                self.log(f"🚫 transfer test: {leader_wallet[:6]}… "
-                         f"({failed}) — not copying")
+        # one safety check for EVERY lane (4c, owner 2026-09-25): solo copy,
+        # convergence, pile-in and sensor-completed pairs all book in
+        # leader_wallet's name, so leader_wallet is what is judged. Until
+        # 09-25 this ran only `if not convergence:` — the hole the banned
+        # list above was patching by hand.
+        gate, detail, gate_mult = self._leader_copy_gate(leader_wallet)
+        if gate == "transfer-test":
+            # hard stop — measured on our own money, so no override
+            # (pile-in included) and no reduced-size compromise
+            self.shadow.mark("copy-muted", tok)  # comeback evidence
+            self.log(f"🚫 transfer test: {leader_wallet[:6]}… "
+                     f"({detail}) — not copying"
+                     f"{' (convergence)' if convergence else ''}")
+            self.audit.write("copy", "skip", wallet=leader_wallet,
+                             mint=ev.mint, decision="shadow-only",
+                             reason="transfer-test",
+                             evidence={"detail": detail,
+                                       "convergence": convergence,
+                                       "trigger": ev.wallet,
+                                       "token": token_snapshot(tok)})
+            return
+        if gate == "leader-muted":
+            # copy-muted outcomes graded IDENTICAL to copy-taken (hit 0.40
+            # vs 0.42, median -3.2% vs -3.7%, n=129) — the mute filtered
+            # nothing, so a muted leader now trades at reduced size
+            # instead of not at all. muted_size_mult 0.0 restores the skip.
+            self.shadow.mark("copy-muted", tok)   # evidence keeps accruing
+            if gate_mult <= 0:
+                self.log(f"🔇 {leader_wallet[:6]}… muted ({detail}) — "
+                         f"shadow only")
                 self.audit.write("copy", "skip", wallet=leader_wallet,
                                  mint=ev.mint, decision="shadow-only",
-                                 reason="transfer-test",
-                                 evidence={"detail": failed,
+                                 reason="leader-muted",
+                                 evidence={"muted": detail,
+                                           "convergence": convergence,
+                                           "trigger": ev.wallet,
                                            "token": token_snapshot(tok)})
                 return
-            muted = self._leader_muted(ev.wallet)
-            if muted:
-                # copy-muted outcomes graded IDENTICAL to copy-taken (hit 0.40
-                # vs 0.42, median -3.2% vs -3.7%, n=129) — the mute filtered
-                # nothing, so a muted leader now trades at reduced size
-                # instead of not at all. muted_size_mult 0.0 restores the skip.
-                mult = float(getattr(c, "muted_size_mult", 0.5))
-                self.shadow.mark("copy-muted", tok)   # evidence keeps accruing
-                if mult <= 0:
-                    self.log(f"🔇 {ev.wallet[:6]}… muted ({muted}) — "
-                             f"shadow only")
-                    self.audit.write("copy", "skip", wallet=ev.wallet,
-                                     mint=ev.mint, decision="shadow-only",
-                                     reason="leader-muted",
-                                     evidence={"muted": muted,
-                                               "token": token_snapshot(tok)})
-                    return
-                size_mult *= mult      # composes with the solo-copy discount
-                self.log(f"🔇 {ev.wallet[:6]}… muted ({muted}) — copying at "
-                         f"{mult:.0%} size")
-                self.audit.write("copy", "size", wallet=ev.wallet,
-                                 mint=ev.mint, decision="reduce",
-                                 reason="leader-muted",
-                                 evidence={"muted": muted, "size_mult": mult,
-                                           "token": token_snapshot(tok)})
+            size_mult *= gate_mult     # composes with the solo-copy discount
+            self.log(f"🔇 {leader_wallet[:6]}… muted ({detail}) — copying "
+                     f"at {gate_mult:.0%} size")
+            self.audit.write("copy", "size", wallet=leader_wallet,
+                             mint=ev.mint, decision="reduce",
+                             reason="leader-muted",
+                             evidence={"muted": detail,
+                                       "size_mult": gate_mult,
+                                       "convergence": convergence,
+                                       "trigger": ev.wallet,
+                                       "token": token_snapshot(tok)})
         self.shadow.mark("copy-taken", tok)   # same phantom basis as skips
 
         sol = round(self._size_sol(tok, convergence, sol_price,
@@ -3763,6 +3818,18 @@ class Trader:
                 evidence={"wallet": ev.wallet, "token": token_snapshot(tok)},
             )
             return
+        # 4c: the slow lane books in the leader's name too — same copy gate
+        # as every other lane (transfer test refuses; a mute reduces or
+        # refuses per muted_size_mult)
+        gate, gate_detail, gate_mult = self._leader_copy_gate(ev.wallet)
+        if gate and gate_mult <= 0:
+            self.shadow.mark("copy-muted", tok)
+            self.audit.write("strategy", "slow-copy", mint=ev.mint,
+                             decision="shadow-only", reason=gate,
+                             evidence={"detail": gate_detail,
+                                       "wallet": ev.wallet,
+                                       "token": token_snapshot(tok)})
+            return
         # signal is buyable from here: the mark rides every outcome below, so
         # a parked lane keeps building the evidence that re-arms it
         self.shadow.mark("slow-copy", tok)
@@ -3810,7 +3877,15 @@ class Trader:
                           "token": token_snapshot(tok)},
             )
             return
-        sol = round(float(getattr(c, "slow_size_sol", 0.05)), 4)
+        sol = round(float(getattr(c, "slow_size_sol", 0.05)) * gate_mult, 4)
+        if gate:
+            self.shadow.mark("copy-muted", tok)
+            self.audit.write("strategy", "slow-copy", mint=ev.mint,
+                             decision="reduce", reason=gate,
+                             evidence={"detail": gate_detail,
+                                       "wallet": ev.wallet,
+                                       "size_mult": gate_mult,
+                                       "token": token_snapshot(tok)})
         if sol < 0.01:
             DT.lane_skip(self, ev.mint, "slow-copy", "size-too-small", size_sol=sol)
             return

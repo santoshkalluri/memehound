@@ -5238,13 +5238,17 @@ class App:
             # radar -> one forced look; knob 0 keeps the experiment dark.
             # Dedupe/day-cap/meta are durable (kolbook); the boot line
             # below is the deploy proof the wiring is armed.
+            # ENDED 2026-09-25 (Category 3 part 0): config.load pins the
+            # knob to 0, and the drains below are wired only while it is
+            # live — a replayed nomination in data/x-first-log.jsonl can
+            # never reach the scanner or stamp a ledger row.
             self.kolbook.x_first_per_day = int(
                 getattr(self.cfg.mooner, "x_first_per_day", 0) or 0)
             self.kolbook.wallet_seen = (
                 lambda m: m in self.trader._hold_flow)
-            self.scanner.x_first = self.kolbook.x_first_mints
-            self.trader.x_first = self.kolbook.x_first_state
             if self.kolbook.x_first_per_day > 0:
+                self.scanner.x_first = self.kolbook.x_first_mints
+                self.trader.x_first = self.kolbook.x_first_state
                 self.kolbook.arm_x_first()
                 self.log("🧪 " + self.kolbook.x_first_status())
             # x-wave correlates with our own records before nominating:

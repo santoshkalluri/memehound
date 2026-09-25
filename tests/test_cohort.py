@@ -232,37 +232,25 @@ def _bcfg(tmp_path):
     return c
 
 
-def test_cohort_line_renders_the_two_columns(tmp_path):
+def test_brief_carries_no_cohort_line_even_with_stamped_closes(tmp_path):
+    """ENDED 2026-09-25 (Category 3 part 0): grader-cohort was ruled not
+    distinguishable and switched off. Stamped closes stay in the ledger
+    as history; the brief no longer renders them."""
     _ledger(tmp_path, [
         {"kind": "close", "cohort": "plan", "pnl_usd": 3.0,
          "booked_full": True},
-        {"kind": "close", "cohort": "plan", "pnl_usd": -1.0,
-         "fraction": 0.5},                     # partial: pnl sums, no copy
-        {"kind": "close", "cohort": "plan", "pnl_usd": 4.0,
-         "booked_full": True},
         {"kind": "close", "cohort": "incumbent", "pnl_usd": -2.0,
-         "fraction": 1.0},                     # legacy full-close fallback
-        {"kind": "close", "cohort": "other", "pnl_usd": 9.0,
-         "booked_full": True},
-        {"kind": "close", "pnl_usd": 99.0, "fraction": 1.0},  # unstamped
+         "fraction": 1.0},
     ])
-    line = brief.cohort_line(_bcfg(tmp_path))
-    assert line == ("**Cohorts**: plan $+3.00/copy (2 copies) vs "
-                    "incumbent $-2.00/copy (1 copies) · other 1")
-
-
-def test_cohort_line_dark_without_stamped_closes(tmp_path):
-    cfg = _bcfg(tmp_path)
-    assert brief.cohort_line(cfg) is None            # no ledger at all
-    _ledger(tmp_path, [{"kind": "close", "pnl_usd": 5.0, "fraction": 1.0},
-                       {"kind": "open", "mint": "M"}])
-    assert brief.cohort_line(cfg) is None            # closes, none stamped
-    assert "**Cohorts**" not in brief.render_brief(cfg)
-
-
-def test_render_brief_places_the_cohort_line(tmp_path):
-    _ledger(tmp_path, [{"kind": "close", "cohort": "incumbent",
-                        "pnl_usd": 5.0, "booked_full": True}])
     text = brief.render_brief(_bcfg(tmp_path))
-    assert "**Cohorts**: plan $+0.00/copy (0 copies) vs " \
-           "incumbent $+5.00/copy (1 copies)" in text
+    assert "**Cohorts**" not in text
+    assert not hasattr(brief, "cohort_line")
+
+
+def test_load_never_arms_cohort_tagging(tmp_path):
+    from memehound import config as config_mod
+    (tmp_path / "c.yaml").write_text("scout:\n  cohort_tagging: true\n")
+    c = config_mod.load(str(tmp_path / "c.yaml"))
+    assert c.scout.cohort_tagging is False
+    from memehound import cohort
+    assert cohort.enabled(c) is False

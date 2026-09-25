@@ -258,10 +258,20 @@ def test_boot_status_line_shows_armed_state(tmp_path):
                       .read_text())["verdict_date"] in line
 
 
-def test_brief_experiment_line_shows_pinned_verdict_date(cfg):
-    os.makedirs(cfg.data_dir, exist_ok=True)
-    kb = _kb(cfg.data_dir)
-    kb.arm_x_first()
-    pinned = json.loads(open(os.path.join(
-        cfg.data_dir, "x-first-started.json")).read())["verdict_date"]
-    assert f"x-first verdict {pinned}" in brief.experiments_line(cfg)
+def test_knob_zero_keeps_the_sweep_and_the_drain_dark(tmp_path):
+    """ENDED 2026-09-25: a nomination replayed from the durable log must
+    not produce a mark, an examined row or a scanner drain once the knob
+    is 0 (config.load pins it there)."""
+    now = time.time()
+    kb = _kb(tmp_path)                        # armed: one nomination lands
+    kb._note_x_first(MINT_A, "alpha", now - 120, now)
+    kb2 = _kb(tmp_path, per_day=0)            # restart with the knob at 0
+    assert MINT_A in kb2._xfirst_pending      # replayed from the log...
+    sh = ShadowStub()
+    kb2._sweep_x_first({MINT_A: make_tok(MINT_A)}, sh, now + 2)
+    assert sh.calls == []                     # ...but never examined
+    events = [json.loads(l)["event"]
+              for l in open(tmp_path / "x-first-log.jsonl")]
+    assert events == ["nominate"]
+    kb2._note_x_first(MINT_B, "beta", now - 60, now)
+    assert kb2.x_first_mints() == []          # nothing new is nominated

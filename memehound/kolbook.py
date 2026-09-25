@@ -692,8 +692,9 @@ class KolBook:
         machinery scores p60/p240, so the 3-day readout judges examined-
         but-not-bought coins too. Durable: examined/expired rows replay at
         boot, so a restart never double-marks and never forgets."""
-        if not self._xfirst_pending:
-            return
+        if self.x_first_per_day <= 0 or not self._xfirst_pending:
+            return                      # knob 0 = experiment dark: no marks,
+                                        # no examined/expired rows
         for mint in list(self._xfirst_pending):
             noted = self._xfirst_pending[mint]
             meta = self._xfirst_meta.get(mint) or {}
@@ -725,6 +726,9 @@ class KolBook:
 
     def x_first_mints(self, limit: int = 10) -> list[str]:
         """Drain forced-look nominations for scanner (source x-first)."""
+        if self.x_first_per_day <= 0:
+            return []                   # knob 0 = dark: a replayed
+                                        # nomination never reaches the radar
         out, self._xfirst_ready = (self._xfirst_ready[:max(1, limit)],
                                    self._xfirst_ready[max(1, limit):])
         return out

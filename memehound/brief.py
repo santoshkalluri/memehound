@@ -386,88 +386,6 @@ def _graveyard_line(cfg) -> list[str]:
             f"{rows[-1].get('symbol') or rows[-1].get('mint', '?')[:8]}"]
 
 
-def experiments_block(cfg, now: float | None = None) -> list[str]:
-    """The compact Experiments block, rendered FROM the registry (THE
-    EXPERIMENT STANDARD, memehound/experiments.py, 2026-08-14) — replaces
-    the ad-hoc experiments_line in the rendered brief, which listed retired
-    experiments forever and could not show a recorded verdict.
-    experiments_line stays below for direct callers and as the fallback:
-    a registry defect must degrade to the old line, never take the whole
-    brief down."""
-    try:
-        from . import experiments
-        lines = experiments.brief_lines(cfg.data_dir, now)
-        if lines:
-            return lines
-    except Exception:
-        pass
-    return [experiments_line(cfg, now)]
-
-
-def experiments_line(cfg, now: float | None = None) -> str:
-    """One line: the running experiments and their verdict dates, derived
-    from each system's own artifacts (never hardcoded): verdict = the
-    experiment's first recorded run + 7 days (the owner's 1-week clocks,
-    2026-08-03/04). An experiment with no artifact reads 'not started'."""
-    now = now or time.time()
-    data_dir = cfg.data_dir
-
-    def _verdict(start_t: float | None) -> str:
-        if not start_t:
-            return "not started"
-        return "verdict " + date.fromtimestamp(start_t + 7 * 86400).isoformat()
-
-    def _grader_start():
-        # earliest run stamp in data/wallet-grader/ (YYYYMMDD-HHMMSS-*.json)
-        try:
-            names = sorted(n for n in os.listdir(
-                os.path.join(data_dir, "wallet-grader"))
-                if n.endswith("-summary.json"))
-            ts = time.strptime(names[0].split("-summary")[0],
-                               "%Y%m%d-%H%M%S")
-            return time.mktime(ts)
-        except (OSError, ValueError, IndexError):
-            return None
-
-    def _refined_start():
-        try:
-            with open(os.path.join(data_dir, "v2",
-                                   "refined-signals-runs.jsonl"),
-                      encoding="utf-8") as fh:
-                return float(json.loads(fh.readline()).get("started_at"))
-        except (OSError, ValueError, TypeError):
-            return None
-
-    def _clock_start(name):
-        # exp3/4/5 clock files share one shape: {"started_at": epoch}
-        try:
-            with open(os.path.join(data_dir, name), encoding="utf-8") as fh:
-                return float(json.load(fh).get("started_at"))
-        except (OSError, ValueError, TypeError):
-            return None
-
-    def _pinned_verdict(name):
-        # clocks that carry a PINNED calendar verdict ({"verdict_date"}) —
-        # whale-ab's is the mooner re-run date, not started_at + 7d
-        try:
-            with open(os.path.join(data_dir, name), encoding="utf-8") as fh:
-                d = json.load(fh)
-            if not d.get("started_at"):
-                return "not started"
-            pinned = d.get("verdict_date")
-            return ("verdict " + str(pinned) if pinned
-                    else _verdict(float(d["started_at"])))
-        except (OSError, ValueError, TypeError):
-            return "not started"
-    return (f"**Experiments**: wallet-grader {_verdict(_grader_start())} · "
-            f"refined first-finder {_verdict(_refined_start())} · "
-            f"ag-stamps {_verdict(_clock_start('ag-stamps-started.json'))} · "
-            f"dev-stamps {_verdict(_clock_start('dev-stamps-started.json'))}"
-            f" · x-first {_pinned_verdict('x-first-started.json')}"
-            f" · relook-ab {_verdict(_clock_start('relook-ab-started.json'))}"
-            f" · whale-ab {_pinned_verdict('whale-ab-started.json')}")
-
-
 def grading_line(cfg, now: float | None = None) -> str:
     """One line of grading throughput: the roster fills only as fast as the
     grader runs, so the daily brief shows the pipe (graded/passed last 24h)
@@ -566,57 +484,6 @@ def governor_line(cfg, now: float | None = None) -> str | None:
             + (" · " + " · ".join(parts) if parts else ""))
 
 
-def cohort_line(cfg, now: float | None = None) -> str | None:
-    """$/copy, plan cohort vs incumbent cohort (C5 — the grader overhaul's
-    PRE-REGISTERED verdict instrument: same weeks, same market, same fees,
-    same pricing era; checkpoint deploy+14d, verdict deploy+28d).
-
-    Reads only cohort-STAMPED close rows (stamped at write time by the
-    trader — never archaeology). A copy = a close that fully retired its
-    position (booked_full, falling back to fraction >= 1); partial-close
-    P&L still sums into its cohort. Dark until the tagging flag arms and
-    stamped closes exist — no flag needed here to stay inert."""
-    per: dict[str, dict] = {}
-    for path in _ledger_paths(os.path.join(cfg.data_dir, "ledger.jsonl")):
-        try:
-            fh = open(path, encoding="utf-8")
-        except OSError:
-            continue
-        with fh:
-            for line in fh:
-                try:
-                    row = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(row, dict) or row.get("kind") != "close":
-                    continue
-                coh = row.get("cohort")
-                if coh not in ("plan", "incumbent", "other"):
-                    continue
-                try:
-                    pnl = float(row.get("pnl_usd"))
-                except (TypeError, ValueError):
-                    continue
-                s = per.setdefault(coh, {"pnl": 0.0, "copies": 0})
-                s["pnl"] += pnl
-                full = row.get("booked_full")
-                if full is None:
-                    full = float(row.get("fraction") or 1.0) >= 1.0
-                s["copies"] += bool(full)
-    if not per:
-        return None
-
-    def _col(coh):
-        s = per.get(coh, {"pnl": 0.0, "copies": 0})
-        rate = s["pnl"] / s["copies"] if s["copies"] else 0.0
-        return f"{coh} ${rate:+.2f}/copy ({s['copies']} copies)"
-
-    line = f"**Cohorts**: {_col('plan')} vs {_col('incumbent')}"
-    if per.get("other", {}).get("copies"):
-        line += f" · other {per['other']['copies']}"
-    return line
-
-
 def self_audit_line(cfg, now: float | None = None) -> str:
     """One line: did last night's self-audit find our numbers disagreeing
     with the outside world? `OK`, or the alarms with their numbers.
@@ -656,10 +523,9 @@ def render_brief(cfg, today: str | None = None) -> str:
     _bench = bench_line(cfg)
     if _bench:
         lines += [_bench, ""]
-    _cohorts = cohort_line(cfg)
-    if _cohorts:
-        lines += [_cohorts, ""]
-    lines += experiments_block(cfg) + [""]
+    # no Experiments block and no Cohorts line: the owner switched the
+    # experiments OFF on 2026-09-23 (Category 3 part 0) — the registry
+    # (python -m memehound.experiments) is their record now
     lines += [self_audit_line(cfg), ""]
     from . import moonernet
     _mn = moonernet.brief_lines(cfg)
