@@ -28,13 +28,24 @@ from tests.test_tracker_live_gap_stall import (
     LIMIT, W, World, _dispatch, _evict_seen, _once, _patch)
 
 GUARD = 12                         # enqueue_sig's burst deque, per 60 s
+SENSOR = 60                        # a sensor-tier priority (>= 50)
+
+
+def _sensor_tier(w):
+    """Part 5 (2026-09-25): the guard and the shared queue are the
+    sensor / watch / own-ws wallets' lane; a copy leader rides its own
+    lane and is never dropped. Every shape in this file is a sensor
+    wallet (DdwfjfVu, CEUA7z), so W is one here."""
+    w.tr.priorities[W] = SENSOR
 
 
 async def _drain(tr):
-    """The WS workers: every queued signature is fetched and delivered."""
-    while not tr.sigq.empty():
-        wallet, sig, generation = tr.sigq.get_nowait()
-        await tr.process_sig(wallet, sig, generation, origin="ws")
+    """The WS workers: every queued signature is fetched and delivered
+    (both lanes since part 5)."""
+    for queue in (tr.sigq, getattr(tr, "leaderq", tr.sigq)):
+        while not queue.empty():
+            wallet, sig, generation = queue.get_nowait()
+            await tr.process_sig(wallet, sig, generation, origin="ws")
 
 
 async def _ws_burst(w, k):
@@ -74,6 +85,7 @@ def test_wallet_at_400_events_per_hour_commits_on_the_first_poll(
     async def drive():
         w = World(tmp_path, "d400")
         await w.baseline()
+        _sensor_tier(w)
         await w.drop()
         gid, behind, dispatched = _dispatch(w)
         assert behind == [W]
@@ -124,6 +136,7 @@ def test_one_burst_of_dust_drops_does_not_hold_the_cursor_for_hours(
     async def drive():
         w = World(tmp_path, "dust")
         await w.baseline()
+        _sensor_tier(w)
         passed, dropped = await _ws_burst(w, 150)
         assert len(dropped) == 150 - GUARD
         assert len(_drop_rows(w, "dust-filter")) == GUARD * 10
@@ -152,6 +165,7 @@ def test_queue_full_drop_is_settled_too(tmp_path, monkeypatch):
     async def drive():
         w = World(tmp_path, "qfull")
         await w.baseline()
+        _sensor_tier(w)
         w.tr.sigq = asyncio.Queue(maxsize=3)
         sigs = w.ch.add(8)                          # under the guard's 12
         for s in sigs:
@@ -236,6 +250,7 @@ def test_guard_dropped_rows_survive_a_restart(tmp_path, monkeypatch):
         w = World(tmp_path, "r1")
         w.tr.cursor_store = WalletCursorStore(path, flush_every_s=0)
         await w.baseline()
+        _sensor_tier(w)
         passed, dropped = await _ws_burst(w, 60)
         assert len(dropped) == 60 - GUARD
         w.tr.cursor_store.flush(force=True)
@@ -244,7 +259,7 @@ def test_guard_dropped_rows_survive_a_restart(tmp_path, monkeypatch):
         w2.ch = w.ch
         w2.tr.rpc = w.ch
         w2.tr.cursor_store = WalletCursorStore(path, flush_every_s=0)
-        w2.tr.track(W, "manual", priority=10)
+        w2.tr.track(W, "manual", priority=SENSOR)
         assert w2.tr.cursor[W] == "S1"
         await w2.drop()
         gid, _behind, _at = _dispatch(w2)
@@ -273,6 +288,7 @@ def test_in_gap_rows_still_drain_at_the_fetch_cap_and_inflow_adds_nothing(
     async def drive():
         w = World(tmp_path, "bound")
         await w.baseline()
+        _sensor_tier(w)
         await w.drop()
         await w.land(in_gap)                        # never WS-delivered
         gid, _behind, _at = _dispatch(w)

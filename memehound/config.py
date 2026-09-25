@@ -225,6 +225,12 @@ DEFAULTS = {
                                     # the sensor tier (0 = off; deploy sets
                                     # ~400 — top-20 bots are 57% of demand)
         "max_tx_per_poll": 6,
+        "leader_fetch_per_min": 60, # part 5 (2026-09-25): copy leaders
+                                    # (priority < 50) ride their own fetch
+                                    # lane at this many signatures a minute
+                                    # a wallet; over it a leader's row is
+                                    # DELAYED (owed), never dropped. 0 = the
+                                    # shared 12/min guard for leaders too
         "min_sol_amount": 0.1,
         "max_event_age_s": 0,       # event-age gate (1C late events): a
                                     # BUY/SELL whose chain time (blockTime)

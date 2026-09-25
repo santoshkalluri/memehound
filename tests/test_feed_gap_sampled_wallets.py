@@ -23,10 +23,12 @@ import asyncio
 import time
 
 from memehound.feedgap import GapState
+import memehound.tracker as tracker_mod
 from memehound.tracker import POLL_BACKGROUND_PRIORITY_MIN
 
 from tests.test_tracker_live_gap_stall import W, World, _dispatch
 from tests.test_tracker_cursor_debt import POLL_S, _burst, _patch
+from tests.test_tracker_guard_drops_settle import _drop_rows
 
 A = "WalletLEADERLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL"
 GUARD = 12
@@ -159,11 +161,19 @@ def test_sensor_wallet_under_budget_still_blocks_to_the_timeout(
 
 def test_copy_leader_over_budget_blocks_under_its_own_reason(
         tmp_path, monkeypatch):
+    """Part 5 (2026-09-25): a leader's rows over its lane limit are
+    DELAYED (owed), never dropped; the delayed rows count against the
+    budget the same way, so the leader still blocks under its own
+    reason and the gap never reads catchup-timeout for it."""
     clock = _patch(monkeypatch)
 
     async def drive():
         w, gid, held, a_gap = await _world(tmp_path, "leader", 10)
-        await _burst(w, 44)                            # 32 dropped > 6
+        limit = int(getattr(w.tr.cfg.tracker, "leader_fetch_per_min", None)
+                    or getattr(tracker_mod, "LEADER_FETCH_PER_MIN", 0))
+        assert limit > 0
+        await _burst(w, limit + 32)                    # 32 delayed > 6
+        assert _drop_rows(w, "wallet-burst-guard") == []
         clock.tick(POLL_S)
         await _poll(w, W)                              # held: miss, owed
         await _poll(w, A)                              # A commits
@@ -172,7 +182,8 @@ def test_copy_leader_over_budget_blocks_under_its_own_reason(
         ev = pend[-1]["evidence"]
         assert not ev.get("sampled")
         assert ev.get("over_budget_leader") and W in ev["over_budget_leader"]
-        assert ev["over_budget_leader"][W]["drops"] == 32
+        assert ev["over_budget_leader"][W]["deferred"] == 32
+        assert ev["over_budget_leader"][W]["drops"] == 0
         assert ev["cursor_uncommitted"] == [W]
         clock.tick(6 * 3600 + 1)
         _sweep(w)

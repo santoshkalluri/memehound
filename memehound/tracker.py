@@ -45,6 +45,24 @@ POLL_SIGNATURE_PAGE = 25
 OVERFLOW_PER_WALLET_MAX = 25
 POLL_PRIORITY_BURST_MAX = 5
 POLL_BACKGROUND_PRIORITY_MIN = 50
+# Category 3 part 5 (2026-09-25): copy leaders (priority below
+# POLL_BACKGROUND_PRIORITY_MIN — roster tier leader / slow, and the
+# config / cli / manual wallets) ride their OWN fetch lane: a separate
+# queue with a dedicated worker and a per-minute limit of their own
+# (tracker.leader_fetch_per_min; 0 = the shared lane, legacy). Over the
+# limit, or with the leader queue full, a leader's signature is DELAYED
+# (owed to the wallet, fetched by the poll's owed lane), never dropped.
+# Live, 7 days before this: 1,755 leader / slow signatures dropped for
+# good, 1,570 of them because a sensor flood had filled the one shared
+# queue. The default is one signature a second: the live leader bursts
+# run ~24 a minute (three leaders, 09-25 04:58-05:00), so every burst
+# seen rides the fast lane whole; past 60 a minute a wallet is a bot and
+# its rows wait for the poll. Cost: what leaders produce over today's 12
+# a minute — ~250 fetches a day measured — against the plan's +3,000.
+LEADER_FETCH_PER_MIN = 60
+LEADER_QUEUE_MAX = 500
+LEADER_WORKERS = 1
+LEADER_DEFER_REASON = "leader-burst-delayed"
 POLL_GAP_MAX = 5000
 # re-attack V (2026-09-22, E1.30/E1.60): pages the A3 head refresh may
 # read in ONE poll while looking for the head its walk started from. A
@@ -110,6 +128,10 @@ class Tracker:
         self.irrecoverable_sig_total = 0
         self.sigq: asyncio.Queue = asyncio.Queue(maxsize=500)
         self._burst: dict[str, deque] = {}     # wallet -> recent enqueue times
+        # part 5: the copy leaders' own lane (see LEADER_FETCH_PER_MIN)
+        self.leaderq: asyncio.Queue = asyncio.Queue(maxsize=LEADER_QUEUE_MAX)
+        self._leader_burst: dict[str, deque] = {}   # leader -> enqueue times
+        self.leader_deferred_total = 0
         self._poll_pending: deque[str] = deque()
         self._poll_cycle_members: set[str] = set()
         self._poll_started_at = time.monotonic()
@@ -286,6 +308,7 @@ class Tracker:
         self._poll_gap_ready.discard(addr)
         self._poll_gap_too_large.pop(addr, None)
         self._seen_window.pop(addr, None)
+        self._leader_burst.pop(addr, None)
         for key in [key for key in self._fetch_retry if key[0] == addr]:
             self._fetch_retry.pop(key, None)
         for key in [key for key in self._fetch_miss if key[0] == addr]:
@@ -553,10 +576,13 @@ class Tracker:
     def fetch_budget_state(self, wallet: str) -> dict:
         """record AB: this wallet's policy-drop counters and completed
         polls so far (monotonic; the sweep keeps the snapshot it takes
-        at the dispatch and reads the difference)."""
+        at the dispatch and reads the difference). Part 5: ``deferred``
+        is the leader-lane delays (rows owed, not dropped), kept in
+        ``by`` under LEADER_DEFER_REASON and left out of ``drops``."""
         by = dict(self._policy_drops.get(wallet) or {})
-        return {"drops": sum(by.values()), "by": by,
-                "polls": int(self._wallet_polls.get(wallet, 0))}
+        deferred = int(by.get(LEADER_DEFER_REASON, 0) or 0)
+        return {"drops": sum(by.values()) - deferred, "deferred": deferred,
+                "by": by, "polls": int(self._wallet_polls.get(wallet, 0))}
 
     def sampled_since(self, wallets, base: dict) -> dict[str, dict]:
         """record AB (2026-09-24): which of ``wallets`` are SAMPLED since
@@ -570,13 +596,18 @@ class Tracker:
             with at least one completed poll since the dispatch
 
         (no poll yet = no evidence either way). Returns wallet -> {drops,
-        by (per reason), polls, budget, tier}; ``tier`` is "sensor" for a
-        watch-only wallet (priority >= POLL_BACKGROUND_PRIORITY_MIN, the
-        tier the sensor caps apply to) and "copy" for a copy-lane
-        leader. The sweep excludes a sampled SENSOR wallet from the four
-        proofs and names it in the gap's evidence; a sampled LEADER is
-        never excluded (its missed trades are money) and blocks under
-        its own reason, over-budget-leader."""
+        deferred, by (per reason), polls, budget, tier}; ``tier`` is
+        "sensor" for a watch-only wallet (priority >=
+        POLL_BACKGROUND_PRIORITY_MIN, the tier the sensor caps apply to)
+        and "copy" for a copy-lane leader. The sweep excludes a sampled
+        SENSOR wallet from the four proofs and names it in the gap's
+        evidence; a sampled LEADER is never excluded (its missed trades
+        are money) and blocks under its own reason, over-budget-leader.
+        Part 5 (2026-09-25): a leader's rows over its lane limit are
+        DELAYED, not dropped — owed to the wallet, fetched by the poll's
+        owed lane — and they count against the same budget (``deferred``,
+        beside ``drops``), so a leader whose delayed rows outrun the poll
+        still blocks under over-budget-leader, never catchup-timeout."""
         limit = int(getattr(self.cfg.tracker, "max_tx_per_poll", 0) or 0)
         out: dict[str, dict] = {}
         for wallet in wallets or ():
@@ -589,14 +620,15 @@ class Tracker:
             by = {reason: n - int(start_by.get(reason, 0) or 0)
                   for reason, n in now["by"].items()}
             by = {reason: n for reason, n in by.items() if n > 0}
-            drops = sum(by.values())
+            deferred = int(by.get(LEADER_DEFER_REASON, 0) or 0)
+            drops = sum(by.values()) - deferred
             budget = limit * polls
-            if drops <= budget:
+            if drops + deferred <= budget:
                 continue
             sensor = (self.priorities.get(wallet, 0)
                       >= POLL_BACKGROUND_PRIORITY_MIN)
-            out[wallet] = {"drops": drops, "by": by, "polls": polls,
-                           "budget": budget,
+            out[wallet] = {"drops": drops, "deferred": deferred, "by": by,
+                           "polls": polls, "budget": budget,
                            "tier": "sensor" if sensor else "copy"}
         return out
 
@@ -971,6 +1003,63 @@ class Tracker:
                       "total": self.irrecoverable_sig_total, **extra},
         )
 
+    def leader_fetch_per_min(self) -> int:
+        """Part 5: the copy leaders' own per-minute limit
+        (tracker.leader_fetch_per_min; absent = LEADER_FETCH_PER_MIN,
+        0 = the leader lane is off and leaders ride the shared guard)."""
+        raw = getattr(getattr(self.cfg, "tracker", None),
+                      "leader_fetch_per_min", None)
+        if raw is None:
+            return LEADER_FETCH_PER_MIN
+        try:
+            return max(0, int(raw))
+        except (TypeError, ValueError):
+            return LEADER_FETCH_PER_MIN
+
+    def _leader_lane(self, wallet: str) -> bool:
+        """Does this wallet's WS signature take the leader lane? Read at
+        every signature from the live priority, so a tier change at
+        runtime (Part 4 demotes leader -> sensor with track(priority=50)
+        and promotes back with 0) moves the wallet on its next
+        signature, no restart. Unknown priority = copy tier (fail open,
+        as the sensor caps do)."""
+        return (self.leader_fetch_per_min() > 0
+                and self.priorities.get(wallet, 0)
+                < POLL_BACKGROUND_PRIORITY_MIN)
+
+    def _defer_leader(self, wallet: str, sig: str, cause: str,
+                      limit: int) -> None:
+        """Part 5: a leader's signature the fast lane cannot take right
+        now (over its per-minute limit, or the leader queue is full) is
+        DELAYED, never dropped: owed to the wallet through the retry
+        lane (durably, with its miss and age caps — the age clock starts
+        here), so the poll fetches it as one of its owed rows, the
+        cursor never commits past it and the gap sweep keeps the wallet
+        until it lands (over-budget-leader names it while it waits). One
+        ``ingest/defer leader-burst-delayed`` row each. A row already
+        owed (a duplicate frame of a fetch still owed) is left as it is,
+        without a second row."""
+        key = (wallet, sig)
+        overflow = self._fetch_retry_overflow.get(wallet)
+        if key in self._fetch_retry or (overflow and sig in overflow):
+            return
+        by = self._policy_drops.setdefault(wallet, {})
+        by[LEADER_DEFER_REASON] = by.get(LEADER_DEFER_REASON, 0) + 1
+        self.leader_deferred_total += 1
+        owed = sum(1 for w, _s in self._fetch_retry if w == wallet)
+        owed += len(overflow or ())
+        self.audit.write(
+            "ingest", "defer",
+            wallet=wallet,
+            decision="defer",
+            reason=LEADER_DEFER_REASON,
+            evidence={"sig": sig, "cause": cause, "limit_per_min": limit,
+                      "window_s": 60, "leader_queue": self.leaderq.qsize(),
+                      "owed_before": owed,
+                      "total": self.leader_deferred_total},
+        )
+        self._retry_fetch(wallet, sig, count_miss=False)
+
     def enqueue_sig(self, wallet: str, sig: str,
                     generation: int | None = None):
         """Non-blocking intake for the WebSocket feed.
@@ -983,6 +1072,15 @@ class Tracker:
         spends its fetch slots on it either (the guard's budget saving
         used to be undone six rows a poll by the walk, and a wallet
         dropping more than that a poll never committed its cursor).
+
+        Part 5 (2026-09-25): that guard and the shared queue are for
+        sensor / watch / own-ws wallets. A copy leader (priority below
+        POLL_BACKGROUND_PRIORITY_MIN) takes its own lane — ``leaderq``,
+        drained by a dedicated worker, ``leader_fetch_per_min`` a wallet
+        — so a leader burst never fills the shared queue and a sensor
+        flood never starves a leader; over its limit (or with the leader
+        queue full) a leader's signature is delayed and owed, never
+        dropped (``_defer_leader``).
         """
         current_generation = self._wallet_generation.get(wallet)
         if generation is None:
@@ -992,6 +1090,22 @@ class Tracker:
                 or wallet not in self.wallets):
             return
         now = time.monotonic()
+        if self._leader_lane(wallet):
+            limit = self.leader_fetch_per_min()
+            burst = self._leader_burst.get(wallet)
+            if burst is None or burst.maxlen != limit:
+                burst = deque(burst or (), maxlen=limit)
+                self._leader_burst[wallet] = burst
+            if len(burst) == burst.maxlen and now - burst[0] < 60:
+                self._defer_leader(wallet, sig, "per-minute-limit", limit)
+                return
+            try:
+                self.leaderq.put_nowait((wallet, sig, generation))
+            except asyncio.QueueFull:
+                self._defer_leader(wallet, sig, "leader-queue-full", limit)
+                return
+            burst.append(now)
+            return
         burst = self._burst.setdefault(wallet, deque(maxlen=12))
         if len(burst) == burst.maxlen and now - burst[0] < 60:
             self.audit.write(
@@ -1398,7 +1512,8 @@ class Tracker:
         only every 25 changes / 5 s, so a crash costs at most the batch
         still in flight (the store's own 25-change bound mid-burst)."""
         store = self.cursor_store
-        if store is None or not self.sigq.empty():
+        if (store is None or not self.sigq.empty()
+                or not self.leaderq.empty()):
             return
         now = time.monotonic()
         if now - self._seen_checkpoint_at < self.seen_checkpoint_min_s:
@@ -1409,13 +1524,33 @@ class Tracker:
         except Exception:
             pass            # bookkeeping never blocks the event path
 
-    async def _worker(self, stop: asyncio.Event):
+    async def _worker(self, stop: asyncio.Event, lane: str = "shared"):
+        """One fetch worker. ``lane`` "leader" (part 5) serves only the
+        leaders' queue, so a sensor flood on the shared queue never
+        starves a leader; a "shared" worker serves the shared queue and
+        lends a hand to the leader queue only when the shared one is
+        empty (idle capacity helps the leaders, never the reverse)."""
         while not stop.is_set():
-            try:
-                wallet, sig, generation = await asyncio.wait_for(
-                    self.sigq.get(), timeout=1.0)
-            except asyncio.TimeoutError:
-                continue
+            item = None
+            if lane == "leader":
+                try:
+                    item = await asyncio.wait_for(self.leaderq.get(),
+                                                  timeout=1.0)
+                except asyncio.TimeoutError:
+                    continue
+            else:
+                try:
+                    item = self.sigq.get_nowait()
+                except asyncio.QueueEmpty:
+                    try:
+                        item = self.leaderq.get_nowait()
+                    except asyncio.QueueEmpty:
+                        try:
+                            item = await asyncio.wait_for(self.sigq.get(),
+                                                          timeout=1.0)
+                        except asyncio.TimeoutError:
+                            continue
+            wallet, sig, generation = item
             try:
                 await self.process_sig(wallet, sig, generation, origin="ws")
             except Exception:
@@ -2133,6 +2268,8 @@ class Tracker:
         """
         workers = [asyncio.create_task(self._worker(stop))
                    for _ in range(WORKERS)]
+        workers += [asyncio.create_task(self._worker(stop, lane="leader"))
+                    for _ in range(LEADER_WORKERS)]
         try:
             while not stop.is_set():
                 wallets = list(self.wallets)
