@@ -295,7 +295,9 @@ def test_bench_line_survives_junk_rows(tmp_path):
 def _write_gov(tmp_path, total, lines, day=None):
     day = day or time.strftime("%Y-%m-%d", time.gmtime())
     with open(tmp_path / "grading-spent.json", "w", encoding="utf-8") as f:
-        json.dump({"day": day, "total": total, "lines": lines}, f)
+        # Category 3 part 1: a book with the per-host tally (real calls)
+        json.dump({"day": day, "total": total, "lines": lines, "hosts": {}},
+                  f)
 
 
 def test_governor_line_shows_per_line_spend(tmp_path):
@@ -303,8 +305,8 @@ def test_governor_line_shows_per_line_spend(tmp_path):
                                   "hunt": 345})
     cfg = _cfg(tmp_path)
     line = brief.governor_line(cfg)
-    assert line == ("**Grading budget**: 12,345/100,000 calls today · "
-                    "roster 5,000 · hunt 345 · miner 7,000")
+    assert line == ("**Grading budget**: 12,345/100,000 real calls today "
+                    "(12%) · roster 5,000 · hunt 345 · miner 7,000")
 
 
 def test_governor_line_absent_without_file_or_on_a_stale_day(tmp_path):
@@ -320,5 +322,5 @@ def test_render_brief_includes_the_governor_line(tmp_path):
     _write_ledger(tmp_path, [])
     _write_gov(tmp_path, 10, {"bench": 10})
     cfg = _cfg(tmp_path)
-    assert "**Grading budget**: 10/100,000 calls today · bench 10" \
+    assert "**Grading budget**: 10/100,000 real calls today (0%) · bench 10" \
         in brief.render_brief(cfg)

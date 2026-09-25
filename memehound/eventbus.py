@@ -334,13 +334,30 @@ def get_default_bus() -> EventBus | None:
     return _DEFAULT_BUS
 
 
+# Category 3 part 1 (2026-09-25): one hook call per PHYSICAL api response
+# published here, as (method, host), before the bus sees it — the grading
+# governor charges the call it just saw sent, so its number and the events
+# table's row count are the same number. Fires with or without a bus; a
+# hook that raises loses that one call, never the publish.
+API_CALL_HOOKS: list = []
+
+
+def _fire_api_call(method: str, host: str) -> None:
+    for hook in list(API_CALL_HOOKS):
+        try:
+            hook(method, host)
+        except Exception:
+            pass
+
+
 def publish_api_response(method: str, url: str, status_code: int,
                          payload: Any) -> None:
+    clean = sanitize_url(url)
+    host = urlsplit(clean).netloc
+    _fire_api_call(method, host)
     bus = get_default_bus()
     if bus is None:
         return
-    clean = sanitize_url(url)
-    host = urlsplit(clean).netloc
     try:
         encoded = json.dumps(payload, separators=(",", ":"), default=str)
         payload_bytes = len(encoded.encode("utf-8"))
@@ -367,11 +384,12 @@ def publish_api_response(method: str, url: str, status_code: int,
 
 def publish_api_failure(method: str, url: str, status_code: int | None,
                         error: str, raw: Any = None) -> None:
+    clean = sanitize_url(url)
+    host = urlsplit(clean).netloc
+    _fire_api_call(method, host)
     bus = get_default_bus()
     if bus is None:
         return
-    clean = sanitize_url(url)
-    host = urlsplit(clean).netloc
     bus.publish(
         {
             "t": round(time.time(), 1),

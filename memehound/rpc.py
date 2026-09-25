@@ -60,8 +60,11 @@ class Rpc:
                  day_call_budget: int = 0, say=None,
                  persist_path: str | None = None,
                  extra_fallbacks: list[str] | None = None,
-                 read_only: bool = False):
+                 read_only: bool = False, label: str | None = None):
         self.persist_path = persist_path   # day-calls survive restarts
+        # the keyring name of the key this client rides (pool rungs, the
+        # alchemy grader): the grading governor books calls per key by it
+        self.label = label
         # cold attack F-2 (2026-09-21): a passive command beside the daemon
         # LOADS the day count from persist_path (so it respects the budget
         # it can see) but never writes it back — its 200-call-boundary

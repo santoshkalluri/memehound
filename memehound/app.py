@@ -1,6 +1,8 @@
 """CLI, orchestrator, and dashboard — where all the pieces run together."""
 from __future__ import annotations
 
+import contextlib
+
 import argparse
 import asyncio
 import json
@@ -7115,7 +7117,8 @@ async def grade_wallets(app, wallets: list[str], *, rpc=None, progress=None,
                     _alch, "grader_wide_day_call_budget", 0) or 0),
                 persist_path=os.path.join(
                     getattr(app.cfg, "data_dir", "data"),
-                    "alchemy-grader-wide-spent.json"))
+                    "alchemy-grader-wide-spent.json"),
+                label="alchemy-grader")
     # B3 (scout.preserve_entry_mcap): import/ear re-grades never compute an
     # entry profile — the record must merge, not wipe (audit -grading §8)
     app.store._keep_entry_mcap = bool(
@@ -7161,20 +7164,23 @@ async def grade_wallets(app, wallets: list[str], *, rpc=None, progress=None,
                     f"wait (the paid key is never routine); rerun resumes")
                 break
         depth = scfg.swaps_per_wallet * 2
-        if gov is not None:
-            gov.spend(line)     # charged BEFORE the walk (house doctrine)
         try:
             events = None
             for attempt in range(timeout_retries + 1):
                 cap = timeout_s if attempt == 0 else retry_timeout_s
                 try:
-                    events = await asyncio.wait_for(
-                        wallet_history(grpc, w, depth, max_tx=depth + 10,
-                                       max_age_s=30 * 86400,
-                                       tx_chunk_size=tx_chunk_size,
-                                       cache=walletcache.for_cfg(app.cfg)),
-                        timeout=cap,
-                    )
+                    # charged per call SENT, as the walk sends it
+                    # (Category 3 part 1); the 30-call estimate is gone
+                    with (gov.walk(line, grpc) if gov is not None
+                          else contextlib.nullcontext()):
+                        events = await asyncio.wait_for(
+                            wallet_history(
+                                grpc, w, depth, max_tx=depth + 10,
+                                max_age_s=30 * 86400,
+                                tx_chunk_size=tx_chunk_size,
+                                cache=walletcache.for_cfg(app.cfg)),
+                            timeout=cap,
+                        )
                     break
                 except asyncio.TimeoutError:
                     if attempt >= timeout_retries:

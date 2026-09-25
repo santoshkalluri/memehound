@@ -119,6 +119,7 @@ def for_cfg(cfg) -> RevalPool | None:
             day_call_budget=ration,
             persist_path=os.path.join(data_dir,
                                       f"reval-spare-{name}-spent.json"),
+            label=name,
         )))
     _pool = RevalPool(rungs, ration) if rungs else None
     _pool_key = key

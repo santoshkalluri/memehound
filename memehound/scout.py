@@ -13,6 +13,8 @@ Two discovery channels, strongest prior first:
 """
 from __future__ import annotations
 
+import contextlib
+
 import asyncio
 import json
 import os
@@ -794,10 +796,11 @@ async def revalidate(cfg, rpc: Rpc, store: Store,
         # same 30-day ruler as grading — revalidating a tracked wallet on a
         # 3-day window would demote every patient trader we just admitted
         grpc = (pool.pick() if pool else None) or rpc
-        if gov is not None:
-            gov.spend("roster")     # charged BEFORE the walk (house doctrine)
-        events = await wallet_history(grpc, w, depth, max_tx=depth + 10,
-                                      max_age_s=30 * 86400, cache=cache)
+        # charged per call SENT, as the walk sends it (Category 3 part 1)
+        with (gov.walk("roster", grpc) if gov is not None
+              else contextlib.nullcontext()):
+            events = await wallet_history(grpc, w, depth, max_tx=depth + 10,
+                                          max_age_s=30 * 86400, cache=cache)
         g = grade(events, w)
         row = store.wallets[w]
         row["size_class"] = wallet_class(events)
@@ -898,10 +901,11 @@ async def bench_sweep(cfg, store: Store, progress=None, audit=None,
             say("bench: spare-key rations dry — sweep waits for tomorrow")
             break
         depth = scfg.swaps_per_wallet * 2
-        if gov is not None:
-            gov.spend("bench")      # charged BEFORE the walk (house doctrine)
-        events = await wallet_history(grpc, w, depth, max_tx=depth + 10,
-                                      max_age_s=30 * 86400, cache=cache)
+        # charged per call SENT, as the walk sends it (Category 3 part 1)
+        with (gov.walk("bench", grpc) if gov is not None
+              else contextlib.nullcontext()):
+            events = await wallet_history(grpc, w, depth, max_tx=depth + 10,
+                                          max_age_s=30 * 86400, cache=cache)
         g = grade(events, w)
         ok = passes(g, scfg)
         near = near_miss(g, scfg)
@@ -1127,12 +1131,14 @@ async def run_scout(cfg, rpc: Rpc, pair_addrs: list[str], store: Store,
                         f"({via.get(w, '?')}) shed — spare grading keys "
                         f"dry, the paid key is never routine")
                     return None
-            if gov is not None:
-                gov.spend(line)     # charged BEFORE the walk (house doctrine)
-            events = await wallet_history(
-                grpc, w, depth, max_tx=depth + 10,
-                max_age_s=30 * 86400,
-                cache=walletcache.for_cfg(cfg))
+            # charged per call SENT, as the walk sends it (Category 3
+            # part 1): a warm wallet costs one call, not the old 30
+            with (gov.walk(line, grpc) if gov is not None
+                  else contextlib.nullcontext()):
+                events = await wallet_history(
+                    grpc, w, depth, max_tx=depth + 10,
+                    max_age_s=30 * 86400,
+                    cache=walletcache.for_cfg(cfg))
         g = grade(events, w)
         # early-entry profile: how cheap does this wallet typically get in?
         g.entry_mcap_med = early_entry_mcap(events, screener, solp=live_solp,

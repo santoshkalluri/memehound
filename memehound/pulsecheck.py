@@ -118,6 +118,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import calendar
 import time
 import urllib.request
 from datetime import datetime, timezone
@@ -1737,6 +1738,18 @@ def _trading_dead(data_dir: str, now: float, state: dict, *,
 #   trading  LEAK  ledger.jsonl or trader_state.json missing/unreadable
 #            WATCH no open in the window
 #            CLEAN otherwise
+#   budget   (Category 3 part 1, 2026-09-25) real calls vs charged calls
+#                  per provider host for today's UTC day: real = the
+#                  events table (one row per physical call), charged =
+#                  the grading governor's per-host tally in
+#                  grading-spent.json, written from the same publish path
+#            EVIDENCE-MISSING  the book or the db unreadable, or the db
+#                  holds no api row today (events writer dead)
+#            WATCH any host's gap over CAT1_BUDGET_GAP_PCT; a book for
+#                  another day; a book with no per-host tally (a governor
+#                  built before this part)
+#            CLEAN otherwise, and when there is no book at all (the
+#                  governor is off: nothing to judge)
 #   overall  the worst area (LEAK > WATCH > CLEAN)
 # ---------------------------------------------------------------------------
 
@@ -1749,6 +1762,8 @@ CAT1_DB_FILE = "memehound.db"
 CAT1_DECISIONS_FILES = ("decisions.jsonl", "decisions.jsonl.old",
                         "decisions.jsonl.old.1")
 CAT1_TAIL_BYTES = 64 * 1024 * 1024     # ledger / alerts bounded reads
+CAT1_BUDGET_FILE = "grading-spent.json"    # the grading governor's day book
+CAT1_BUDGET_GAP_PCT = 5.0                  # real vs charged: WATCH past this
 # EVIDENCE-MISSING ranks ABOVE LEAK (audit 2026-09-21 finding 1E): the
 # owner's rule is that missing evidence never reads CLEAN, and the overall
 # word must never hide that the counts could not be read.
@@ -2168,6 +2183,103 @@ def _cat1_http_area(data_dir: str, since: float, now: float) -> dict:
             "watchdog_unsavable": wd_unsavable}
 
 
+_CAT1_HOST_SHORT = {"mainnet.helius-rpc.com": "helius",
+                    "solana-mainnet.g.alchemy.com": "alchemy",
+                    "api.jup.ag": "jup"}
+
+
+def _cat1_host_short(host: str) -> str:
+    return _CAT1_HOST_SHORT.get(host, host.removeprefix("api."))
+
+
+def _cat1_budget_area(data_dir: str, now: float) -> dict:
+    """Category 3 part 1 (2026-09-25): calls actually sent versus calls
+    charged, per provider host, for today's UTC day. ``real`` is the
+    events table (one row per physical call); ``charged`` is the grading
+    governor's per-host tally in grading-spent.json, written from the
+    same publish path. Read once each, so they differ only when rows
+    were lost between the two (a dropped event queue, a process sending
+    calls the book never saw): WATCH past CAT1_BUDGET_GAP_PCT. The
+    grading spend against its day budget and the per-key spend ride
+    along for the card. Read-only; never raises."""
+    day = time.strftime("%Y-%m-%d", time.gmtime(now))
+    day_start = float(calendar.timegm(time.strptime(day, "%Y-%m-%d")))
+    out: dict = {
+        "src": (f"{CAT1_BUDGET_FILE} per-host tally vs {CAT1_DB_FILE} "
+                f"events table (stage api), UTC day {day}"),
+        "day_utc": day, "state": "on", "hosts": {}, "keys": {},
+        "grading": None, "worst_gap_pct": None, "reason": None,
+        "evidence": {"ok": True, "reason": None}}
+
+    def _missing(reason: str) -> dict:
+        out.update(verdict="EVIDENCE-MISSING", reason=reason,
+                   evidence={"ok": False, "reason": reason})
+        return out
+
+    doc, status = _read_json_status(os.path.join(data_dir, CAT1_BUDGET_FILE))
+    if doc is None and status == "missing":
+        out.update(state="off", verdict="CLEAN",
+                   reason=f"{CAT1_BUDGET_FILE} missing: the grading "
+                          f"governor is off, nothing to judge")
+        return out
+    if doc is None:
+        return _missing(f"{CAT1_BUDGET_FILE} unreadable")
+    if doc.get("day") != day:
+        out.update(verdict="WATCH",
+                   reason=f"{CAT1_BUDGET_FILE} is for {doc.get('day')}, "
+                          f"not {day}: no grading call sent today")
+        return out
+    total = _num(doc.get("total")) or 0
+    budget = _num(doc.get("day_budget"))
+    out["grading"] = {"spent": int(total),
+                      "budget": int(budget) if budget else None,
+                      "pct": (round(100.0 * total / budget, 2)
+                              if budget else None)}
+    keys = doc.get("keys") if isinstance(doc.get("keys"), dict) else {}
+    for name, row in sorted(keys.items()):
+        if isinstance(row, dict):
+            out["keys"][str(name)] = {
+                "calls": int(_num(row.get("calls")) or 0),
+                "cap": int(_num(row.get("cap")) or 0)}
+    hosts_book = doc.get("hosts")
+    if not isinstance(hosts_book, dict):
+        out.update(verdict="WATCH",
+                   reason="no real-call tally in the book (a governor "
+                          "built before Category 3 part 1)")
+        return out
+    charged = {str(h): int(_num(v) or 0) for h, v in hosts_book.items()}
+    db_path = os.path.join(data_dir, CAT1_DB_FILE)
+    if not os.path.exists(db_path):
+        return _missing(f"{CAT1_DB_FILE} missing")
+    real: dict[str, int] = {}
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True,
+                              timeout=2.0)
+        try:
+            con.execute("pragma query_only=1")
+            for host, n in con.execute(
+                    "select reason, count(*) from events where stage = "
+                    "'api' and t >= ? and t <= ? group by reason",
+                    (day_start, now)).fetchall():
+                real[str(host or "?")] = int(n or 0)
+        finally:
+            con.close()
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        return _missing(f"{CAT1_DB_FILE} unreadable ({exc})")
+    if not real:
+        return _missing(f"{CAT1_DB_FILE} events table holds no api row "
+                        f"today (events writer dead)")
+    worst = 0.0
+    for host in sorted(set(real) | set(charged)):
+        r, c = real.get(host, 0), charged.get(host, 0)
+        gap = round(100.0 * abs(r - c) / max(r, 1), 1)
+        out["hosts"][host] = {"real": r, "charged": c, "gap_pct": gap}
+        worst = max(worst, gap)
+    out["worst_gap_pct"] = worst
+    out["verdict"] = "WATCH" if worst > CAT1_BUDGET_GAP_PCT else "CLEAN"
+    return out
+
+
 def _cat1_trading_area(data_dir: str, since: float, now: float) -> dict:
     ledger_path = os.path.join(data_dir, LEDGER_FILE)
     ledger_ok = os.path.exists(ledger_path)
@@ -2228,10 +2340,11 @@ def cat1_truth(data_dir: str, *, now: float | None = None,
                                     now, evidence),
         "http": _cat1_http_area(data_dir, since, now),
         "trading": _cat1_trading_area(data_dir, since, now),
+        "budget": _cat1_budget_area(data_dir, now),
     }
     report["overall"] = max(
         (report[a]["verdict"] for a in ("wallet", "dupes", "blocks", "http",
-                                        "trading")),
+                                        "trading", "budget")),
         key=lambda v: CAT1_RANK.get(v, 2))
     return report
 
@@ -2293,7 +2406,8 @@ def cat1_area_lines(report: dict) -> dict:
                f"{t['realized_usd']:+.2f} USD positions "
                f"{_fmt_n(t['positions'])}")
     out = {"wallet": wallet, "dupes": dupes, "blocks": blocks,
-           "http": http, "trading": trading}
+           "http": http, "trading": trading,
+           "budget": _cat1_budget_line(report.get("budget"))}
     # 1E: an area whose rows could not be read leads with WHY (which
     # source failed, hours covered) — the counts after it are what the
     # readable remainder held, not the day
@@ -2306,12 +2420,34 @@ def cat1_area_lines(report: dict) -> dict:
     return out
 
 
+def _cat1_budget_line(b) -> str:
+    """real/charged per host, the grading spend and the keys — or why
+    there is nothing to compare."""
+    if not isinstance(b, dict):
+        return "n/a"
+    if b.get("state") == "off" or not b.get("hosts"):
+        return str(b.get("reason") or "n/a")
+    bits = [f"{_cat1_host_short(h)} {v['real']:,}/{v['charged']:,} "
+            f"({v['gap_pct']:.1f}%)" for h, v in sorted(b["hosts"].items())]
+    gr = b.get("grading") or {}
+    if gr:
+        bits.append(f"grading {gr['spent']:,}/{gr['budget']:,} "
+                    f"({gr['pct']:.1f}%)" if gr.get("budget")
+                    else f"grading {gr['spent']:,}")
+    for k, v in sorted((b.get("keys") or {}).items()):
+        bits.append(f"{k} {v['calls']:,}/{v['cap']:,}" if v.get("cap")
+                    else f"{k} {v['calls']:,}")
+    return "real/charged " + "; ".join(bits)
+
+
 def format_cat1_line(report: dict) -> str:
     parts = cat1_area_lines(report)
+    areas = ["wallet", "dupes", "blocks", "http", "trading"]
+    if isinstance(report.get("budget"), dict):
+        areas.append("budget")
     return (f"CAT-1 TRUTH {report['day']} ({report['window_h']:.0f}h) — "
             + " | ".join(f"{a.upper()} {report[a]['verdict']}: {parts[a]}"
-                         for a in ("wallet", "dupes", "blocks", "http",
-                                   "trading"))
+                         for a in areas)
             + f" | OVERALL {report['overall']}")
 
 

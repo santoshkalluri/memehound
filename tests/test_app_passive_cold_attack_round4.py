@@ -17,7 +17,8 @@ import sqlite3
 import time
 
 from memehound import app as app_mod
-from memehound import gradegovernor, jupiter_meter, supplybook, walletcache
+from memehound import (eventbus, gradegovernor, jupiter_meter, supplybook,
+                       walletcache)
 from memehound.models import Token
 
 
@@ -112,8 +113,13 @@ def _exercise_every_writer(app, cfg):
     gov = gradegovernor.for_cfg(cfg)
     assert gov is not None
     assert gov.allow("roster")
-    gov.spend("roster")
-    gov.spend("roster")
+    # Category 3 part 1: a walk is charged per call SENT, on the response
+    # path — two calls inside a walk, RAM-only for a passive viewer
+    with gov.walk("roster"):
+        for _ in range(2):
+            eventbus.publish_api_response(
+                "POST", "https://mainnet.helius-rpc.com/?api-key=K", 200,
+                {"result": {}})
     cache = walletcache.for_cfg(cfg)
     cache.cursor("W_OLD")
     cache.set_cursor("W_NEW", "S1", now, 0.0)
@@ -150,9 +156,8 @@ def test_passive_app_touches_no_daemon_owned_file(cfg, monkeypatch):
             "passive App wrote a daemon-owned file"
         # the viewer still SEES its own work: RAM book, RAM ration, rows
         assert app.scanner.first_seen_price["MINT_NEW"] == 1.0
-        est = gradegovernor.EST_CALLS["roster"]
-        assert gov.spent_today() == 7 + 2 * est      # disk 7 + two RAM spends
-        assert gov.line_spent("roster") == 7 + 2 * est
+        assert gov.spent_today() == 7 + 2      # disk 7 + two RAM-only calls
+        assert gov.line_spent("roster") == 7 + 2
         assert cache.cursor("W_OLD") is not None      # read through ro
         assert cache.cursor("W_NEW") is None
         rows = open(os.path.join(cfg.data_dir, "decisions-passive.jsonl")

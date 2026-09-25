@@ -7,13 +7,14 @@ tightens the lines shed in strict reverse priority: miner first, always;
 roster re-checks last."""
 import asyncio
 import calendar
+import contextlib
 import json
 import time
 
 import pytest
 
 from memehound import bench, gradegovernor, revalpool, scout
-from memehound.gradegovernor import CUTOFF, EST_CALLS, PRIORITY, GradeGovernor
+from memehound.gradegovernor import CUTOFF, PRIORITY, GradeGovernor
 from memehound.models import WalletEvent
 
 
@@ -44,7 +45,7 @@ def test_priority_and_cutoffs_cover_every_plan_line():
     # the plan's shed order, verbatim: roster > bench > watch > lists >
     # hunt > miner (miner sheds FIRST)
     assert PRIORITY == ("roster", "bench", "watch", "lists", "hunt", "miner")
-    assert set(CUTOFF) == set(PRIORITY) == set(EST_CALLS)
+    assert set(CUTOFF) == set(PRIORITY)
     ordered = [CUTOFF[ln] for ln in PRIORITY]
     assert ordered == sorted(ordered, reverse=True)   # strictly graduated
     assert len(set(ordered)) == len(ordered)
@@ -117,15 +118,15 @@ def test_corrupt_spent_file_reads_as_empty_never_crashes(tmp_path):
 
 
 def test_per_line_spend_is_persisted_for_the_brief(tmp_path):
+    # Category 3 part 1: spend is explicit calls sent, never an estimate
     g = _gov(tmp_path)
-    g.spend("roster", now=NOON)
-    g.spend("miner", now=NOON)
-    g.spend("miner", now=NOON)
+    g.spend("roster", 2, now=NOON)
+    g.spend("miner", 1, now=NOON)
+    g.spend("miner", 1, now=NOON)
     with open(g.spent_path, encoding="utf-8") as fh:
         book = json.load(fh)
-    assert book["lines"] == {"roster": EST_CALLS["roster"],
-                             "miner": 2 * EST_CALLS["miner"]}
-    assert book["total"] == EST_CALLS["roster"] + 2 * EST_CALLS["miner"]
+    assert book["lines"] == {"roster": 2, "miner": 2}
+    assert book["total"] == 4
     s = g.stats(now=NOON)
     assert s["spent"] == book["total"] and s["day_budget"] == 100_000
 
@@ -179,6 +180,11 @@ class _Refuser:
         if line == self.line:
             self.grant -= 1
         self.spent.append(line)
+
+    @contextlib.contextmanager
+    def walk(self, line, rpc=None, now=None):
+        self.spend(line)
+        yield self
 
 
 def _sell(w, mint, sol_in, sol_out, ts):

@@ -452,7 +452,11 @@ def governor_line(cfg, now: float | None = None) -> str | None:
     grader overhaul plan §7 verification — "grading spend visible per
     line"). Reads data/grading-spent.json directly (the brief runs
     out-of-process); no file, a stale day, or an empty book = no line —
-    inert while scout.master_grading_governor ships DISARMED."""
+    inert while scout.master_grading_governor ships DISARMED.
+
+    Category 3 part 1 (2026-09-25): the numbers are calls actually SENT
+    (the governor charges on the response path), shown per line and per
+    key with the ratio to each cap."""
     now = now or time.time()
     try:
         with open(os.path.join(cfg.data_dir, "grading-spent.json"),
@@ -480,8 +484,22 @@ def governor_line(cfg, now: float | None = None) -> str | None:
     order = ("roster", "bench", "watch", "lists", "hunt", "miner")
     parts = [f"{ln} {_n(lines_book.get(ln)):,}" for ln in order
              if _n(lines_book.get(ln))]
-    return (f"**Grading budget**: {total:,}/{budget:,} calls today"
-            + (" · " + " · ".join(parts) if parts else ""))
+    keys_book = d.get("keys") if isinstance(d.get("keys"), dict) else {}
+    keys = []
+    for name in sorted(keys_book):
+        row = keys_book[name] if isinstance(keys_book[name], dict) else {}
+        calls, cap = _n(row.get("calls")), _n(row.get("cap"))
+        keys.append(f"{name} {calls:,}/{cap:,} ({100.0 * calls / cap:.0f}%)"
+                    if cap else f"{name} {calls:,}")
+    pct = 100.0 * total / budget if budget else 0.0
+    # a book without the per-host tally was written by a governor built
+    # before this part: its numbers are the old walk estimates, say so
+    what = ("real calls today" if isinstance(d.get("hosts"), dict)
+            else "calls today (walk estimates, old governor)")
+    return (f"**Grading budget**: {total:,}/{budget:,} {what} "
+            f"({pct:.0f}%)"
+            + (" · " + " · ".join(parts) if parts else "")
+            + (" · keys: " + " · ".join(keys) if keys else ""))
 
 
 def self_audit_line(cfg, now: float | None = None) -> str:

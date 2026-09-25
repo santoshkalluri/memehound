@@ -4,6 +4,7 @@ the permanent grade history BEFORE any call, under its own restart-
 surviving daily ration AND the master governor's lowest-priority line,
 on spare keys only, via="miner" provenance on every record."""
 import asyncio
+import contextlib
 import json
 import time
 
@@ -148,6 +149,11 @@ def test_governor_stops_the_drip_first_and_batch_resumes(env, monkeypatch):
 
         def spend(self, line, n=None, now=None):
             self.grant -= 1
+
+        @contextlib.contextmanager
+        def walk(self, line, rpc=None, now=None):
+            self.spend(line)
+            yield self
 
     gov = _Gov(grant=1)
     monkeypatch.setattr(minerdrip.gradegovernor, "for_cfg", lambda _c: gov)

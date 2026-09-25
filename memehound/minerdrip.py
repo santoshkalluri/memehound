@@ -43,6 +43,8 @@ today's behavior exactly).
 """
 from __future__ import annotations
 
+import contextlib
+
 import json
 import os
 import time
@@ -241,6 +243,7 @@ async def sweep(cfg, store, progress=None, audit=None,
             _alch, "grader_wide_day_call_budget", 0) or 0),
         persist_path=os.path.join(getattr(cfg, "data_dir", "data"),
                                   "alchemy-grader-wide-spent.json"),
+        label="alchemy-grader",
     ) if _url else None
     # B3 merge semantics ride along (miner wallets are fresh, but the flag
     # keeps record() uniform across every grading entry point)
@@ -260,11 +263,12 @@ async def sweep(cfg, store, progress=None, audit=None,
             say("miner drip: spare-key rations dry — the drip waits")
             break
         drip.spend(1, now=time.time())      # persisted BEFORE the verdict
-        if gov is not None:
-            gov.spend("miner")
         depth = scfg.swaps_per_wallet * 2
-        events = await wallet_history(grpc, w, depth, max_tx=depth + 10,
-                                      max_age_s=30 * 86400, cache=cache)
+        # charged per call SENT, as the walk sends it (Category 3 part 1)
+        with (gov.walk("miner", grpc) if gov is not None
+              else contextlib.nullcontext()):
+            events = await wallet_history(grpc, w, depth, max_tx=depth + 10,
+                                          max_age_s=30 * 86400, cache=cache)
         g = scout_mod.grade(events, w)
         ok = scout_mod.passes(g, scfg)
         near = scout_mod.near_miss(g, scfg)
