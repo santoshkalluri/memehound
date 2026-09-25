@@ -550,6 +550,22 @@ def discovery_line(cfg, now: float | None = None) -> str | None:
             f"{_cat1_discovery_line(area)}")
 
 
+def copy_grade_line(cfg, now: float | None = None) -> str | None:
+    """Category 3 part 4a/4b: the copy grade as the roster rows hold it,
+    today's copy-grade moves, the week-after check. No grade yet = no
+    line."""
+    from .pulsecheck import _cat1_copy_grade_area, _cat1_copy_grade_line
+    now = now or time.time()
+    try:
+        area = _cat1_copy_grade_area(cfg.data_dir, now)
+    except Exception:
+        return None
+    if area.get("state") == "off":
+        return None
+    return (f"**Copy grade** ({area.get('verdict', '?')}): "
+            f"{_cat1_copy_grade_line(area)}")
+
+
 def render_brief(cfg, today: str | None = None) -> str:
     today = today or date.today().isoformat()
     data_dir = cfg.data_dir
@@ -573,7 +589,7 @@ def render_brief(cfg, today: str | None = None) -> str:
     _bench = bench_line(cfg)
     if _bench:
         lines += [_bench, ""]
-    for _extra in (roster_line(cfg), discovery_line(cfg)):
+    for _extra in (roster_line(cfg), discovery_line(cfg), copy_grade_line(cfg)):
         if _extra:
             lines += [_extra, ""]
     # no Experiments block and no Cohorts line: the owner switched the

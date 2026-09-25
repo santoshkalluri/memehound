@@ -1911,6 +1911,13 @@ class App:
                              clusters=self.clusters, audit=self.audit,
                              persist=persist)
         self.trader.mint_info = self.rpc.mint_info
+        # part 4a: the gate is armed from the roster's rows at once; the
+        # hourly walk of the ledger (copy_grade_loop) refreshes them
+        try:
+            from . import copygrade as _cg
+            self.trader.copy_grades = _cg.grades_from_roster(self.store.roster)
+        except Exception as exc:
+            self.log(f"⚠ copy grades not seeded from the roster: {exc!r}")
         # 1A breach fix (2026-08-30): the legacy-decimals BACKLOG rides
         # the batched account read (getMultipleAccounts, 100/call — the
         # curve heartbeat's helper) instead of one paced mint_info call
@@ -5843,6 +5850,53 @@ class App:
                 except Exception as e:
                     self.log(f"scout error: {e!r}")
 
+        async def copy_grade_loop():
+            """Category 3 part 4a/4b: every copy_grade_every_min, grade
+            every leader from OUR fills in the ledger (a thread: the walk
+            reads every ledger generation), keep the grade on its roster
+            row, arm the trader's gate, move a failing leader to sensor
+            and a demoted sensor that earned its way back to leader. The
+            first pass runs at start."""
+            from . import copygrade as cg
+            every = float(getattr(self.cfg.copy, "copy_grade_every_min", 60)
+                          or 0) * 60
+            if every <= 0:
+                return
+            first = True
+            while not stop.is_set():
+                if not first:
+                    try:
+                        await asyncio.wait_for(stop.wait(), timeout=every)
+                        return
+                    except asyncio.TimeoutError:
+                        pass
+                first = False
+                try:
+                    rows = await asyncio.to_thread(cg.trade_rows,
+                                                   self.cfg.data_dir)
+                    demoted = [w for w, r in self.store.roster.rows.items()
+                               if r.get("tier") == "sensor" and str(
+                                   r.get("reason") or "").startswith(
+                                   cg.RULE_PREFIX)]
+                    shadow_rows = (await asyncio.to_thread(
+                        cg._read_tail, os.path.join(self.cfg.data_dir,
+                                                    cg.SHADOW_SCORED_FILE))
+                        if demoted else [])
+                    out = cg.run_once(self.cfg, self.store, self.trader,
+                                      self.tracker, self.sensor_wallets,
+                                      say=self.alert, rows=rows,
+                                      shadow_rows=shadow_rows)
+                    self.log(f"📇 copy-grade: {out['graded']} leaders graded, "
+                             f"{out['failing']} failing, "
+                             f"{out['small_sample']} small-sample, "
+                             f"demoted {len(out['demoted'])}, comebacks "
+                             f"{len(out['comebacks'])}, watched "
+                             f"{len(out['watched'])}")
+                    if out["demoted"] or out["comebacks"]:
+                        self._roster_housekeeping()
+                except Exception as e:
+                    self.log(f"copy-grade error: {e!r}")
+
         async def bench_loop():
             """B1 (plan-grader-overhaul item 1): re-test the bench on its
             jittered per-wallet cadence. The sweep spends ONLY reval-pool
@@ -6278,6 +6332,7 @@ class App:
                  asyncio.create_task(scout_loop()),
                  asyncio.create_task(ear_grader_loop()),
                  asyncio.create_task(bench_loop()),
+                 asyncio.create_task(copy_grade_loop()),
                  asyncio.create_task(miner_drip_loop()),
                  asyncio.create_task(tick_loop()),
                  asyncio.create_task(jupiter_priority_loop()),
@@ -7868,6 +7923,14 @@ def build_parser() -> argparse.ArgumentParser:
                         "runs)")
     p.add_argument("--force", action="store_true",
                    help="replace an existing roster.json")
+    p = sub.add_parser(
+        "copy-grade",
+        help="Category 3 part 4a: recompute every leader's copy grade (did "
+             "copying them make US money) from data/ledger.jsonl* and print "
+             "it against the roster row's own grade; always read-only")
+    p.add_argument("--dry-run", action="store_true", default=True,
+                   help="read-only (the only mode: the bot writes its own "
+                        "grades)")
     p = sub.add_parser("pulse", help="mission control: ghost A/B, wave radar, "
                                      "governors, experiments (passive)")
     p.add_argument("--once", action="store_true",
@@ -8056,6 +8119,12 @@ def main(argv=None):
         raise SystemExit(roster_migrate.main(
             config.load(args.config), dry_run=not bool(args.write),
             force=bool(args.force)))
+    if args.cmd == "copy-grade":
+        # Category 3 part 4a: the fresh recompute the plan's first check
+        # reads; nothing under data/ is written
+        from . import copygrade
+        raise SystemExit(copygrade.main(config.load(args.config),
+                                        dry_run=True))
     if args.cmd == "replay-irrecoverable":
         # one-shot repair (2026-09-21, transaction version 1): reads the
         # events db read-only; writes wallet-cursors.json only with the

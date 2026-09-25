@@ -928,6 +928,10 @@ class Trader:
         # for the experiment lanes (proven-wallet lanes are exempt)
         self.fade_losses: dict[str, list[float]] = {}
         self.leader_stats: dict[str, list] = {}   # leader -> [[ts, pnl_usd] x8]
+        # part 4a: the copy grade per leader (copygrade.grade_leader rows),
+        # set by the app from the roster at start and after every walk of
+        # the ledger; the gate refuses a row whose `passed` is False
+        self.copy_grades: dict[str, dict] = {}
         # slow lane: wallets from data/slow-tracked.json (app syncs the set);
         # their buys route to on_slow_event, never the fast copy path
         self.slow_leaders: set[str] = set()
@@ -1106,6 +1110,9 @@ class Trader:
         convergence was 3,814 of 5,360 copied positions and 93% of the
         losses, at 3x stake, and only the hand-written banned_leaders list
         (the owner's manual override, still checked first) covered it."""
+        graded = self._copy_grade_failed(wallet)
+        if graded:
+            return "copy-grade", graded, 0.0
         failed = self._transfer_test_failed(wallet)
         if failed:
             return "transfer-test", failed, 0.0
@@ -1115,11 +1122,37 @@ class Trader:
                     float(getattr(self.cfg.copy, "muted_size_mult", 0.5)))
         return "", "", 1.0
 
+    def _copy_grade_failed(self, wallet: str) -> str:
+        """Part 4a: the report card built from OUR fills (copygrade.py).
+        A row whose `passed` is False refuses the leader in every lane,
+        demoted or not; a small sample (None) or a pass changes nothing."""
+        g = self.copy_grades.get(wallet) if wallet else None
+        if not isinstance(g, dict) or g.get("passed") is not False:
+            return ""
+        return str(g.get("reason") or g.get("why") or "copy grade failed")
+
     def _leader_can_book(self, wallet: str) -> bool:
         """A booking name a lane may pick when several roster wallets are
-        in the window: not banned, not past the transfer test."""
+        in the window: not banned, not past the copy grade or the
+        transfer test."""
         return (not self._leader_banned(wallet)
+                and not self._copy_grade_failed(wallet)
                 and not self._transfer_test_failed(wallet))
+
+    async def _mark_copy_grade_shadow(self, ev) -> None:
+        """A demoted leader is a sensor now: its buys never reach the gate,
+        so the copy path leaves the shadow mark here that its way back is
+        measured on (copygrade.shadow_marks reads f.leader)."""
+        if self.resolve_token is None or ev.side != "BUY":
+            return
+        try:
+            tok = await self.resolve_token(ev.mint)
+        except Exception:
+            return
+        if tok is None:
+            return
+        self.shadow.mark("copy-muted", tok,
+                         extra={"leader": ev.wallet, "gate": "copy-grade"})
 
     def _quarantine_state(self, path: str, detail: str,
                           status: TraderStateStatus,
@@ -2924,7 +2957,8 @@ class Trader:
             # copy gate applies here exactly as on the live copy path
             gate, detail, gate_mult = self._leader_copy_gate(rec["wallet"])
             if gate and gate_mult <= 0:
-                self.shadow.mark("copy-muted", tok)
+                self.shadow.mark("copy-muted", tok,
+                                 extra={"leader": rec["wallet"], "gate": gate})
                 self.audit.write(
                     "strategy", "second-look", mint=mint,
                     decision="shadow-only", reason=gate,
@@ -3201,6 +3235,11 @@ class Trader:
         # (a future add / hold-longer trigger).
         if ev.side == "BUY":
             self._note_extra_buyer(ev)
+
+        if not copy_allowed and ev.side == "BUY" and self._copy_grade_failed(
+                ev.wallet):
+            # 4b: a sensor the copy grade demoted — comeback evidence
+            await self._mark_copy_grade_shadow(ev)
 
         if not copy_allowed and not sensor_quorum:
             self.audit.write("copy", "skip", wallet=ev.wallet, mint=ev.mint,
@@ -3609,16 +3648,19 @@ class Trader:
         # 09-25 this ran only `if not convergence:` — the hole the banned
         # list above was patching by hand.
         gate, detail, gate_mult = self._leader_copy_gate(leader_wallet)
-        if gate == "transfer-test":
+        if gate in ("transfer-test", "copy-grade"):
             # hard stop — measured on our own money, so no override
-            # (pile-in included) and no reduced-size compromise
-            self.shadow.mark("copy-muted", tok)  # comeback evidence
-            self.log(f"🚫 transfer test: {leader_wallet[:6]}… "
+            # (pile-in included) and no reduced-size compromise. The
+            # copy grade (4a) is the durable report card; the transfer
+            # test is its 7-day tripwire.
+            self.shadow.mark("copy-muted", tok,          # comeback evidence
+                             extra={"leader": leader_wallet, "gate": gate})
+            self.log(f"🚫 {gate.replace('-', ' ')}: {leader_wallet[:6]}… "
                      f"({detail}) — not copying"
                      f"{' (convergence)' if convergence else ''}")
             self.audit.write("copy", "skip", wallet=leader_wallet,
                              mint=ev.mint, decision="shadow-only",
-                             reason="transfer-test",
+                             reason=gate,
                              evidence={"detail": detail,
                                        "convergence": convergence,
                                        "trigger": ev.wallet,
@@ -3823,7 +3865,8 @@ class Trader:
         # refuses per muted_size_mult)
         gate, gate_detail, gate_mult = self._leader_copy_gate(ev.wallet)
         if gate and gate_mult <= 0:
-            self.shadow.mark("copy-muted", tok)
+            self.shadow.mark("copy-muted", tok,
+                             extra={"leader": ev.wallet, "gate": gate})
             self.audit.write("strategy", "slow-copy", mint=ev.mint,
                              decision="shadow-only", reason=gate,
                              evidence={"detail": gate_detail,

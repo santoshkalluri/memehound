@@ -225,6 +225,15 @@ class Roster:
                              "numbers": dict(numbers or {})}
         self._dirty = True
 
+    def note_copy_grade(self, wallet: str, grade: dict | None) -> None:
+        """Part 4a: the latest copy grade (did copying them make US money)
+        on the row — copygrade.grade_leader's dict, kept whole."""
+        row = self.rows.get(wallet)
+        if row is None:
+            return
+        row["last_copy_grade"] = dict(grade) if isinstance(grade, dict) else None
+        self._dirty = True
+
     def note_event(self, wallet: str, ts: float | None) -> None:
         row = self.rows.get(wallet)
         if row is None:

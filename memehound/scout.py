@@ -633,6 +633,41 @@ class Store:
               else "retired")
         self.roster.move(wallet, to, rule, by="store")
 
+    def demote_leader_to_sensor(self, wallet: str, rule: str, *,
+                                now: float | None = None) -> bool:
+        """Part 4b: a leader whose copy grade fails keeps its seat as a
+        SENSOR — still tracked, still counted in quorums, never booking an
+        entry in its name — so its shadow marks keep scoring the way
+        back. The tracked row moves whole; the roster names the rule.
+        False when the wallet leads nothing."""
+        row = self.wallets.pop(wallet, None)
+        if row is None:
+            return False
+        label = str(row.get("label") or "")
+        if not label.startswith("watch:"):
+            label = "watch:" + label
+        now = time.time() if now is None else float(now)
+        self.sensors[wallet] = {**row, "at": now, "label": label}
+        self.roster.move(wallet, "sensor", rule, by="store", now=now)
+        return True
+
+    def promote_sensor_to_leader(self, wallet: str, rule: str, *,
+                                 max_wallets: int, now: float | None = None) -> bool:
+        """The way back (part 4b): a sensor the copy grade demoted returns
+        to leader with the rule named. Refused when the roster is full
+        (the cap is `add`'s rule; a comeback never evicts a seat)."""
+        row = self.sensors.get(wallet)
+        if row is None or len(self.wallets) >= int(max_wallets):
+            return False
+        self.sensors.pop(wallet, None)
+        label = str(row.get("label") or "")
+        if label.startswith("watch:"):
+            label = label[len("watch:"):]
+        self.wallets[wallet] = {**{k: v for k, v in row.items() if k != "at"},
+                                "label": label}
+        self.roster.move(wallet, "leader", rule, by="store", now=now)
+        return True
+
     def graded_recently(self, wallet: str, ttl_h: float) -> bool:
         row = self.graded.get(wallet)
         if not row:

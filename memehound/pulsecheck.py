@@ -1767,6 +1767,17 @@ def _trading_dead(data_dir: str, now: float, state: dict, *,
 #                  > 0), or ended more than once (missing < 0)
 #            EVIDENCE-MISSING the tally unreadable
 #            CLEAN otherwise, and when no proposal was made today
+#   copy_grade (Category 3 part 4a/4b, 2026-09-25) the copy grade on the
+#                  roster rows: leaders graded / passing / failing /
+#                  small-sample, moves today by copy-grade rule (demoted,
+#                  comebacks), demoted total; the week-after check: p60
+#                  result of demoted leaders' shadow marks since their
+#                  demotion vs kept leaders' live closes in the last 7 d
+#            WATCH a failing grade still in the leader tier; or, with 10+
+#                  on both sides, demoted leaders' shadow beating kept
+#                  leaders' live closes (the grade would be wrong)
+#            EVIDENCE-MISSING roster.json unreadable
+#            CLEAN otherwise, and before the first grade (state off)
 #   overall  the worst area (LEAK > WATCH > CLEAN)
 # ---------------------------------------------------------------------------
 
@@ -2405,6 +2416,138 @@ def _cat1_roster_area(data_dir: str, now: float) -> dict:
     return out
 
 
+CAT1_COPY_GRADE_RULE = "copy-grade:"
+CAT1_COPY_GRADE_COMEBACK = "copy-grade:comeback"
+CAT1_COPY_GRADE_LIVE_D = 7.0          # kept leaders' live closes, trailing
+CAT1_COPY_GRADE_MIN_N = 10            # both sides need this many to judge
+
+
+def _cat1_copy_grade_area(data_dir: str, now: float) -> dict:
+    """Category 3 part 4a/4b: the copy grade as the roster rows hold it,
+    today's copy-grade moves, and the week-after check — demoted leaders'
+    shadow marks (p60 result since the demotion) against kept leaders'
+    live closes (last 7 d). Kept must beat demoted, or the grade is
+    wrong. Read-only."""
+    from . import copygrade as cg
+    day = time.strftime("%Y-%m-%d", time.gmtime(now))
+    day_start = float(calendar.timegm(time.strptime(day, "%Y-%m-%d")))
+    out: dict = {"src": (f"{CAT1_ROSTER_FILE} rows and moves; ledger.jsonl "
+                         f"tail; {cg.SHADOW_SCORED_FILE} tail"),
+                 "day_utc": day, "state": "on", "graded": 0, "passing": 0,
+                 "failing": 0, "small_sample": 0, "demoted_today": 0,
+                 "comebacks_today": 0, "demoted_total": 0, "rules_today": {},
+                 "failing_wallets": [], "demoted_wallets": [],
+                 "week_after": {"demoted": {"marks": 0, "pct_per_mark": None,
+                                            "usd_per_close_eq": None},
+                                "kept": {"closes": 0, "pct_per_close": None,
+                                         "usd_per_close": None},
+                                "kept_beats_demoted": None},
+                 "reason": None, "evidence": {"ok": True, "reason": None}}
+    doc, status = _read_json_status(os.path.join(data_dir, CAT1_ROSTER_FILE))
+    if doc is None and status == "missing":
+        out.update(state="off", verdict="CLEAN",
+                   reason=f"{CAT1_ROSTER_FILE} missing: no copy grade yet")
+        return out
+    if doc is None or not isinstance(doc.get("wallets"), dict):
+        out.update(verdict="EVIDENCE-MISSING",
+                   reason=f"{CAT1_ROSTER_FILE} unreadable",
+                   evidence={"ok": False,
+                             "reason": f"{CAT1_ROSTER_FILE} unreadable"})
+        return out
+    rows = {str(w): r for w, r in doc["wallets"].items() if isinstance(r, dict)}
+    if not any(isinstance(r.get("last_copy_grade"), dict) for r in rows.values()):
+        out.update(state="off", verdict="CLEAN",
+                   reason="no copy grade on any roster row yet (the bot "
+                          "grades on its first hourly walk of the ledger)")
+        return out
+    demoted: dict[str, float] = {}
+    kept: set[str] = set()
+    for w, r in rows.items():
+        tier = r.get("tier")
+        g = r.get("last_copy_grade")
+        if tier == "leader":
+            kept.add(w)
+            if isinstance(g, dict):
+                out["graded"] += 1
+                if g.get("passed") is True:
+                    out["passing"] += 1
+                elif g.get("passed") is False:
+                    out["failing"] += 1
+                    out["failing_wallets"].append(w)
+                else:
+                    out["small_sample"] += 1
+        reason = str(r.get("reason") or "")
+        if (tier == "sensor" and reason.startswith(CAT1_COPY_GRADE_RULE)
+                and reason != CAT1_COPY_GRADE_COMEBACK):
+            demoted[w] = float(r.get("since") or 0.0)
+            out["demoted_wallets"].append(w)
+        for m in r.get("moves") or ():
+            if not isinstance(m, dict) or float(m.get("ts") or 0) < day_start:
+                continue
+            rule = str(m.get("rule") or "")
+            if not rule.startswith(CAT1_COPY_GRADE_RULE):
+                continue
+            out["rules_today"][rule] = out["rules_today"].get(rule, 0) + 1
+            if rule == CAT1_COPY_GRADE_COMEBACK:
+                out["comebacks_today"] += 1
+            elif m.get("to") == "sensor":
+                out["demoted_today"] += 1
+    out["demoted_total"] = len(demoted)
+    out["failing_wallets"] = sorted(out["failing_wallets"])[:20]
+    out["demoted_wallets"] = sorted(out["demoted_wallets"])[:20]
+    # the week-after check
+    wk = out["week_after"]
+    ledger = _read_jsonl_tail(os.path.join(data_dir, "ledger.jsonl"))
+    positions = cg.retired_positions(
+        sorted((r for r in ledger if r.get("kind") in ("open", "close")),
+               key=lambda r: float(r.get("t") or 0.0)))
+    live_since = now - CAT1_COPY_GRADE_LIVE_D * 86400.0
+    live = [p for p in positions if p["leader"] in kept
+            and float(p.get("t_close") or 0.0) >= live_since]
+    if live:
+        pcts = [p["realized_usd"] / p["usd_in"] * 100.0 for p in live
+                if p["usd_in"] > 0]
+        wk["kept"] = {"closes": len(live),
+                      "pct_per_close": (round(sum(pcts) / len(pcts), 2)
+                                        if pcts else None),
+                      "usd_per_close": round(sum(p["realized_usd"]
+                                                 for p in live) / len(live), 2)}
+    if demoted:
+        marks = cg.shadow_marks(data_dir, demoted)
+        allm = [x for xs in marks.values() for x in xs]
+        stakes = [p["usd_in"] for p in positions if p["leader"] in demoted
+                  and p["usd_in"] > 0]
+        stake = sum(stakes) / len(stakes) if stakes else None
+        pct = round(sum(allm) / len(allm), 2) if allm else None
+        wk["demoted"] = {"marks": len(allm), "pct_per_mark": pct,
+                         "usd_per_close_eq": (round(stake * pct / 100.0, 2)
+                                              if stake is not None
+                                              and pct is not None else None),
+                         "per_wallet": {w[:6]: len(xs)
+                                        for w, xs in marks.items()}}
+    if (wk["kept"]["closes"] >= CAT1_COPY_GRADE_MIN_N
+            and wk["demoted"]["marks"] >= CAT1_COPY_GRADE_MIN_N
+            and wk["kept"]["pct_per_close"] is not None
+            and wk["demoted"]["pct_per_mark"] is not None):
+        wk["kept_beats_demoted"] = (wk["kept"]["pct_per_close"]
+                                    > wk["demoted"]["pct_per_mark"])
+    if out["failing"]:
+        out.update(verdict="WATCH",
+                   reason=f"{out['failing']} failing copy grade(s) still in "
+                          f"the leader tier (demotion off or not yet run; "
+                          f"the gate refuses them anyway)")
+    elif wk["kept_beats_demoted"] is False:
+        out.update(verdict="WATCH",
+                   reason=f"demoted leaders' shadow "
+                          f"({wk['demoted']['pct_per_mark']:+.1f}%/mark) beats "
+                          f"kept leaders' live closes "
+                          f"({wk['kept']['pct_per_close']:+.1f}%/close): the "
+                          f"grade may be wrong")
+    else:
+        out["verdict"] = "CLEAN"
+    return out
+
+
 def _cat1_discovery_area(data_dir: str, now: float) -> dict:
     """Category 3 part 2: per source today, proposals in = graded +
     benched + refused + dropped; a difference is a leak with the source
@@ -2508,11 +2651,12 @@ def cat1_truth(data_dir: str, *, now: float | None = None,
         "budget": _cat1_budget_area(data_dir, now),
         "roster": _cat1_roster_area(data_dir, now),
         "discovery": _cat1_discovery_area(data_dir, now),
+        "copy_grade": _cat1_copy_grade_area(data_dir, now),
     }
     report["overall"] = max(
         (report[a]["verdict"] for a in ("wallet", "dupes", "blocks", "http",
                                         "trading", "budget", "roster",
-                                        "discovery")),
+                                        "discovery", "copy_grade")),
         key=lambda v: CAT1_RANK.get(v, 2))
     return report
 
@@ -2577,7 +2721,8 @@ def cat1_area_lines(report: dict) -> dict:
            "http": http, "trading": trading,
            "budget": _cat1_budget_line(report.get("budget")),
            "roster": _cat1_roster_line(report.get("roster")),
-           "discovery": _cat1_discovery_line(report.get("discovery"))}
+           "discovery": _cat1_discovery_line(report.get("discovery")),
+           "copy_grade": _cat1_copy_grade_line(report.get("copy_grade"))}
     # 1E: an area whose rows could not be read leads with WHY (which
     # source failed, hours covered) — the counts after it are what the
     # readable remainder held, not the day
@@ -2632,6 +2777,46 @@ def _cat1_roster_line(b) -> str:
     return line
 
 
+def _cat1_copy_grade_line(b) -> str:
+    """graded (pass / fail / small-sample); today's copy-grade moves;
+    demoted total; the week-after: demoted shadow vs kept live."""
+    if not isinstance(b, dict):
+        return "n/a"
+    if b.get("state") == "off":
+        return str(b.get("reason") or "n/a")
+    rules = b.get("rules_today") or {}
+    moves = ", ".join(f"{r} {n}" for r, n in sorted(rules.items(),
+                                                   key=lambda kv: -kv[1]))
+    line = (f"graded {b.get('graded', 0)} (pass {b.get('passing', 0)}, "
+            f"fail {b.get('failing', 0)}, small-sample "
+            f"{b.get('small_sample', 0)}); demoted today "
+            f"{b.get('demoted_today', 0)}, comebacks {b.get('comebacks_today', 0)}"
+            + (f" ({moves})" if moves else "")
+            + f"; demoted total {b.get('demoted_total', 0)}")
+    if b.get("failing_wallets"):
+        line += " failing (" + " ".join(w[:6] + "…" for w in
+                                         b["failing_wallets"][:5]) + ")"
+    wk = b.get("week_after") or {}
+    dm, kp = wk.get("demoted") or {}, wk.get("kept") or {}
+
+    def _pct(v):
+        return "n/a" if v is None else f"{v:+.1f}%"
+
+    def _usd(v):
+        return "n/a" if v is None else f"{v:+.2f} USD"
+
+    line += (f"; week-after: demoted shadow {dm.get('marks', 0)} marks "
+             f"{_pct(dm.get('pct_per_mark'))}/mark "
+             f"({_usd(dm.get('usd_per_close_eq'))}/close-eq) vs kept live "
+             f"{kp.get('closes', 0)} closes {_pct(kp.get('pct_per_close'))}/close "
+             f"({_usd(kp.get('usd_per_close'))}/close)")
+    kb = wk.get("kept_beats_demoted")
+    line += (" — kept beats demoted" if kb is True
+             else " — DEMOTED BEATS KEPT" if kb is False
+             else f" — under {CAT1_COPY_GRADE_MIN_N} on a side, no verdict")
+    return line
+
+
 def _cat1_discovery_line(b) -> str:
     if not isinstance(b, dict):
         return "n/a"
@@ -2647,7 +2832,7 @@ def _cat1_discovery_line(b) -> str:
 def format_cat1_line(report: dict) -> str:
     parts = cat1_area_lines(report)
     areas = ["wallet", "dupes", "blocks", "http", "trading"]
-    for extra in ("budget", "roster", "discovery"):
+    for extra in ("budget", "roster", "discovery", "copy_grade"):
         if isinstance(report.get(extra), dict):
             areas.append(extra)
     return (f"CAT-1 TRUTH {report['day']} ({report['window_h']:.0f}h) — "

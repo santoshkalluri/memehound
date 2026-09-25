@@ -586,6 +586,30 @@ DEFAULTS = {
                                     # graded IDENTICAL to copy-taken (hit 0.40 vs
                                     # 0.42, median -3.2% vs -3.7%, n=129) — the
                                     # mute filtered nothing. 0.0 restores the skip.
+        # copy grade (Category 3 part 4a/4b, 2026-09-25): did copying this
+        # leader make US money? Built from our own fills in the ledger over
+        # copy_grade_window_d days; fewer than copy_grade_min_closes copies
+        # = small sample, the scout grade rules. Fails at or below
+        # copy_grade_fail_pct mean %/close (the 30-day median of graded
+        # leaders, the midpoint of the plan's thirds -1 / -11), or
+        # copy_grade_fail_pct_fast for a leader whose own median hold is
+        # under copy_grade_fast_hold_min (we are too slow to follow
+        # flippers: under 5 min lost 6-13% per copy, over about broke
+        # even). A loss under copy_grade_min_loss_usd (the transfer test's
+        # bar) never fails the grade. copy_grade_demote moves a failing
+        # LEADER to sensor (reason copy-grade:<why>); it comes back after
+        # copy_grade_comeback_marks scored shadow marks that would have
+        # passed the same bar. The gate refuses a failing leader in every
+        # lane whether or not it was demoted. See memehound/copygrade.py.
+        "copy_grade_window_d": 30.0,
+        "copy_grade_min_closes": 10,
+        "copy_grade_fail_pct": -5.0,
+        "copy_grade_fail_pct_fast": -2.0,
+        "copy_grade_fast_hold_min": 5.0,
+        "copy_grade_min_loss_usd": 10.0,
+        "copy_grade_every_min": 60,
+        "copy_grade_demote": True,
+        "copy_grade_comeback_marks": 10,
         "whale_fomo_paper": True,   # PAPER lane: big independent money, no smart
                                     # wallets — whale flow was measured everywhere
                                     # but no entry rule used it (phase alone: 0.40)
