@@ -215,7 +215,7 @@ def _embed_cat1_truth(report: dict) -> dict:
     day = str(report.get("day") or "?")
     overall = str(report.get("overall") or "?")
     areas = ("wallet", "dupes", "blocks", "http", "trading", "budget",
-             "roster", "discovery", "copy_grade")
+             "roster", "discovery", "copy_grade", "fomo_taps")
     try:
         parts = cat1_area_lines(report)
     except Exception:                       # a report shape this code

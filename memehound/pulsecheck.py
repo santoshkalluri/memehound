@@ -1778,6 +1778,14 @@ def _trading_dead(data_dir: str, now: float, state: dict, *,
 #                  leaders' live closes (the grade would be wrong)
 #            EVIDENCE-MISSING roster.json unreadable
 #            CLEAN otherwise, and before the first grade (state off)
+#   fomo_taps (Category 3 part 6, 2026-09-25; read from
+#                  fomo-taps-stats.json, the taps' own day book)
+#            LEAK  a decision taken on a Fomo price alone (fomo_only_opens
+#                  > 0), or an exit whose firing mark came from Fomo while
+#                  the mark tap was in shadow (shadow may never fire)
+#            WATCH the band rejected more Fomo marks than it let win, or
+#                  the day book is older than an hour while positions exist
+#            CLEAN otherwise; off (CLEAN) while the file does not exist
 #   overall  the worst area (LEAK > WATCH > CLEAN)
 # ---------------------------------------------------------------------------
 
@@ -2652,13 +2660,114 @@ def cat1_truth(data_dir: str, *, now: float | None = None,
         "roster": _cat1_roster_area(data_dir, now),
         "discovery": _cat1_discovery_area(data_dir, now),
         "copy_grade": _cat1_copy_grade_area(data_dir, now),
+        "fomo_taps": _cat1_fomo_taps_area(data_dir, now),
     }
     report["overall"] = max(
         (report[a]["verdict"] for a in ("wallet", "dupes", "blocks", "http",
                                         "trading", "budget", "roster",
-                                        "discovery", "copy_grade")),
+                                        "discovery", "copy_grade",
+                                        "fomo_taps")),
         key=lambda v: CAT1_RANK.get(v, 2))
     return report
+
+
+CAT1_FOMO_TAPS_STALE_S = 3600.0
+
+
+def _cat1_fomo_taps_area(data_dir: str, now: float) -> dict:
+    """Category 3 part 6: the two Fomo taps, from the taps' own day book
+    (fomo-taps-stats.json). Per mode: mark age p50 on Fomo-slot coins
+    (the mark that fired vs the freshest), Fomo wins and band
+    rejections, exits by the source of the firing mark, nomination rows
+    and lead-time p50 per feed, and decisions on a Fomo price alone
+    (must be zero). Read-only."""
+    from . import fomo_taps as FT
+    day = time.strftime("%Y-%m-%d", time.gmtime(now))
+    out: dict = {"src": f"{FT.STATS_FILE} (UTC day {day})", "day_utc": day,
+                 "state": "on", "modes": {}, "mark_age_p50": {},
+                 "mark_samples": {}, "fomo_won": {}, "fomo_rejected": {},
+                 "rejected_reasons": {}, "exits": {}, "nominations": {},
+                 "nomination_lead_p50_s": {}, "fomo_only_opens": 0,
+                 "fomo_only_open_refused": 0, "written_age_s": None,
+                 "reason": None, "evidence": {"ok": True, "reason": None}}
+    path = os.path.join(data_dir, FT.STATS_FILE)
+    doc, status = _read_json_status(path)
+    if doc is None and status == "missing":
+        out.update(state="off", verdict="CLEAN",
+                   reason=f"{FT.STATS_FILE} missing: the taps have not "
+                          "written a day book yet")
+        return out
+    if doc is None or not isinstance(doc.get("days"), dict):
+        out.update(verdict="EVIDENCE-MISSING",
+                   reason=f"{FT.STATS_FILE} unreadable",
+                   evidence={"ok": False,
+                             "reason": f"{FT.STATS_FILE} unreadable"})
+        return out
+    written = _num(doc.get("written_at"))
+    out["written_age_s"] = (round(max(0.0, now - written), 1)
+                            if written is not None else None)
+    out["modes"] = {k: v for k, v in (doc.get("modes") or {}).items()
+                    if v in ("shadow", "live")}
+    today = doc["days"].get(day)
+    if not isinstance(today, dict):
+        out.update(verdict="CLEAN", reason="no tap activity today")
+        return out
+    for mode, b in (today.get("marks") or {}).items():
+        if not isinstance(b, dict):
+            continue
+        out["mark_age_p50"][mode] = {
+            "fired": FT.p50(b.get("fired_age")),
+            "freshest": FT.p50(b.get("freshest_age"))}
+        out["mark_samples"][mode] = {
+            "cycles": int(b.get("cycles") or 0),
+            "slot_coins": int(b.get("slot_coins") or 0),
+            "n": int(b.get("fired_age_n") or 0)}
+        out["fomo_won"][mode] = int(b.get("fomo_won") or 0)
+        out["fomo_rejected"][mode] = int(b.get("fomo_rejected") or 0)
+        out["rejected_reasons"][mode] = dict(b.get("rejected_reasons") or {})
+    out["exits"] = {m: {str(s): int(n) for s, n in (v or {}).items()}
+                    for m, v in (today.get("exits") or {}).items()
+                    if isinstance(v, dict)}
+    for mode, b in (today.get("nominations") or {}).items():
+        if not isinstance(b, dict):
+            continue
+        out["nominations"][mode] = {
+            "rows": int(b.get("rows") or 0),
+            "admitted": int(b.get("admitted") or 0),
+            "rejected": int(b.get("rejected") or 0),
+            "by_feed": dict(b.get("by_feed") or {})}
+        out["nomination_lead_p50_s"][mode] = FT.p50(b.get("lead"))
+    out["fomo_only_opens"] = int(today.get("fomo_only_opens") or 0)
+    out["fomo_only_open_refused"] = int(
+        today.get("fomo_only_open_refused") or 0)
+    shadow_fomo_exits = int((out["exits"].get("shadow") or {}).get("fomo", 0))
+    reasons = []
+    verdict = "CLEAN"
+    if out["fomo_only_opens"] > 0:
+        verdict = "LEAK"
+        reasons.append(f"{out['fomo_only_opens']} decision(s) on a Fomo "
+                       "price alone")
+    if shadow_fomo_exits > 0:
+        verdict = "LEAK"
+        reasons.append(f"{shadow_fomo_exits} exit(s) fired from a Fomo "
+                       "mark under shadow")
+    if verdict == "CLEAN":
+        for mode in out["fomo_rejected"]:
+            if out["fomo_rejected"][mode] > out["fomo_won"].get(mode, 0) > 0 \
+                    or (out["fomo_rejected"][mode] > 0
+                        and out["fomo_won"].get(mode, 0) == 0):
+                verdict = "WATCH"
+                reasons.append(f"{mode}: band rejected "
+                               f"{out['fomo_rejected'][mode]} vs won "
+                               f"{out['fomo_won'].get(mode, 0)}")
+        if out["written_age_s"] is not None \
+                and out["written_age_s"] > CAT1_FOMO_TAPS_STALE_S \
+                and any(v.get("cycles") for v in out["mark_samples"].values()):
+            verdict = "WATCH"
+            reasons.append(f"day book {out['written_age_s'] / 3600:.1f}h old")
+    out["verdict"] = verdict
+    out["reason"] = "; ".join(reasons) or None
+    return out
 
 
 def _fmt_n(v) -> str:
@@ -2722,7 +2831,8 @@ def cat1_area_lines(report: dict) -> dict:
            "budget": _cat1_budget_line(report.get("budget")),
            "roster": _cat1_roster_line(report.get("roster")),
            "discovery": _cat1_discovery_line(report.get("discovery")),
-           "copy_grade": _cat1_copy_grade_line(report.get("copy_grade"))}
+           "copy_grade": _cat1_copy_grade_line(report.get("copy_grade")),
+           "fomo_taps": _cat1_fomo_taps_line(report.get("fomo_taps"))}
     # 1E: an area whose rows could not be read leads with WHY (which
     # source failed, hours covered) — the counts after it are what the
     # readable remainder held, not the day
@@ -2815,6 +2925,61 @@ def _cat1_copy_grade_line(b) -> str:
              else " — DEMOTED BEATS KEPT" if kb is False
              else f" — under {CAT1_COPY_GRADE_MIN_N} on a side, no verdict")
     return line
+
+
+def _cat1_fomo_taps_line(b) -> str:
+    """per mode: mark age p50 fired/freshest on Fomo-slot coins, fomo
+    won/rejected; exits by firing source; nominations and lead p50 per
+    mode; fomo-only opens."""
+    if not isinstance(b, dict):
+        return "n/a"
+    if b.get("state") == "off":
+        return str(b.get("reason") or "n/a")
+
+    def _s(v):
+        return "n/a" if v is None else f"{v:.2f}s"
+
+    bits = []
+    modes = b.get("modes") or {}
+    for mode, ages in sorted((b.get("mark_age_p50") or {}).items()):
+        n = (b.get("mark_samples") or {}).get(mode) or {}
+        bits.append(
+            f"marks {mode}: slot coins p50 age fired {_s(ages.get('fired'))}"
+            f" / freshest {_s(ages.get('freshest'))} ({n.get('n', 0)} samples,"
+            f" {n.get('cycles', 0)} cycles); fomo won "
+            f"{(b.get('fomo_won') or {}).get(mode, 0)} rejected "
+            f"{(b.get('fomo_rejected') or {}).get(mode, 0)}")
+    if not bits:
+        bits.append(f"marks {modes.get('marks') or 'shadow'}: no held coin "
+                    "marked today")
+    exits = b.get("exits") or {}
+    if exits:
+        bits.append("exits by firing mark " + "; ".join(
+            f"{mode} " + ", ".join(f"{s} {n}" for s, n in sorted(v.items()))
+            for mode, v in sorted(exits.items())))
+    else:
+        bits.append("exits by firing mark: none")
+    noms = b.get("nominations") or {}
+    for mode, v in sorted(noms.items()):
+        lead = (b.get("nomination_lead_p50_s") or {}).get(mode)
+        feeds = ", ".join(f"{f} {n}" for f, n in sorted(
+            (v.get("by_feed") or {}).items(), key=lambda kv: -kv[1])[:6])
+        line = (f"nominations {mode}: {v.get('rows', 0)} rows, lead p50 "
+                f"{_s(lead)}")
+        if mode == "live":
+            line += (f" (admitted {v.get('admitted', 0)}, rejected "
+                     f"{v.get('rejected', 0)})")
+        if feeds:
+            line += f" [{feeds}]"
+        bits.append(line)
+    if not noms:
+        bits.append(f"nominations {modes.get('nominations') or 'shadow'}: "
+                    "no live-feed arrival today")
+    bits.append(f"fomo-only opens {b.get('fomo_only_opens', 0)} (refused "
+                f"{b.get('fomo_only_open_refused', 0)})")
+    if b.get("reason"):
+        bits.append(str(b["reason"]))
+    return "; ".join(bits)
 
 
 def _cat1_discovery_line(b) -> str:

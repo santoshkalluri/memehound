@@ -1267,6 +1267,35 @@ DEFAULTS = {
                                 # refreshed is not refreshed again inside
                                 # this window
     },
+    # ---- Category 3 part 6 (2026-09-25): the two Fomo taps. Both default
+    # SHADOW (the new path writes what it would have done beside the old
+    # path); the owner flips each to "live" in config.yaml after the
+    # shadow rows and the CAT-1 `fomo-taps` area have shown their numbers.
+    "fomo_taps": {
+        "marks": "shadow",          # shadow | live — a held position's mark
+                                # is the freshest valid one among the
+                                # Jupiter 1 Hz quote, the Fomo second-bar
+                                # (coin on a Fomo slot) and the Dex/Gecko
+                                # record price. shadow: `mark/shadow` rows,
+                                # exits still fire on the Jupiter mark.
+                                # live: the exit ladder runs on the
+                                # freshest mark; the close row names it.
+        "nominations": "shadow",    # shadow | live — between the 30 s passes
+                                # the radar's inbox takes coins from the
+                                # record's live feeds (Fomo lists, GMGN KOL
+                                # rows, ear mentions) as they arrive.
+                                # shadow: `nomination/shadow` rows with the
+                                # lead time over the scan. live: admitted
+                                # with the durable claim (requires
+                                # discovery.inbox_enabled); the examination
+                                # keeps every gate.
+        "band_pct": 25.0,           # sanity band: Fomo may win the mark only
+                                # within this percent of the last Jupiter
+                                # (or record) anchor; outside it the mark
+                                # is `mark/fomo-rejected`
+        "fomo_max_age_s": 30.0,     # a Fomo bar older than this never
+                                # competes for a mark (Jupiter is 1 Hz)
+    },
     "fees": {
         "priority_estimate": False, # record Helius getPriorityFeeEstimate
                                     # (recommended) on each paper fill —
@@ -1638,6 +1667,20 @@ def load(path: str = "config.yaml") -> Section:
         size = category2_cfg["monitor_history_max_bytes"]
         if type(size) is not int or not 8192 <= size <= 1_000_000_000:
             raise ValueError("category2.monitor_history_max_bytes must be 8192..1000000000")
+    # Category 3 part 6: the two Fomo taps arm by name, shadow or live,
+    # nothing else; live nominations need the inbox they nominate into
+    taps_cfg = cfg["fomo_taps"]
+    for knob in ("marks", "nominations"):
+        if taps_cfg.get(knob) not in ("shadow", "live"):
+            raise ValueError(f"fomo_taps.{knob} must be 'shadow' or 'live'")
+    if taps_cfg["nominations"] == "live" and not discovery_cfg["inbox_enabled"]:
+        raise ValueError("fomo_taps.nominations live requires "
+                         "discovery.inbox_enabled")
+    for key, upper in (("band_pct", 100.0), ("fomo_max_age_s", 3600.0)):
+        value = taps_cfg.get(key)
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not 0 < value <= upper):
+            raise ValueError(f"fomo_taps.{key} must be in (0, {upper:g}]")
     # env overrides
     if os.environ.get("MEMEHOUND_RPC_URL"):
         cfg["rpc_url"] = os.environ["MEMEHOUND_RPC_URL"]

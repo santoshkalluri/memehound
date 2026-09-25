@@ -894,6 +894,11 @@ class Trader:
         # restart mid-watch just forfeits that one re-entry)
         self.second_look: dict[str, dict] = {}    # mint -> {leader_px, t, wallet}
         self.last_price_at: dict[str, float] = {}            # mint -> ts (reaper)
+        # Category 3 part 6a: the provenance of the mark a tick is running
+        # the exit ladder on (set by tick(), cleared after) — the close row
+        # and the trade/exit-mark audit row name the source that fired
+        self._mark_fired: dict[str, dict] = {}
+        self.taps_stats = None                               # app wires (part 6)
         self.last_route_check: dict[str, float] = {}         # mint -> ts (route stop)
         self.route_strikes: dict[str, int] = {}              # mint -> consecutive thin quotes
         # mint -> (realizable $/token, ts): the route-stop check's own-size
@@ -4357,6 +4362,25 @@ class Trader:
                            f"⛔ live entry blocked {tok.symbol}: state "
                            "integrity has not been verified")
             return DT.refuse(self, tok.mint, "live-integrity-unverified")
+        # Category 3 part 6 pin: a price that is evidence alone decides
+        # nothing. A coin with no record price (no Dex/Gecko print, hence
+        # no Jupiter check either) that carries only an evidence-only
+        # price never opens. The trader reads no evidence field itself.
+        from .fomo_taps import evidence_only_price
+        evidence_px = evidence_only_price(tok)
+        if evidence_px is not None:
+            self.audit.write(
+                "trade", "entry_blocked_evidence_only_price", mint=tok.mint,
+                decision="reject", reason="evidence-price-alone",
+                evidence={**evidence_px, "entry_reason": reason,
+                          "leader": leader})
+            stats = self.taps_stats
+            if stats is not None:
+                try:
+                    stats.note_fomo_only_open_refused()
+                except Exception:
+                    pass
+            return DT.refuse(self, tok.mint, "evidence-price-alone")
         self._rollover()
         # post-rug re-buy ban — FIRST, above every override: a mint that
         # exited via a rug-class reason may not be re-bought by ANY lane
@@ -4553,6 +4577,15 @@ class Trader:
         feed_price = tok.price_usd
         price = feed_price
         price_src = "feed-fallback"
+        if not price and self.taps_stats is not None:
+            # part 6 tripwire (must stay zero): an open reaching here with
+            # only an evidence price would be a decision on nothing
+            from .fomo_taps import evidence_only_price
+            if evidence_only_price(tok) is not None:
+                try:
+                    self.taps_stats.note_fomo_only_open()
+                except Exception:
+                    pass
         if price:
             jup = (await S.jup_prices(
                 [tok.mint], lane=DEVELOPER,
@@ -5826,6 +5859,9 @@ class Trader:
                 price=fill, pnl_usd=round(realized, 2), reason=why,
                 entry_price=pos.entry_price,      # page-6 % column
                 mode=mode, close_id=close_id,
+                # part 6a: the mark that fired this close, by source and
+                # age (only on a tick-fired close; other rows unchanged)
+                **self._mark_fired_fields(mint),
                 **({"operation_id": operation_id,
                     "signature": (_recovery_operation or {}).get(
                         "signature", "") or (
@@ -5894,6 +5930,7 @@ class Trader:
             if (self.executor is not None
                     and hasattr(self.executor, "advance_integrity")):
                 self.executor.advance_integrity(operation_id)
+        self._note_exit_mark(mint, why, filled_frac, price_src)
         if paper_exit is not None:
             self._invalidate_exit_quote(mint)
         self.save()
@@ -6762,17 +6799,66 @@ class Trader:
             pos.mint, pos.qty, pos.decimals, sol_price)
 
     async def tick(self, mint: str, price: float, tok: Token | None,
-                   sol_price: float, *, allow_route_fetch: bool = True):
+                   sol_price: float, *, allow_route_fetch: bool = True,
+                   mark: dict | None = None):
         """Tick-path exit check: fired by on-chain pool activity within
-        seconds, instead of waiting for the next scan."""
+        seconds, instead of waiting for the next scan.
+
+        ``mark`` (part 6a) is the provenance of the price — source,
+        receipt time, age, anchor — kept beside the position while the
+        ladder runs so a close it fires names the source. Absent, the
+        price is the Jupiter mark the 1 Hz cycle or the pool tick fetched."""
         pos = self.positions.get(mint)
         if not pos or not price:
             return
         now = time.time()
         self.last_price_at[mint] = now
-        await self._exit_ladder(
-            mint, pos, tok, price, sol_price, now,
-            allow_route_fetch=allow_route_fetch)
+        fired = dict(mark) if isinstance(mark, dict) else {"source": "jupiter"}
+        fired.setdefault("source", "jupiter")
+        fired.setdefault("value", price)
+        self._mark_fired[mint] = fired
+        try:
+            await self._exit_ladder(
+                mint, pos, tok, price, sol_price, now,
+                allow_route_fetch=allow_route_fetch)
+        finally:
+            self._mark_fired.pop(mint, None)
+
+    def _mark_fired_fields(self, mint: str) -> dict:
+        """Ledger fields naming the mark that fired this close (part 6a):
+        empty outside a tick, so every other close row is byte-identical."""
+        fired = self._mark_fired.get(mint)
+        if not fired:
+            return {}
+        out = {"mark_src": str(fired.get("source") or "jupiter")}
+        age = fired.get("age_s")
+        if isinstance(age, (int, float)) and not isinstance(age, bool):
+            out["mark_age_s"] = round(float(age), 3)
+        return out
+
+    def _note_exit_mark(self, mint: str, why: str, fraction: float,
+                        price_src: str) -> None:
+        """The audit row that says which source produced the mark that
+        fired an exit, and the taps' day counter (part 6a)."""
+        fired = self._mark_fired.get(mint)
+        if not fired:
+            return
+        source = str(fired.get("source") or "jupiter")
+        from .fomo_taps import family
+        stats = self.taps_stats
+        mode = str(fired.get("mode") or (
+            (getattr(stats, "modes", None) or {}).get("marks") or "shadow"))
+        self.audit.write(
+            "trade", "exit-mark", mint=mint, decision="close",
+            reason=family(source),
+            evidence={"mark": {k: v for k, v in fired.items() if k != "mode"},
+                      "mode": mode, "why": why, "fraction": fraction,
+                      "price_src": price_src})
+        if stats is not None:
+            try:
+                stats.note_exit(mode, family(source))
+            except Exception:
+                pass
 
     async def _bag_route_price(self, b: dict,
                                sol_price: float) -> tuple[str, float]:

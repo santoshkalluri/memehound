@@ -75,11 +75,12 @@ DEFAULT_RETRY_AFTER_S = 90.0
 _EVENT_EXACT = frozenset({"launch-recheck", "manual", "fomo:transaction"})
 _EVENT_PREFIXES = ("birth:", "pumpportal-backfill:")
 _SOCIAL_EXACT = frozenset({"x-wave", "x-first", "ag-alert", "fomo:social"})
-_SOCIAL_PREFIXES = ("v2:",)
+_SOCIAL_PREFIXES = ("v2:", "tap:x-", "tap:ag-", "tap:gmgn")
 _HELD_INTENT_EXACT = frozenset({"fomo:held"})
 _LIST_EXACT = frozenset({"profile", "boost", "gecko-new", "gecko-trend",
                          "dex-pairs", "fomo:trending", "fomo:ranked-list"})
-_LIST_PREFIXES = ("gmgn", "gecko-", "fomo:trending", "fomo:ranked")
+_LIST_PREFIXES = ("gmgn", "gecko-", "fomo:trending", "fomo:ranked",
+                  "tap:fomo")      # part 6b: Fomo list taps re-emit
 # v2 book re-promotions re-enter on every poll while hot: reconstructible
 _RECONSTRUCTIBLE_PREFIXES = _LIST_PREFIXES + ("v2:",)
 

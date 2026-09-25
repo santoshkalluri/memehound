@@ -79,7 +79,11 @@ _CANDIDATE_SOURCES = frozenset({
 _CANDIDATE_PREFIXES = ("gmgn", "gecko-", "v2:")
 # labeled one-shot families: a bounded lowercase label follows the colon
 # (birth venues; category 1D recovery kinds such as create/migration)
-_LABELED_CANDIDATE_PREFIXES = ("birth:", "pumpportal-backfill:")
+# Category 3 part 6b (2026-09-25): ``tap:<feed>`` — the live-feed taps
+# (fomo-trending / fomo-graduated / fomo-most-held / fomo-ranked-list /
+# x-first / ag-alert / gmgn-kol) nominate between scans under
+# fomo_taps.nominations: live; the labels are bounded like birth venues
+_LABELED_CANDIDATE_PREFIXES = ("birth:", "pumpportal-backfill:", "tap:")
 _BIRTH_VENUE_ALNUM = frozenset(
     "abcdefghijklmnopqrstuvwxyz0123456789")
 _BIRTH_VENUE_CHARS = _BIRTH_VENUE_ALNUM | {"-", "_"}

@@ -1976,6 +1976,13 @@ class App:
             self.scanner.category2 = self.category2
             self.category2.defer_shadow_context = True
             self.category2.kol_presence = self.kol_presence
+        # Category 3 part 6: the two Fomo taps (fomo_taps.marks /
+        # fomo_taps.nominations, both default shadow). The mark tap rides
+        # the 1 Hz Jupiter cycle, the nomination tap the discovery owner
+        # loop; both write the CAT-1 day book the daily line reads.
+        from .fomo_taps import FomoTaps
+        self.fomo_taps = FomoTaps(cfg, audit=self.audit, log=self.log)
+        self.trader.taps_stats = self.fomo_taps.stats
         # priority-fee calibration (fees.priority_estimate): the recommended
         # Helius fee rides every paper fill's ledger row — live fills will
         # inherit a measured fee policy instead of a guess
@@ -3678,6 +3685,7 @@ class App:
         fresh = 0
         stale_ages = []
         tick_marks = []
+        taps = getattr(self, "fomo_taps", None)
         for mint in mints:
             mark = marks.get(mint)
             if mark is None:
@@ -3692,8 +3700,38 @@ class App:
                 if liquidity is None:
                     liquidity = self.jupiter_liquidity = {}
                 liquidity[mint] = (mark.liquidity_usd, mark.observed_at)
-            tick_marks.append(
-                (mint, mark.value, self.scanner.tokens.get(mint), self.sol))
+            if taps is None:
+                tick_marks.append(
+                    (mint, mark.value, self.scanner.tokens.get(mint),
+                     self.sol, None))
+        if taps is not None:
+            # part 6a: the freshest valid mark per held coin with
+            # provenance. SHADOW returns exactly the fresh Jupiter marks
+            # above (and writes mark/shadow rows); LIVE returns the
+            # freshest in-band mark. Nothing here touches self.prices or
+            # a Token field. A tap failure falls back to today's rule.
+            try:
+                fires = taps.marks_cycle(
+                    positions=self.trader.positions, marks=marks,
+                    tokens=self.scanner.tokens, now=now)
+            except Exception as exc:
+                taps.note_crash(exc)
+                fires = None
+            if fires is None:
+                for mint in mints:
+                    mark = marks.get(mint)
+                    if mark is not None and mark.fresh:
+                        tick_marks.append(
+                            (mint, mark.value, self.scanner.tokens.get(mint),
+                             self.sol, None))
+            else:
+                mode = taps.marks_mode()
+                for mint, fire in fires.items():
+                    provenance = fire.as_dict()
+                    provenance["mode"] = mode
+                    tick_marks.append(
+                        (mint, fire.price, self.scanner.tokens.get(mint),
+                         self.sol, provenance))
 
         tasks = []
         quote_calls = 0
@@ -3749,17 +3787,25 @@ class App:
         tick_in_flight = getattr(self, "_jupiter_tick_in_flight", None)
         if tick_in_flight is None:
             tick_in_flight = self._jupiter_tick_in_flight = set()
-        for mint, price, tok, sol_price in tick_marks:
+        for mint, price, tok, sol_price, provenance in tick_marks:
             if mint in tick_in_flight:
                 continue
             tick_in_flight.add(mint)
 
             async def evaluate_mark(mint=mint, price=price, tok=tok,
-                                    sol_price=sol_price):
+                                    sol_price=sol_price,
+                                    provenance=provenance):
                 try:
-                    await self.trader.tick(
-                        mint, price, tok, sol_price,
-                        allow_route_fetch=False)
+                    # the mark's provenance rides only when the taps are
+                    # wired (part 6a); the bare call is today's exactly
+                    if provenance is None:
+                        await self.trader.tick(
+                            mint, price, tok, sol_price,
+                            allow_route_fetch=False)
+                    else:
+                        await self.trader.tick(
+                            mint, price, tok, sol_price,
+                            allow_route_fetch=False, mark=provenance)
                 finally:
                     self._jupiter_tick_in_flight.discard(mint)
 
@@ -4760,6 +4806,18 @@ class App:
         while not stop.is_set():
             now = self._discovery_now()
             target_interval = float(self.cfg.scan_interval_s)
+            # part 6b: the live-feed nomination tap runs on every wake of
+            # the owner loop (at most incremental_wake_s apart), BEFORE
+            # the due check, so a LIVE nomination is examined on this very
+            # wake. SHADOW only writes what it would have done.
+            taps = getattr(self, "fomo_taps", None)
+            if taps is not None:
+                try:
+                    taps.nomination_tick(
+                        self.scanner, feeds=self, now=time.time(),
+                        next_full_at=next_full_at)
+                except Exception as exc:
+                    taps.note_crash(exc)
             if now < next_full_at and self._incremental_discovery_due():
                 incremental_attempt += 1
                 started = now
