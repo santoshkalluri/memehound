@@ -43,7 +43,18 @@ the daemon writes, ``data/fomo-taps-stats.json``: per UTC day and per
 mode, mark age samples on Fomo-slot coins (fired vs freshest), Fomo
 wins and rejections, exits by the source of the firing mark,
 nomination rows and lead-time samples per feed, and the count of
-decisions taken on a Fomo price alone (which must stay zero).
+decisions taken on a Fomo price alone (which must stay zero). Every
+sample list is a bounded reservoir; beside it the book keeps an exact
+count and running max, and each flush writes a ``<name>_summary``
+{n, p50, p90, max} the daily line quotes.
+
+Clocks (09-26 follow-up): ages and leads are wall-clock seconds against
+the receipt stamps of the feeds. The mark cycle's ``now`` must be taken
+AFTER the Jupiter fetch it awaits (a receipt newer than ``now`` read as
+age 0.0 on every exit), and the nomination deadline must be on the
+tap's own clock — the owner loop's monotonic deadline is converted with
+``wall_deadline``; one that cannot be on this clock is refused and
+counted as ``lead_unknown``, never sampled as a zero-second lead.
 
 Crash isolation: every tap phase swallows-and-counts; a dead file, a
 locked sqlite or a forged row is health testimony, never an exception
@@ -83,6 +94,8 @@ NOMINATION_MIN_S = 600.0        # per mint: one nomination (a list row
 FEED_MAX_AGE_S = 120.0          # a feed row older than this is not "live"
 FEED_BATCH = 200
 SAMPLE_MAX = 1000               # reservoir per sample list
+LEAD_MAX_S = 3600.0             # a scan deadline farther than this from
+                                # the tap's now is not on its clock
 STATS_FLUSH_S = 30.0
 DAYS_KEPT = 3
 MODES = ("shadow", "live")
@@ -326,6 +339,38 @@ def p50(samples) -> float | None:
     return (values[mid - 1] + values[mid]) / 2.0
 
 
+def p90(samples) -> float | None:
+    """Nearest-rank 90th percentile of the samples."""
+    values = sorted(v for v in (_finite(s) for s in (samples or ()))
+                    if v is not None)
+    if not values:
+        return None
+    return values[max(0, math.ceil(0.9 * len(values)) - 1)]
+
+
+def summary(bucket: Mapping, name: str) -> dict | None:
+    """{n, p50, p90, max} for one sample name of a day-book bucket: n
+    and max are exact (the running count and max), p50/p90 read the
+    bounded reservoir. None when nothing was sampled."""
+    if not isinstance(bucket, Mapping):
+        return None
+    n = int(bucket.get(name + "_n", 0) or 0)
+    samples = bucket.get(name) or []
+    if n <= 0 and not samples:
+        return None
+    peak = _finite(bucket.get(name + "_max"))
+    if peak is None:
+        values = [v for v in (_finite(s) for s in samples) if v is not None]
+        peak = max(values) if values else None
+    return {"n": max(n, len(samples)), "p50": p50(samples),
+            "p90": p90(samples), "max": peak}
+
+
+def wall_deadline(next_full_at, *, mono_now: float, wall_now: float) -> float:
+    """The owner loop's monotonic scan deadline on the wall clock."""
+    return float(wall_now) + (float(next_full_at) - float(mono_now))
+
+
 # ------------------------------------------------------------------ stats
 
 
@@ -342,7 +387,7 @@ def _marks_bucket() -> dict:
 
 def _nominations_bucket() -> dict:
     return {"rows": 0, "admitted": 0, "rejected": 0,
-            "lead": [], "lead_n": 0, "by_feed": {}}
+            "lead": [], "lead_n": 0, "lead_unknown": 0, "by_feed": {}}
 
 
 class TapsStats:
@@ -379,6 +424,8 @@ class TapsStats:
         bucket[name + "_n"] = n = int(bucket.get(name + "_n", 0)) + 1
         samples = bucket.setdefault(name, [])
         value = round(value, 3)
+        peak = _finite(bucket.get(name + "_max"))
+        bucket[name + "_max"] = value if peak is None else max(peak, value)
         if len(samples) < SAMPLE_MAX:
             samples.append(value)
         else:
@@ -431,7 +478,11 @@ class TapsStats:
             bucket["admitted"] += 1
         elif admitted is False:
             bucket["rejected"] += 1
-        self._sample(bucket, "lead", lead_s)
+        if _finite(lead_s) is None:
+            # no deadline, or one not on this clock: counted, never a 0
+            bucket["lead_unknown"] = int(bucket.get("lead_unknown", 0)) + 1
+        else:
+            self._sample(bucket, "lead", lead_s)
         feeds = bucket["by_feed"]
         feeds[feed] = feeds.get(feed, 0) + 1
         self._dirty = True
@@ -444,9 +495,28 @@ class TapsStats:
         self.today(now)["fomo_only_open_refused"] += 1
         self._dirty = True
 
+    @staticmethod
+    def _with_summaries(bucket: dict, names: tuple) -> dict:
+        out = dict(bucket)
+        for name in names:
+            s = summary(bucket, name)
+            if s is not None:
+                out[name + "_summary"] = s
+        return out
+
     def payload(self, now: float) -> dict:
+        days = {}
+        for key, day in self.days.items():
+            out_day = dict(day)
+            out_day["marks"] = {
+                m: self._with_summaries(b, ("fired_age", "freshest_age"))
+                for m, b in (day.get("marks") or {}).items()}
+            out_day["nominations"] = {
+                m: self._with_summaries(b, ("lead",))
+                for m, b in (day.get("nominations") or {}).items()}
+            days[key] = out_day
         return {"schema": 1, "written_at": round(now, 3),
-                "modes": dict(self.modes), "days": self.days}
+                "modes": dict(self.modes), "days": days}
 
     def flush(self, now: float | None = None, *, force: bool = False) -> bool:
         now = time.time() if now is None else float(now)
@@ -846,8 +916,14 @@ class FomoTaps:
                 self.note_crash(exc)
         if self._floor is None:
             self._floor = now
-        lead = (max(0.0, float(next_full_at) - now)
-                if _finite(next_full_at) is not None else None)
+        # the lead is seconds before the scan would have looked, on the
+        # tap's clock: a deadline more than LEAD_MAX_S away is not on it
+        # (the owner loop's monotonic clock, before wall_deadline) and
+        # is refused — counted as lead_unknown, never sampled as 0.0
+        deadline = _finite(next_full_at)
+        lead = (max(0.0, deadline - now)
+                if deadline is not None and abs(deadline - now) <= LEAD_MAX_S
+                else None)
         tracked = getattr(scanner, "tokens", None) or {}
         fresh: list[tuple] = []
         seen_this_tick: set[str] = set()

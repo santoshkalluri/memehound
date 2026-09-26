@@ -33,9 +33,13 @@ api event path (memehound.http -> eventbus.publish_api_*) inside that
 context charges ONE call to the line and to the key it rode. The
 governor's number and the events table's row count are the same number
 by construction; the daily CAT-1 TRUTH `budget` area checks that they
-still are (per provider host, WATCH past 5%). Calls sent outside any
-walk (the tracker, the radar, Jupiter) are tallied per host only — they
-never spend the grading ration.
+still are. A row sent inside a walk carries the line and the key it
+rode (``walk_line`` / ``walk_key`` in the row, through
+eventbus.API_ROW_HOOKS), so the area compares the governor's per-key
+and per-line tally with the rows that carry the same label (WATCH past
+5%). Calls sent outside any walk (the tracker, the radar, Jupiter) are
+tallied per host only — a lagging record, never the grading ration,
+and information only on the daily line.
 
 Every grading charge is persisted at once (a restart never refunds the
 day) as a read-merge-write of the day book on disk — the Dune pull and
@@ -140,6 +144,19 @@ def _on_api_call(method: str, host: str) -> None:
 
 if _on_api_call not in eventbus.API_CALL_HOOKS:
     eventbus.API_CALL_HOOKS.append(_on_api_call)
+
+
+def _api_row_fields() -> dict:
+    """eventbus api-row hook: the open walk's line and key on the row."""
+    ctx = _WALK.get()
+    if ctx is None:
+        return {}
+    _gov, line, key, _cap, _now = ctx
+    return {"walk_line": line, "walk_key": key}
+
+
+if _api_row_fields not in eventbus.API_ROW_HOOKS:
+    eventbus.API_ROW_HOOKS.append(_api_row_fields)
 
 
 class GradeGovernor:

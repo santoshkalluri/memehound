@@ -219,9 +219,12 @@ def test_brief_line_names_an_old_estimate_book_as_such(tmp_path):
 
 NOW = calendar.timegm((2026, 9, 25, 15, 40, 0))       # 08:40 PDT
 DAY0 = calendar.timegm((2026, 9, 25, 0, 0, 0))
+KEY = "helius/spare-key"
 
 
-def _events_db(d, api_rows):
+def _events_db(d, api_rows, walk_rows=()):
+    """api_rows: (t, host) sent outside any walk; walk_rows: (t, host,
+    line, key) sent inside a governor walk (the row carries the label)."""
     con = sqlite3.connect(os.path.join(d, "memehound.db"))
     con.execute("""create table events (id integer primary key autoincrement,
         t real not null, stage text not null, action text not null,
@@ -231,13 +234,20 @@ def _events_db(d, api_rows):
     con.executemany(
         "insert into events(t, stage, action, decision, reason, payload_json)"
         " values (?, 'api', 'response', 'ok', ?, '{}')", api_rows)
+    con.executemany(
+        "insert into events(t, stage, action, decision, reason, payload_json)"
+        " values (?, 'api', 'response', 'ok', ?, ?)",
+        [(t, host, json.dumps({"walk_line": line, "walk_key": key}))
+         for t, host, line, key in walk_rows])
     con.execute("insert into events(t, stage, action, payload_json) values "
                 "(?, 'ingest', 'poll', '{}')", (DAY0 + 10,))
     con.commit()
     con.close()
 
 
-def _seed(tmp_path, *, real: dict, book: dict | None):
+def _seed(tmp_path, *, real: dict, book: dict | None, walks: dict = {}):
+    """real: {host: n} rows outside any walk; walks: {(line, key): n}
+    rows inside a walk (on HELIUS)."""
     d = tmp_path / "data"
     d.mkdir(parents=True, exist_ok=True)
     rows = []
@@ -245,7 +255,12 @@ def _seed(tmp_path, *, real: dict, book: dict | None):
         rows += [(DAY0 + 100 + i, host) for i in range(n)]
     rows.append((DAY0 - 5, HELIUS))              # yesterday: not today's
     rows.append((NOW + 5, HELIUS))               # after now: not yet
-    _events_db(str(d), rows)
+    walk_rows = []
+    for (line, key), n in walks.items():
+        walk_rows += [(DAY0 + 200 + i, HELIUS, line, key) for i in range(n)]
+    walk_rows.append((DAY0 - 5, HELIUS, "miner", KEY))     # yesterday
+    walk_rows.append((NOW + 5, HELIUS, "miner", KEY))      # not yet
+    _events_db(str(d), rows, walk_rows)
     if book is not None:
         book.setdefault("day", "2026-09-25")
         (d / "grading-spent.json").write_text(json.dumps(book))
@@ -253,33 +268,55 @@ def _seed(tmp_path, *, real: dict, book: dict | None):
 
 
 def test_budget_area_reads_clean_when_governor_matches_events(tmp_path):
+    """The rule (09-26): the governor charges calls sent INSIDE grading
+    walks, so its book is compared with the api rows that carry a walk
+    label — the grading total and each governed key. The per-host tally
+    is a lagging record of everything else and is shown as information
+    only: here it lags 40% and the verdict is still CLEAN."""
     d = _seed(tmp_path, real={HELIUS: 100, "api.jup.ag": 1000},
+              walks={("miner", KEY): 30, ("roster", None): 10},
               book={"total": 40, "day_budget": 100_000,
-                    "lines": {"miner": 40},
-                    "keys": {"helius/spare-key": {"calls": 40,
-                                                   "cap": 25_806}},
-                    "hosts": {HELIUS: 100, "api.jup.ag": 1000}})
+                    "lines": {"miner": 30, "roster": 10},
+                    "keys": {KEY: {"calls": 30, "cap": 25_806}},
+                    "hosts": {HELIUS: 60, "api.jup.ag": 1000}})
     rep = P.cat1_truth(d, now=NOW)
     b = rep["budget"]
     assert b["verdict"] == "CLEAN", b
-    assert b["hosts"][HELIUS] == {"real": 100, "charged": 100,
-                                  "gap_pct": 0.0}
+    assert b["governed"]["grading"] == {"real": 40, "charged": 40,
+                                        "gap_pct": 0.0}
+    assert b["governed"]["keys"][KEY] == {"real": 30, "charged": 30,
+                                          "cap": 25_806, "gap_pct": 0.0}
+    assert b["governed"]["lines"] == {"miner": {"real": 30, "charged": 30},
+                                      "roster": {"real": 10, "charged": 10}}
+    assert b["worst_gap_pct"] == 0.0
+    # hosts: informational, unlabelled + labelled rows per host
+    assert b["hosts"][HELIUS] == {"real": 140, "charged": 60,
+                                  "gap_pct": 57.1}
     assert b["grading"] == {"spent": 40, "budget": 100_000, "pct": 0.04}
-    assert b["keys"]["helius/spare-key"] == {"calls": 40, "cap": 25_806}
+    assert b["keys"][KEY] == {"calls": 30, "cap": 25_806}
     line = P.format_cat1_line(rep)
-    assert "BUDGET CLEAN" in line and "helius 100/100" in line
+    assert "BUDGET CLEAN" in line
+    assert "grading 40/40 (0.0%)" in line
+    assert "helius/spare-key 30/30 (0.0%)" in line
+    assert "hosts (info)" in line and "helius 140/60" in line
 
 
 def test_budget_area_watches_a_gap_over_five_percent(tmp_path, monkeypatch):
+    """WATCH only when a governed key (or the grading total) differs from
+    its labelled rows by more than 5%: 30 rows rode the key, the book
+    charged 24."""
     d = _seed(tmp_path, real={HELIUS: 100, "api.jup.ag": 1000},
-              book={"total": 0, "lines": {},
-                    "hosts": {HELIUS: 100, "api.jup.ag": 940}})
+              walks={("miner", KEY): 30},
+              book={"total": 24, "lines": {"miner": 24},
+                    "keys": {KEY: {"calls": 24, "cap": 25_806}},
+                    "hosts": {HELIUS: 100, "api.jup.ag": 1000}})
     rep = P.cat1_truth(d, now=NOW)
     b = rep["budget"]
     assert b["verdict"] == "WATCH"
-    assert b["hosts"]["api.jup.ag"] == {"real": 1000, "charged": 940,
-                                        "gap_pct": 6.0}
-    assert b["hosts"][HELIUS]["gap_pct"] == 0.0
+    assert b["governed"]["keys"][KEY] == {"real": 30, "charged": 24,
+                                          "cap": 25_806, "gap_pct": 20.0}
+    assert b["worst_gap_pct"] == 20.0
+    assert KEY in b["reason"]
     assert "BUDGET WATCH" in P.format_cat1_line(rep)
     assert rep["overall"] != "CLEAN"
     # the budget verdict is part of the overall word: with every other
@@ -288,6 +325,54 @@ def test_budget_area_watches_a_gap_over_five_percent(tmp_path, monkeypatch):
                  "_cat1_http_area", "_cat1_trading_area"):
         monkeypatch.setattr(P, name, lambda *a, **k: {"verdict": "CLEAN"})
     assert P.cat1_truth(d, now=NOW)["overall"] == "WATCH"
+
+
+def test_budget_area_hosts_never_drive_the_verdict(tmp_path):
+    """A 6% host gap with nothing charged today is CLEAN (the 09-25 line
+    read WATCH forever on exactly this: 49-62% on every host)."""
+    d = _seed(tmp_path, real={HELIUS: 100, "api.jup.ag": 1000},
+              book={"total": 0, "lines": {},
+                    "hosts": {HELIUS: 100, "api.jup.ag": 940}})
+    b = P.cat1_truth(d, now=NOW)["budget"]
+    assert b["verdict"] == "CLEAN", b
+    assert b["hosts"]["api.jup.ag"]["gap_pct"] == 6.0
+    assert b["governed"]["grading"] == {"real": 0, "charged": 0,
+                                        "gap_pct": 0.0}
+
+
+def test_budget_area_watches_charges_with_no_labelled_row(tmp_path):
+    """The book charged 40 calls but no api row carries a walk label:
+    either the label is not deployed yet or the label path is dead —
+    WATCH, and the reason says which two things it can be."""
+    d = _seed(tmp_path, real={HELIUS: 100},
+              book={"total": 40, "lines": {"miner": 40},
+                    "keys": {KEY: {"calls": 40, "cap": 25_806}},
+                    "hosts": {HELIUS: 100}})
+    b = P.cat1_truth(d, now=NOW)["budget"]
+    assert b["verdict"] == "WATCH"
+    assert "no api row carries a walk label" in b["reason"]
+    assert b["governed"]["grading"] == {"real": 0, "charged": 40,
+                                        "gap_pct": 100.0}
+
+
+def test_api_rows_inside_a_walk_carry_the_line_and_the_key(tmp_path,
+                                                            monkeypatch):
+    """The label the budget area compares against: every api row
+    published inside a governor walk names the line and the key it
+    rode; a row outside any walk carries neither."""
+    rows = []
+    bus = SimpleNamespace(publish=lambda row, raw=None: rows.append(row))
+    monkeypatch.setattr(eventbus, "get_default_bus", lambda: bus)
+    g = _gov(tmp_path)
+    with g.walk("miner", _Rung(), now=NOON):
+        _send(1)
+        _send(1, ok=False)
+    with g.walk("roster", None, now=NOON):
+        _send(1)
+    _send(1)
+    assert [(r.get("walk_line"), r.get("walk_key")) for r in rows] == [
+        ("miner", KEY), ("miner", KEY), ("roster", None), (None, None)]
+    assert "walk_line" not in rows[3] and "walk_key" not in rows[3]
 
 
 def test_budget_area_says_when_there_is_no_real_tally(tmp_path):

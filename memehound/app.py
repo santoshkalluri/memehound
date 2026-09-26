@@ -2236,8 +2236,7 @@ class App:
                             source=(graded.get(w) or {}).get("first_via"),
                             by="app")
             for w in result.get("removed") or ():
-                if ro.tier(w) == "watch":
-                    ro.move(w, "retired", "watch-tier-evict", by="app")
+                ro.release(w, "watch", "watch-tier-evict")
             ro.save()
 
         # cold attack F-1 (2026-09-21): both exports are the daemon's —
@@ -3711,9 +3710,12 @@ class App:
             # freshest in-band mark. Nothing here touches self.prices or
             # a Token field. A tap failure falls back to today's rule.
             try:
+                # 09-26: the tick's clock is taken AFTER the await above
+                # — the marks' receipt stamps postdate `now`, and an age
+                # of now - receipt read 0.0 on every exit
                 fires = taps.marks_cycle(
                     positions=self.trader.positions, marks=marks,
-                    tokens=self.scanner.tokens, now=now)
+                    tokens=self.scanner.tokens, now=time.time())
             except Exception as exc:
                 taps.note_crash(exc)
                 fires = None
@@ -4793,6 +4795,28 @@ class App:
         self._publish_radar()
         return result
 
+    def _tap_nominations(self, next_full_at) -> None:
+        """Part 6b: one live-feed nomination tick. The owner loop's
+        deadline is on the monotonic clock while the tap measures leads
+        on the wall clock (feed receipts are wall stamps), so the
+        deadline is converted here — the 09-26 day book's 19,832 leads
+        of exactly 0.0 were monotonic minus wall, clamped to zero."""
+        taps = getattr(self, "fomo_taps", None)
+        if taps is None:
+            return
+        try:
+            from .fomo_taps import wall_deadline
+            wall_now = time.time()
+            deadline = None
+            if next_full_at is not None:
+                deadline = wall_deadline(next_full_at,
+                                         mono_now=self._discovery_now(),
+                                         wall_now=wall_now)
+            taps.nomination_tick(self.scanner, feeds=self, now=wall_now,
+                                 next_full_at=deadline)
+        except Exception as exc:
+            taps.note_crash(exc)
+
     async def _discovery_owner_loop(self, stop: asyncio.Event) -> None:
         """Serialize full scans and due-only incremental work in one task."""
         wake = self.__dict__.get("_discovery_wake")
@@ -4810,14 +4834,7 @@ class App:
             # the owner loop (at most incremental_wake_s apart), BEFORE
             # the due check, so a LIVE nomination is examined on this very
             # wake. SHADOW only writes what it would have done.
-            taps = getattr(self, "fomo_taps", None)
-            if taps is not None:
-                try:
-                    taps.nomination_tick(
-                        self.scanner, feeds=self, now=time.time(),
-                        next_full_at=next_full_at)
-                except Exception as exc:
-                    taps.note_crash(exc)
+            self._tap_nominations(next_full_at)
             if now < next_full_at and self._incremental_discovery_due():
                 incremental_attempt += 1
                 started = now
@@ -6123,9 +6140,9 @@ class App:
                         self.tracker.untrack(w)
                         self.sensor_wallets.discard(w)
                         mine.discard(w)
-                        if ro.tier(w) == "own-ws":
-                            ro.move(w, "retired", "own-ws-export-dropped",
-                                    by="app")
+                        # the lane lets go: the row retires if it sat in
+                        # own-ws; a Store tier keeps its seat (roster.release)
+                        ro.release(w, "own-ws", "own-ws-export-dropped")
                     ro.save()
                 except Exception:
                     pass

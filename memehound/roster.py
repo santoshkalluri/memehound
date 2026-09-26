@@ -22,6 +22,19 @@ with one row per wallet:
     last_event_ts   the newest wallet event the tracker dispatched
     cursor_state    the durable cursor boundary from wallet-cursors.json
     moves           bounded history of tier changes [{ts, from, to, rule}]
+    lane            the app lane that still FOLLOWS the wallet in the
+                    tracker ("own-ws" | "watch" | null): set by the
+                    lane's own move, cleared by Roster.release
+
+Lane hold (09-26, the 09-25 line's three leaks): the own-ws and watch
+lanes keep a wallet in the tracker for as long as their export lists
+it, whatever the Store does with its seat. A Store move that would take
+such a wallet below the live tiers (cap-evicted-sensor in the same
+sweep that adopted it, grade-fail-benched, dropped-*, save-reconcile)
+is routed back to the lane's tier through the same move function with
+the rule named "<lane>-held:<rule>"; when the row already sits there
+the move is refused and audited (roster/hold). The row leaves the lane
+only when the lane releases it (own-ws-export-dropped, watch-tier-evict).
 
 Every tier change goes through Roster.move, which writes the row and one
 audit row (stage "roster", action "move", decision = the new tier,
@@ -41,6 +54,7 @@ import time
 ROSTER_FILE = "roster.json"
 TIERS = ("leader", "sensor", "slow", "watch", "own-ws", "bench", "retired")
 LIVE_TIERS = frozenset(("leader", "sensor", "slow", "watch", "own-ws"))
+LANE_TIERS = frozenset(("own-ws", "watch"))    # app lanes that hold a wallet
 STORE_TIERS = ("leader", "sensor", "slow")     # the scout Store's tiers
 MOVES_KEEP = 24                                # per-wallet move history
 GRADE_NUMBERS = ("closed_trades", "wins", "win_rate", "net_sol",
@@ -162,6 +176,23 @@ class Roster:
         out.sort(key=lambda m: float(m.get("ts") or 0.0))
         return out
 
+    @staticmethod
+    def _lane(row: dict | None) -> str | None:
+        """The app lane that still follows the wallet: the row's lane,
+        or — for a row written before the field existed — an app-owned
+        row sitting in a lane tier."""
+        if not isinstance(row, dict):
+            return None
+        lane = row.get("lane")
+        if lane in LANE_TIERS:
+            return lane
+        if row.get("by") == "app" and row.get("tier") in LANE_TIERS:
+            return row.get("tier")
+        return None
+
+    def lane(self, wallet: str) -> str | None:
+        return self._lane(self.rows.get(wallet))
+
     def leaks(self, members) -> list[str]:
         """Wallets the tracker follows that hold no LIVE roster row."""
         return sorted(w for w in set(members)
@@ -182,6 +213,23 @@ class Roster:
         now = time.time() if now is None else float(now)
         row = self.rows.get(wallet)
         src = source_of_via(source) if source else None
+        asked = None
+        held = self._lane(row)
+        if held is not None and by != "app" and tier not in LIVE_TIERS:
+            # the lane still follows the wallet: the Store's leave-move
+            # lands in the lane's tier, named; already there = refused
+            asked, tier, by = tier, held, "app"
+            reason = f"{held}-held:{reason}"
+            if row.get("tier") == held:
+                try:
+                    self.audit.write(
+                        "roster", "hold", wallet=wallet, decision=held,
+                        reason=reason[len(held) + len("-held:"):],
+                        evidence={"asked": asked, "lane": held,
+                                  "tier": row.get("tier")})
+                except Exception:
+                    pass
+                return False
         if row is None:
             row = {"tier": None, "since": now, "reason": "", "source": None,
                    "by": by, "last_grade": None, "last_copy_grade": None,
@@ -194,6 +242,11 @@ class Roster:
             row["source"] = "unknown"
             self._dirty = True
         prev = row.get("tier")
+        if by == "app":
+            lane = tier if tier in LANE_TIERS else None
+            if row.get("lane") != lane:
+                row["lane"] = lane
+                self._dirty = True
         if prev == tier:
             return False
         row["tier"] = tier
@@ -206,6 +259,8 @@ class Roster:
             del moves[:len(moves) - MOVES_KEEP]
         self._dirty = True
         ev = {"from": prev, "source": row.get("source"), "by": by}
+        if asked is not None:
+            ev.update({"asked": asked, "lane": row.get("lane")})
         if evidence:
             ev.update(evidence)
         try:
@@ -213,6 +268,21 @@ class Roster:
                              reason=str(reason), evidence=ev)
         except Exception:
             pass
+        return True
+
+    def release(self, wallet: str, lane: str, reason: str, *,
+                now: float | None = None) -> bool:
+        """The lane stops following the wallet: the hold is cleared and,
+        when the row sits in the lane's tier, it retires with the rule
+        named. False when the lane never held it (a Store seat, another
+        lane, no row)."""
+        row = self.rows.get(wallet)
+        if row is None or self._lane(row) != lane:
+            return False
+        row["lane"] = None
+        self._dirty = True
+        if row.get("tier") == lane:
+            self.move(wallet, "retired", reason, by="app", now=now)
         return True
 
     def note_grade(self, wallet: str, *, ts: float, passed: bool,

@@ -248,3 +248,134 @@ def test_import_adoption_keeps_the_dune_origin_on_the_tracked_row(tmp_path):
     assert store.wallets["D1"]["via"] == "dune-20260921"
     assert store.roster.get("D1")["source"] == "dune"
     assert store.roster.get("D1")["reason"] == "adopt-import"
+
+
+# ------------------------------------------- 09-26 follow-up: leaks 3
+
+
+def _app_row(tier):
+    return {"tier": tier, "since": 1.0, "reason": "own-ws-export",
+            "source": "own-ws", "by": "app", "last_grade": None,
+            "last_copy_grade": None, "last_event_ts": None,
+            "cursor_state": None, "moves": []}
+
+
+def test_a_store_bench_move_never_takes_a_wallet_an_app_lane_still_follows(
+        tmp_path):
+    """The 09-25 line's three leaks (5t4Tz7, 63tGpF, H9TMtT): each was an
+    own-ws wallet the tracker kept following while a Store move took its
+    roster row to bench — cap-evicted-sensor inside the same sweep that
+    adopted it (the store->tracker sync saw no change), or
+    grade-fail-benched on a wallet the Store never seated. A wallet an
+    app lane holds stays in that lane's tier: the Store's leave-move is
+    routed back to the lane with the rule named, or refused and
+    audited when the row is already there."""
+    a = _Audit()
+    store = scout.Store(str(tmp_path))
+    store.roster.audit = a
+    store.roster.move("O1", "own-ws", "own-ws-export", source="own-ws",
+                      by="app")
+    g = scout.WalletGrade(wallet="O1", closed_trades=5, wins=4, net_sol=1.0)
+    # cap 0: adopted and evicted in the same call (63tGpF's pattern)
+    store.add_sensor(g, 0, "gmgn-smartmoney", rule="adopt-graded-sensor-only")
+    assert "O1" not in store.sensors
+    assert store.roster.tier("O1") == "own-ws"
+    assert store.roster.get("O1")["reason"] == "own-ws-held:cap-evicted-sensor"
+    assert store.roster.get("O1")["by"] == "app"
+    rules = [m["reason"] for m in _moves(a) if m["wallet"] == "O1"]
+    assert rules == ["own-ws-export", "adopt-graded-sensor-only",
+                     "own-ws-held:cap-evicted-sensor"]
+    # grade-fail-benched on an own-ws row (5t4Tz7, H9TMtT): stays, audited
+    store.roster.move("O2", "own-ws", "own-ws-export", source="own-ws",
+                      by="app")
+    assert store.roster.move("O2", "bench", "grade-fail-benched",
+                             by="store") is False
+    assert store.roster.tier("O2") == "own-ws"
+    holds = [r for r in a.rows
+             if r["stage"] == "roster" and r["action"] == "hold"]
+    assert holds[-1]["wallet"] == "O2"
+    assert holds[-1]["reason"] == "grade-fail-benched"
+    assert holds[-1]["decision"] == "own-ws"
+    assert holds[-1]["evidence"]["asked"] == "bench"
+    # a row written before the lane field existed is held the same way
+    store.roster.rows["O3"] = _app_row("own-ws")
+    store.roster.move("O3", "retired", "save-reconcile:left", by="store")
+    assert store.roster.tier("O3") == "own-ws"
+    # the lane lets go: the row retires and the Store's moves land again
+    assert store.roster.release("O1", "own-ws", "own-ws-export-dropped")
+    assert store.roster.tier("O1") == "retired"
+    assert store.roster.get("O1")["reason"] == "own-ws-export-dropped"
+    store.roster.move("O1", "sensor", "adopt-graded-sensor-only", by="store")
+    store.roster.move("O1", "bench", "cap-evicted-sensor", by="store")
+    assert store.roster.tier("O1") == "bench"
+    # a release of a lane that never held the wallet changes nothing
+    assert store.roster.release("O1", "watch", "watch-tier-evict") is False
+    assert store.roster.tier("O1") == "bench"
+    # the lane survives save/reload; the Store's own tiers are never held
+    store.roster.save(force=True)
+    again = R.Roster(str(tmp_path))
+    assert again.get("O2")["lane"] == "own-ws"
+    assert again.get("O1").get("lane") is None
+    assert again.leaks(["O1", "O2"]) == ["O1"]
+
+
+def test_store_moves_on_a_held_wallet_are_named_on_the_daily_line(tmp_path):
+    from memehound import pulsecheck as P
+    a = _Audit()
+    store = scout.Store(str(tmp_path))
+    store.roster.audit = a
+    store.roster.move("O1", "own-ws", "own-ws-export", source="own-ws",
+                      by="app")
+    g = scout.WalletGrade(wallet="O1", closed_trades=5, wins=4, net_sol=1.0)
+    store.add_sensor(g, 0, "gmgn-smartmoney", rule="adopt-graded-sensor-only")
+    store.save()
+    rep = P._cat1_roster_area(str(tmp_path), time.time())
+    assert rep["moves"]["own-ws-held:cap-evicted-sensor"] == 1
+    assert rep["leaks"] == [] and rep["verdict"] == "CLEAN"
+
+
+def test_every_tracker_membership_site_is_pinned_to_a_roster_rule():
+    """Every call site that adds a wallet to the tracker (Tracker.track)
+    is enumerated here with the roster path that keeps its live row.
+    A new site fails this test until it is pinned with its rule."""
+    import ast
+    import glob
+    root = os.path.join(os.path.dirname(R.__file__))
+    found = set()
+    for path in sorted(glob.glob(os.path.join(root, "*.py"))):
+        if os.path.basename(path) == "tracker.py":
+            continue                          # the definition itself
+        tree = ast.parse(open(path, encoding="utf-8").read())
+
+        def walk(node, funcs):
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    walk(child, funcs + [child.name])
+                    continue
+                if (isinstance(child, ast.Call)
+                        and isinstance(child.func, ast.Attribute)
+                        and child.func.attr == "track"):
+                    found.add((os.path.basename(path), ".".join(funcs)))
+                walk(child, funcs)
+        walk(tree, [])
+    pinned = {
+        # boot: config/cli wallets -> leader (config-tracked/cli-tracked);
+        # Store tiers -> the Store's rows (reconciled on every save)
+        ("app.py", "__init__"): "config-tracked | cli-tracked | store rows",
+        # the sweep: new leaders/sensors/slow are the Store's own moves
+        ("app.py", "watch.scout_loop"): "store rows (seat-*, adopt-*)",
+        # own-ws lane: own-ws-export, held while the export lists it
+        ("app.py", "watch.own_ws_sync"): "own-ws-export (lane held)",
+        # manual lane: manual-wallet
+        ("app.py", "watch.manual_sync"): "manual-wallet",
+        # copy grade: demote/promote go through the Store's move
+        ("copygrade.py", "run_once"): "copy-grade:* via Store",
+        # watch tier: watch-tier-select (lane held)
+        ("watchmembership.py", "reconcile_watch_membership"):
+            "watch-tier-select (lane held)",
+    }
+    assert found == set(pinned), (found ^ set(pinned))
+    # the two app lanes release their hold through Roster.release
+    src = open(os.path.join(root, "app.py"), encoding="utf-8").read()
+    assert 'release(w, "own-ws", "own-ws-export-dropped"' in src
+    assert 'release(w, "watch", "watch-tier-evict"' in src

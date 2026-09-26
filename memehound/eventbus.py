@@ -340,6 +340,10 @@ def get_default_bus() -> EventBus | None:
 # table's row count are the same number. Fires with or without a bus; a
 # hook that raises loses that one call, never the publish.
 API_CALL_HOOKS: list = []
+# extra fields for the api row itself, each hook () -> dict: the grading
+# governor labels a row sent inside a walk with walk_line / walk_key, so
+# the events table can be compared with the governor's book row for row
+API_ROW_HOOKS: list = []
 
 
 def _fire_api_call(method: str, host: str) -> None:
@@ -348,6 +352,18 @@ def _fire_api_call(method: str, host: str) -> None:
             hook(method, host)
         except Exception:
             pass
+
+
+def _api_row_fields() -> dict:
+    out: dict = {}
+    for hook in list(API_ROW_HOOKS):
+        try:
+            fields = hook()
+        except Exception:
+            continue
+        if isinstance(fields, dict):
+            out.update(fields)
+    return out
 
 
 def publish_api_response(method: str, url: str, status_code: int,
@@ -377,6 +393,7 @@ def publish_api_response(method: str, url: str, status_code: int,
             "status_code": status_code,
             "payload_bytes": payload_bytes,
             "payload_items": size,
+            **_api_row_fields(),
         },
         raw=payload,
     )
@@ -402,6 +419,7 @@ def publish_api_failure(method: str, url: str, status_code: int | None,
             "url": clean,
             "status_code": status_code,
             "error": str(error)[:300],
+            **_api_row_fields(),
         },
         raw=raw,
     )

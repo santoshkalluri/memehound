@@ -2233,21 +2233,30 @@ def _cat1_host_short(host: str) -> str:
 
 
 def _cat1_budget_area(data_dir: str, now: float) -> dict:
-    """Category 3 part 1 (2026-09-25): calls actually sent versus calls
-    charged, per provider host, for today's UTC day. ``real`` is the
-    events table (one row per physical call); ``charged`` is the grading
-    governor's per-host tally in grading-spent.json, written from the
-    same publish path. Read once each, so they differ only when rows
-    were lost between the two (a dropped event queue, a process sending
-    calls the book never saw): WATCH past CAT1_BUDGET_GAP_PCT. The
+    """Category 3 part 1 (2026-09-25; scope fixed 09-26): calls actually
+    sent versus calls charged for today's UTC day. The grading governor
+    charges only the calls sent INSIDE grading walks, and every such
+    call's api row carries the walk's line and key (``walk_line`` /
+    ``walk_key`` in the row's payload), so the comparison that can be
+    exact is the GOVERNED one: the book's total against the rows that
+    carry any walk label, and each key's tally against the rows that
+    carry that key. WATCH only when the grading total or a governed
+    key differs from its rows by more than CAT1_BUDGET_GAP_PCT, or when
+    calls were charged and no row carries a label at all (label not
+    deployed, or dead). The per-host numbers (all api rows against the
+    governor's lagging per-host tally of calls outside walks) are
+    information only and never drive the verdict — comparing them was
+    the 09-25 line's permanent WATCH (49-62% on every host). The
     grading spend against its day budget and the per-key spend ride
     along for the card. Read-only; never raises."""
     day = time.strftime("%Y-%m-%d", time.gmtime(now))
     day_start = float(calendar.timegm(time.strptime(day, "%Y-%m-%d")))
     out: dict = {
-        "src": (f"{CAT1_BUDGET_FILE} per-host tally vs {CAT1_DB_FILE} "
-                f"events table (stage api), UTC day {day}"),
+        "src": (f"{CAT1_BUDGET_FILE} total/keys/lines vs {CAT1_DB_FILE} "
+                f"events table api rows carrying walk_line/walk_key "
+                f"(hosts: information only), UTC day {day}"),
         "day_utc": day, "state": "on", "hosts": {}, "keys": {},
+        "governed": None,
         "grading": None, "worst_gap_pct": None, "reason": None,
         "evidence": {"ok": True, "reason": None}}
 
@@ -2291,7 +2300,8 @@ def _cat1_budget_area(data_dir: str, now: float) -> dict:
     db_path = os.path.join(data_dir, CAT1_DB_FILE)
     if not os.path.exists(db_path):
         return _missing(f"{CAT1_DB_FILE} missing")
-    real: dict[str, int] = {}
+    real: dict[str, int] = {}                  # per host: every api row
+    walked: dict[tuple, int] = {}              # (line, key): labelled rows
     try:
         con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True,
                               timeout=2.0)
@@ -2302,6 +2312,14 @@ def _cat1_budget_area(data_dir: str, now: float) -> dict:
                     "'api' and t >= ? and t <= ? group by reason",
                     (day_start, now)).fetchall():
                 real[str(host or "?")] = int(n or 0)
+            for line, key, n in con.execute(
+                    "select json_extract(payload_json, '$.walk_line'), "
+                    "json_extract(payload_json, '$.walk_key'), count(*) "
+                    "from events where stage = 'api' and t >= ? and t <= ? "
+                    "and json_extract(payload_json, '$.walk_line') is not "
+                    "null group by 1, 2", (day_start, now)).fetchall():
+                walked[(str(line), None if key is None else str(key))] = \
+                    int(n or 0)
         finally:
             con.close()
     except (sqlite3.Error, OSError, ValueError) as exc:
@@ -2309,14 +2327,57 @@ def _cat1_budget_area(data_dir: str, now: float) -> dict:
     if not real:
         return _missing(f"{CAT1_DB_FILE} events table holds no api row "
                         f"today (events writer dead)")
-    worst = 0.0
+
+    def _gap(r: int, c: int) -> float:
+        return round(100.0 * abs(r - c) / max(r, c, 1), 1)
+
+    # hosts: information only (all rows vs the lagging outside-walk tally)
     for host in sorted(set(real) | set(charged)):
         r, c = real.get(host, 0), charged.get(host, 0)
-        gap = round(100.0 * abs(r - c) / max(r, 1), 1)
-        out["hosts"][host] = {"real": r, "charged": c, "gap_pct": gap}
-        worst = max(worst, gap)
+        out["hosts"][host] = {"real": r, "charged": c, "gap_pct": _gap(r, c)}
+    # governed: the grading total, each line, each key — row for row
+    real_total = sum(walked.values())
+    lines_real: dict[str, int] = {}
+    keys_real: dict[str, int] = {}
+    for (line, key), n in walked.items():
+        lines_real[line] = lines_real.get(line, 0) + n
+        if key is not None:
+            keys_real[key] = keys_real.get(key, 0) + n
+    book_lines = doc.get("lines") if isinstance(doc.get("lines"), dict) \
+        else {}
+    governed: dict = {
+        "grading": {"real": real_total, "charged": int(total),
+                    "gap_pct": _gap(real_total, int(total))},
+        "lines": {}, "keys": {}}
+    for line in sorted(set(lines_real) | set(book_lines)):
+        governed["lines"][str(line)] = {
+            "real": lines_real.get(line, 0),
+            "charged": int(_num(book_lines.get(line)) or 0)}
+    for key in sorted(set(keys_real) | set(out["keys"])):
+        r = keys_real.get(key, 0)
+        c = int((out["keys"].get(key) or {}).get("calls", 0))
+        governed["keys"][key] = {
+            "real": r, "charged": c,
+            "cap": int((out["keys"].get(key) or {}).get("cap", 0)),
+            "gap_pct": _gap(r, c)}
+    out["governed"] = governed
+    reasons = []
+    worst = governed["grading"]["gap_pct"]
+    if total > 0 and real_total == 0:
+        reasons.append(f"{int(total):,} call(s) charged but no api row "
+                       f"carries a walk label (label not deployed yet, or "
+                       f"the label path is dead)")
+    elif worst > CAT1_BUDGET_GAP_PCT:
+        reasons.append(f"grading {real_total:,} labelled row(s) vs "
+                       f"{int(total):,} charged")
+    for key, v in governed["keys"].items():
+        worst = max(worst, v["gap_pct"])
+        if v["gap_pct"] > CAT1_BUDGET_GAP_PCT and real_total:
+            reasons.append(f"{key} {v['real']:,} row(s) vs "
+                           f"{v['charged']:,} charged")
     out["worst_gap_pct"] = worst
-    out["verdict"] = "WATCH" if worst > CAT1_BUDGET_GAP_PCT else "CLEAN"
+    out["verdict"] = "WATCH" if reasons else "CLEAN"
+    out["reason"] = "; ".join(reasons) or None
     return out
 
 
@@ -2685,9 +2746,10 @@ def _cat1_fomo_taps_area(data_dir: str, now: float) -> dict:
     day = time.strftime("%Y-%m-%d", time.gmtime(now))
     out: dict = {"src": f"{FT.STATS_FILE} (UTC day {day})", "day_utc": day,
                  "state": "on", "modes": {}, "mark_age_p50": {},
-                 "mark_samples": {}, "fomo_won": {}, "fomo_rejected": {},
-                 "rejected_reasons": {}, "exits": {}, "nominations": {},
-                 "nomination_lead_p50_s": {}, "fomo_only_opens": 0,
+                 "mark_age": {}, "mark_samples": {}, "fomo_won": {},
+                 "fomo_rejected": {}, "rejected_reasons": {}, "exits": {},
+                 "nominations": {}, "nomination_lead_p50_s": {},
+                 "nomination_lead_s": {}, "fomo_only_opens": 0,
                  "fomo_only_open_refused": 0, "written_age_s": None,
                  "reason": None, "evidence": {"ok": True, "reason": None}}
     path = os.path.join(data_dir, FT.STATS_FILE)
@@ -2718,6 +2780,9 @@ def _cat1_fomo_taps_area(data_dir: str, now: float) -> dict:
         out["mark_age_p50"][mode] = {
             "fired": FT.p50(b.get("fired_age")),
             "freshest": FT.p50(b.get("freshest_age"))}
+        out["mark_age"][mode] = {
+            "fired": FT.summary(b, "fired_age"),
+            "freshest": FT.summary(b, "freshest_age")}
         out["mark_samples"][mode] = {
             "cycles": int(b.get("cycles") or 0),
             "slot_coins": int(b.get("slot_coins") or 0),
@@ -2735,8 +2800,10 @@ def _cat1_fomo_taps_area(data_dir: str, now: float) -> dict:
             "rows": int(b.get("rows") or 0),
             "admitted": int(b.get("admitted") or 0),
             "rejected": int(b.get("rejected") or 0),
+            "lead_unknown": int(b.get("lead_unknown") or 0),
             "by_feed": dict(b.get("by_feed") or {})}
         out["nomination_lead_p50_s"][mode] = FT.p50(b.get("lead"))
+        out["nomination_lead_s"][mode] = FT.summary(b, "lead")
     out["fomo_only_opens"] = int(today.get("fomo_only_opens") or 0)
     out["fomo_only_open_refused"] = int(
         today.get("fomo_only_open_refused") or 0)
@@ -2846,23 +2913,36 @@ def cat1_area_lines(report: dict) -> dict:
 
 
 def _cat1_budget_line(b) -> str:
-    """real/charged per host, the grading spend and the keys — or why
-    there is nothing to compare."""
+    """real/charged for the governed grading total and each governed
+    key, the day's spend against its budget, then the hosts as
+    information — or why there is nothing to compare."""
     if not isinstance(b, dict):
         return "n/a"
     if b.get("state") == "off" or not b.get("hosts"):
         return str(b.get("reason") or "n/a")
-    bits = [f"{_cat1_host_short(h)} {v['real']:,}/{v['charged']:,} "
-            f"({v['gap_pct']:.1f}%)" for h, v in sorted(b["hosts"].items())]
-    gr = b.get("grading") or {}
+    bits = []
+    gov = b.get("governed") or {}
+    gr = gov.get("grading")
     if gr:
-        bits.append(f"grading {gr['spent']:,}/{gr['budget']:,} "
-                    f"({gr['pct']:.1f}%)" if gr.get("budget")
-                    else f"grading {gr['spent']:,}")
-    for k, v in sorted((b.get("keys") or {}).items()):
-        bits.append(f"{k} {v['calls']:,}/{v['cap']:,}" if v.get("cap")
-                    else f"{k} {v['calls']:,}")
-    return "real/charged " + "; ".join(bits)
+        bits.append(f"grading {gr['real']:,}/{gr['charged']:,} "
+                    f"({gr['gap_pct']:.1f}%)")
+    for k, v in sorted((gov.get("keys") or {}).items()):
+        bits.append(f"{k} {v['real']:,}/{v['charged']:,} "
+                    f"({v['gap_pct']:.1f}%)"
+                    + (f" cap {v['cap']:,}" if v.get("cap") else ""))
+    spend = b.get("grading") or {}
+    if spend:
+        bits.append(f"day {spend['spent']:,}/{spend['budget']:,} "
+                    f"({spend['pct']:.1f}%)" if spend.get("budget")
+                    else f"day {spend['spent']:,}")
+    hosts = "; ".join(f"{_cat1_host_short(h)} {v['real']:,}/{v['charged']:,}"
+                      for h, v in sorted(b["hosts"].items()))
+    line = "real/charged " + "; ".join(bits)
+    if hosts:
+        line += f"; hosts (info) {hosts}"
+    if b.get("reason"):
+        line += f"; {b['reason']}"
+    return line
 
 
 def _cat1_roster_line(b) -> str:
@@ -2939,13 +3019,24 @@ def _cat1_fomo_taps_line(b) -> str:
     def _s(v):
         return "n/a" if v is None else f"{v:.2f}s"
 
+    def _pp(summary_or_p50):
+        # p50/p90/max when the book carries the summary, else the p50
+        if isinstance(summary_or_p50, dict):
+            return (f"p50 {_s(summary_or_p50.get('p50'))} p90 "
+                    f"{_s(summary_or_p50.get('p90'))} max "
+                    f"{_s(summary_or_p50.get('max'))}")
+        return f"p50 {_s(summary_or_p50)}"
+
     bits = []
     modes = b.get("modes") or {}
     for mode, ages in sorted((b.get("mark_age_p50") or {}).items()):
         n = (b.get("mark_samples") or {}).get(mode) or {}
+        full = (b.get("mark_age") or {}).get(mode) or {}
+        fired = full.get("fired") or ages.get("fired")
+        freshest = full.get("freshest") or ages.get("freshest")
         bits.append(
-            f"marks {mode}: slot coins p50 age fired {_s(ages.get('fired'))}"
-            f" / freshest {_s(ages.get('freshest'))} ({n.get('n', 0)} samples,"
+            f"marks {mode}: slot coins age fired {_pp(fired)}"
+            f" / freshest {_pp(freshest)} ({n.get('n', 0)} samples,"
             f" {n.get('cycles', 0)} cycles); fomo won "
             f"{(b.get('fomo_won') or {}).get(mode, 0)} rejected "
             f"{(b.get('fomo_rejected') or {}).get(mode, 0)}")
@@ -2961,11 +3052,14 @@ def _cat1_fomo_taps_line(b) -> str:
         bits.append("exits by firing mark: none")
     noms = b.get("nominations") or {}
     for mode, v in sorted(noms.items()):
-        lead = (b.get("nomination_lead_p50_s") or {}).get(mode)
+        lead = ((b.get("nomination_lead_s") or {}).get(mode)
+                or (b.get("nomination_lead_p50_s") or {}).get(mode))
         feeds = ", ".join(f"{f} {n}" for f, n in sorted(
             (v.get("by_feed") or {}).items(), key=lambda kv: -kv[1])[:6])
-        line = (f"nominations {mode}: {v.get('rows', 0)} rows, lead p50 "
-                f"{_s(lead)}")
+        line = (f"nominations {mode}: {v.get('rows', 0)} rows, lead "
+                f"{_pp(lead)}")
+        if v.get("lead_unknown"):
+            line += f" (lead unknown {v['lead_unknown']})"
         if mode == "live":
             line += (f" (admitted {v.get('admitted', 0)}, rejected "
                      f"{v.get('rejected', 0)})")

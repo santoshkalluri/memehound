@@ -569,3 +569,121 @@ def test_fomo_wins_only_while_it_is_fresher_and_never_twice(
     assert fired == [(0.90, "fomo"), (0.80, "jupiter")]
     assert app.prices[MINT] == 0.80
     assert MINT in trader.positions
+
+
+# ------------------------------------------------- 09-26 follow-up: the
+# shadow numbers were zeros (fired_age 0/1000 nonzero over 69k samples,
+# lead 0/1000 over 20k): two clock bugs, and the day book kept no
+# summary the daily line could quote.
+
+
+def test_fired_mark_age_is_the_age_at_firing_not_before_the_fetch(
+        cfg, monkeypatch):
+    """The 1 Hz cycle took `now` BEFORE awaiting the Jupiter fetch while
+    the mark's receipt stamp is taken after it, so now - receipt was
+    negative and clamped to 0 on every exit. A mark received 0.8 s
+    before the tick must read 0.8 (freshest too: Jupiter is the
+    freshest source here)."""
+    import memehound.sources as S
+    app, trader, audit, exercise = _position_app(
+        cfg, monkeypatch, mode="shadow", jup_price=1.0, fomo_price=0.98,
+        fomo_age=5.0)
+    clock = [time.time()]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+
+    async def marks(mints, **_kw):
+        clock[0] += 2.0                       # the fetch took two seconds
+        return {MINT: PriceMark(1.0, "jupiter-price-v3", clock[0] - 0.8,
+                                True)}
+
+    monkeypatch.setattr(S, "jup_position_marks", marks)
+    run(exercise())
+    bucket = app.fomo_taps.stats.today()["marks"]["shadow"]
+    assert bucket["slot_coins"] == 1 and bucket["fired_age_n"] == 1
+    assert bucket["fired_age"] == [pytest.approx(0.8, abs=0.01)]
+    assert bucket["freshest_age"] == [pytest.approx(0.8, abs=0.01)]
+
+
+def test_a_deadline_on_a_foreign_clock_is_never_a_zero_second_lead(
+        cfg, monkeypatch):
+    """The owner loop's next_full_at is time.monotonic() while the tap's
+    now is time.time(): the difference is a huge negative clamped to
+    0, so 19,832 nominations recorded a lead of exactly 0.0. A deadline
+    that cannot be on the tap's clock is refused and counted, never
+    sampled as a lead."""
+    scanner, audit = _inbox_scanner(cfg, monkeypatch, _pairs_for(MINT2))
+    tap = taps().FomoTaps(cfg, audit=audit, log=lambda *_a, **_k: None)
+    now = time.time()
+    tap.nomination_tick(scanner, feeds=_feeds(), now=now - 100,
+                        next_full_at=now - 70)
+    kolbook = SimpleNamespace(_x_sightings={MINT3: {"@kol": now - 1}})
+    tap.nomination_tick(scanner, feeds=_feeds(kolbook=kolbook), now=now,
+                        next_full_at=time.monotonic() + 12)
+    bucket = tap.stats.today()["nominations"]["shadow"]
+    assert bucket["rows"] == 1
+    assert bucket["lead"] == [] and bucket["lead_n"] == 0
+    assert bucket["lead_unknown"] == 1
+    row = audit.rows_for("nomination", "shadow")[0]
+    assert row["mint"] == MINT3 and row["evidence"]["lead_s"] is None
+
+
+def test_owner_loop_hands_the_tap_a_deadline_on_its_own_clock(
+        cfg, monkeypatch):
+    """A feed row that arrives 12 s before the next scan is a 12 s lead:
+    the owner loop converts its monotonic deadline to the tap's wall
+    clock before the tick."""
+    from memehound.app import App
+    scanner, audit = _inbox_scanner(cfg, monkeypatch, _pairs_for(MINT2))
+    app = App.__new__(App)
+    app.cfg = cfg
+    app.scanner = scanner
+    app.log = lambda *_a, **_k: None
+    app.fomo_taps = taps().FomoTaps(cfg, audit=audit, log=app.log)
+    app.kolbook = SimpleNamespace(_x_sightings={})
+    app.trader = SimpleNamespace(ag=SimpleNamespace(mints={}))
+    app.kol_presence = None
+    app.fomo_taps._floor = time.time() - 100        # the boot floor
+    app.kolbook = SimpleNamespace(
+        _x_sightings={MINT3: {"@kol": time.time() - 1}})
+    app._tap_nominations(time.monotonic() + 12)
+    row = audit.rows_for("nomination", "shadow")[0]
+    assert row["mint"] == MINT3
+    assert row["evidence"]["lead_s"] == pytest.approx(12, abs=0.5)
+    bucket = app.fomo_taps.stats.today()["nominations"]["shadow"]
+    assert bucket["lead_n"] == 1 and bucket.get("lead_unknown", 0) == 0
+    assert taps().p50(bucket["lead"]) == pytest.approx(12, abs=0.5)
+
+
+def test_day_book_keeps_p50_p90_max_summaries_the_line_can_quote(tmp_path):
+    from memehound import pulsecheck as P
+    d = tmp_path / "data"
+    d.mkdir()
+    st = taps().TapsStats(str(d))
+    st.note_cycle("shadow")
+    for age in (0.2, 0.4, 0.6, 0.8, 1.0, 1.2, 1.4, 1.6, 1.8, 5.0):
+        st.note_mark("shadow", slot=True, fired_age=age, freshest_age=age / 2)
+    for lead in (3.0, 12.0, 27.0):
+        st.note_nomination("shadow", "x-first", lead_s=lead)
+    now = time.time()
+    st.flush(now=now, force=True)
+    doc = json.load(open(d / taps().STATS_FILE))
+    day = doc["days"][max(doc["days"])]
+    s = day["marks"]["shadow"]["fired_age_summary"]
+    assert s == {"n": 10, "p50": pytest.approx(1.1), "p90": 1.8, "max": 5.0}
+    assert day["marks"]["shadow"]["freshest_age_summary"]["max"] == 2.5
+    assert day["nominations"]["shadow"]["lead_summary"] == {
+        "n": 3, "p50": 12.0, "p90": 27.0, "max": 27.0}
+    # the max survives the sample ring: 1,200 more small samples
+    for _ in range(1200):
+        st.note_mark("shadow", slot=True, fired_age=0.1, freshest_age=0.1)
+    st.flush(now=now, force=True)
+    doc = json.load(open(d / taps().STATS_FILE))
+    s = doc["days"][max(doc["days"])]["marks"]["shadow"]["fired_age_summary"]
+    assert s["n"] == 1210 and s["max"] == 5.0
+    rep = P._cat1_fomo_taps_area(str(d), now)
+    assert rep["mark_age"]["shadow"]["fired"]["max"] == 5.0
+    assert rep["mark_age"]["shadow"]["fired"]["n"] == 1210
+    assert rep["nomination_lead_s"]["shadow"] == {
+        "n": 3, "p50": 12.0, "p90": 27.0, "max": 27.0}
+    line = P._cat1_fomo_taps_line(rep)
+    assert "p90" in line and "max 5.00s" in line and "max 27.00s" in line
