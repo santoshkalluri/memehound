@@ -124,6 +124,8 @@ def test_v3_stale_malformed_non_solana_fomo_changes_nothing(
     mints = (fomo.MINT_TRACKED, fomo.MINT_TRACKED2, fomo.MINT_TRACKED3)
     for mint in mints:
         fomo.seed_token(scanner, mint)
+    attacher = fomo.make_attacher(cfg, scanner)
+    attacher.attach_cycle(now=now)      # record AG: boot before the rows
     fomo.ingest(cfg, "trending", [fomo.ranked_row(fomo.MINT_TRACKED)],
                 source_at=now - 4_000, received_at=now - 3_990)
     fomo.forge_row(cfg, mint=fomo.MINT_TRACKED2, normalized={
@@ -133,7 +135,6 @@ def test_v3_stale_malformed_non_solana_fomo_changes_nothing(
         "mint": fomo.MINT_TRACKED3, "network_id": fomo.SOLANA,
         "source": "trending", "price_usd": "not-a-number"},
         source_at=now - 30, received_at=now - 20)
-    attacher = fomo.make_attacher(cfg, scanner)
     before = {mint: fomo.token_state(scanner.tokens[mint])
               for mint in mints}
 

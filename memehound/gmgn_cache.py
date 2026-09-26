@@ -37,8 +37,12 @@ UNKNOWN (today's behavior), never to a crash and never to a blocked call.
 from __future__ import annotations
 
 import json
+import logging
+import math
 import os
 import time
+
+_log = logging.getLogger(__name__)
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATE_PATH = (os.environ.get("MEMEHOUND_GMGN_CACHE_PATH")
@@ -82,6 +86,24 @@ _index_loader = None            # tests inject; default insider.load_launch_inde
 _ag_state: dict | None = None   # {"creators": {...}, "mints": {...}}
 _ag_checked = 0.0
 _ag_mtime = 0.0
+# record AG (2026-09-26, AF P11): one bad row used to empty the whole
+# load, and the next flush rewrote the file with only the new row — the
+# retained verdicts erased by one corrupt stamp. Rows now parse one at a
+# time (a bad one is skipped and counted); a file that cannot be read at
+# all (torn JSON, wrong shape, I/O error) marks the load failed: this
+# process serves RAM only and never flushes over that file, logged once,
+# until a later load is clean (a restart, or the path changing).
+_load_failed = False
+_load_skipped = 0
+_load_fail_logged = False
+
+
+def load_failed() -> bool:
+    return _load_failed
+
+
+def load_skipped_rows() -> int:
+    return _load_skipped
 
 
 def configure(enabled, ttl_h, data_dir=None, read_only=None) -> None:
@@ -129,22 +151,53 @@ def set_index_loader(fn) -> None:
     _index_at = 0.0
 
 
+def _row(value):
+    """``[ratio, fetched_at]`` as two finite floats, else None."""
+    if not isinstance(value, list) or len(value) != 2:
+        return None
+    try:
+        ratio, at = float(value[0]), float(value[1])
+    except (TypeError, ValueError):
+        return None
+    if isinstance(value[0], bool) or isinstance(value[1], bool) \
+            or not (math.isfinite(ratio) and math.isfinite(at)):
+        return None
+    return [ratio, at]
+
+
 def _load() -> dict:
+    global _load_failed, _load_skipped, _load_fail_logged
     st = {"mints": {}, "creators": {}}
     try:
         with open(STATE_PATH, encoding="utf-8") as fh:
             prev = json.load(fh)
-        for layer in ("mints", "creators"):
-            got = prev.get(layer)
-            if not isinstance(got, dict):
+        if not isinstance(prev, dict):
+            raise ValueError("not a JSON object")
+    except FileNotFoundError:
+        _load_failed, _load_skipped = False, 0
+        return st
+    except Exception as exc:
+        _load_failed = True
+        if not _load_fail_logged:
+            _load_fail_logged = True
+            _log.warning(
+                "gmgn rug cache: %s could not be read (%s); serving RAM "
+                "only and leaving the file untouched until a clean load",
+                STATE_PATH, type(exc).__name__)
+        return st
+    skipped = 0
+    for layer in ("mints", "creators"):
+        got = prev.get(layer)
+        if not isinstance(got, dict):
+            continue
+        keep = st[layer]
+        for k, v in got.items():
+            row = _row(v) if isinstance(k, str) else None
+            if row is None:
+                skipped += 1
                 continue
-            keep = st[layer]
-            for k, v in got.items():
-                if (isinstance(k, str) and isinstance(v, list)
-                        and len(v) == 2):
-                    keep[k] = [float(v[0]), float(v[1])]
-    except Exception:
-        return {"mints": {}, "creators": {}}
+            keep[k] = row
+    _load_failed, _load_skipped = False, skipped
     return st
 
 
@@ -172,7 +225,7 @@ def _viewer() -> bool:
 
 def _maybe_flush(force: bool = False) -> None:
     global _last_flush, _dirty
-    if _state is None or not _dirty or _viewer():
+    if _state is None or not _dirty or _viewer() or _load_failed:
         return
     now = time.monotonic()
     if not force and (now - _last_flush) < _FLUSH_MIN_INTERVAL_S:

@@ -752,6 +752,32 @@ class ConflictLedger:
         self.rotate_errors = 0
         self.last_rotate_error = ""
         self._rotate_from: int | None = None   # a failed shift resumes here
+        # record AG (2026-09-26, AF P10): a write that fails mid-line
+        # (ENOSPC/EIO) leaves a torn tail; the next append used to glue
+        # its record onto it — two unreadable rows, none counted. The
+        # size is dropped after a failed write, and measuring it again
+        # also looks at the last byte: a tail without its newline gets
+        # one before the next record, and is counted here. A file torn
+        # by a crash heals the same way on the first append after boot.
+        self.write_errors = 0
+        self.torn_lines = 0
+        self._needs_newline = False
+
+    def _measure(self) -> None:
+        """Real size on disk plus whether the tail is a torn line."""
+        try:
+            self._size = os.path.getsize(self._path)
+        except OSError:
+            self._size = 0
+        self._needs_newline = False
+        if self._size <= 0:
+            return
+        try:
+            with open(self._path, "rb") as fh:
+                fh.seek(self._size - 1)
+                self._needs_newline = fh.read(1) != b"\n"
+        except OSError:
+            pass
 
     def _rotate(self) -> bool:
         """Shift the generations down by one. A missing source is a
@@ -779,19 +805,27 @@ class ConflictLedger:
         if len(line) > self._max_bytes:
             return False
         if self._size is None:
-            try:
-                self._size = os.path.getsize(self._path)
-            except OSError:
-                self._size = 0
-        if self._size + len(line) > self._max_bytes:
+            self._measure()
+        prefix = b"\n" if self._needs_newline else b""
+        if self._size + len(prefix) + len(line) > self._max_bytes:
             if not self._rotate():
                 return False             # never a write past the cap
             self._size = 0
+            self._needs_newline = False  # a fresh file has no torn tail
+            prefix = b""
         directory = os.path.dirname(self._path)
         if directory:
             os.makedirs(directory, exist_ok=True)
-        with open(self._path, "ab") as fh:
-            fh.write(line)
-        self._size += len(line)
+        try:
+            with open(self._path, "ab") as fh:
+                fh.write(prefix + line)
+        except OSError:
+            self.write_errors += 1
+            self._size = None            # how much landed is unknown:
+            raise                        # measure (and heal) next time
+        if prefix:
+            self.torn_lines += 1
+            self._needs_newline = False
+        self._size += len(prefix) + len(line)
         self.last_line_bytes = len(line)
         return True
