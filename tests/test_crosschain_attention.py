@@ -340,6 +340,7 @@ def test_restart_with_persisted_cooldown_does_not_refire(tmp_path):
         det.note(_row(h, BASE_T + i), BASE_T + i)
     assert len(_alerts(tmp_path)) == 1
     det2 = _det(tmp_path)                    # fresh process, same data dir
+    det2._load(now=BASE_T + 600)             # the test's own clock, not today's date
     assert det2.keys == {}                   # the window is RAM: empty
     for i, h in enumerate("xyz"):
         assert det2.note(_row(h, BASE_T + 600 + i), BASE_T + 600 + i) is None

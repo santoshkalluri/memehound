@@ -1,7 +1,7 @@
 [Unit]
 Description=memehound owner dashboard generator (2-min refresh)
 [Service]
-ExecStart=/home/user/f2/memehound/.venv/bin/python /home/user/f2/memehound/scripts/project-dashboard.py --loop 120
+ExecStart=%h/memehound/.venv/bin/python %h/memehound/scripts/project-dashboard.py --loop 120
 Restart=always
 RestartSec=10
 [Install]

@@ -212,13 +212,3 @@ def test_gmgn_android_provider_list_parses_wallet_control_json(monkeypatch):
         "7BcJKZHJEvt16rFgSKz7Qj2onLqD7np9Dh7BDSjNqLdM",
     ]
     assert calls == [(("list",), None)]
-
-
-def test_v2_warden_service_runs_wildcard_serve_and_gmgn_window():
-    from pathlib import Path
-    text = Path("systemd/memehound-v2-warden.service").read_text()
-    assert "MEMEHOUND_GMGN_ANDROID_LIST_LIVE=1" in text
-    assert "-m v2.warden serve --provider cielo" in text
-    assert "-m v2.warden resync --provider gmgn_tg" in text
-    assert "-m v2.warden window --provider gmgn_tg" in text
-    assert "--limit 3 --apply" in text

@@ -5,15 +5,15 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/home/user/f2/memehound
-Environment=PATH=/home/user/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ExecStart=/home/user/f2/memehound/.venv/bin/python run.py watch --headless
+WorkingDirectory=%h/memehound
+Environment=PATH=%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=%h/memehound/.venv/bin/python run.py watch --headless
 Restart=on-failure
 RestartSec=15
 # state is flushed on SIGTERM (default stop signal) — clean shutdowns
 TimeoutStopSec=20
-StandardOutput=append:/home/user/f2/memehound/data/watch.log
-StandardError=append:/home/user/f2/memehound/data/watch.log
+StandardOutput=append:%h/memehound/data/watch.log
+StandardError=append:%h/memehound/data/watch.log
 
 [Install]
 WantedBy=default.target

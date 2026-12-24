@@ -1,6 +1,6 @@
 # Mcap escape-velocity study: does breaking $1M mean "fuel to run more"?
 
-Read-only analysis of `/home/user/f2/memehound` radar data, 2026-07-04 11:24 -> 2026-07-11 06:24 UTC.
+Read-only analysis of memehound's radar data, 2026-07-04 11:24 -> 2026-07-11 06:24 UTC.
 Hypothesis under test (user): *"a coin that breaks $1M market cap has fuel to run more — exiting
 below that doesn't make sense."*
 Scripts in this scratchpad dir: `extract_worker.py` / `extract_live.py` (23.2M mcap sightings,

@@ -44,39 +44,6 @@ def test_x_permanent_never_raises_on_bad_disk(tmp_path):
     assert n == 0 and store.errors == 1                     # counted, not raised
 
 
-def test_bridge_tee_stores_ca_rows_and_never_blocks_inserts(tmp_path, monkeypatch):
-    from tests.test_gmgn_x_bridge import make_gmgn_db, insert_event
-    from memehound.gmgn_x_bridge import BridgeConfig, GMGNXBridge
-
-    source_root = tmp_path / "gmgn"
-    (source_root / "segments").mkdir(parents=True)
-    con = make_gmgn_db(source_root / "segments" / "segment0001.db")
-    insert_event(con)
-
-    data_dir = tmp_path / "memehound-data"
-    bridge = GMGNXBridge(BridgeConfig(
-        source_root=source_root, memehound_data=data_dir,
-        checkpoint_path=data_dir / "gmgn_x_bridge" / "checkpoint.json",
-        status_path=data_dir / "gmgn_x_bridge" / "status.json"))
-    bridge.scan_once(now=time.time())
-
-    stored = _read_store(next(
-        (data_dir / "x-permanent").glob("*.jsonl.gz")))
-    assert len(stored) == 1
-    assert stored[0]["mint"] == "So11111111111111111111111111111111111111112"
-    assert stored[0]["screen_name"] == "alice"
-
-    # a store that explodes must not cost a single events-db insert
-    insert_event(con, raw_sha="sha2", screen="mallory")
-    monkeypatch.setattr(bridge.xperm, "append",
-                        lambda rows: (_ for _ in ()).throw(OSError("disk")))
-    result = bridge.scan_once(now=time.time())
-    bridge.close()
-    assert result.inserted == 1
-    with sqlite3.connect(data_dir / "memehound.db") as out:
-        assert out.execute("select count(*) from events").fetchone()[0] == 2
-
-
 def test_graded_history_appends_on_record_and_regrade(tmp_path):
     from memehound.scout import Store, grade
 

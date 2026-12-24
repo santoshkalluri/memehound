@@ -96,7 +96,9 @@ class OpportunityMonitor:
         return context
 
     def cycle(self, *, now=None):
+        live_clock = now is None
         now = time.time() if now is None else float(now)
+        cycle_at = now
         started = time.monotonic()
         tokens = self.scanner.tokens
         held = set(self.positions_fn() or ()) if self.positions_fn else set()
@@ -128,7 +130,13 @@ class OpportunityMonitor:
                 delattr(tokens[mint], "opportunity")
             self._context_seen.pop(mint, None)
         payload = self._snapshot()
+        if live_clock:
+            now = max(now, time.time())
         completed = self.handoff.read(now)
+        if live_clock:
+            # Validate against receipt time after I/O, not the cycle's old
+            # timestamp. Never move behind the handoff's eligibility cutoff.
+            now = max(now, time.time())
         stats = payload.get('stats')
         journal_producer = isinstance(stats, dict) and 'handoff_records' in stats
         if completed is not None or journal_producer:
@@ -171,7 +179,7 @@ class OpportunityMonitor:
         except (OSError, ValueError, TypeError):
             self.write_errors += 1
         self.cycles += 1
-        self.last_cycle_at = now
+        self.last_cycle_at = cycle_at
         self.last_cycle_s = round(time.monotonic() - started, 4)
         return self.views
 

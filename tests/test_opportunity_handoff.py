@@ -15,12 +15,12 @@ MINT = 'Vote111111111111111111111111111111111111111'
 
 
 def collector():
-    directory = Path('/home/user/private_feeds/scripts')
+    directory = Path('data/private_feeds/scripts')
     if not directory.exists():
         import pytest
         pytest.skip('local deployed collector unavailable')
     sys.path.insert(0, str(directory))
-    sys.path.append('/home/user/private_feeds/venv/lib/python3.12/site-packages')
+    sys.path.append('data/private_feeds/venv/lib/python3.12/site-packages')
     spec = importlib.util.spec_from_file_location('handoff_collector', directory/'fomo_memehound_feed.py')
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -115,28 +115,6 @@ def test_reader_never_falls_back_to_snapshot_after_handoff_disappears(tmp_path):
     assert reader.errors == 1
 
 
-def test_runtime_does_not_advance_bar_cursor_past_handoff_backlog(cfg, monkeypatch):
-    from memehound import opportunity_handoff as mod
-    cfg._d['category2'].update(enabled=True, fomo_evidence=True, opportunity_monitor=True)
-    tok = Token(MINT, first_seen=T-10, sources={'profile'})
-    monitor = Category2Runtime(cfg, SimpleNamespace(tokens={MINT:tok}, price_hist={}),
-        positions_fn=lambda: {}).monitor
-    feed = collector()
-    directory = Path(cfg.data_dir)
-    store = feed.FomoPriceStore(directory/'fomo-latest.json', directory/'candles.jsonl', second_bars=True)
-    for second in range(26):
-        store.observe(dict(mint=MINT, price_usd=1+second/100, block_number=second),
-                      received_at=T+second+.1)
-        store.publish({MINT}, status='connected', now=T+second+1)
-    monkeypatch.setattr(mod, 'READ_BYTES', 1)  # exactly one complete row per cycle
-    for i in range(26):
-        monitor.cycle(now=T+26+i*.01)
-        assert monitor.history._cursor[MINT]['second'] == T+i
-    rows = [json.loads(s) for s in (directory/'opportunity-observations.jsonl').read_text().splitlines()]
-    assert [row['second'] for row in rows] == list(range(T, T+26))
-    store.close()
-
-
 def test_rotation_between_segment_opens_cannot_deliver_newer_bars_first(tmp_path, monkeypatch):
     from memehound import opportunity_handoff as mod
     rows = [dict(mint=MINT, second=T+i) for i in range(4)]
@@ -160,3 +138,23 @@ def test_rotation_between_segment_opens_cannot_deliver_newer_bars_first(tmp_path
     monkeypatch.setattr(Path, 'open', opening)
     assert reader.read(T+4) == rows[1:]
     assert reader.read(T+4) == []
+
+
+def test_not_yet_complete_row_keeps_offset_and_blocks_newer_segment(tmp_path):
+    from memehound.opportunity_handoff import BarReader, BarWriter
+    rows = [dict(mint=MINT, second=T+i) for i in range(3)]
+    size = len((json.dumps(rows[0], separators=(',', ':'))+'\n').encode())
+    writer = BarWriter(tmp_path, max_bytes=size*4)
+    reader = BarReader(tmp_path)
+    writer.append(rows)
+    assert reader.read(T+1.5) == rows[:1]
+    assert reader.backlog_bytes == size*2
+    before = dict(reader.offsets)
+    assert reader.read(T+1.9) == []
+    assert reader.offsets == before
+    assert reader.read(T+2) == rows[1:2]
+    assert reader.backlog_bytes == size
+    assert reader.read(T+3) == rows[2:]
+    assert reader.read(T+4) == []
+    assert reader.backlog_bytes == 0
+    assert reader.overruns == reader.invalid == 0

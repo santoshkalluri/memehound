@@ -105,7 +105,7 @@ def test_main_service_path_contains_the_configured_gmgn_cli_directory():
 
     unit = (Path(__file__).resolve().parents[1] / "systemd" /
             "memehound.service").read_text()
-    assert "Environment=PATH=/home/user/.local/bin:" in unit
+    assert "Environment=PATH=%h/.local/bin:" in unit
 
 
 def test_diagnostics_reports_daemon_liveness_not_interactive_cli(tmp_path,

@@ -6,8 +6,8 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-WorkingDirectory=/home/user/f2/memehound
-ExecStart=/home/user/f2/memehound/.venv/bin/python -m memehound.dune_wallets --grade
+WorkingDirectory=%h/memehound
+ExecStart=%h/memehound/.venv/bin/python -m memehound.dune_wallets --grade
 TimeoutStartSec=3600
 Nice=10
 

@@ -12,7 +12,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Mapping
 
-from memehound.unitdeploy import compare_files, load_manifest
+from memehound.unitdeploy import OPT_IN, compare_files, load_manifest
 
 
 _SHOW_PROPERTY = (
@@ -43,7 +43,7 @@ WALLETMINER_HEARTBEAT_STALE_S = 132.0 * 3
 MAIN_RADAR_STALE_S = 45.0 * 4
 
 GMGN_COLLECTOR_DB = Path(
-    "/home/user/private_feeds/out/gmgn_wallet_trades_prod.db")
+    "data/private_feeds/gmgn_wallet_trades_prod.db")
 
 
 @dataclass(frozen=True)
@@ -480,6 +480,9 @@ def evaluate_process(
         drift_issues: tuple[str, ...] = (),
         ) -> ServiceRow:
     """Evaluate one unit without changing systemd or project state."""
+    if expected == OPT_IN and not drift_issues and (
+            unit is None or unit.get("LoadState") == "not-found"):
+        return _row(expected, unit, "ok", "not installed (opt-in)", name)
     if unit is None or unit.get("LoadState") != "loaded":
         return _row(expected, unit, "fail", "missing", name)
 
@@ -489,8 +492,11 @@ def evaluate_process(
 
     if drift_issues:
         return _row(expected, unit, "fail", ", ".join(drift_issues), name)
-    if unit.get("UnitFileState") != expected:
-        actual = unit.get("UnitFileState") or "unknown"
+    actual = unit.get("UnitFileState") or "unknown"
+    # Opt-in is installation policy, not a native systemd state.
+    runtime_expected = (actual if expected == OPT_IN and actual in {
+        "enabled", "disabled", "static"} else expected)
+    if actual != runtime_expected:
         return _row(expected, unit, "fail",
                     f"unit-file state {actual} (expected {expected})", name)
     if unit.get("NeedDaemonReload") == "yes":
@@ -508,12 +514,13 @@ def evaluate_process(
                     f"restarts grew from {previous_restarts} to {restarts}",
                     name)
 
-    if expected == "disabled":
+    if runtime_expected == "disabled":
         if active == "inactive":
             return _row(expected, unit, "ok", "disabled", name)
-        return _row(expected, unit, "warn", "active but disabled", name)
+        if expected != OPT_IN:
+            return _row(expected, unit, "warn", "active but disabled", name)
 
-    if expected == "static":
+    if runtime_expected == "static":
         if active == "inactive" and sub == "dead" and (
                 unit.get("Result") == "success"):
             reason = ("completed; timer waiting" if paired_timer

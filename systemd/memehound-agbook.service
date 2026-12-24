@@ -5,14 +5,14 @@ Wants=memehound-gmgn-telegram.service
 
 [Service]
 Type=simple
-WorkingDirectory=/home/user/f2/memehound
+WorkingDirectory=%h/memehound
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/home/user/f2/memehound/.venv/bin/python -m memehound.agbook --loop --interval 60
+ExecStart=%h/memehound/.venv/bin/python -m memehound.agbook --loop --interval 60
 Restart=always
 RestartSec=15
 Nice=5
-StandardOutput=append:/home/user/f2/memehound/data/agbook.log
-StandardError=append:/home/user/f2/memehound/data/agbook.log
+StandardOutput=append:%h/memehound/data/agbook.log
+StandardError=append:%h/memehound/data/agbook.log
 
 [Install]
 WantedBy=default.target

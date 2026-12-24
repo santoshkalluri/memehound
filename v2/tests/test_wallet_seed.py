@@ -30,15 +30,15 @@ def test_seed_builds_lanes_and_exports_transport_lists(tmp_path):
     graded = {}
     for i in range(60):   # 60 passers -> 45 own_ws, 15 overflow to the broad tier
         graded[f"P{i}"] = grade_row(f"P{i}", True, 60.0 - i, 6, 10)
-    # Enough graded near-misses to overflow v1's own 500-wallet watch tier.
+    # Enough graded near-misses to overflow v1's own 1,000-wallet watch tier.
     # Only the ones BELOW that cut are candidates for a Cielo seat — the rest
     # arrive on our own Helius socket already.
-    for i in range(600):
-        graded[f"N{i}"] = grade_row(f"N{i}", False, 6.0 - i * 0.01, 2, 4)
+    for i in range(1200):
+        graded[f"N{i}"] = grade_row(f"N{i}", False, 13.0 - i * 0.01, 2, 4)
     data, bridge = make(tmp_path, graded)
 
     counts = bridge.seed_wallets()
-    assert counts["graded"] == 660
+    assert counts["graded"] == 1260
     bridge.snapshot()
 
     state = tmp_path / "state"

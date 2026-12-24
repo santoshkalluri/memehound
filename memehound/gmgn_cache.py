@@ -18,8 +18,8 @@ Two layers, both bounded and restart-proof (data/gmgn-rug-cache.json):
 The creator layer is what makes it insurance rather than a per-coin echo: a
 NEW mint by a known-dirty creator is refused from cache even though the mint
 itself was never fetched. mint -> creator comes from the launch index
-(insider.load_launch_index); that file re-parses on change and is hundreds of
-MB, so this module refreshes its creator view at most once per
+(insider.load_launch_index); that index tails new rows after its initial load,
+and this module refreshes its full creator view at most once per
 _INDEX_REFRESH_S and NEVER on the hot note() path.
 
 Honesty rules (why lookup is `lookup_bad` and not `lookup`):
@@ -248,8 +248,8 @@ def _st() -> dict:
 def _refresh_creators(now: float) -> None:
     """Re-pull mint -> creator and fold cached mints into the creator layer.
 
-    Rate-limited: the launch index re-parses a large append-only file when it
-    changed, so at most one refresh per _INDEX_REFRESH_S — and only ever from
+    Rate-limited: folding the full launch index still takes work, so at most
+    one refresh per _INDEX_REFRESH_S — and only ever from
     the lookup (degraded) path, never from note().
     """
     global _mint_creator, _index_at

@@ -787,6 +787,70 @@ def test_snapshot_copies_tokens_and_freezes_mappings():
     assert snapshot.tokens["M"].symbol == "OLD"
     with pytest.raises(TypeError):
         snapshot.prices["M"] = PriceObservation(2.0, 11.0)
+    with pytest.raises(TypeError):
+        snapshot.tokens["M"] = token
+
+
+def test_snapshot_detaches_dynamic_provenance_and_preserves_graph():
+    from memehound.discovery_contract import (
+        FieldProvenance, FieldState, MarketAuthority,
+    )
+
+    one, two = Token(mint="ONE"), Token(mint="TWO")
+    shared = {"nested": [1]}
+    one.rug_risks = shared
+    two.kol_in = shared
+    one.peer, two.peer = two, one
+    one.attrdict = one.__dict__
+    one._field_partial_lineage = {"rug_risks"}
+    one._field_generation = 7
+    one._field_provenance = {"rug_risks": FieldProvenance(
+        value=shared, provider="rpc", provider_ts=1.0, receipt_ts=2.0,
+        state=FieldState.FRESH, authority=next(iter(MarketAuthority)),
+        generation=7)}
+    captured = MaintenanceSnapshot.build(
+        epoch=1, created_at=10.0, sol_price=100.0, prices={},
+        tokens={"ONE": one, "AGAIN": one, "TWO": two}).tokens
+
+    a, b = captured["ONE"], captured["TWO"]
+    assert a is captured["AGAIN"] and a is not one
+    assert a.peer is b and b.peer is a
+    assert a.rug_risks is b.kol_in
+    assert a._field_provenance["rug_risks"].value is a.rug_risks
+    assert a._field_provenance["rug_risks"] is not one._field_provenance["rug_risks"]
+    # deepcopy reconstructs into a separate instance dict from its copied state.
+    assert a.attrdict is not a.__dict__
+    assert a.attrdict["attrdict"] is a.attrdict
+    shared["nested"].append(2)
+    one._field_partial_lineage.add("price_usd")
+    assert a.rug_risks == {"nested": [1]}
+    assert a._field_partial_lineage == {"rug_risks"}
+    assert a._field_generation == 7
+
+
+def test_snapshot_respects_custom_copy_hooks():
+    class Custom:
+        def __deepcopy__(self, memo):
+            return "custom-copy"
+
+    class SpecialToken(Token):
+        def __deepcopy__(self, memo):
+            return "subclass-copy"
+
+    token = Token(mint="M")
+    token.dynamic = Custom()
+    token.callback = lambda: None
+    hooked = Token(mint="HOOK")
+    hooked.__deepcopy__ = lambda memo: "instance-copy"
+    captured = MaintenanceSnapshot.build(
+        epoch=1, created_at=10.0, sol_price=100.0, prices={},
+        tokens={"M": token, "HOOK": hooked,
+                "SUB": SpecialToken(mint="SUB")}).tokens
+
+    assert captured["M"].dynamic == "custom-copy"
+    assert captured["M"].callback is token.callback
+    assert captured["HOOK"] == "instance-copy"
+    assert captured["SUB"] == "subclass-copy"
 
 
 def snapshot(epoch: int) -> MaintenanceSnapshot:

@@ -143,9 +143,9 @@ class Roster:
         os.makedirs(self.data_dir, exist_ok=True)
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump({"v": 1, "written_at": time.time(),
-                       "meta": self.meta, "wallets": self.rows}, fh,
-                      separators=(",", ":"))
+            fh.write(json.dumps({"v": 1, "written_at": time.time(),
+                                 "meta": self.meta, "wallets": self.rows},
+                                separators=(",", ":")))
         os.replace(tmp, self.path)
         self._dirty = False
 

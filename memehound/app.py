@@ -6171,13 +6171,13 @@ class App:
                     self.cfg.tracker, "watch_votes_from_gmgn", False)):
                 return
             db_path = getattr(self.cfg, "gmgn_wallet_db",
-                              "/home/user/private_feeds/out/gmgn_wallet_trades_prod.db")
+                              "data/private_feeds/gmgn_wallet_trades_prod.db")
             watch_path = (getattr(
                 self.cfg.tracker, "gmgn_watch_export", "") or os.path.join(
                     self.cfg.data_dir, "gmgn-watch-wallets.txt"))
             health_path = getattr(
                 self.cfg, "gmgn_wallet_health",
-                "/home/user/private_feeds/out/gmgn-wallet-health.json")
+                "data/private_feeds/gmgn-wallet-health.json")
             fresh_s = 120.0
             last_rowid = None
             feed_health = VoteFeedHealthState()
@@ -6399,6 +6399,18 @@ class App:
                     self.log(f"🌧 wallet feed budget ({budget:.0f} MB/day) "
                              f"spent — shed {dropped} sensor wallets until "
                              f"UTC midnight")
+
+        # Both scouting and GMGN safety lookups use the full launch index.
+        # Finish its cold read before either consumer starts; subsequent
+        # lookups drain only new rows on the owning event-loop thread.
+        from . import gmgn_cache, insider
+        if (getattr(self.cfg.scout, "insider_screen_enabled", True)
+                or gmgn_cache.ENABLED or gmgn_cache.AG_BAD_FRAC > 0):
+            index_started = time.monotonic()
+            index = await asyncio.to_thread(
+                insider.load_launch_index, self.cfg.data_dir)
+            self.log(f"Launch index ready: {len(index)} mints in "
+                     f"{time.monotonic() - index_started:.2f}s")
 
         tasks = [asyncio.create_task(scan_loop()),
                  asyncio.create_task(self._maintenance_worker.run(stop)),

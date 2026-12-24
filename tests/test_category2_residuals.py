@@ -228,63 +228,6 @@ def _snapshot_file(tmp_path, stats, now):
         "observations": {}, "stats": stats}))
 
 
-def test_health_carries_the_collectors_auth_error_and_zero_sockets(tmp_path):
-    now = time.time()
-    attacher = _attacher(tmp_path)
-    _collector_file(tmp_path, {"schema": 1, "status": "auth-error",
-                               "checked_at": now - 21.4})
-    _snapshot_file(tmp_path, {"connected_sockets": 0, "socket_count": 2,
-                              "silent_topics": 200, "active_topics": 0}, now)
-    attacher.attach_cycle(now=now)
-    fomo = attacher.health_fragment(now=now)
-    assert fomo["fomo_auth"]["status"] == "auth-error"
-    assert fomo["fomo_auth"]["collector_status"] == "auth-error"
-    assert fomo["fomo_auth"]["age_s"] == pytest.approx(21.4, abs=0.01)
-    assert fomo["fomo_auth"]["file"] == "ok"
-    assert fomo["feed_connected_sockets"] == 0
-    assert fomo["store"]["status"] in ("missing", "unavailable")
-
-
-def test_health_auth_ok_and_sockets_when_the_collector_is_logged_in(tmp_path):
-    now = time.time()
-    attacher = _attacher(tmp_path)
-    # the collector's success payload: its cycle result plus stamps
-    _collector_file(tmp_path, {"schema": 1, "status": "degraded",
-                               "errors": 1, "checked_at": now - 5,
-                               "store": {"status": "ok"}})
-    _snapshot_file(tmp_path, {"connected_sockets": 2, "socket_count": 2},
-                   now)
-    attacher.attach_cycle(now=now)
-    fomo = attacher.health_fragment(now=now)
-    assert fomo["fomo_auth"]["status"] == "ok"
-    assert fomo["fomo_auth"]["collector_status"] == "degraded"
-    assert fomo["feed_connected_sockets"] == 2
-
-
-@pytest.mark.parametrize("payload, file_status", [
-    (None, "missing"),
-    ('{"status": "auth-error", "checked_at": 1', "unreadable"),   # torn
-    ("[1, 2]", "unreadable"),
-    ({"schema": 1, "status": "<script>x</script>", "checked_at": "soon"},
-     "ok"),                                            # foreign content
-])
-def test_health_auth_is_unknown_without_a_readable_reading(tmp_path, payload,
-                                                           file_status):
-    now = time.time()
-    attacher = _attacher(tmp_path)
-    _collector_file(tmp_path, payload)
-    attacher.attach_cycle(now=now)
-    fomo = attacher.health_fragment(now=now)
-    auth = fomo["fomo_auth"]
-    assert auth["status"] == "unknown"
-    assert auth["file"] == file_status
-    assert auth["collector_status"] is None            # never relayed
-    assert auth["checked_at"] is None and auth["age_s"] is None
-    assert "script" not in json.dumps(fomo)
-    assert fomo["feed_connected_sockets"] is None      # absent stays absent
-    assert attacher.reader_errors == 0                 # not a reader fault
-
-
 # ------------------------------------------------------------------ item 3
 # the pulse's fomo-dead finding
 

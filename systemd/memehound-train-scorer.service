@@ -3,6 +3,6 @@ Description=memehound learned-scorer weekly retrain (offline; refusal on thin da
 
 [Service]
 Type=oneshot
-WorkingDirectory=/home/user/f2/memehound
-ExecStart=/home/user/f2/memehound/.venv/bin/python scripts/train-scorer.py
+WorkingDirectory=%h/memehound
+ExecStart=%h/memehound/.venv/bin/python scripts/train-scorer.py
 TimeoutStartSec=1800

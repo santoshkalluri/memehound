@@ -620,7 +620,7 @@ class Store:
                               (self.slow_path, self.slow)):
             tmp = path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=1)
+                f.write(json.dumps(payload, separators=(",", ":")))
             os.replace(tmp, path)
         if self._bench is not None:
             self._bench.save()      # batched: no-op unless something changed

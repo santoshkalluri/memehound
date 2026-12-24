@@ -5,12 +5,12 @@ Wants=memehound.service
 
 [Service]
 Type=simple
-WorkingDirectory=/home/user/f2/memehound
-ExecStart=/home/user/f2/memehound/.venv/bin/python run.py trade-watchdog --loop --interval-min 15 --delay-first
+WorkingDirectory=%h/memehound
+ExecStart=%h/memehound/.venv/bin/python run.py trade-watchdog --loop --interval-min 15 --delay-first
 Restart=on-failure
 RestartSec=30
-StandardOutput=append:/home/user/f2/memehound/data/trade-watchdog.log
-StandardError=append:/home/user/f2/memehound/data/trade-watchdog.log
+StandardOutput=append:%h/memehound/data/trade-watchdog.log
+StandardError=append:%h/memehound/data/trade-watchdog.log
 
 [Install]
 WantedBy=default.target

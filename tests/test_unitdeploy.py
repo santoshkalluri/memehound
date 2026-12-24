@@ -82,13 +82,9 @@ def test_live_manifest_has_one_canonical_source_for_intended_units():
     specs = load_manifest(REPO / "systemd/units-manifest.json", REPO)
     names = {spec.name for spec in specs}
     states = {spec.name: spec.expected_state for spec in specs}
-    # 48 = 45 + memehound-fomo-feed.service (phase C3, manifested opt-in)
-    #        + memehound-narrative-digest.service/.timer (manifested opt-in)
-    assert len(specs) == 48
-    assert states["memehound-fomo-feed.service"] == "opt-in"
+    assert len(specs) == 35
     assert "memehound.service" in names
     assert states["memehound-dune-pull.service"] == "disabled"
-    assert "gmgn-wallet.service" in names
     assert "memehound-unit-drift.timer" in names
     assert "memehound-pulse.timer" in names
     assert states["memehound-pulse.service"] == "static"
@@ -200,53 +196,10 @@ def test_check_cli_emits_machine_readable_drift(tmp_path):
 
 def test_legacy_installers_use_manifest_deployer_and_one_canonical_main_unit():
     main_installer = (REPO / "install-service.sh").read_text()
-    bridge_installer = (
-        REPO / "scripts/install-gmgn-x-bridge-service.sh").read_text()
     assert "scripts/systemd-units.py deploy --unit memehound.service" in (
         main_installer)
-    assert "systemd-units.py" in bridge_installer
-    assert "deploy --unit" in bridge_installer
     assert not (REPO / "memehound.service").exists()
     assert (REPO / "systemd/memehound.service").is_file()
-
-
-def test_fomo_discovery_sidecar_is_manifested_but_opt_in():
-    manifest = json.loads((REPO / "systemd/units-manifest.json").read_text())
-    rows = {row["name"]: row for row in manifest["units"]}
-    row = rows["memehound-fomo-discovery.service"]
-
-    assert row["expected_state"] == "opt-in"
-    unit = (REPO / row["source"]).read_text()
-    assert "/home/user/private_feeds/scripts/fomo_discovery_collect.py" in unit
-    assert "--interval 300" in unit
-    # phase C3 hardening: restart policy + journal identity
-    assert "Restart=on-failure" in unit
-    assert "RestartSec=30" in unit
-    assert "SyslogIdentifier=memehound-fomo-discovery" in unit
-
-
-def test_fomo_feed_sidecar_is_manifested_opt_in_with_bounded_profile():
-    """The prices-fast collector's ToS-bounded profile is pinned IN THE
-    UNIT: two connections with a per-socket --limit 100, read-only paths, no
-    trade routes. The unit is a repo file only — enable happens at deploy
-    on the owner's word."""
-    manifest = json.loads((REPO / "systemd/units-manifest.json").read_text())
-    rows = {row["name"]: row for row in manifest["units"]}
-    row = rows["memehound-fomo-feed.service"]
-
-    assert row["expected_state"] == "opt-in"
-    unit = (REPO / row["source"]).read_text()
-    assert "/home/user/private_feeds/scripts/fomo_memehound_feed.py" in unit
-    assert "--sockets 2" in unit
-    assert "--limit 100" in unit
-    assert "--pace-ms 20" in unit
-    assert "exactly TWO websocket" in unit
-    assert "Restart=on-failure" in unit
-    assert "RestartSec=30" in unit
-    assert "SyslogIdentifier=memehound-fomo-feed" in unit
-    # no credential material may ride the unit file
-    for forbidden in ("token", "session-file", "password", "Authorization"):
-        assert forbidden not in unit, forbidden
 
 
 def test_alert_transition_emits_drift_once_then_one_recovery(tmp_path):
@@ -387,10 +340,8 @@ def test_manifest_rejects_unknown_state_but_accepts_opt_in(tmp_path):
         load_manifest(bad, root)
 
 
-def test_live_manifest_marks_only_the_fomo_sidecars_and_digest_opt_in():
+def test_live_manifest_marks_only_the_digest_opt_in():
     specs = load_manifest(REPO / "systemd/units-manifest.json", REPO)
     opt_in = sorted(s.name for s in specs if s.expected_state == "opt-in")
-    assert opt_in == ["memehound-fomo-discovery.service",
-                      "memehound-fomo-feed.service",
-                      "memehound-narrative-digest.service",
+    assert opt_in == ["memehound-narrative-digest.service",
                       "memehound-narrative-digest.timer"]

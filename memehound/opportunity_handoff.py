@@ -137,6 +137,12 @@ class BarReader:
                                 second = row.get('second') if isinstance(row, dict) else None
                                 if type(second) is not int:
                                     raise ValueError('bar second')
+                                if second >= int(now):
+                                    # The producer can finish a bar after this
+                                    # read's cutoff. Retry it without advancing
+                                    # this cursor or consuming a newer segment.
+                                    budget = 0
+                                    break
                                 if second < int(now)-120:
                                     self.expired += 1
                                 else:

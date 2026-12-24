@@ -182,12 +182,3 @@ def test_app_refresh_hard_caps_selection_at_one_thousand(tmp_path):
 
     assert len(app.watch_wallets) == MAX_GMGN_WATCH_WALLETS
     assert len((tmp_path / "gmgn-watch-wallets.txt").read_text().splitlines()) == 1000
-
-
-def test_collector_unit_reads_bot_export_with_safe_request_shape():
-    unit = (Path(__file__).resolve().parents[1]
-            / "systemd/gmgn-wallet.service").read_text()
-
-    assert "/home/user/f2/memehound/data/gmgn-watch-wallets.txt" in unit
-    assert "--chunk 25 --limit 50" in unit
-    assert "/home/user/private_feeds/gmgn_wallet_watch.txt" not in unit

@@ -4,6 +4,6 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-WorkingDirectory=/home/user/f2/memehound
-ExecStart=/home/user/f2/memehound/.venv/bin/python scripts/regrade-backlog.py
+WorkingDirectory=%h/memehound
+ExecStart=%h/memehound/.venv/bin/python scripts/regrade-backlog.py
 TimeoutStartSec=7200

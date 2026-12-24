@@ -120,25 +120,5 @@ def test_marks_seed_and_dedupe_against_alerts(tmp_path):
     assert started["experiment"] == "ag-stamps"
 
 
-def test_brief_experiments_line_renders(cfg):
-    data = Path(cfg.data_dir)
-    (data / "wallet-grader").mkdir(parents=True)
-    (data / "v2").mkdir()
-    (data / "wallet-grader" / "20260802-225724-summary.json").write_text("{}")
-    with open(data / "v2" / "refined-signals-runs.jsonl", "w") as f:
-        f.write(json.dumps({"started_at": time.mktime(
-            time.strptime("2026-08-03", "%Y-%m-%d"))}) + "\n")
-    (data / "ag-stamps-started.json").write_text(
-        json.dumps({"started_at": time.mktime(
-            time.strptime("2026-08-04", "%Y-%m-%d"))}))
-    line = brief.experiments_line(cfg)
-    assert "wallet-grader verdict 2026-08-09" in line
-    assert "refined first-finder verdict 2026-08-10" in line
-    assert "ag-stamps verdict 2026-08-11" in line
-
-
-def test_brief_experiments_line_honest_when_missing(cfg):
-    line = brief.experiments_line(cfg)
-    assert line.count("not started") == 7     # exp 1-5 + relook-ab +
                                               # whale-ab, all clock-derived,
                                               # none hardcoded

@@ -18,7 +18,7 @@ from typing import Any, Mapping, Sequence
 
 
 DEFAULT_BOT = "EVMTrackerBot"
-DEFAULT_ENV = "/home/user/.config/memehound/telegram.env"
+DEFAULT_ENV = os.path.expanduser("~/.config/memehound/telegram.env")
 DEFAULT_SESSION = "data/telegram-bonkbot.session"
 
 EVM_ADDRESS_RE = re.compile(r"\b0x[a-fA-F0-9]{40}\b")

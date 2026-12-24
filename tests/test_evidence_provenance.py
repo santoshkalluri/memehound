@@ -314,6 +314,7 @@ def test_provenance_policy_is_centralized_in_the_production_adapter():
     consumers = {_SHADOW_CONSUMER: _SHADOW_ALLOWED_NAMES,
                  _CONFLICT_WRITER: _CONFLICT_WRITER_ALLOWED_NAMES,
                  'opportunity_history.py': frozenset({'ConflictLedger'}),
+                 'maintenance.py': frozenset({'FieldProvenance'}),   # copies snapshots, writes none
                  'field_provenance.py': frozenset({
                      'FieldProvenance', 'FieldState', 'ProvenanceMerge',
                      'merge_provenance', 'provenance_state', 'FIELD_CONTRACTS'})}

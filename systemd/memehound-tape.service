@@ -5,14 +5,14 @@ Wants=memehound-gmgn-wallet-bridge.service
 
 [Service]
 Type=simple
-WorkingDirectory=/home/user/f2/memehound
+WorkingDirectory=%h/memehound
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/home/user/f2/memehound/.venv/bin/python -m memehound.mcaptape --loop
+ExecStart=%h/memehound/.venv/bin/python -m memehound.mcaptape --loop
 Restart=always
 RestartSec=15
 Nice=5
-StandardOutput=append:/home/user/f2/memehound/data/mcaptape.log
-StandardError=append:/home/user/f2/memehound/data/mcaptape.log
+StandardOutput=append:%h/memehound/data/mcaptape.log
+StandardError=append:%h/memehound/data/mcaptape.log
 
 [Install]
 WantedBy=default.target

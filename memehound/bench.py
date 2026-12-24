@@ -100,8 +100,9 @@ class Bench:
         os.makedirs(self.data_dir, exist_ok=True)
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"wallets": self.wallets, "comebacks": self.comebacks},
-                      f, indent=1)
+            f.write(json.dumps({"wallets": self.wallets,
+                                "comebacks": self.comebacks},
+                               separators=(",", ":")))
         os.replace(tmp, self.path)
         self._dirty = False
 

@@ -19,6 +19,8 @@ import json
 import os
 import time
 
+_FEEDS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "private_feeds") + os.sep
+
 # (label, relative path or absolute, ok_s, warn_s)
 # launches.jsonl is written at OUTCOME time (a watched launch resolving),
 # so after a restart it is honestly quiet for a full watch window — its
@@ -35,8 +37,7 @@ _FILE_SOURCES = (
     # wallets napping, not an outage) and must not read as down
     ("cielo", "cielo-listener-heartbeat.json", 2700, 2 * 3600),
     ("gmgn-wal", "gmgn-wallet-bridge-state.json", 300, 1800),
-    ("collect", "/home/user/private_feeds/out/"
-     "gmgn_wallet_trades_prod.jsonl", 120, 600),
+    ("collect", _FEEDS + "gmgn_wallet_trades_prod.jsonl", 120, 600),
     # the X collector's own output (the bridge checkpoint above stays
     # fresh even when THIS feed is dead — the bridge scans other sources
     # too). 2026-07-28: a collector crash-looped through 91 restarts with
@@ -44,8 +45,7 @@ _FILE_SOURCES = (
     # RETIRED CDP/emulator mirror (gmgn_x_collect_prod.jsonl, dead 3 days
     # while the row read 'down') to the live gmgn-x-direct REST collector.
     # Lax ok_s: rate-limit blocks legitimately quiet it for ~2min.
-    ("x-direct", "/home/user/private_feeds/out/"
-     "gmgn_x_direct_prod.jsonl", 300, 1800),
+    ("x-direct", _FEEDS + "gmgn_x_direct_prod.jsonl", 300, 1800),
     ("v2-brdg", os.path.join("v2", "tokenbook.jsonl"), 120, 600),
 )
 

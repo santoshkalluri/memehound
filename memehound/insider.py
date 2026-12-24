@@ -98,21 +98,31 @@ def load_launch_index(data_dir: str) -> dict:
     Old rows are therefore not latency-measurable — they can still resolve
     creator/funder for lineage/ring, which never touch the timestamp.
 
-    launches.jsonl is append-only and large; the map is rebuilt only when the
-    file's (size, mtime) changes, so repeated screens in a scout run are free.
+    launches.jsonl is append-only and large. After the initial load, parse
+    only appended complete lines; a replacement or observed truncation
+    rebuilds the map. The daemon warms this single-owner cache before starting
+    its consumers. Returned maps are borrowed, not immutable snapshots.
     """
-    path = os.path.join(data_dir, "launches.jsonl")
+    path = os.path.abspath(os.path.join(data_dir, "launches.jsonl"))
+    previous = _index_cache["key"]
     try:
-        st = os.stat(path)
-    except OSError:
-        return {}
-    key = (st.st_size, int(st.st_mtime))
-    if _index_cache["key"] == key:
-        return _index_cache["map"]
-    out: dict[str, tuple] = {}
-    try:
-        with open(path, encoding="utf-8") as fh:
-            for line in fh:
+        with open(path, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            key = (path, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+            if previous == key:
+                return _index_cache["map"]
+            append = (previous is not None and previous[:3] == key[:3]
+                      and st.st_size > previous[3])
+            offset = _index_cache["offset"] if append else 0
+            fh.seek(offset)
+            delta: dict[str, tuple] = {}
+            # Bound this read to the descriptor snapshot. Never consume a
+            # partial final record; the next append retries from its start.
+            while offset < st.st_size:
+                line = fh.readline(st.st_size - offset)
+                if not line.endswith(b"\n"):
+                    break
+                offset += len(line)
                 if not line.strip():
                     continue
                 try:
@@ -126,12 +136,20 @@ def load_launch_index(data_dir: str) -> dict:
                         created_ts, ts_is_real = float(t0), True
                     else:
                         created_ts, ts_is_real = float(r.get("t") or 0.0), False
-                    out[mint] = (r.get("creator"), r.get("funder"),
-                                 created_ts, ts_is_real)
+                    delta[mint] = (r.get("creator"), r.get("funder"),
+                                   created_ts, ts_is_real)
+            if os.fstat(fh.fileno()).st_size < st.st_size:
+                return _index_cache["map"] if append else {}
+    except FileNotFoundError:
+        return {}
     except OSError:
-        return _index_cache["map"]
+        return (_index_cache["map"]
+                if previous is not None and previous[0] == path else {})
+    out = _index_cache["map"] if append else {}
+    out.update(delta)
     _index_cache["key"] = key
     _index_cache["map"] = out
+    _index_cache["offset"] = offset
     return out
 
 

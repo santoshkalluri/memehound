@@ -756,7 +756,7 @@ def test_enricher_routes_honeypot_probe_to_candidate_organization(
 
     seen = []
 
-    async def roundtrip(_mint, _probe_sol, *, lane, priority):
+    async def roundtrip(_mint, _probe_sol, *, lane, priority, outcome=None):
         seen.append((lane, priority))
         return 98.0
 

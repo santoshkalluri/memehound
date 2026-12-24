@@ -4,8 +4,8 @@ After=default.target
 
 [Service]
 Type=simple
-WorkingDirectory=/home/user/f2/memehound
-ExecStart=/home/user/f2/memehound/.venv/bin/python -m memehound.discordbot
+WorkingDirectory=%h/memehound
+ExecStart=%h/memehound/.venv/bin/python -m memehound.discordbot
 # with no discord.webhook_url configured the pusher logs one line and exits 0;
 # Restart=on-failure means an unconfigured install never flaps
 Restart=on-failure

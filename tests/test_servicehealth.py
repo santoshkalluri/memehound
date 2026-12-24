@@ -170,6 +170,47 @@ def test_process_required_unit_fails_for_runtime_or_source_drift():
     assert "content-drift" in row.reason
 
 
+@pytest.mark.parametrize("unit,paired_timer", [
+    (_unit(), False),
+    (_unit(UnitFileState="disabled", ActiveState="inactive",
+           SubState="dead", MainPID="0"), False),
+    (_unit(UnitFileState="disabled"), False),
+    (_unit(UnitFileState="static", ActiveState="inactive",
+           SubState="dead", MainPID="0"), True),
+    (_unit(Id="worker.timer", SubState="waiting", MainPID="0"), False),
+    (None, False),
+    (_unit(LoadState="not-found", UnitFileState=""), False),
+])
+def test_process_opt_in_respects_owner_installation_choice(unit, paired_timer):
+    row = evaluate_process("opt-in", unit, paired_timer=paired_timer)
+
+    assert row.severity == "ok"
+    assert row.expected == "opt-in"
+
+
+@pytest.mark.parametrize("unit,kwargs,reason", [
+    (_unit(ActiveState="failed", SubState="failed"), {}, "failed"),
+    (_unit(ActiveState="activating", SubState="auto-restart"), {},
+     "crash-looping"),
+    (_unit(ActiveState="inactive", SubState="dead", MainPID="0"), {},
+     "expected running"),
+    (_unit(UnitFileState="disabled", ExecMainStatus="1"), {},
+     "exit status 1"),
+    (_unit(UnitFileState="disabled", MainPID="0"), {}, "orphaned"),
+    (_unit(NeedDaemonReload="yes"), {}, "daemon-reload needed"),
+    (_unit(NRestarts="3"), {"previous_restarts": 2}, "restarts grew"),
+    (_unit(), {"drift_issues": ("content-drift",)}, "content-drift"),
+    (None, {"drift_issues": ("source-missing",)}, "missing"),
+    (_unit(LoadState="error"), {}, "missing"),
+    (_unit(UnitFileState="masked"), {}, "unit-file state masked"),
+])
+def test_process_opt_in_keeps_real_failure_checks(unit, kwargs, reason):
+    row = evaluate_process("opt-in", unit, **kwargs)
+
+    assert row.severity == "fail"
+    assert reason in row.reason
+
+
 def test_work_thresholds_are_derived_from_service_cadences():
     assert GMGN_ROW_STALE_S == 60.0       # 2s collector poll x 30
     assert GMGN_CURSOR_STALE_S == 30.0    # 3s bridge poll x 10

@@ -1,53 +1,180 @@
 {
   "version": 1,
   "units": [
-    {"name": "gmgn-wallet.service", "source": "systemd/gmgn-wallet.service", "expected_state": "enabled"},
-    {"name": "gmgn-x-direct-health.service", "source": "systemd/gmgn-x-direct-health.service", "expected_state": "disabled"},
-    {"name": "gmgn-x-direct-health.timer", "source": "systemd/gmgn-x-direct-health.timer", "expected_state": "enabled"},
-    {"name": "gmgn-x-direct.service", "source": "systemd/gmgn-x-direct.service", "expected_state": "enabled"},
-    {"name": "memehound-agbook.service", "source": "systemd/memehound-agbook.service", "expected_state": "enabled"},
-    {"name": "memehound-cielo-sync.service", "source": "systemd/memehound-cielo-sync.service", "expected_state": "static"},
-    {"name": "memehound-cielo-sync.timer", "source": "systemd/memehound-cielo-sync.timer", "expected_state": "enabled"},
-    {"name": "memehound-cielo-telegram-listener.service", "source": "systemd/memehound-cielo-telegram-listener.service", "expected_state": "enabled"},
-    {"name": "memehound-dashboard-gen.service", "source": "systemd/memehound-dashboard-gen.service", "expected_state": "disabled"},
-    {"name": "memehound-dashboard-web.service", "source": "systemd/memehound-dashboard-web.service", "expected_state": "disabled"},
-    {"name": "memehound-discord.service", "source": "systemd/memehound-discord.service", "expected_state": "enabled"},
-    {"name": "memehound-dune-pull.service", "source": "systemd/memehound-dune-pull.service", "expected_state": "disabled"},
-    {"name": "memehound-dune-pull.timer", "source": "systemd/memehound-dune-pull.timer", "expected_state": "enabled"},
-    {"name": "memehound-flowmap.service", "source": "systemd/memehound-flowmap.service", "expected_state": "enabled"},
-    {"name": "memehound-fomo-discovery.service", "source": "systemd/memehound-fomo-discovery.service", "expected_state": "opt-in"},
-    {"name": "memehound-fomo-feed.service", "source": "systemd/memehound-fomo-feed.service", "expected_state": "opt-in"},
-    {"name": "memehound-gmgn-telegram.service", "source": "systemd/memehound-gmgn-telegram.service", "expected_state": "enabled"},
-    {"name": "memehound-gmgn-wallet-bridge.service", "source": "systemd/memehound-gmgn-wallet-bridge.service", "expected_state": "enabled"},
-    {"name": "memehound-gmgn-x-bridge.service", "source": "systemd/memehound-gmgn-x-bridge.service", "expected_state": "enabled"},
-    {"name": "memehound-lane-tuner.service", "source": "systemd/memehound-lane-tuner.service", "expected_state": "static"},
-    {"name": "memehound-lane-tuner.timer", "source": "systemd/memehound-lane-tuner.timer", "expected_state": "enabled"},
-    {"name": "memehound-mooner-handles.service", "source": "systemd/memehound-mooner-handles.service", "expected_state": "static"},
-    {"name": "memehound-mooner-handles.timer", "source": "systemd/memehound-mooner-handles.timer", "expected_state": "enabled"},
-    {"name": "memehound-narrative-digest.service", "source": "systemd/memehound-narrative-digest.service", "expected_state": "opt-in"},
-    {"name": "memehound-narrative-digest.timer", "source": "systemd/memehound-narrative-digest.timer", "expected_state": "opt-in"},
-    {"name": "memehound-pulse.service", "source": "systemd/memehound-pulse.service", "expected_state": "static"},
-    {"name": "memehound-pulse.timer", "source": "systemd/memehound-pulse.timer", "expected_state": "enabled"},
-    {"name": "memehound-refined-signals.service", "source": "systemd/memehound-refined-signals.service", "expected_state": "static"},
-    {"name": "memehound-refined-signals.timer", "source": "systemd/memehound-refined-signals.timer", "expected_state": "enabled"},
-    {"name": "memehound-regrade.service", "source": "systemd/memehound-regrade.service", "expected_state": "static"},
-    {"name": "memehound-regrade.timer", "source": "systemd/memehound-regrade.timer", "expected_state": "enabled"},
-    {"name": "memehound-second-chance.service", "source": "systemd/memehound-second-chance.service", "expected_state": "static"},
-    {"name": "memehound-second-chance.timer", "source": "systemd/memehound-second-chance.timer", "expected_state": "enabled"},
-    {"name": "memehound-self-audit.service", "source": "systemd/memehound-self-audit.service", "expected_state": "static"},
-    {"name": "memehound-self-audit.timer", "source": "systemd/memehound-self-audit.timer", "expected_state": "enabled"},
-    {"name": "memehound-tape.service", "source": "systemd/memehound-tape.service", "expected_state": "enabled"},
-    {"name": "memehound-trade-watchdog.service", "source": "systemd/memehound-trade-watchdog.service", "expected_state": "enabled"},
-    {"name": "memehound-train-scorer.service", "source": "systemd/memehound-train-scorer.service", "expected_state": "static"},
-    {"name": "memehound-train-scorer.timer", "source": "systemd/memehound-train-scorer.timer", "expected_state": "enabled"},
-    {"name": "memehound-unit-drift.service", "source": "systemd/memehound-unit-drift.service", "expected_state": "static"},
-    {"name": "memehound-unit-drift.timer", "source": "systemd/memehound-unit-drift.timer", "expected_state": "enabled"},
-    {"name": "memehound-v2-autopsy.service", "source": "systemd/memehound-v2-autopsy.service", "expected_state": "static"},
-    {"name": "memehound-v2-autopsy.timer", "source": "systemd/memehound-v2-autopsy.timer", "expected_state": "enabled"},
-    {"name": "memehound-v2-bridge.service", "source": "systemd/memehound-v2-bridge.service", "expected_state": "enabled"},
-    {"name": "memehound-walletminer.service", "source": "systemd/memehound-walletminer.service", "expected_state": "enabled"},
-    {"name": "memehound-wavecall.service", "source": "systemd/memehound-wavecall.service", "expected_state": "static"},
-    {"name": "memehound-wavecall.timer", "source": "systemd/memehound-wavecall.timer", "expected_state": "disabled"},
-    {"name": "memehound.service", "source": "systemd/memehound.service", "expected_state": "enabled"}
+    {
+      "name": "memehound-agbook.service",
+      "source": "systemd/memehound-agbook.service",
+      "expected_state": "enabled"
+    },
+    {
+      "name": "memehound-dashboard-gen.service",
+      "source": "systemd/memehound-dashboard-gen.service",
+      "expected_state": "disabled"
+    },
+    {
+      "name": "memehound-dashboard-web.service",
+      "source": "systemd/memehound-dashboard-web.service",
+      "expected_state": "disabled"
+    },
+    {
+      "name": "memehound-discord.service",
+      "source": "systemd/memehound-discord.service",
+      "expected_state": "enabled"
+    },
+    {
+      "name": "memehound-dune-pull.service",
+      "source": "systemd/memehound-dune-pull.service",
+      "expected_state": "disabled"
+    },
+    {
+      "name": "memehound-dune-pull.timer",
+      "source": "systemd/memehound-dune-pull.timer",
+      "expected_state": "enabled"
+    },
+    {
+      "name": "memehound-lane-tuner.service",
+      "source": "systemd/memehound-lane-tuner.service",
+      "expected_state": "static"
+    },
+    {
+      "name": "memehound-lane-tuner.timer",
+      "source": "systemd/memehound-lane-tuner.timer",
+      "expected_state": "enabled"
+    },
+    {
+      "name": "memehound-mooner-handles.service",
+      "source": "systemd/memehound-mooner-handles.service",
+      "expected_state": "static"
+    },
+    {
+      "name": "memehound-mooner-handles.timer",
+      "source": "systemd/memehound-mooner-handles.timer",
+      "expected_state": "enabled"
+    },
+    {
+      "name": "memehound-narrative-digest.service",
+      "source": "systemd/memehound-narrative-digest.service",
+      "expected_state": "opt-in"
+    },
+    {
+      "name": "memehound-narrative-digest.timer",
+      "source": "systemd/memehound-narrative-digest.timer",
+      "expected_state": "opt-in"
+    },
+    {
+      "name": "memehound-pulse.service",
+      "source": "systemd/memehound-pulse.service",
+      "expected_state": "static"
+    },
+    {
+      "name": "memehound-pulse.timer",
+      "source": "systemd/memehound-pulse.timer",
+      "expected_state": "enabled"
+    },
+    {
+      "name": "memehound-refined-signals.service",
+      "source": "systemd/memehound-refined-signals.service",
+      "expected_state": "static"
+    },
+    {
+      "name": "memehound-refined-signals.timer",
+      "source": "systemd/memehound-refined-signals.timer",
+      "expected_state": "enabled"
+    },
+    {
+      "name": "memehound-regrade.service",
+      "source": "systemd/memehound-regrade.service",
+      "expected_state": "static"
+    },
+    {
+      "name": "memehound-regrade.timer",
+      "source": "systemd/memehound-regrade.timer",
+      "expected_state": "enabled"
+    },
+    {
+      "name": "memehound-second-chance.service",
+      "source": "systemd/memehound-second-chance.service",
+      "expected_state": "static"
+    },
+    {
+      "name": "memehound-second-chance.timer",
+      "source": "systemd/memehound-second-chance.timer",
+      "expected_state": "enabled"
+    },
+    {
+      "name": "memehound-self-audit.service",
+      "source": "systemd/memehound-self-audit.service",
+      "expected_state": "static"
+    },
+    {
+      "name": "memehound-self-audit.timer",
+      "source": "systemd/memehound-self-audit.timer",
+      "expected_state": "enabled"
+    },
+    {
+      "name": "memehound-tape.service",
+      "source": "systemd/memehound-tape.service",
+      "expected_state": "enabled"
+    },
+    {
+      "name": "memehound-trade-watchdog.service",
+      "source": "systemd/memehound-trade-watchdog.service",
+      "expected_state": "enabled"
+    },
+    {
+      "name": "memehound-train-scorer.service",
+      "source": "systemd/memehound-train-scorer.service",
+      "expected_state": "static"
+    },
+    {
+      "name": "memehound-train-scorer.timer",
+      "source": "systemd/memehound-train-scorer.timer",
+      "expected_state": "enabled"
+    },
+    {
+      "name": "memehound-unit-drift.service",
+      "source": "systemd/memehound-unit-drift.service",
+      "expected_state": "static"
+    },
+    {
+      "name": "memehound-unit-drift.timer",
+      "source": "systemd/memehound-unit-drift.timer",
+      "expected_state": "enabled"
+    },
+    {
+      "name": "memehound-v2-autopsy.service",
+      "source": "systemd/memehound-v2-autopsy.service",
+      "expected_state": "static"
+    },
+    {
+      "name": "memehound-v2-autopsy.timer",
+      "source": "systemd/memehound-v2-autopsy.timer",
+      "expected_state": "enabled"
+    },
+    {
+      "name": "memehound-v2-bridge.service",
+      "source": "systemd/memehound-v2-bridge.service",
+      "expected_state": "enabled"
+    },
+    {
+      "name": "memehound-walletminer.service",
+      "source": "systemd/memehound-walletminer.service",
+      "expected_state": "enabled"
+    },
+    {
+      "name": "memehound-wavecall.service",
+      "source": "systemd/memehound-wavecall.service",
+      "expected_state": "static"
+    },
+    {
+      "name": "memehound-wavecall.timer",
+      "source": "systemd/memehound-wavecall.timer",
+      "expected_state": "disabled"
+    },
+    {
+      "name": "memehound.service",
+      "source": "systemd/memehound.service",
+      "expected_state": "enabled"
+    }
   ]
 }

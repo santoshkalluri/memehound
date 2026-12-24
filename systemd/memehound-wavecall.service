@@ -3,6 +3,6 @@ Description=memehound wave-call runner — one budgeted narrative judgment per e
 
 [Service]
 Type=oneshot
-WorkingDirectory=/home/user/f2/memehound
-ExecStart=/home/user/f2/memehound/.venv/bin/python -m memehound.wavecall --data data
+WorkingDirectory=%h/memehound
+ExecStart=%h/memehound/.venv/bin/python -m memehound.wavecall --data data
 TimeoutStartSec=300

@@ -3,7 +3,7 @@ Description=memehound narrative digest — read the last 6h of the X archive, on
 
 [Service]
 Type=oneshot
-WorkingDirectory=/home/user/f2/memehound
-ExecStart=/home/user/f2/memehound/.venv/bin/python -m memehound.narrative_digest --once
+WorkingDirectory=%h/memehound
+ExecStart=%h/memehound/.venv/bin/python -m memehound.narrative_digest --once
 TimeoutStartSec=420
 SyslogIdentifier=memehound-narrative-digest

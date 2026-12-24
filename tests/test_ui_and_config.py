@@ -3216,7 +3216,7 @@ def test_activity_summary_counts_current_daemon_run(tmp_path):
 def test_watch_cmdline_rejects_shell_wrapper_false_positive():
     from memehound.app import _watch_cmdline
     assert _watch_cmdline(["/x/.venv/bin/python", "run.py", "watch", "--headless"])
-    assert _watch_cmdline(["python3", "/home/user/f2/memehound/run.py", "watch"])
+    assert _watch_cmdline(["python3", "/srv/memehound/run.py", "watch"])
     assert not _watch_cmdline(["/bin/bash", "-lc", "pgrep -af python.*run.py watch"])
     assert not _watch_cmdline(["/x/.venv/bin/python", "run.py", "status"])
 

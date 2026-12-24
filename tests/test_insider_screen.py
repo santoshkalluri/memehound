@@ -256,6 +256,66 @@ def test_load_launch_index_falls_back_to_t_without_t0(cfg):
     assert ts_is_real is False
 
 
+def test_launch_index_reads_only_appended_rows(cfg, monkeypatch):
+    import json
+    insider._index_cache["key"] = None
+    _write_launches(cfg, [{"mint": "old", "creator": "C1", "t": 1}])
+    insider.load_launch_index(cfg.data_dir)
+    with open(f"{cfg.data_dir}/launches.jsonl", "a") as fh:
+        fh.write(json.dumps({"mint": "new", "creator": "C2", "t0": 2}) + "\n")
+    parsed = []
+    loads = json.loads
+
+    def record(line):
+        parsed.append(line)
+        return loads(line)
+
+    monkeypatch.setattr(insider.json, "loads", record)
+    idx = insider.load_launch_index(cfg.data_dir)
+    assert idx == {"old": ("C1", None, 1.0, False),
+                   "new": ("C2", None, 2.0, True)}
+    assert len(parsed) == 1
+    insider.load_launch_index(cfg.data_dir)
+    assert len(parsed) == 1
+
+
+def test_launch_index_retries_partial_line_and_keeps_latest(cfg):
+    import json
+    insider._index_cache["key"] = None
+    _write_launches(cfg, [{"mint": "old", "creator": "C1", "t": 1}])
+    insider.load_launch_index(cfg.data_dir)
+    path = f"{cfg.data_dir}/launches.jsonl"
+    row = json.dumps({"mint": "old", "creator": "C2", "t0": 0})
+    with open(path, "a") as fh:
+        fh.write(row)
+    assert insider.load_launch_index(cfg.data_dir)["old"][0] == "C1"
+    with open(path, "a") as fh:
+        fh.write("\n")
+    assert insider.load_launch_index(cfg.data_dir) == {
+        "old": ("C2", None, 0.0, True)}
+
+
+def test_launch_index_rebuilds_for_replacement_truncation_and_path(cfg, tmp_path):
+    import os
+    from pathlib import Path
+    insider._index_cache["key"] = None
+    _write_launches(cfg, [{"mint": "old", "creator": "C1", "t": 1}])
+    first = Path(cfg.data_dir) / "launches.jsonl"
+    insider.load_launch_index(cfg.data_dir)
+    replacement = first.with_suffix(".tmp")
+    replacement.write_text(first.read_text().replace("old", "new"))
+    os.utime(replacement, ns=(first.stat().st_atime_ns, first.stat().st_mtime_ns))
+    replacement.replace(first)
+    assert set(insider.load_launch_index(cfg.data_dir)) == {"new"}
+    first.write_text('{}\n')
+    assert insider.load_launch_index(cfg.data_dir) == {}
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "launches.jsonl").write_text('{"mint":"elsewhere"}\n')
+    assert set(insider.load_launch_index(str(other))) == {"elsewhere"}
+    assert insider.load_launch_index(cfg.data_dir) == {}
+
+
 def test_sniper_check_skips_fallback_timestamp():
     # Same shape as test_sniper_speed_profile_demotes_not_rejects, but the
     # index entries carry ts_is_real=False (legacy `t`-only rows, no t0) —

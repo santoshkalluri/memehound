@@ -3,5 +3,5 @@ Description=memehound lane tuner (weekly per-lane exit-grid report, read-only)
 
 [Service]
 Type=oneshot
-WorkingDirectory=/home/user/f2/memehound
-ExecStart=/home/user/f2/memehound/.venv/bin/python -m memehound.lanetuner --data data --out data/lane-tuner
+WorkingDirectory=%h/memehound
+ExecStart=%h/memehound/.venv/bin/python -m memehound.lanetuner --data data --out data/lane-tuner

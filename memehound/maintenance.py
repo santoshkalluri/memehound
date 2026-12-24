@@ -4,11 +4,13 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import copy
+import copyreg
 import time
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Awaitable, Callable, Mapping
 
+from .discovery_contract import FieldProvenance
 from .models import Token
 
 # Bounded maintenance admission (2026-08-30, live-confirmed hang:
@@ -131,6 +133,44 @@ class PriceObservation:
     observed_at: float
 
 
+_COPY_ATOMIC_TYPES = {str, int, float, bool, type(None), bytes, complex}
+_COPY_HOOKS = {"__deepcopy__", "__reduce_ex__", "__reduce__",
+               "__getstate__", "__setstate__", "__slots__", "__new__"}
+
+
+def _copy_snapshot_value(value, memo, originals):
+    """Fast path for our plain data models; unknown types keep deepcopy hooks."""
+    cls = type(value)
+    if cls in _COPY_ATOMIC_TYPES:
+        return value
+    if id(value) in memo:
+        return memo[id(value)]
+    if cls is dict:
+        originals.append(value)
+        result = {}
+        memo[id(value)] = result
+        for key, item in value.items():
+            copied_item = (item if type(item) in _COPY_ATOMIC_TYPES
+                           else _copy_snapshot_value(item, memo, originals))
+            copied_key = (key if type(key) in _COPY_ATOMIC_TYPES
+                          else _copy_snapshot_value(key, memo, originals))
+            result[copied_key] = copied_item
+        return result
+    if cls in (Token, FieldProvenance):
+        state = value.__dict__
+        if (_COPY_HOOKS.intersection(state)
+                or _COPY_HOOKS.intersection(vars(cls))
+                or cls in copyreg.dispatch_table):
+            return copy.deepcopy(value, memo)
+        originals.append(value)
+        result = object.__new__(cls)
+        memo[id(value)] = result
+        # Match deepcopy's separate state-dict reconstruction, including cycles.
+        result.__dict__.update(_copy_snapshot_value(state, memo, originals))
+        return result
+    return copy.deepcopy(value, memo)
+
+
 @dataclass(frozen=True, slots=True)
 class MaintenanceSnapshot:
     epoch: int
@@ -146,7 +186,7 @@ class MaintenanceSnapshot:
             created_at=float(created_at),
             sol_price=float(sol_price),
             prices=MappingProxyType(dict(prices)),
-            tokens=MappingProxyType(copy.deepcopy(dict(tokens))),
+            tokens=MappingProxyType(_copy_snapshot_value(dict(tokens), {}, [])),
         )
 
 

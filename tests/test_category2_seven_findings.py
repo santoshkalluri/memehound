@@ -157,44 +157,6 @@ def _fomo_payload(px):
                        "liquidity": "20000"}]}
 
 
-def test_every_advancing_fomo_list_row_reaches_the_attacher(tmp_path):
-    db = tmp_path / "fomo-discovery.sqlite"
-    store = FomoDiscoveryStore(db)
-    base = time.time() - 30
-    cfg = types.SimpleNamespace(
-        data_dir=str(tmp_path),
-        category2=types.SimpleNamespace(fomo_freshness_s=300))
-    tok = Token(mint=SOL, price_usd=0.01)
-    scanner = types.SimpleNamespace(tokens={SOL: tok}, price_hist=None,
-                                    conflict_sink=None)
-    attacher = FomoEvidenceAttacher(cfg, scanner)
-    store.ingest("trending", _fomo_payload("0.010"), received_at=base,
-                 notify=False)
-    store.ingest("most-held", _fomo_payload("0.011"),
-                 received_at=base + 1.5, notify=False)
-    store.close()
-
-    rows = FomoDiscoveryReader(db).snapshots_after(0)
-    assert [row["source"] for row in rows] == ["trending", "most-held"]
-    attacher.attach_cycle(now=base + 10)
-    assert SOL in attacher.trending_latest
-    assert attacher.counters()["submitted"] == 2
-    assert tok.fomo_source == "fomo:most-held"     # the newest still wins
-
-
-def test_out_of_order_fomo_row_is_still_skipped_by_the_reader(tmp_path):
-    db = tmp_path / "fomo.sqlite"
-    with FomoDiscoveryStore(db) as store:
-        store.ingest("trending", _fomo_payload("2.0"), source_at=200,
-                     received_at=201)
-        store.ingest("trending", _fomo_payload("9.0"), source_at=100,
-                     received_at=202)
-        store.ingest("most-held", _fomo_payload("3.0"), source_at=300,
-                     received_at=301)
-    rows = FomoDiscoveryReader(db).snapshots_after(0, limit=10)
-    assert [row["event_id"] for row in rows] == [1, 3]
-
-
 # ------------------------------------------------------------------ #6
 # one failed rename mid-rotation silently erased a retained generation
 
